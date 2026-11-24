@@ -22,7 +22,7 @@ use commonware_storage::{
     },
 };
 use exoware_sdk::{PrefixedStoreClient, ReadSession};
-use std::{marker::PhantomData, sync::Arc};
+use std::{marker::PhantomData, num::NonZeroU32, sync::Arc};
 
 pub struct Immutable<
     F: Family,
@@ -188,7 +188,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> Result<OperationRangeCheckpoint<H::Digest, F>, QmdbError> {
         let watermark = self.resolve_watermark(tip, min_sequence_number).await?;
@@ -200,7 +200,7 @@ where
         &self,
         watermark: PublishedWatermark<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
     ) -> Result<OperationRangeCheckpoint<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
         let watermark = watermark.location;
@@ -257,7 +257,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> Result<VerifiedOperationRange<H::Digest, immutable::Operation<F, K, E>, F>, QmdbError>
     {

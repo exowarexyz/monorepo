@@ -1,8 +1,7 @@
 //! Parse protobuf retention messages into `retention` domain types.
 //!
-//! Parsing checks only protobuf shape. Call the validation helper on the parsed
-//! output before applying retention effects (the handler is authoritative;
-//! `buf.validate` annotations on the proto are documentation).
+//! Parsing is authoritative: `buf.validate` annotations on the proto are
+//! documentation.
 
 use crate::{
     log::retention::v1::{
@@ -12,6 +11,7 @@ use crate::{
     retention::RetentionPolicy,
 };
 use buffa::MessageView;
+use std::num::NonZeroU64;
 
 pub fn parse_retention_policy_from_proto(
     p: &ProtoRetentionPolicy,
@@ -20,7 +20,9 @@ pub fn parse_retention_policy_from_proto(
         return Err("retention policy kind is required".to_string());
     };
     let policy = match kind {
-        retention_policy::Kind::KeepLatest(k) => RetentionPolicy::KeepLatest { count: k.count },
+        retention_policy::Kind::KeepLatest(k) => RetentionPolicy::KeepLatest {
+            count: NonZeroU64::new(k.count).ok_or("keep_latest count must be > 0")?,
+        },
         retention_policy::Kind::GreaterThan(g) => RetentionPolicy::GreaterThan {
             threshold: g.threshold,
         },
@@ -36,7 +38,7 @@ pub fn retention_policy_to_proto(policy: &RetentionPolicy) -> ProtoRetentionPoli
     let kind = match policy {
         RetentionPolicy::KeepLatest { count } => {
             retention_policy::Kind::KeepLatest(Box::new(RetentionKeepLatest {
-                count: *count,
+                count: count.get(),
                 ..Default::default()
             }))
         }
@@ -74,10 +76,6 @@ pub fn parse_set_retention_request_view(
     Ok(Some(parse_retention_policy_from_proto(&policy)?))
 }
 
-pub fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), String> {
-    crate::retention::validate_retention_policy(policy).map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,7 +84,9 @@ mod tests {
     #[test]
     fn owned_proto_round_trips_to_domain() {
         for expected in [
-            RetentionPolicy::KeepLatest { count: 3 },
+            RetentionPolicy::KeepLatest {
+                count: NonZeroU64::new(3).unwrap(),
+            },
             RetentionPolicy::GreaterThan { threshold: 9 },
             RetentionPolicy::GreaterThanOrEqual { threshold: 4 },
             RetentionPolicy::DropAll,
@@ -101,7 +101,7 @@ mod tests {
     fn set_retention_view_with_policy_parses() {
         let request = crate::log::retention::v1::SetRetentionRequest {
             policy: Some(retention_policy_to_proto(&RetentionPolicy::KeepLatest {
-                count: 2,
+                count: NonZeroU64::new(2).unwrap(),
             }))
             .into(),
             ..Default::default()
@@ -110,7 +110,27 @@ mod tests {
         let view = SetRetentionRequestView::decode_view(&bytes).expect("decode view");
 
         let parsed = parse_set_retention_request_view(&view).expect("parse");
-        assert_eq!(parsed, Some(RetentionPolicy::KeepLatest { count: 2 }));
+        assert_eq!(
+            parsed,
+            Some(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::new(2).unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn zero_keep_latest_count_is_rejected() {
+        let proto = ProtoRetentionPolicy {
+            kind: Some(retention_policy::Kind::KeepLatest(Box::new(
+                RetentionKeepLatest {
+                    count: 0,
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        };
+        let err = parse_retention_policy_from_proto(&proto).expect_err("count 0 rejected");
+        assert!(err.contains("keep_latest count must be > 0"), "{err}");
     }
 
     #[test]

@@ -405,7 +405,7 @@ pub struct CountingScan {
 impl exoware_server::RangeScan for CountingScan {
     async fn next_batch(
         &mut self,
-        max_items: usize,
+        max_items: std::num::NonZeroUsize,
     ) -> Result<exoware_server::RangeScanBatch, String> {
         let batch = self.inner.next_batch(max_items).await?;
         if let Some(rows) = &self.update_rows {

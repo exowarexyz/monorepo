@@ -4,7 +4,7 @@ use exoware_sdk::{
     ClientError, ConnectRequestCompression, PrefixedStoreClient, RetryConfig, StoreClient,
 };
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 const DEFAULT_INITIAL_BACKOFF_MS: u64 = 50;
 const DEFAULT_MAX_BACKOFF_MS: u64 = 1_000;
@@ -37,8 +37,8 @@ pub struct ClientArgs {
     #[arg(long, default_value = "http://localhost:8080")]
     pub url: String,
     /// Max client read retry attempts for lookup/range calls.
-    #[arg(long, default_value_t = 3)]
-    pub read_retry_attempts: usize,
+    #[arg(long, default_value = "3")]
+    pub read_retry_attempts: NonZeroUsize,
     /// Request-body compression for outgoing RPCs.
     #[arg(long, value_enum, default_value_t = RequestCompression::Zstd)]
     pub request_compression: RequestCompression,
@@ -55,20 +55,23 @@ impl ClientArgs {
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     endpoint: String,
-    read_retry_attempts: usize,
+    read_retry_attempts: NonZeroUsize,
     request_compression: RequestCompression,
 }
 
 impl ClientConfig {
     /// Builds a client config from CLI-style endpoint and retry inputs.
-    pub fn new(endpoint: impl Into<String>, read_retry_attempts: usize) -> anyhow::Result<Self> {
-        let config = Self {
-            endpoint: normalize_endpoint(&endpoint.into()),
+    pub fn new(
+        endpoint: impl Into<String>,
+        read_retry_attempts: NonZeroUsize,
+    ) -> anyhow::Result<Self> {
+        let endpoint = normalize_endpoint(&endpoint.into());
+        validate_endpoint(&endpoint)?;
+        Ok(Self {
+            endpoint,
             read_retry_attempts,
             request_compression: RequestCompression::default(),
-        };
-        validate_config(&config)?;
-        Ok(config)
+        })
     }
 
     /// Overrides the request-body compression (see [`RequestCompression`]).
@@ -83,7 +86,7 @@ impl ClientConfig {
     }
 
     /// Returns the maximum number of attempts for SDK reads.
-    pub const fn read_retry_attempts(&self) -> usize {
+    pub const fn read_retry_attempts(&self) -> NonZeroUsize {
         self.read_retry_attempts
     }
 
@@ -149,15 +152,6 @@ pub(crate) fn is_transient_query_error(err: &ClientError) -> bool {
     }
 }
 
-fn validate_config(config: &ClientConfig) -> anyhow::Result<()> {
-    ensure!(
-        config.read_retry_attempts > 0,
-        "read_retry_attempts must be > 0"
-    );
-    validate_endpoint(&config.endpoint)?;
-    Ok(())
-}
-
 fn validate_endpoint(endpoint: &str) -> anyhow::Result<()> {
     let uri = endpoint
         .parse::<http::Uri>()
@@ -202,26 +196,22 @@ mod tests {
 
     #[test]
     fn config_normalizes_endpoint() {
-        let config =
-            ClientConfig::new("http://localhost:8080/", 3).expect("client config should parse");
+        let config = ClientConfig::new("http://localhost:8080/", NonZeroUsize::new(3).unwrap())
+            .expect("client config should parse");
         assert_eq!(config.endpoint(), "http://localhost:8080");
     }
 
     #[test]
     fn config_preserves_endpoint_without_trailing_slash() {
-        let config =
-            ClientConfig::new("http://localhost:8080", 3).expect("client config should parse");
+        let config = ClientConfig::new("http://localhost:8080", NonZeroUsize::new(3).unwrap())
+            .expect("client config should parse");
         assert_eq!(config.endpoint(), "http://localhost:8080");
     }
 
     #[test]
-    fn config_rejects_zero_read_retry_attempts() {
-        assert!(ClientConfig::new("http://localhost:8080", 0).is_err());
-    }
-
-    #[test]
     fn config_rejects_relative_endpoint() {
-        let err = ClientConfig::new("not-a-url", 3).expect_err("relative URL should be rejected");
+        let err = ClientConfig::new("not-a-url", NonZeroUsize::new(3).unwrap())
+            .expect_err("relative URL should be rejected");
         assert!(err.to_string().contains("http:// or https://"));
     }
 
@@ -229,7 +219,7 @@ mod tests {
     fn build_client_rejects_malformed_endpoint_without_panicking() {
         let config = ClientConfig {
             endpoint: "http://[::1".to_string(),
-            read_retry_attempts: 3,
+            read_retry_attempts: NonZeroUsize::new(3).unwrap(),
             request_compression: RequestCompression::default(),
         };
         build_client(&config).expect_err("malformed endpoint should be rejected");

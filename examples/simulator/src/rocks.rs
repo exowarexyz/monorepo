@@ -45,7 +45,7 @@ use exoware_sdk::{
     },
     log::stream::v1::GetResponseView as StreamGetResponseView,
     prune_policy::{KeysScope, OrderEncoding, PrunePolicyDocument, RetainPolicy},
-    retention::{validate_retention_policy, RetentionPolicy},
+    retention::RetentionPolicy,
     selector::compile_payload_regex,
 };
 use exoware_server::{
@@ -80,15 +80,16 @@ const SEQ_META_KEY: &[u8] = b"sequence";
 /// Meta row holding the active sequence-log retention rule (the codec-encoded
 /// [`RetentionPolicy`]). Absence of the row means no rule is installed.
 const RETENTION_META_KEY: &[u8] = b"retention";
-const PRUNE_SCAN_BATCH_SIZE: usize = 4096;
+const PRUNE_SCAN_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 const PRUNE_DELETE_CHUNK_KEYS: usize = 4096;
-const DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES: NonZeroUsize =
+    NonZeroUsize::new(16 * 1024 * 1024).unwrap();
 const MAX_SEQUENCE_ENTRIES: usize = MAX_PUT_ENTRIES;
 const LOG_INGEST_DIR: &str = "ingest";
 const LOG_CF: &str = "log";
 const LOG_BATCH_KEY_LEN: usize = 8;
 pub const WRITER_THREAD_PREFIX: &str = "simulator-rocks-";
-const DEFAULT_STAGE_WORKERS: usize = 4;
+const DEFAULT_STAGE_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 const WRITER_OVERHEAD: usize = 16 * 1024;
 type RocksIterItem = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
 
@@ -196,13 +197,13 @@ impl RocksRangeScanState {
     }
 
     /// Reads one page from the existing RocksDB iterator and stops at the range or item limit.
-    fn next_batch(&mut self, max_items: usize) -> Result<Vec<(Bytes, Bytes)>, String> {
-        if max_items == 0 || self.done {
+    fn next_batch(&mut self, max_items: NonZeroUsize) -> Result<Vec<(Bytes, Bytes)>, String> {
+        if self.done {
             return Ok(Vec::new());
         }
 
         let mut batch = Vec::new();
-        while batch.len() < max_items && !self.done {
+        while batch.len() < max_items.get() && !self.done {
             let Some(item) = self.iterator.next() else {
                 self.done = true;
                 break;
@@ -260,7 +261,7 @@ impl RocksRangeScanCursor {
 }
 
 impl RangeScan for RocksRangeScanCursor {
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+    async fn next_batch(&mut self, max_items: NonZeroUsize) -> Result<RangeScanBatch, String> {
         let Some(mut state) = self.state.take() else {
             return Ok(RangeScanBatch::default());
         };
@@ -355,7 +356,8 @@ fn keys_to_delete(
 
     match retain {
         RetainPolicy::KeepLatest { count } => {
-            if entries.len() <= *count {
+            let count = count.get();
+            if entries.len() <= count {
                 return Ok(Vec::new());
             }
             Ok(entries[..entries.len() - count]
@@ -1022,9 +1024,8 @@ fn read_state_floor(db: &DB) -> Result<u64, String> {
 }
 
 /// Reads the persisted retention rule. Absence of the row means no rule is installed (a cleared
-/// rule deletes the row), so enforcement stops. A row that fails to decode or validate is
-/// corruption and fails the open: a rule the RPC layer would reject (`keep_latest` count zero
-/// enforces like `drop_all`) must not be enforced just because it round-trips the codec.
+/// rule deletes the row), so enforcement stops. A row that fails to decode is corruption and
+/// fails the open.
 fn read_retention_policy(db: &DB) -> Result<Option<RetentionPolicy>, String> {
     let meta_cf = db
         .cf_handle(META_CF)
@@ -1035,8 +1036,6 @@ fn read_retention_policy(db: &DB) -> Result<Option<RetentionPolicy>, String> {
     {
         Some(bytes) => {
             let policy = RetentionPolicy::decode(Copying(bytes.as_slice()))
-                .map_err(|e| format!("corrupt retention rule meta row: {e}"))?;
-            validate_retention_policy(&policy)
                 .map_err(|e| format!("corrupt retention rule meta row: {e}"))?;
             Ok(Some(policy))
         }
@@ -1049,7 +1048,9 @@ fn read_retention_policy(db: &DB) -> Result<Option<RetentionPolicy>, String> {
 /// Mirrors the floor math the stream service owns end to end.
 const fn retention_floor(policy: &RetentionPolicy, frontier: u64) -> u64 {
     match policy {
-        RetentionPolicy::KeepLatest { count } => frontier.saturating_sub(*count).saturating_add(1),
+        RetentionPolicy::KeepLatest { count } => {
+            frontier.saturating_sub(count.get()).saturating_add(1)
+        }
         RetentionPolicy::GreaterThan { threshold } => threshold.saturating_add(1),
         RetentionPolicy::GreaterThanOrEqual { threshold } => *threshold,
         RetentionPolicy::DropAll => frontier.saturating_add(1),
@@ -1119,12 +1120,9 @@ pub struct RocksWritePipelineConfig {
 impl Default for RocksWritePipelineConfig {
     fn default() -> Self {
         Self {
-            max_commit_batch_bytes: NonZeroUsize::new(DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES)
-                .expect("default commit batch byte limit must be nonzero"),
-            stage_workers: NonZeroUsize::new(DEFAULT_STAGE_WORKERS)
-                .expect("default stage worker count must be nonzero"),
-            max_queued_waves: NonZeroUsize::new(DEFAULT_STAGE_WORKERS)
-                .expect("default queued wave limit must be nonzero"),
+            max_commit_batch_bytes: DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES,
+            stage_workers: DEFAULT_STAGE_WORKERS,
+            max_queued_waves: DEFAULT_STAGE_WORKERS,
         }
     }
 }
@@ -1814,7 +1812,7 @@ mod tests {
         log::ingest::v1::PutRequest,
     };
     use exoware_server::{Ingest, Log, Sequence};
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, num::NonZeroU64};
     use tempfile::tempdir;
 
     fn wire_request(key: &[u8], value: &[u8]) -> Bytes {
@@ -2431,7 +2429,7 @@ mod tests {
             &receiver,
             write_request_with_kvs(kvs),
             from,
-            DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES,
+            DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES.get(),
         );
         stage_wave(&ingest_dir, wave)
     }
@@ -2598,8 +2596,12 @@ mod tests {
         drop(sender);
 
         let first = receiver.recv().expect("first request");
-        let (wave, carried) =
-            coalesce_queued_write(&receiver, first, 0, DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES);
+        let (wave, carried) = coalesce_queued_write(
+            &receiver,
+            first,
+            0,
+            DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES.get(),
+        );
         assert_eq!(wave.sequence, 1);
         assert_eq!(wave.requests.len(), 3);
         assert!(carried.is_none());
@@ -2700,7 +2702,12 @@ mod tests {
             drop(sender);
 
             let (waves, prepared) = mpsc::sync_channel(3);
-            run_prepare(0, receiver, waves, DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES);
+            run_prepare(
+                0,
+                receiver,
+                waves,
+                DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES.get(),
+            );
             let first = prepared.recv().expect("first wave");
             let second = prepared.recv().expect("second wave");
             assert_eq!((first.sequence, second.sequence), (1, 2));
@@ -2951,7 +2958,9 @@ mod tests {
 
         // Retention evicts log rows by key; space reclamation is compaction's job.
         store
-            .set_retention(Some(RetentionPolicy::KeepLatest { count: 1 }))
+            .set_retention(Some(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::MIN,
+            }))
             .expect("set retention");
         assert!(store.get_batch(first).await.expect("get").is_none());
         assert!(store.get_batch(second).await.expect("get").is_some());
@@ -2973,7 +2982,9 @@ mod tests {
             // Persist the rule without enforcing it to model a crash that lost the last
             // unsynced trim, leaving rows below the rule's floor in the log.
             store
-                .store_retention_policy(Some(&RetentionPolicy::KeepLatest { count: 1 }))
+                .store_retention_policy(Some(&RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::MIN,
+                }))
                 .expect("store policy");
             (first, second, third)
         };
@@ -2993,17 +3004,19 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         {
             let store = RocksStore::open(dir.path(), None).expect("open db");
-            // Bypass `set_retention` (whose callers validate) to persist a rule the RPC
-            // layer would reject: `keep_latest` count zero enforces like `drop_all`.
+            // A `keep_latest` count of zero cannot be built, so write its encoding directly.
+            let mut encoded = vec![0u8];
+            encoded.extend_from_slice(&0u64.to_be_bytes());
             store
-                .store_retention_policy(Some(&RetentionPolicy::KeepLatest { count: 0 }))
+                .db
+                .put_cf(store.meta_cf(), RETENTION_META_KEY, encoded)
                 .expect("store policy");
         }
 
         let Err(error) = RocksStore::open(dir.path(), None) else {
             panic!("invalid rule must fail open");
         };
-        assert!(error.contains("keep_latest count must be > 0"), "{error}");
+        assert!(error.contains("corrupt retention rule meta row"), "{error}");
     }
 
     /// Number of retained rows in the log column family.
@@ -3061,7 +3074,9 @@ mod tests {
         // place. That sentinel is the retained file's smallest key, so a tombstone reaching it
         // overlaps the file.
         store
-            .set_retention(Some(RetentionPolicy::KeepLatest { count: 1 }))
+            .set_retention(Some(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::MIN,
+            }))
             .expect("set retention");
         assert_eq!(log_file_keys_present(&store, 2), [false; 3]);
         assert_eq!(log_file_keys_present(&store, 3), [true; 3]);
@@ -3109,7 +3124,9 @@ mod tests {
         // With a rule installed, the evicted files below the cutoff sit under a tombstone. The
         // lookup must skip them by their sentinels as well, never through their rows.
         store
-            .set_retention(Some(RetentionPolicy::KeepLatest { count: 1 }))
+            .set_retention(Some(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::MIN,
+            }))
             .expect("set retention");
         assert_eq!(measured_lookup(), Some(2));
         rocksdb::perf::set_perf_stats(rocksdb::perf::PerfStatsLevel::Disable);
@@ -3335,9 +3352,9 @@ mod tests {
             dir.path(),
             Some(RocksConfig {
                 write_pipeline: RocksWritePipelineConfig {
-                    max_commit_batch_bytes: NonZeroUsize::new(1).expect("nonzero"),
-                    stage_workers: NonZeroUsize::new(2).expect("nonzero"),
-                    max_queued_waves: NonZeroUsize::new(1).expect("nonzero"),
+                    max_commit_batch_bytes: NonZeroUsize::MIN,
+                    stage_workers: NonZeroUsize::new(2).unwrap(),
+                    max_queued_waves: NonZeroUsize::MIN,
                 },
                 ..Default::default()
             }),

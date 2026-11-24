@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use exoware_server::{Query, RangeScan, Sequence};
 use exoware_simulator::RocksStore;
-use std::future::Future;
+use std::{future::Future, num::NonZeroUsize};
 use tempfile::tempdir;
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -50,7 +50,7 @@ fn scan(
     .scan;
     let mut rows = Vec::new();
     loop {
-        let batch = block_on(cursor.next_batch(usize::MAX)).expect("scan");
+        let batch = block_on(cursor.next_batch(NonZeroUsize::MAX)).expect("scan");
         if batch.rows.is_empty() {
             break;
         }
@@ -264,7 +264,7 @@ fn snapshot_sequence_and_rows_survive_writes_between_pages() {
             .expect("scan");
         assert_eq!(result.sequence_number, before);
         let mut cursor = result.scan;
-        let first = block_on(cursor.next_batch(1)).expect("first page");
+        let first = block_on(cursor.next_batch(NonZeroUsize::MIN)).expect("first page");
         let later = put_batch(
             &store,
             vec![
@@ -273,7 +273,8 @@ fn snapshot_sequence_and_rows_survive_writes_between_pages() {
             ],
         );
         assert!(later > before);
-        let rest = block_on(cursor.next_batch(10)).expect("remaining page");
+        let rest =
+            block_on(cursor.next_batch(NonZeroUsize::new(10).unwrap())).expect("remaining page");
         let mut all = first.rows;
         all.extend(rest.rows);
         if forward {
@@ -283,7 +284,7 @@ fn snapshot_sequence_and_rows_survive_writes_between_pages() {
             assert_eq!(keys(&all), vec![b"c".as_slice(), b"b", b"a"]);
             assert_eq!(all[1].1, Bytes::from_static(b"2"));
         }
-        assert!(block_on(cursor.next_batch(10))
+        assert!(block_on(cursor.next_batch(NonZeroUsize::new(10).unwrap()))
             .expect("end")
             .rows
             .is_empty());
@@ -308,7 +309,10 @@ fn empty_queries_report_snapshot_sequence() {
             block_on(store.range_scan(Bytes::new(), Bytes::new(), 0, true)).expect("empty scan");
         assert_eq!(result.sequence_number, expected);
         let mut scan = result.scan;
-        assert!(block_on(scan.next_batch(1)).expect("page").rows.is_empty());
+        assert!(block_on(scan.next_batch(NonZeroUsize::MIN))
+            .expect("page")
+            .rows
+            .is_empty());
     }
 }
 

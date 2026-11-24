@@ -1236,7 +1236,6 @@ pub use prune_policy_proto::{
 mod retention_proto;
 pub use retention_proto::{
     parse_retention_policy_from_proto, parse_set_retention_request_view, retention_policy_to_proto,
-    validate_retention_policy,
 };
 
 mod error_details;

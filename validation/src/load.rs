@@ -12,8 +12,8 @@ use crate::{
     value::{value_for_index, DEFAULT_VALUE_SIZE},
     workload::worker_index_range,
 };
-use anyhow::ensure;
 use std::{
+    num::{NonZeroU64, NonZeroUsize},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -27,12 +27,12 @@ use tokio::task::JoinSet;
 pub struct Args {
     #[command(flatten)]
     client: ClientArgs,
-    #[arg(long, default_value_t = 10000)]
-    keys: u64,
+    #[arg(long, default_value = "10000")]
+    keys: NonZeroU64,
     #[arg(long, default_value_t = DEFAULT_INGEST_BATCH_SIZE)]
-    batch_size: usize,
-    #[arg(long, default_value_t = 4)]
-    concurrency: usize,
+    batch_size: NonZeroUsize,
+    #[arg(long, default_value = "4")]
+    concurrency: NonZeroUsize,
     #[command(flatten)]
     keyspace: KeyspaceArgs,
     /// Size in bytes of generated values.
@@ -51,10 +51,10 @@ pub struct Config {
     client: ClientConfig,
     namespace: u64,
     keyspace: Keyspace,
-    keys: u64,
+    keys: NonZeroU64,
     value_size: usize,
-    batch_size: usize,
-    concurrency: usize,
+    batch_size: NonZeroUsize,
+    concurrency: NonZeroUsize,
     progress_interval_secs: u64,
     ingest_retry: IngestRetryArgs,
 }
@@ -63,10 +63,6 @@ impl TryFrom<Args> for Config {
     type Error = anyhow::Error;
 
     fn try_from(args: Args) -> anyhow::Result<Self> {
-        ensure!(args.keys > 0, "--keys must be > 0");
-        ensure!(args.batch_size > 0, "--batch-size must be > 0");
-        ensure!(args.concurrency > 0, "--concurrency must be > 0");
-        args.ingest_retry.validate()?;
         let namespace = args
             .keyspace
             .namespace
@@ -102,6 +98,7 @@ async fn run_load(config: Config) -> anyhow::Result<()> {
         progress_interval_secs,
         ingest_retry,
     } = config;
+    let total_keys = total_keys.get();
 
     let client = Arc::new(build_client(&client_config)?);
     let keys_loaded = Arc::new(AtomicU64::new(0));
@@ -119,7 +116,7 @@ async fn run_load(config: Config) -> anyhow::Result<()> {
 
     let mut workers = JoinSet::new();
 
-    for worker in 0..concurrency {
+    for worker in 0..concurrency.get() {
         let client = client.clone();
         let keyspace = keyspace.clone();
         let keys_loaded = keys_loaded.clone();
@@ -131,8 +128,8 @@ async fn run_load(config: Config) -> anyhow::Result<()> {
             let mut last_error = None;
             let mut i = key_range.start;
             while i < key_range.end {
-                let batch_end = std::cmp::min(i + batch_size as u64, key_range.end);
-                let mut records = Vec::with_capacity(batch_size);
+                let batch_end = std::cmp::min(i + batch_size.get() as u64, key_range.end);
+                let mut records = Vec::with_capacity(batch_size.get());
                 for j in i..batch_end {
                     records.push(Record {
                         key: keyspace.inserted_key(j),
@@ -313,12 +310,12 @@ mod tests {
         Args {
             client: ClientArgs {
                 url: "http://localhost:8080/".to_string(),
-                read_retry_attempts: 3,
+                read_retry_attempts: NonZeroUsize::new(3).unwrap(),
                 request_compression: RequestCompression::default(),
             },
-            keys: 100,
-            batch_size: 25,
-            concurrency: 4,
+            keys: NonZeroU64::new(100).unwrap(),
+            batch_size: NonZeroUsize::new(25).unwrap(),
+            concurrency: NonZeroUsize::new(4).unwrap(),
             keyspace: KeyspaceArgs {
                 key_len: DEFAULT_KEY_LEN,
                 namespace: Some(42),
@@ -326,8 +323,8 @@ mod tests {
             value_size: DEFAULT_VALUE_SIZE,
             progress_interval_secs: 0,
             ingest_retry: IngestRetryArgs {
-                attempts: 150,
-                backoff_ms: 200,
+                attempts: NonZeroUsize::new(150).unwrap(),
+                backoff_ms: NonZeroU64::new(200).unwrap(),
             },
         }
     }
@@ -358,57 +355,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn config_rejects_zero_keys() {
-        let mut args = sample_args();
-        args.keys = 0;
-        assert!(Config::try_from(args).is_err());
-    }
-
-    #[test]
-    fn config_rejects_zero_batch_size() {
-        let mut args = sample_args();
-        args.batch_size = 0;
-        assert!(Config::try_from(args).is_err());
-    }
-
-    #[test]
-    fn config_rejects_zero_concurrency() {
-        let mut args = sample_args();
-        args.concurrency = 0;
-        assert!(Config::try_from(args).is_err());
-    }
-
-    #[test]
-    fn config_rejects_zero_read_retry_attempts() {
-        let mut args = sample_args();
-        args.client.read_retry_attempts = 0;
-        assert!(Config::try_from(args).is_err());
-    }
-
-    #[test]
-    fn config_rejects_zero_ingest_retry_attempts() {
-        let mut args = sample_args();
-        args.ingest_retry.attempts = 0;
-        assert!(Config::try_from(args).is_err());
-    }
-
-    #[test]
-    fn config_rejects_zero_ingest_retry_backoff() {
-        let mut args = sample_args();
-        args.ingest_retry.backoff_ms = 0;
-        assert!(Config::try_from(args).is_err());
-    }
-
     #[tokio::test]
     async fn load_reports_incomplete_without_retrying_permanent_ingest_errors() {
         let (url, puts) = spawn_ingest_harness(IngestFault::AlwaysInvalidArgument).await;
         let mut args = sample_args();
         args.client.url = url;
-        args.keys = 4;
-        args.batch_size = 2;
-        args.concurrency = 2;
-        args.ingest_retry.backoff_ms = 1;
+        args.keys = NonZeroU64::new(4).unwrap();
+        args.batch_size = NonZeroUsize::new(2).unwrap();
+        args.concurrency = NonZeroUsize::new(2).unwrap();
+        args.ingest_retry.backoff_ms = NonZeroU64::new(1).unwrap();
 
         let err = run(args)
             .await
@@ -428,11 +383,11 @@ mod tests {
         let (url, puts) = spawn_ingest_harness(IngestFault::UnavailableFirst(3)).await;
         let mut args = sample_args();
         args.client.url = url;
-        args.keys = 4;
-        args.batch_size = 2;
-        args.concurrency = 1;
-        args.ingest_retry.attempts = 5;
-        args.ingest_retry.backoff_ms = 1;
+        args.keys = NonZeroU64::new(4).unwrap();
+        args.batch_size = NonZeroUsize::new(2).unwrap();
+        args.concurrency = NonZeroUsize::new(1).unwrap();
+        args.ingest_retry.attempts = NonZeroUsize::new(5).unwrap();
+        args.ingest_retry.backoff_ms = NonZeroU64::new(1).unwrap();
 
         run(args)
             .await
@@ -445,11 +400,11 @@ mod tests {
         let (url, puts) = spawn_ingest_harness(IngestFault::AlwaysUnavailable).await;
         let mut args = sample_args();
         args.client.url = url;
-        args.keys = 4;
-        args.batch_size = 2;
-        args.concurrency = 1;
-        args.ingest_retry.attempts = 3;
-        args.ingest_retry.backoff_ms = 1;
+        args.keys = NonZeroU64::new(4).unwrap();
+        args.batch_size = NonZeroUsize::new(2).unwrap();
+        args.concurrency = NonZeroUsize::new(1).unwrap();
+        args.ingest_retry.attempts = NonZeroUsize::new(3).unwrap();
+        args.ingest_retry.backoff_ms = NonZeroU64::new(1).unwrap();
 
         let err = run(args)
             .await

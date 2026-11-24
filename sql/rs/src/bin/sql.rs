@@ -4,6 +4,7 @@ use exoware_sdk::{transport::set_tcp_nodelay, PreferZstdLayer, StoreClient, Stor
 use exoware_sql::{default_orders_index_specs, sql_connect_stack, KvSchema, SqlServer};
 use std::{
     net::{IpAddr, SocketAddr},
+    num::NonZeroU64,
     sync::Arc,
 };
 use tower_http::cors::CorsLayer;
@@ -35,8 +36,8 @@ enum Command {
         store_url: String,
         #[arg(long, default_value = "")]
         store_prefix: String,
-        #[arg(long, default_value_t = 2)]
-        interval_secs: u64,
+        #[arg(long, default_value = "2")]
+        interval_secs: NonZeroU64,
     },
 }
 
@@ -81,11 +82,11 @@ async fn run(
 async fn seed(
     store_url: &str,
     store_prefix: String,
-    interval_secs: u64,
+    interval_secs: NonZeroU64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = build_server(store_url, store_prefix)?;
     info!(store_url, interval_secs, "starting sql seed");
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs.get()));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let run_nonce = std::time::SystemTime::now()

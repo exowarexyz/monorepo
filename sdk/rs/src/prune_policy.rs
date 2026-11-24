@@ -9,7 +9,10 @@ use commonware_codec::{
     Buf, Copying, Encode, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt,
     Write,
 };
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    num::{NonZeroU64, NonZeroUsize},
+};
 
 pub const PRUNE_POLICY_CONTROL_KEY: &str = "manifest/control/compaction-prune-policies";
 /// Wire version of the persisted prune-policy document. A prune document
@@ -55,7 +58,7 @@ pub enum OrderEncoding {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RetainPolicy {
-    KeepLatest { count: usize },
+    KeepLatest { count: NonZeroUsize },
     GreaterThan { threshold: u64 },
     GreaterThanOrEqual { threshold: u64 },
     DropAll,
@@ -98,7 +101,7 @@ impl Write for RetainPolicy {
         match self {
             Self::KeepLatest { count } => {
                 0u8.write(buf);
-                (*count as u64).write(buf);
+                (count.get() as u64).write(buf);
             }
             Self::GreaterThan { threshold } => {
                 1u8.write(buf);
@@ -131,7 +134,9 @@ impl Read for RetainPolicy {
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         match u8::read(buf)? {
             0 => Ok(Self::KeepLatest {
-                count: u64::read(buf)? as usize,
+                count: NonZeroUsize::try_from(NonZeroU64::read(buf)?).map_err(|_| {
+                    CodecError::Invalid("RetainPolicy", "keep_latest count exceeds usize")
+                })?,
             }),
             1 => Ok(Self::GreaterThan {
                 threshold: u64::read(buf)?,
@@ -291,8 +296,7 @@ fn validate_user_keys_scope(scope: &KeysScope) -> anyhow::Result<()> {
 fn validate_retain_for_scope(policy: &PrunePolicy) -> anyhow::Result<()> {
     let scope = &policy.scope;
     match policy.retain {
-        RetainPolicy::KeepLatest { count } => {
-            ensure!(count > 0, "keep_latest count must be > 0");
+        RetainPolicy::KeepLatest { .. } => {
             ensure!(
                 scope.order_by.is_some(),
                 "keep_latest requires order_by to be configured"
@@ -393,6 +397,7 @@ mod tests {
     };
     use crate::kv_codec::Utf8;
     use bytes::Bytes;
+    use std::num::NonZeroUsize;
 
     fn sample_policy() -> PrunePolicy {
         PrunePolicy {
@@ -411,7 +416,9 @@ mod tests {
                     encoding: OrderEncoding::U64Be,
                 }),
             },
-            retain: RetainPolicy::KeepLatest { count: 10 },
+            retain: RetainPolicy::KeepLatest {
+                count: NonZeroUsize::new(10).unwrap(),
+            },
         }
     }
 
@@ -444,6 +451,15 @@ mod tests {
     }
 
     #[test]
+    fn decode_rejects_zero_keep_latest_count() {
+        use commonware_codec::DecodeExt;
+
+        let mut encoded = vec![0u8];
+        encoded.extend_from_slice(&0u64.to_be_bytes());
+        RetainPolicy::decode(bytes::Bytes::from(encoded)).expect_err("count 0 rejected");
+    }
+
+    #[test]
     fn empty_bytes_means_no_policies() {
         let decoded = decode_policy_document(b"").expect("empty ok");
         assert_eq!(decoded.version, PRUNE_POLICY_DOCUMENT_VERSION);
@@ -471,7 +487,9 @@ mod tests {
                     },
                     order_by: None,
                 },
-                retain: RetainPolicy::KeepLatest { count: 1 },
+                retain: RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::MIN,
+                },
             }],
         };
         let encoded = encode_policy_document(&doc);
@@ -500,7 +518,9 @@ mod tests {
                         encoding: OrderEncoding::BytesAsc,
                     }),
                 },
-                retain: RetainPolicy::KeepLatest { count: 1 },
+                retain: RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::MIN,
+                },
             }],
         };
         let encoded = encode_policy_document(&doc);

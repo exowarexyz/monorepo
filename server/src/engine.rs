@@ -15,7 +15,7 @@ use exoware_sdk::{
     prune_policy::PrunePolicyDocument,
     retention::RetentionPolicy,
 };
-use std::{collections::HashMap, future::Future};
+use std::{collections::HashMap, future::Future, num::NonZeroUsize};
 
 /// Backend-defined query metadata.
 ///
@@ -57,7 +57,7 @@ pub trait RangeScan: Send {
     /// `extra` is emitted with the response frame built from the same batch.
     fn next_batch(
         &mut self,
-        max_items: usize,
+        max_items: NonZeroUsize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
 }
 

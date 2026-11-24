@@ -15,7 +15,7 @@ use commonware_storage::{
 use connectrpc::client::{ClientConfig, ClientTransport};
 use exoware_sdk::proto::PreferZstdHttpClient;
 use http_body::Body;
-use std::fmt::Display;
+use std::{fmt::Display, num::NonZeroU32};
 
 /// Verifying client for an immutable-QMDB endpoint: the operation log.
 pub struct Immutable<T, F, H, K, V, E>
@@ -71,7 +71,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
         root: &H::Digest,
     ) -> Result<VerifiedOperationRange<H::Digest, immutable::Operation<F, K, E>, F>, QmdbError>
@@ -81,7 +81,7 @@ where
                 GetOperationRangeRequest {
                     tip: tip.as_u64(),
                     start_location: start_location.as_u64(),
-                    max_locations,
+                    max_locations: max_locations.get(),
                     min_sequence_number,
                     ..Default::default()
                 },

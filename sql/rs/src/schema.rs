@@ -180,12 +180,6 @@ impl KvSchema {
         options: IndexBackfillOptions,
         progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<IndexBackfillEvent>>,
     ) -> DataFusionResult<IndexBackfillReport> {
-        if options.row_batch_size == 0 {
-            return Err(DataFusionError::Execution(
-                "index backfill row_batch_size must be > 0".to_string(),
-            ));
-        }
-
         let table = self
             .tables
             .iter()

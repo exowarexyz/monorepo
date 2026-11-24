@@ -26,6 +26,7 @@ use futures::{future::BoxFuture, FutureExt, Stream};
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
+    num::NonZeroU32,
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
@@ -60,7 +61,7 @@ pub(crate) trait OperationLogReader: Send + Sync + 'static {
         &self,
         watermark: PublishedWatermark<Self::Family>,
         start_location: Location<Self::Family>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
     ) -> impl Future<Output = Result<OperationRangeCheckpoint<Self::Digest, Self::Family>, QmdbError>>
            + Send;
     fn multi_proof_at(
@@ -420,6 +421,8 @@ impl<R: OperationLogReader> OperationLogService for OperationLogServer<R> {
     {
         let reader = self.reader.clone();
         async move {
+            let max_locations = NonZeroU32::new(request.max_locations)
+                .ok_or_else(|| qmdb_error_to_connect(QmdbError::InvalidRangeLength))?;
             let watermark = reader
                 .resolve_watermark(Location::new(request.tip), request.min_sequence_number)
                 .await
@@ -428,7 +431,7 @@ impl<R: OperationLogReader> OperationLogService for OperationLogServer<R> {
                 .operation_range_checkpoint_at(
                     watermark,
                     Location::new(request.start_location),
-                    request.max_locations,
+                    max_locations,
                 )
                 .await
                 .map_err(qmdb_error_to_connect)?;
@@ -776,7 +779,7 @@ mod authenticated_upload_subscription_tests {
             &self,
             _watermark: PublishedWatermark<F>,
             _start_location: Location<F>,
-            _max_locations: u32,
+            _max_locations: NonZeroU32,
         ) -> Result<OperationRangeCheckpoint<Digest, F>, QmdbError> {
             unreachable!("ingestion does not build range proofs")
         }

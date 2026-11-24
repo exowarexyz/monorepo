@@ -25,6 +25,7 @@ use crate::{
 use anyhow::{anyhow, ensure, Context};
 use chrono::Utc;
 use std::{
+    num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -66,15 +67,15 @@ pub struct Args {
     manifest: Option<PathBuf>,
     #[command(flatten)]
     client: ClientArgs,
-    #[arg(long, default_value_t = 10000)]
-    keys: u64,
-    #[arg(long, default_value_t = 50000)]
-    ops: u64,
+    #[arg(long, default_value = "10000")]
+    keys: NonZeroU64,
+    #[arg(long, default_value = "50000")]
+    ops: NonZeroU64,
     /// Number of key/value pairs in each benchmark write operation.
     #[arg(long, default_value_t = DEFAULT_INGEST_BATCH_SIZE)]
-    batch_size: usize,
-    #[arg(long, default_value_t = 8)]
-    concurrency: usize,
+    batch_size: NonZeroUsize,
+    #[arg(long, default_value = "8")]
+    concurrency: NonZeroUsize,
     /// Exoware scenario selector.
     #[arg(long, value_enum, default_value_t = Scenario::Balanced)]
     scenario: Scenario,
@@ -124,11 +125,11 @@ pub struct Config {
     client: ClientConfig,
     namespace: u64,
     keyspace: Keyspace,
-    initial_keys: u64,
+    initial_keys: NonZeroU64,
     value_size: usize,
-    batch_size: usize,
-    total_ops: u64,
-    concurrency: usize,
+    batch_size: NonZeroUsize,
+    total_ops: NonZeroU64,
+    concurrency: NonZeroUsize,
     scenario: Scenario,
     workload: WorkloadSpec,
     rng_seed: u64,
@@ -154,10 +155,6 @@ impl TryFrom<Args> for Config {
             args.write_ratio,
             args.scan_ratio,
         )?;
-        ensure!(args.concurrency > 0, "--concurrency must be > 0");
-        ensure!(args.keys > 0, "--keys must be > 0");
-        ensure!(args.batch_size > 0, "--batch-size must be > 0");
-        ensure!(args.ops > 0, "--ops must be > 0");
         let namespace = args
             .keyspace
             .namespace
@@ -217,40 +214,31 @@ impl Config {
             .config
             .request_compression
             .context("current manifest requires request_compression")?;
-        ensure!(
-            manifest.config.key_space > 0,
-            "manifest key_space must be > 0"
-        );
-        ensure!(
-            manifest.config.concurrency > 0,
-            "manifest concurrency must be > 0"
-        );
-        ensure!(
-            manifest.config.batch_size > 0,
-            "manifest batch_size must be > 0"
-        );
-        ensure!(
-            manifest.config.total_ops > 0,
-            "manifest total_ops must be > 0"
-        );
+        let initial_keys =
+            NonZeroU64::new(manifest.config.key_space).context("manifest key_space must be > 0")?;
+        let concurrency = NonZeroUsize::new(manifest.config.concurrency)
+            .context("manifest concurrency must be > 0")?;
+        let batch_size = NonZeroUsize::new(manifest.config.batch_size)
+            .context("manifest batch_size must be > 0")?;
+        let total_ops =
+            NonZeroU64::new(manifest.config.total_ops).context("manifest total_ops must be > 0")?;
+        let read_retry_attempts = NonZeroUsize::new(manifest.config.read_retry_attempts)
+            .context("manifest read_retry_attempts must be > 0")?;
         manifest.config.workload.validate()?;
 
         Ok(Self {
-            client: ClientConfig::new(
-                manifest.config.endpoint,
-                manifest.config.read_retry_attempts,
-            )?
-            .with_request_compression(request_compression),
+            client: ClientConfig::new(manifest.config.endpoint, read_retry_attempts)?
+                .with_request_compression(request_compression),
             namespace: manifest.config.namespace,
             keyspace: Keyspace::from_u64_namespace(
                 manifest.config.namespace,
                 manifest.config.key_len,
             )?,
-            initial_keys: manifest.config.key_space,
+            initial_keys,
             value_size: manifest.config.value_size,
-            batch_size: manifest.config.batch_size,
-            total_ops: manifest.config.total_ops,
-            concurrency: manifest.config.concurrency,
+            batch_size,
+            total_ops,
+            concurrency,
             scenario: manifest.config.scenario,
             workload: manifest.config.workload,
             rng_seed: manifest.seed,
@@ -281,6 +269,8 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         progress_interval_secs,
         output,
     } = config;
+    let initial_keys = initial_keys.get();
+    let total_ops = total_ops.get();
 
     let client = Arc::new(build_client(&client_config)?);
     let report_config = BenchConfig {
@@ -288,16 +278,16 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         namespace,
         key_space: initial_keys,
         total_ops,
-        concurrency,
+        concurrency: concurrency.get(),
         scenario,
         workload,
         key_len: keyspace.key_len(),
         value_size,
-        batch_size,
+        batch_size: batch_size.get(),
         keyspace_layout_version: KEYSPACE_LAYOUT_VERSION,
         value_generator_version: VALUE_GENERATOR_VERSION,
         workload_generator_version: WORKLOAD_GENERATOR_VERSION,
-        read_retry_attempts: client_config.read_retry_attempts(),
+        read_retry_attempts: client_config.read_retry_attempts().get(),
         request_compression: Some(client_config.request_compression()),
     };
     // Shared so the progress task can read it. Everything else a worker counts
@@ -334,7 +324,7 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
 
     let mut workers = JoinSet::new();
 
-    for worker in 0..concurrency {
+    for worker in 0..concurrency.get() {
         let client = client.clone();
         let keyspace = keyspace.clone();
         let ops_done = ops_done.clone();
@@ -389,15 +379,15 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
                     }
                     Operation::Write => {
                         let batch_number = write_number;
-                        let mut records = Vec::with_capacity(batch_size);
-                        for batch_offset in 0..batch_size {
+                        let mut records = Vec::with_capacity(batch_size.get());
+                        for batch_offset in 0..batch_size.get() {
                             let write_idx = worker_batch_write_index(
                                 initial_keys,
                                 concurrency,
                                 worker,
                                 batch_number,
                                 batch_offset,
-                                batch_size,
+                                batch_size.get(),
                             )?;
                             records.push(Record {
                                 key: keyspace.inserted_key(write_idx),
@@ -519,7 +509,7 @@ impl WorkerTally {
 
 fn worker_batch_write_index(
     initial_keys: u64,
-    concurrency: usize,
+    concurrency: NonZeroUsize,
     worker: usize,
     batch_number: u64,
     batch_offset: usize,
@@ -829,7 +819,7 @@ mod tests {
                 .unwrap(),
                 key_len: DEFAULT_KEY_LEN,
                 value_size: DEFAULT_VALUE_SIZE,
-                batch_size: DEFAULT_INGEST_BATCH_SIZE,
+                batch_size: DEFAULT_INGEST_BATCH_SIZE.get(),
                 keyspace_layout_version: KEYSPACE_LAYOUT_VERSION,
                 value_generator_version: VALUE_GENERATOR_VERSION,
                 workload_generator_version: WORKLOAD_GENERATOR_VERSION,
@@ -844,14 +834,14 @@ mod tests {
         Args {
             client: ClientArgs {
                 url: "http://localhost:8080/".to_string(),
-                read_retry_attempts: 3,
+                read_retry_attempts: NonZeroUsize::new(3).unwrap(),
                 request_compression: RequestCompression::default(),
             },
             manifest: None,
-            keys: 10_000,
-            ops: 50_000,
+            keys: NonZeroU64::new(10_000).unwrap(),
+            ops: NonZeroU64::new(50_000).unwrap(),
             batch_size: DEFAULT_INGEST_BATCH_SIZE,
-            concurrency: 8,
+            concurrency: NonZeroUsize::new(8).unwrap(),
             scenario: Scenario::Balanced,
             scan_length: 25,
             key_dist: KeyDistribution::Uniform,
@@ -928,53 +918,25 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_zero_keys() {
-        let mut args = sample_args();
-        args.keys = 0;
-        assert!(Config::try_from(args).is_err());
-    }
-
-    #[test]
-    fn config_rejects_zero_concurrency() {
-        let mut args = sample_args();
-        args.concurrency = 0;
-        assert!(Config::try_from(args).is_err());
-    }
-
-    #[test]
-    fn config_rejects_zero_batch_size() {
-        let mut args = sample_args();
-        args.batch_size = 0;
-        assert!(Config::try_from(args).is_err());
-    }
-
-    #[test]
-    fn config_rejects_zero_ops() {
-        let mut args = sample_args();
-        args.ops = 0;
-        assert!(Config::try_from(args).is_err());
-    }
-
-    #[test]
     fn batch_write_indexes_are_disjoint_across_workers_and_batches() {
         let mut indexes = HashSet::new();
         for worker in 0..4 {
             for batch_number in 0..3 {
-                for batch_offset in 0..DEFAULT_INGEST_BATCH_SIZE {
+                for batch_offset in 0..DEFAULT_INGEST_BATCH_SIZE.get() {
                     let index = worker_batch_write_index(
                         10_000,
-                        4,
+                        NonZeroUsize::new(4).unwrap(),
                         worker,
                         batch_number,
                         batch_offset,
-                        DEFAULT_INGEST_BATCH_SIZE,
+                        DEFAULT_INGEST_BATCH_SIZE.get(),
                     )
                     .expect("batch index should be representable");
                     assert!(indexes.insert(index), "duplicate batch write index {index}");
                 }
             }
         }
-        assert_eq!(indexes.len(), 4 * 3 * DEFAULT_INGEST_BATCH_SIZE);
+        assert_eq!(indexes.len(), 4 * 3 * DEFAULT_INGEST_BATCH_SIZE.get());
     }
 
     #[tokio::test]
@@ -982,10 +944,10 @@ mod tests {
         let (url, batch_sizes) = spawn_ingest_harness().await;
         let mut args = sample_args();
         args.client.url = url;
-        args.keys = 1;
-        args.ops = 4;
-        args.batch_size = 3;
-        args.concurrency = 1;
+        args.keys = NonZeroU64::new(1).unwrap();
+        args.ops = NonZeroU64::new(4).unwrap();
+        args.batch_size = NonZeroUsize::new(3).unwrap();
+        args.concurrency = NonZeroUsize::new(1).unwrap();
         args.read_ratio = Some(0.0);
         args.write_ratio = Some(1.0);
         args.scan_ratio = Some(0.0);
@@ -1012,7 +974,13 @@ mod tests {
         };
         let workload = WorkloadSpec::new(mix, 1, KeyDistribution::Latest, 10, 1.0, 0.99)
             .expect("latest workload should validate");
-        let mut replay = WorkerPlan::new(seed, 0, workload, 1, batch_size);
+        let mut replay = WorkerPlan::new(
+            seed,
+            0,
+            workload,
+            NonZeroUsize::MIN,
+            NonZeroUsize::new(batch_size).unwrap(),
+        );
         let mut total_ops = 0u64;
         let mut write_batch = 0u64;
         loop {
@@ -1039,10 +1007,10 @@ mod tests {
 
         let mut args = sample_args();
         args.client.url = url;
-        args.keys = initial_keys;
-        args.ops = total_ops;
-        args.batch_size = batch_size;
-        args.concurrency = 1;
+        args.keys = NonZeroU64::new(initial_keys).unwrap();
+        args.ops = NonZeroU64::new(total_ops).unwrap();
+        args.batch_size = NonZeroUsize::new(batch_size).unwrap();
+        args.concurrency = NonZeroUsize::new(1).unwrap();
         args.key_dist = KeyDistribution::Latest;
         args.latest_window = 10;
         args.latest_prob = 1.0;
@@ -1083,10 +1051,10 @@ mod tests {
 
         let mut args = sample_args();
         args.client.url = url;
-        args.keys = initial_keys;
-        args.ops = 256;
-        args.batch_size = 3;
-        args.concurrency = 1;
+        args.keys = NonZeroU64::new(initial_keys).unwrap();
+        args.ops = NonZeroU64::new(256).unwrap();
+        args.batch_size = NonZeroUsize::new(3).unwrap();
+        args.concurrency = NonZeroUsize::new(1).unwrap();
         args.key_dist = KeyDistribution::Latest;
         args.latest_window = 10;
         args.latest_prob = 1.0;
@@ -1130,8 +1098,14 @@ mod tests {
             0.99,
         )
         .expect("scan workload should validate");
-        let mut plan =
-            WorkerPlan::with_zipf_sampler(DEFAULT_BENCH_RNG_SEED, 0, workload, None, 1, batch_size);
+        let mut plan = WorkerPlan::with_zipf_sampler(
+            DEFAULT_BENCH_RNG_SEED,
+            0,
+            workload,
+            None,
+            NonZeroUsize::MIN,
+            NonZeroUsize::new(batch_size).unwrap(),
+        );
         let expected_start_index = match plan.next_operation(initial_keys) {
             Operation::Scan { start, .. } => start,
             operation => panic!("expected scan operation, got {operation:?}"),
@@ -1143,10 +1117,10 @@ mod tests {
 
         let mut args = sample_args();
         args.client.url = url;
-        args.keys = initial_keys;
-        args.ops = 1;
-        args.batch_size = batch_size;
-        args.concurrency = 1;
+        args.keys = NonZeroU64::new(initial_keys).unwrap();
+        args.ops = NonZeroU64::new(1).unwrap();
+        args.batch_size = NonZeroUsize::new(batch_size).unwrap();
+        args.concurrency = NonZeroUsize::new(1).unwrap();
         args.scan_length = scan_length;
         args.key_dist = KeyDistribution::Uniform;
         args.read_ratio = Some(mix.read_ratio);
@@ -1195,9 +1169,9 @@ mod tests {
 
         assert_eq!(config.client.endpoint(), "http://localhost:8080");
         assert_eq!(config.namespace, 42);
-        assert_eq!(config.initial_keys, 1_000);
-        assert_eq!(config.total_ops, 10_000);
-        assert_eq!(config.concurrency, 4);
+        assert_eq!(config.initial_keys.get(), 1_000);
+        assert_eq!(config.total_ops.get(), 10_000);
+        assert_eq!(config.concurrency.get(), 4);
         assert_eq!(config.batch_size, DEFAULT_INGEST_BATCH_SIZE);
         assert_eq!(
             config.client.request_compression(),

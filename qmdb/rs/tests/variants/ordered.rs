@@ -19,7 +19,9 @@ use commonware_storage::{
         verify::ProofExt as _,
     },
 };
-use commonware_utils::{bitmap::Readable as _, iter::zip_eq, sequence::FixedBytes, NZUsize, NZU16};
+use commonware_utils::{
+    bitmap::Readable as _, iter::zip_eq, sequence::FixedBytes, NZUsize, NZU16, NZU32,
+};
 use exoware_qmdb::{
     adapter::upload::{
         prepare_authenticated_range, prepare_publication, stage_authenticated_range,
@@ -651,7 +653,7 @@ async fn verify_snapshots<F, K, V, E>(
                 .await
                 .is_err());
             let checkpoint = native
-                .operation_range_checkpoint(tip, Location::new(start), count as u32, None)
+                .operation_range_checkpoint(tip, Location::new(start), NZU32!(count as u32), None)
                 .await
                 .expect("native checkpoint");
             assert_eq!(checkpoint.ops_root, snapshot.ops_root);
@@ -688,7 +690,7 @@ async fn verify_snapshots<F, K, V, E>(
                 .await
                 .is_err());
             let native_current = native
-                .current_operation_range(tip, Location::new(0), count as u32, None)
+                .current_operation_range(tip, Location::new(0), NZU32!(count as u32), None)
                 .await
                 .expect("native current range");
             assert_eq!(native_current.root, snapshot.root);
@@ -741,11 +743,11 @@ async fn verify_snapshots<F, K, V, E>(
             let mut seen = Vec::new();
             loop {
                 let page = lookup
-                    .get_range(tip, cursor.clone(), None, 2, None, &snapshot.root)
+                    .get_range(tip, cursor.clone(), None, NZU32!(2), None, &snapshot.root)
                     .await
                     .expect("Connect ordered page");
                 assert!(lookup
-                    .get_range(tip, cursor.clone(), None, 2, None, &wrong_root)
+                    .get_range(tip, cursor.clone(), None, NZU32!(2), None, &wrong_root)
                     .await
                     .is_err());
                 assert!(page.entries.len() <= 2);
@@ -781,7 +783,7 @@ async fn verify_snapshots<F, K, V, E>(
                     tip,
                     all_keys[1].clone(),
                     Some(all_keys[5].clone()),
-                    20,
+                    NZU32!(20),
                     None,
                     &snapshot.root,
                 )
@@ -833,7 +835,7 @@ async fn verify_snapshots<F, K, V, E>(
                     tip,
                     all_keys[1].clone(),
                     Some(all_keys[5].clone()),
-                    20,
+                    NZU32!(20),
                     None,
                     &snapshot.root,
                 )
@@ -844,7 +846,7 @@ async fn verify_snapshots<F, K, V, E>(
                     tip,
                     all_keys[1].clone(),
                     Some(all_keys[5].clone()),
-                    20,
+                    NZU32!(20),
                     None,
                 )
                 .await
@@ -855,7 +857,13 @@ async fn verify_snapshots<F, K, V, E>(
                 assert_same_key_value(typed, direct);
             }
             let typed = lookup
-                .current_operation_range(tip, Location::new(0), count as u32, None, &snapshot.root)
+                .current_operation_range(
+                    tip,
+                    Location::new(0),
+                    NZU32!(count as u32),
+                    None,
+                    &snapshot.root,
+                )
                 .await
                 .expect("typed current range");
             assert_eq!(typed.tip, native_current.tip);
@@ -864,11 +872,17 @@ async fn verify_snapshots<F, K, V, E>(
             assert_eq!(typed.operations, native_current.operations);
             assert_eq!(typed.chunks, native_current.chunks);
             let typed_ops = lookup
-                .operation_range(tip, Location::new(0), count as u32, None, &snapshot.root)
+                .operation_range(
+                    tip,
+                    Location::new(0),
+                    NZU32!(count as u32),
+                    None,
+                    &snapshot.root,
+                )
                 .await
                 .expect("typed operation range");
             let native_ops = native
-                .operation_range(tip, Location::new(0), count as u32, None)
+                .operation_range(tip, Location::new(0), NZU32!(count as u32), None)
                 .await
                 .expect("native operation range");
             assert_eq!(typed_ops.tip, native_ops.tip);

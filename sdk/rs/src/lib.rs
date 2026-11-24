@@ -72,6 +72,7 @@ use rand::RngExt as _;
 use rustls_platform_verifier::ConfigVerifierExt;
 use std::{
     collections::HashMap,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -79,7 +80,7 @@ use std::{
     time::Duration,
 };
 
-const DEFAULT_RETRY_MAX_ATTEMPTS: usize = 3;
+const DEFAULT_RETRY_MAX_ATTEMPTS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 const DEFAULT_RETRY_INITIAL_BACKOFF_MS: u64 = 100;
 const DEFAULT_RETRY_MAX_BACKOFF_MS: u64 = 2_000;
 
@@ -527,7 +528,7 @@ impl PrefixedStoreClient {
     pub(crate) async fn get_many(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: NonZeroU32,
     ) -> Result<GetManyStream, ClientError> {
         self.get_many_internal(keys, batch_size, None, None).await
     }
@@ -535,7 +536,7 @@ impl PrefixedStoreClient {
     pub(crate) async fn get_many_with_min_sequence_number(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: NonZeroU32,
         min_sequence_number: u64,
     ) -> Result<GetManyStream, ClientError> {
         self.get_many_internal(keys, batch_size, Some(min_sequence_number), None)
@@ -545,7 +546,7 @@ impl PrefixedStoreClient {
     pub(crate) async fn get_many_internal(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: NonZeroU32,
         min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
     ) -> Result<GetManyStream, ClientError> {
@@ -629,7 +630,7 @@ impl PrefixedStoreClient {
             start,
             end,
             limit,
-            limit.max(1),
+            NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN),
             mode,
             QueryStreamReadOptions {
                 min_sequence_number,
@@ -646,7 +647,7 @@ impl PrefixedStoreClient {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
     ) -> Result<RangeStream, ClientError> {
         self.range_stream_internal(
             start,
@@ -664,7 +665,7 @@ impl PrefixedStoreClient {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
         mode: RangeMode,
     ) -> Result<RangeStream, ClientError> {
         self.range_stream_internal(start, end, limit, batch_size, mode, Default::default())
@@ -676,7 +677,7 @@ impl PrefixedStoreClient {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
         min_sequence_number: u64,
     ) -> Result<RangeStream, ClientError> {
         self.range_stream_internal(
@@ -698,7 +699,7 @@ impl PrefixedStoreClient {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
         mode: RangeMode,
         min_sequence_number: u64,
     ) -> Result<RangeStream, ClientError> {
@@ -721,7 +722,7 @@ impl PrefixedStoreClient {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
         mode: RangeMode,
         options: QueryStreamReadOptions,
     ) -> Result<RangeStream, ClientError> {
@@ -861,10 +862,6 @@ pub struct StoreWriteBatch {
 /// A batch cannot be split under the supplied limits.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum SplitError {
-    #[error("max_rows must be greater than zero")]
-    ZeroRows,
-    #[error("max_encoded_bytes must be greater than zero")]
-    ZeroEncodedBytes,
     #[error(
         "entry {index} needs {encoded_bytes} encoded bytes but the limit is {max_encoded_bytes}"
     )]
@@ -930,16 +927,13 @@ impl StoreWriteBatch {
     /// Committing the resulting batches is not atomic across batches.
     /// Concurrent commits may be sequenced in a different order from the returned batches.
     ///
-    /// Zero limits and entries that cannot fit alone return an error. An empty
-    /// batch produces no batches when both limits are positive.
-    pub fn split(self, max_rows: usize, max_encoded_bytes: usize) -> Result<Vec<Self>, SplitError> {
-        if max_rows == 0 {
-            return Err(SplitError::ZeroRows);
-        }
-        if max_encoded_bytes == 0 {
-            return Err(SplitError::ZeroEncodedBytes);
-        }
-
+    /// Entries that cannot fit alone return an error. An empty batch produces no batches.
+    pub fn split(
+        self,
+        max_rows: NonZeroUsize,
+        max_encoded_bytes: NonZeroUsize,
+    ) -> Result<Vec<Self>, SplitError> {
+        let (max_rows, max_encoded_bytes) = (max_rows.get(), max_encoded_bytes.get());
         let mut batches = Vec::new();
         let mut entries = self.entries.into_iter();
         let mut offset = 0;
@@ -1443,8 +1437,7 @@ fn is_batch_missing_error(err: &ConnectError) -> bool {
 /// Retry policy for idempotent reads and puts rejected before admission.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryConfig {
-    /// At least 1. The field is private and `with_max_attempts` clamps it.
-    max_attempts: usize,
+    max_attempts: NonZeroUsize,
     initial_backoff: Duration,
     max_backoff: Duration,
 }
@@ -1458,12 +1451,12 @@ impl RetryConfig {
         }
     }
 
-    pub fn disabled() -> Self {
-        Self::standard().with_max_attempts(1)
+    pub const fn disabled() -> Self {
+        Self::standard().with_max_attempts(NonZeroUsize::MIN)
     }
 
-    pub fn with_max_attempts(mut self, max_attempts: usize) -> Self {
-        self.max_attempts = max_attempts.max(1);
+    pub const fn with_max_attempts(mut self, max_attempts: NonZeroUsize) -> Self {
+        self.max_attempts = max_attempts;
         self
     }
 
@@ -1977,7 +1970,7 @@ impl StoreClient {
             ..Default::default()
         };
         let operation = async {
-            for attempt in 1..=self.retry_config.max_attempts {
+            for attempt in 1..=self.retry_config.max_attempts.get() {
                 let remaining = self
                     .rpc_timeout
                     .map(|timeout| timeout.saturating_sub(started.elapsed()));
@@ -1995,7 +1988,7 @@ impl StoreClient {
                 let client = IngestServiceClient::new(self.connect_http.clone(), config);
 
                 // The final attempt cannot retry, so transfer its keys instead of cloning them.
-                let attempt_request = if attempt == self.retry_config.max_attempts {
+                let attempt_request = if attempt == self.retry_config.max_attempts.get() {
                     std::mem::take(&mut request)
                 } else {
                     request.clone()
@@ -2003,7 +1996,7 @@ impl StoreClient {
                 match client.put(attempt_request).await {
                     Ok(response) => return Ok(response.into_owned().sequence_number),
                     Err(err) => {
-                        if attempt == self.retry_config.max_attempts {
+                        if attempt == self.retry_config.max_attempts.get() {
                             return Err(err);
                         }
                         let Some(delay) =
@@ -2058,13 +2051,13 @@ impl StoreClient {
     pub(crate) async fn get_many_internal(
         &self,
         proto_keys: Vec<Vec<u8>>,
-        batch_size: u32,
+        batch_size: NonZeroU32,
         min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
     ) -> Result<GetManyStream, ClientError> {
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
-        let max_attempts = self.retry_config.max_attempts;
+        let max_attempts = self.retry_config.max_attempts.get();
         let mut attempt = 1usize;
         loop {
             let result = self
@@ -2073,7 +2066,7 @@ impl StoreClient {
                         .get_many(ProtoGetManyRequest {
                             keys: proto_keys.clone(),
                             min_sequence_number,
-                            batch_size,
+                            batch_size: batch_size.get(),
                             ..Default::default()
                         })
                         .await?;
@@ -2307,7 +2300,7 @@ impl StoreClient {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
         mode: RangeMode,
         options: QueryStreamReadOptions,
     ) -> Result<RangeStream, ClientError> {
@@ -2316,16 +2309,10 @@ impl StoreClient {
                 "range start/end key length is outside valid store key range".to_string(),
             ));
         }
-        if batch_size == 0 {
-            return Err(ClientError::WireFormat(
-                "batch_size must be positive".to_string(),
-            ));
-        }
-
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
         let min_sequence_number = options.min_sequence_number;
-        let max_attempts = self.retry_config.max_attempts;
+        let max_attempts = self.retry_config.max_attempts.get();
         let mut attempt = 1usize;
         loop {
             // Server-streaming RPCs cannot transparently recover mid-stream failures,
@@ -2340,7 +2327,7 @@ impl StoreClient {
                             end: end.clone().into(),
                             limit: (limit != usize::MAX)
                                 .then(|| u32::try_from(limit).unwrap_or(u32::MAX)),
-                            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
+                            batch_size: u32::try_from(batch_size.get()).unwrap_or(u32::MAX),
                             mode: mode.to_proto().into(),
                             min_sequence_number,
                             ..Default::default()
@@ -2456,7 +2443,7 @@ impl StoreClient {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, ConnectError>>,
     {
-        let max_attempts = self.retry_config.max_attempts;
+        let max_attempts = self.retry_config.max_attempts.get();
         let mut attempt = 1usize;
         loop {
             match make_request().await {
@@ -2621,7 +2608,7 @@ impl<'a> Query<'a> {
     pub async fn get_many(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: NonZeroU32,
     ) -> Result<GetManyStream, ClientError> {
         self.c.get_many(keys, batch_size).await
     }
@@ -2629,7 +2616,7 @@ impl<'a> Query<'a> {
     pub async fn get_many_with_min_sequence_number(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: NonZeroU32,
         min_sequence_number: u64,
     ) -> Result<GetManyStream, ClientError> {
         self.c
@@ -2687,7 +2674,7 @@ impl<'a> Query<'a> {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
     ) -> Result<RangeStream, ClientError> {
         self.c.range_stream(start, end, limit, batch_size).await
     }
@@ -2697,7 +2684,7 @@ impl<'a> Query<'a> {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
         mode: RangeMode,
     ) -> Result<RangeStream, ClientError> {
         self.c
@@ -2710,7 +2697,7 @@ impl<'a> Query<'a> {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
         min_sequence_number: u64,
     ) -> Result<RangeStream, ClientError> {
         self.c
@@ -2729,7 +2716,7 @@ impl<'a> Query<'a> {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
         mode: RangeMode,
         min_sequence_number: u64,
     ) -> Result<RangeStream, ClientError> {
@@ -2951,7 +2938,7 @@ impl ReadSession {
     pub async fn get_many(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: NonZeroU32,
     ) -> Result<GetManyStream, ClientError> {
         self.client
             .get_many_internal(
@@ -2980,10 +2967,16 @@ impl ReadSession {
         limit: usize,
         mode: RangeMode,
     ) -> Result<Vec<(Key, Bytes)>, ClientError> {
-        self.range_stream_with_mode(start, end, limit, limit.max(1), mode)
-            .await?
-            .collect()
-            .await
+        self.range_stream_with_mode(
+            start,
+            end,
+            limit,
+            NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN),
+            mode,
+        )
+        .await?
+        .collect()
+        .await
     }
 
     pub async fn range_stream(
@@ -2991,7 +2984,7 @@ impl ReadSession {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
     ) -> Result<RangeStream, ClientError> {
         self.range_stream_with_mode(start, end, limit, batch_size, RangeMode::Forward)
             .await
@@ -3002,7 +2995,7 @@ impl ReadSession {
         start: &Key,
         end: &Key,
         limit: usize,
-        batch_size: usize,
+        batch_size: NonZeroUsize,
         mode: RangeMode,
     ) -> Result<RangeStream, ClientError> {
         self.client
@@ -3439,7 +3432,7 @@ mod tests {
         StoreClient::builder()
             .url("http://query.internal")
             .retry_config(RetryConfig {
-                max_attempts: 2,
+                max_attempts: NonZeroUsize::new(2).unwrap(),
                 initial_backoff: Duration::ZERO,
                 max_backoff: Duration::ZERO,
             })
@@ -4080,8 +4073,8 @@ mod tests {
         let start = Key::from(b"a".to_vec());
         let end = Key::from(b"z".to_vec());
 
-        assert_streaming_deadline(client.get_many(&[&key], 1)).await;
-        assert_streaming_deadline(client.range_stream(&start, &end, 1, 1)).await;
+        assert_streaming_deadline(client.get_many(&[&key], NonZeroU32::MIN)).await;
+        assert_streaming_deadline(client.range_stream(&start, &end, 1, NonZeroUsize::MIN)).await;
         assert_streaming_deadline(client.query().range_reduce_stream(
             &start,
             &end,
@@ -4104,13 +4097,16 @@ mod tests {
         let end = Key::from(b"z".to_vec());
 
         let get_many_session = client.create_session();
-        let _stream = get_many_session.get_many(&[&key], 1).await.unwrap();
+        let _stream = get_many_session
+            .get_many(&[&key], NonZeroU32::MIN)
+            .await
+            .unwrap();
         assert_eq!(get_many_session.min_sequence_number(), Some(41));
         assert_eq!(get_many_session.evaluated_sequence(), Some(41));
 
         let range_session = client.create_session();
         let _stream = range_session
-            .range_stream(&start, &end, 1, 1)
+            .range_stream(&start, &end, 1, NonZeroUsize::MIN)
             .await
             .unwrap();
         assert_eq!(range_session.min_sequence_number(), Some(42));
@@ -4146,10 +4142,14 @@ mod tests {
             .get_with_min_sequence_number(&key, 0)
             .await
             .unwrap();
-        client.query().get_many(&[&key], 1).await.unwrap();
         client
             .query()
-            .get_many_with_min_sequence_number(&[&key], 1, 0)
+            .get_many(&[&key], NonZeroU32::MIN)
+            .await
+            .unwrap();
+        client
+            .query()
+            .get_many_with_min_sequence_number(&[&key], NonZeroU32::MIN, 0)
             .await
             .unwrap();
         client.query().range(&start, &end, 1).await.unwrap();
@@ -4160,12 +4160,12 @@ mod tests {
             .unwrap();
         client
             .query()
-            .range_stream(&start, &end, 1, 1)
+            .range_stream(&start, &end, 1, NonZeroUsize::MIN)
             .await
             .unwrap();
         client
             .query()
-            .range_stream_with_min_sequence_number(&start, &end, 1, 1, 0)
+            .range_stream_with_min_sequence_number(&start, &end, 1, NonZeroUsize::MIN, 0)
             .await
             .unwrap();
         client
@@ -4239,9 +4239,9 @@ mod tests {
         assert_eq!(point.evaluated_sequence(), Some(0));
 
         let get_many = client.create_session();
-        get_many.get_many(&[&key], 1).await.unwrap();
+        get_many.get_many(&[&key], NonZeroU32::MIN).await.unwrap();
         assert_eq!(get_many.evaluated_sequence(), None);
-        get_many.get_many(&[&key], 1).await.unwrap();
+        get_many.get_many(&[&key], NonZeroU32::MIN).await.unwrap();
         assert_eq!(get_many.evaluated_sequence(), Some(0));
 
         let range = client.create_session();
@@ -4356,9 +4356,15 @@ mod tests {
             assert_eq!(session.evaluated_sequence(), None);
             assert_eq!(session.get(&key).await.unwrap(), None);
             assert_eq!(session.evaluated_sequence(), Some(41));
-            shared_session.get_many(&[&key], 1).await.unwrap();
+            shared_session
+                .get_many(&[&key], NonZeroU32::MIN)
+                .await
+                .unwrap();
             assert_eq!(session.evaluated_sequence(), Some(42));
-            session.range_stream(&start, &end, 1, 1).await.unwrap();
+            session
+                .range_stream(&start, &end, 1, NonZeroUsize::MIN)
+                .await
+                .unwrap();
             assert_eq!(session.evaluated_sequence(), Some(43));
             session.range(&start, &end, 1).await.unwrap();
             assert_eq!(session.evaluated_sequence(), Some(44));
@@ -4801,19 +4807,17 @@ mod tests {
     #[test]
     fn retry_config_standard_defaults_match_expected() {
         let config = RetryConfig::standard();
-        assert_eq!(config.max_attempts, 3);
+        assert_eq!(config.max_attempts.get(), 3);
         assert_eq!(config.initial_backoff, Duration::from_millis(100));
         assert_eq!(config.max_backoff, Duration::from_millis(2_000));
     }
 
     #[test]
-    fn retry_config_clamps_attempts_and_backoff_bounds() {
+    fn retry_config_clamps_backoff_bounds() {
         let config = RetryConfig::standard()
-            .with_max_attempts(0)
             .with_initial_backoff(Duration::from_millis(250))
             .with_max_backoff(Duration::from_millis(50))
             .sanitized();
-        assert_eq!(config.max_attempts, 1);
         assert_eq!(config.initial_backoff, Duration::from_millis(250));
         assert_eq!(config.max_backoff, Duration::from_millis(250));
     }
@@ -5364,7 +5368,13 @@ mod tests {
         let original = batch.clone();
         let row_bytes = put_entry_encoded_len(&batch.entries()[0].0, &batch.entries()[0].1);
         for (max_rows, max_bytes) in [(2, usize::MAX), (9, 2 * row_bytes), (2, 2 * row_bytes)] {
-            let batches = batch.clone().split(max_rows, max_bytes).unwrap();
+            let batches = batch
+                .clone()
+                .split(
+                    NonZeroUsize::new(max_rows).unwrap(),
+                    NonZeroUsize::new(max_bytes).unwrap(),
+                )
+                .unwrap();
             assert_eq!(batches.len(), 5);
             for part in &batches {
                 assert!(!part.is_empty());
@@ -5382,27 +5392,23 @@ mod tests {
         }
 
         let max_bytes = batch.encoded_len();
-        let parts = batch.split(9, max_bytes).unwrap();
+        let parts = batch
+            .split(
+                NonZeroUsize::new(9).unwrap(),
+                NonZeroUsize::new(max_bytes).unwrap(),
+            )
+            .unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].entries(), original.entries());
         assert_eq!(parts[0].encoded_len(), max_bytes);
     }
 
     #[test]
-    fn batch_split_handles_empty_zero_and_oversized_entries() {
-        assert!(StoreWriteBatch::new().split(1, 1).unwrap().is_empty());
-        assert_eq!(
-            StoreWriteBatch::new().split(0, 1).unwrap_err(),
-            SplitError::ZeroRows
-        );
-        assert_eq!(
-            StoreWriteBatch::new().split(1, 0).unwrap_err(),
-            SplitError::ZeroEncodedBytes
-        );
-        assert_eq!(
-            StoreWriteBatch::new().split(0, 0).unwrap_err(),
-            SplitError::ZeroRows
-        );
+    fn batch_split_handles_empty_and_oversized_entries() {
+        assert!(StoreWriteBatch::new()
+            .split(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .unwrap()
+            .is_empty());
 
         let client = PrefixedStoreClient::empty(StoreClient::new("http://localhost:8080"));
         let mut batch = StoreWriteBatch::new();
@@ -5411,12 +5417,20 @@ mod tests {
             .push(&client, &Key::from_static(b"k"), vec![0; 128])
             .unwrap();
         let encoded_bytes = put_entry_encoded_len(b"k", &[0; 128]);
-        let parts = batch.clone().split(1, encoded_bytes).unwrap();
+        let parts = batch
+            .clone()
+            .split(NonZeroUsize::MIN, NonZeroUsize::new(encoded_bytes).unwrap())
+            .unwrap();
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].encoded_len(), 2);
         assert_eq!(parts[1].encoded_len(), encoded_bytes);
         assert_eq!(
-            batch.split(1, encoded_bytes - 1).unwrap_err(),
+            batch
+                .split(
+                    NonZeroUsize::MIN,
+                    NonZeroUsize::new(encoded_bytes - 1).unwrap()
+                )
+                .unwrap_err(),
             SplitError::EntryTooLarge {
                 index: 1,
                 encoded_bytes,

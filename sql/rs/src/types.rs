@@ -6,6 +6,7 @@ use exoware_sdk::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    num::{NonZeroU8, NonZeroUsize},
     sync::Arc,
 };
 
@@ -35,7 +36,7 @@ pub(crate) const STRING_KEY_INLINE_LIMIT: usize = 15;
 pub(crate) const STRING_KEY_TERMINATOR: u8 = 0x00;
 pub(crate) const STRING_KEY_ESCAPE_PREFIX: u8 = 0x01;
 pub(crate) const STRING_KEY_ESCAPE_FF: u8 = 0x02;
-pub(crate) const PAGE_SIZE: usize = 1_000;
+pub(crate) const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(1_000).unwrap();
 pub(crate) const BATCH_FLUSH_ROWS: usize = 2_048;
 pub(crate) const INDEX_BACKFILL_FLUSH_ENTRIES: usize = 4_096;
 
@@ -53,8 +54,8 @@ pub struct IndexBackfillReport {
 /// Streaming and resume settings for a secondary-index backfill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexBackfillOptions {
-    /// Requested maximum rows per response batch. Backfill rejects zero.
-    pub row_batch_size: usize,
+    /// Requested maximum rows per response batch.
+    pub row_batch_size: NonZeroUsize,
     /// Inclusive encoded primary-key cursor, including the table family byte and
     /// excluding the client's namespace prefix. `None` starts at the family lower bound.
     pub start_from_primary_key: Option<Key>,
@@ -79,7 +80,7 @@ pub enum IndexBackfillEvent {
         /// Number of newly appended indexes to populate, possibly zero.
         indexes_backfilled: usize,
         /// Requested maximum rows per streaming response batch.
-        row_batch_size: usize,
+        row_batch_size: NonZeroUsize,
         /// Inclusive first scan key, including the primary-row family byte.
         start_cursor: Key,
     },
@@ -437,7 +438,7 @@ pub(crate) struct ResolvedColumn {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ResolvedIndexSpec {
     /// One-based index position, in `1..=15`, used as the family discriminator.
-    pub(crate) id: u8,
+    pub(crate) id: NonZeroU8,
     /// Packed table and index family byte, excluding the client's namespace prefix.
     pub(crate) prefix: Prefix,
     /// Unique name used to identify the index within its table.
@@ -546,10 +547,13 @@ impl TableModel {
                 return Err(format!("duplicate index name '{}'", spec.name));
             }
 
-            let id = u8::try_from(idx + 1).map_err(|_| {
-                format!("too many index specs for key layout (max {MAX_INDEX_SPECS})")
-            })?;
-            if usize::from(id) > MAX_INDEX_SPECS {
+            let id = u8::try_from(idx + 1)
+                .ok()
+                .and_then(NonZeroU8::new)
+                .ok_or_else(|| {
+                    format!("too many index specs for key layout (max {MAX_INDEX_SPECS})")
+                })?;
+            if usize::from(id.get()) > MAX_INDEX_SPECS {
                 return Err(format!(
                     "too many index specs for key layout (max {MAX_INDEX_SPECS})"
                 ));

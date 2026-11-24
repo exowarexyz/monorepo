@@ -1,6 +1,6 @@
 //! Parse protobuf prune-policy messages into `prune_policy` domain types.
 //!
-//! Parsing checks only protobuf shape and numeric width conversions. Call the
+//! Parsing checks only protobuf shape and numeric conversions. Call the
 //! validation helpers on the parsed output before applying policy effects.
 
 use crate::{
@@ -17,6 +17,7 @@ use crate::{
     },
 };
 use buffa::MessageView;
+use std::num::NonZeroUsize;
 
 fn usize_from_u64(field: &str, v: u64) -> Result<usize, String> {
     usize::try_from(v).map_err(|_| format!("{field} does not fit in usize (got {v})"))
@@ -38,7 +39,8 @@ fn order_encoding_from_proto(
 fn retain_from_proto(kind: &policy_retain::Kind) -> Result<RetainPolicy, String> {
     match kind {
         policy_retain::Kind::KeepLatest(k) => Ok(RetainPolicy::KeepLatest {
-            count: usize_from_u64("keep_latest.count", k.count)?,
+            count: NonZeroUsize::new(usize_from_u64("keep_latest.count", k.count)?)
+                .ok_or("keep_latest count must be > 0")?,
         }),
         policy_retain::Kind::GreaterThan(g) => Ok(RetainPolicy::GreaterThan {
             threshold: g.threshold,
@@ -167,7 +169,7 @@ fn prune_policy_to_proto(p: &PrunePolicy) -> crate::store::prune::v1::Policy {
     let retain_kind = match &p.retain {
         RetainPolicy::KeepLatest { count } => {
             policy_retain::Kind::KeepLatest(Box::new(RetainKeepLatest {
-                count: *count as u64,
+                count: count.get() as u64,
                 ..Default::default()
             }))
         }
@@ -254,7 +256,9 @@ mod tests {
                     encoding: OrderEncoding::U64Be,
                 }),
             },
-            retain: RetainPolicy::KeepLatest { count: 2 },
+            retain: RetainPolicy::KeepLatest {
+                count: NonZeroUsize::new(2).unwrap(),
+            },
         };
         let proto = prune_policies_to_proto(std::slice::from_ref(&expected))
             .pop()
@@ -269,7 +273,7 @@ mod tests {
     fn parse_and_validate_rejects_invalid_policy_document() {
         use buffa::{view::MessageView as _, Message as _};
 
-        let invalid = PrunePolicy {
+        let policy = PrunePolicy {
             scope: KeysScope {
                 selector: Selector {
                     prefix: bytes::Bytes::copy_from_slice(&[1]),
@@ -283,10 +287,22 @@ mod tests {
                     encoding: OrderEncoding::U64Be,
                 }),
             },
-            retain: RetainPolicy::KeepLatest { count: 0 },
+            retain: RetainPolicy::DropAll,
         };
+        // A zero keep_latest count cannot be built, so set it on the proto.
+        let mut policies = prune_policies_to_proto(&[policy]);
+        policies[0].retain = Some(crate::store::prune::v1::PolicyRetain {
+            kind: Some(policy_retain::Kind::KeepLatest(Box::new(
+                crate::store::prune::v1::RetainKeepLatest {
+                    count: 0,
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        })
+        .into();
         let request = crate::store::prune::v1::PruneRequest {
-            policies: prune_policies_to_proto(&[invalid]),
+            policies,
             ..Default::default()
         };
         let bytes = request.encode_to_vec();

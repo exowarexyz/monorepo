@@ -3,7 +3,7 @@ use bytes::Bytes;
 use commonware_codec::{Copying, DecodeExt};
 use commonware_cryptography::Digest;
 use commonware_storage::merkle::{Family, Location, Position};
-use commonware_utils::cache::Cache;
+use commonware_utils::{cache::Cache, NZUsize};
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
@@ -11,8 +11,8 @@ use std::{
 };
 use tokio::sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard};
 
-const NODE_CAPACITY: usize = 16_384;
-const CONTEXT_CAPACITY: usize = 128;
+const NODE_CAPACITY: NonZeroUsize = NZUsize!(16_384);
+const CONTEXT_CAPACITY: NonZeroUsize = NZUsize!(128);
 
 #[derive(Clone, Copy)]
 pub(crate) struct RootContext<D> {
@@ -56,13 +56,13 @@ impl<F: Family, D: Digest> ReadCache<F, D> {
         Self::with_capacities(NODE_CAPACITY, CONTEXT_CAPACITY)
     }
 
-    fn with_capacities(nodes: usize, contexts: usize) -> Self {
+    fn with_capacities(nodes: NonZeroUsize, contexts: NonZeroUsize) -> Self {
         Self {
             state: Mutex::new(State {
-                nodes: Cache::new(NonZeroUsize::new(nodes).unwrap()),
-                contexts: Cache::new(NonZeroUsize::new(contexts).unwrap()),
-                witnesses: Cache::new(NonZeroUsize::new(contexts).unwrap()),
-                currents: Cache::new(NonZeroUsize::new(contexts).unwrap()),
+                nodes: Cache::new(nodes),
+                contexts: Cache::new(contexts),
+                witnesses: Cache::new(contexts),
+                currents: Cache::new(contexts),
                 context_gates: HashMap::new(),
                 current_gates: HashMap::new(),
                 flights: HashMap::new(),
@@ -301,7 +301,7 @@ mod tests {
 
     #[tokio::test]
     async fn evicted_tip_is_loaded_again() {
-        let cache = Arc::new(Cache::with_capacities(4, 1));
+        let cache = Arc::new(Cache::with_capacities(NZUsize!(4), NZUsize!(1)));
         cache.put_current(tip(1, 1));
         cache.put_current(tip(2, 2));
 
@@ -402,7 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn completed_results_survive_eviction() {
-        let cache = Arc::new(Cache::with_capacities(1, 1));
+        let cache = Arc::new(Cache::with_capacities(NZUsize!(1), NZUsize!(1)));
         let first = Node::new(1);
         let second = Node::new(2);
         let leader = cache.reserve(&[first]);
@@ -529,7 +529,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_eviction_and_gate_cleanup_are_bounded() {
-        let cache = Arc::new(Cache::with_capacities(1, 2));
+        let cache = Arc::new(Cache::with_capacities(NZUsize!(1), NZUsize!(2)));
         for index in 0..100 {
             let watermark = Location::new(index);
             let (_, guard) = cache.context(watermark).await;
@@ -547,7 +547,7 @@ mod tests {
 
     #[test]
     fn witnesses_are_scoped_and_bounded() {
-        let cache = Cache::with_capacities(1, 1);
+        let cache = Cache::with_capacities(NZUsize!(1), NZUsize!(1));
         let first = Location::new(1);
         let second = Location::new(2);
         cache.put_witness(first, Bytes::new());

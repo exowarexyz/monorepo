@@ -18,7 +18,7 @@ use commonware_storage::{
     },
     translator::TwoCap,
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use connectrpc::{client::ClientConfig, ErrorCode};
 use exoware_qmdb::{
     adapter::upload::Publication,
@@ -1583,7 +1583,7 @@ async fn test_unordered_current_proofs_store_calls() {
     assert_eq!(
         store_calls(
             &query,
-            client.current_operation_range_raw(tip, tip - 2, 2, None),
+            client.current_operation_range_raw(tip, tip - 2, NZU32!(2), None),
         )
         .await,
         calls(0, 0, 1),

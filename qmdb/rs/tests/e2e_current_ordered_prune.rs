@@ -15,7 +15,7 @@ use commonware_storage::{
     },
     translator::TwoCap,
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use exoware_qmdb::{adapter::upload::Publication, MAX_OPERATION_SIZE};
 use exoware_sdk::PrefixedStoreClient;
 
@@ -181,7 +181,7 @@ async fn test_mirror_ordered_prune_past_chunk_zero() {
         initial.root
     );
     let initial_range = qmdb_client
-        .current_operation_range(Location::new(0), Location::new(0), 1, None)
+        .current_operation_range(Location::new(0), Location::new(0), NZU32!(1), None)
         .await
         .expect("operation range at the initial commit must verify");
     assert_eq!(initial_range.root, initial.root);
@@ -226,7 +226,7 @@ async fn test_mirror_ordered_prune_past_chunk_zero() {
             .current_operation_range(
                 outcome.watermark,
                 publication.start_location,
-                publication.operations.len() as u32,
+                NZU32!(publication.operations.len() as u32),
                 None,
             )
             .await
@@ -286,7 +286,7 @@ async fn test_mirror_ordered_prune_past_chunk_zero() {
             first.watermark,
             b"k-00000000".to_vec(),
             Some(b"k-00000001".to_vec()),
-            10,
+            NZU32!(10),
             None,
         )
         .await

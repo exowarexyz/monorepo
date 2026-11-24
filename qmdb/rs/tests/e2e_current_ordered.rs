@@ -28,7 +28,7 @@ use commonware_storage::{
     },
     translator::TwoCap,
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use exoware_qmdb::{
     adapter::upload::{
         prepare_publication, stage_authenticated_range, stage_watermark, Publication,
@@ -354,7 +354,7 @@ async fn test_ordered_round_trip() {
         .operation_range(
             source.latest_location,
             Location::<mmr::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -384,7 +384,7 @@ async fn test_ordered_mmb_round_trip() {
         .operation_range(
             source.latest_location,
             Location::<mmb::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -395,7 +395,7 @@ async fn test_ordered_mmb_round_trip() {
         .current_operation_range(
             source.latest_location,
             Location::<mmb::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -449,7 +449,7 @@ async fn test_ordered_mmb_multi_peak_grafted_chunk_round_trip() {
         .current_operation_range(
             source.latest_location,
             Location::<mmb::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -605,7 +605,7 @@ async fn assert_incremental_seed_batches_keep_current_proofs_verifiable<F>(
             latest_location,
             b"k-00000000".to_vec(),
             Some(b"k-00000020".to_vec()),
-            10,
+            NZU32!(10),
             None,
         )
         .await
@@ -775,7 +775,7 @@ async fn test_ordered_fixed_round_trip() {
         .operation_range(
             source.latest_location,
             Location::<mmr::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -786,7 +786,7 @@ async fn test_ordered_fixed_round_trip() {
         .current_operation_range(
             source.latest_location,
             Location::<mmr::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -847,7 +847,7 @@ async fn test_current_operation_range_proof() {
         .current_operation_range(
             source.latest_location,
             Location::<mmr::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -1223,13 +1223,17 @@ async fn test_ordered_current_proofs_store_calls() {
         calls(0, 1, 3),
     );
     assert_eq!(
-        store_calls(&query, client.get_range_raw(tip, key(10), None, 5, None)).await,
+        store_calls(
+            &query,
+            client.get_range_raw(tip, key(10), None, NZU32!(5), None)
+        )
+        .await,
         calls(0, 5, 6),
     );
     assert_eq!(
         store_calls(
             &query,
-            client.current_operation_range_raw(tip, tip - 4, 4, None),
+            client.current_operation_range_raw(tip, tip - 4, NZU32!(4), None),
         )
         .await,
         calls(0, 1, 2),
@@ -1245,7 +1249,7 @@ async fn test_ordered_current_proofs_store_calls() {
             &query,
             new_client()
                 .await
-                .get_range_raw(tip, key(10), None, 5, None),
+                .get_range_raw(tip, key(10), None, NZU32!(5), None),
         )
         .await,
         calls(0, 6, 7),
@@ -1293,7 +1297,7 @@ async fn test_ordered_current_proof_reads_overlap() {
     query.require_overlap(common::OPERATION_FAMILY);
     let range = tokio::time::timeout(
         deadline,
-        client.current_operation_range_raw(tip, tip - 4, 4, None),
+        client.current_operation_range_raw(tip, tip - 4, NZU32!(4), None),
     )
     .await
     .expect("node batch and operation scan must overlap")

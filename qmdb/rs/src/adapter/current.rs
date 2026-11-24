@@ -94,7 +94,7 @@ async fn load_current_tip<F: Graftable, H: Hasher, const N: usize>(
         .into_iter()
         .chain(&peak_keys)
         .collect::<Vec<_>>();
-    let batch_size = u32::try_from(keys.len()).expect("peak count fits u32");
+    let batch_size = crate::adapter::storage::get_many_batch_size(keys.len());
 
     // Tail chunks lie beyond the graftable prefix, so pruning cannot change
     // their indices. Their reads can run alongside the metadata read.

@@ -25,7 +25,7 @@ use commonware_storage::{
 };
 use connectrpc::{Chain, ConnectRpcService};
 use exoware_sdk::PrefixedStoreClient;
-use std::{future::Future, sync::Arc};
+use std::{future::Future, num::NonZeroU32, sync::Arc};
 
 impl<F, H, K, const N: usize, E> OperationLogReader for Unordered<F, H, K, E::Value, N, E>
 where
@@ -64,7 +64,7 @@ where
         &self,
         watermark: PublishedWatermark<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
     ) -> impl Future<Output = Result<OperationRangeCheckpoint<Self::Digest, F>, QmdbError>> + Send
     {
         Self::operation_range_checkpoint_at(self, watermark, start_location, max_locations)
@@ -95,7 +95,7 @@ where
         &self,
         watermark: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> impl Future<
         Output = Result<

@@ -10,7 +10,7 @@ use crate::{
 };
 use commonware_storage::merkle::{Graftable, Location};
 use connectrpc::{PreEncoded, RequestContext as Context, ServiceRequest};
-use std::{future::Future, sync::Arc};
+use std::{future::Future, num::NonZeroU32, sync::Arc};
 
 /// Read capabilities needed by [`CurrentOperationServer`].
 pub(crate) trait CurrentOperationReader<const N: usize>: Send + Sync + 'static {
@@ -22,7 +22,7 @@ pub(crate) trait CurrentOperationReader<const N: usize>: Send + Sync + 'static {
         &self,
         watermark: Location<Self::Family>,
         start_location: Location<Self::Family>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> impl Future<
         Output = Result<
@@ -63,11 +63,13 @@ where
            + Send {
         let reader = self.reader.clone();
         async move {
+            let max_locations = NonZeroU32::new(request.max_locations)
+                .ok_or_else(|| qmdb_error_to_connect(QmdbError::InvalidRangeLength))?;
             let proof = reader
                 .current_operation_range(
                     Location::new(request.tip),
                     Location::new(request.start_location),
-                    request.max_locations,
+                    max_locations,
                     request.min_sequence_number,
                 )
                 .await

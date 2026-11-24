@@ -355,7 +355,10 @@ pub(crate) async fn fetch_rows<F: Family, D: Digest>(
         let refs = keys.iter().collect::<Vec<_>>();
         rows.extend(
             session
-                .get_many(&refs, u32::try_from(keys.len()).unwrap_or(u32::MAX))
+                .get_many(
+                    &refs,
+                    crate::adapter::storage::get_many_batch_size(keys.len()),
+                )
                 .await?
                 .collect()
                 .await?,
@@ -391,7 +394,10 @@ pub(crate) async fn fetch_rows<F: Family, D: Digest>(
             .collect::<Vec<_>>();
         let refs = keys.iter().collect::<Vec<_>>();
         let mut fetched = session
-            .get_many(&refs, u32::try_from(keys.len()).unwrap_or(u32::MAX))
+            .get_many(
+                &refs,
+                crate::adapter::storage::get_many_batch_size(keys.len()),
+            )
             .await?
             .collect()
             .await?;

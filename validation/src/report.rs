@@ -38,7 +38,7 @@ const fn default_workload_generator_version() -> u16 {
 // setting. Parse them with the shared command default; replay still rejects
 // their older generator version before execution.
 const fn default_batch_size() -> usize {
-    crate::ingest::DEFAULT_INGEST_BATCH_SIZE
+    crate::ingest::DEFAULT_INGEST_BATCH_SIZE.get()
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -491,7 +491,7 @@ mod tests {
                 },
                 key_len: 48,
                 value_size: crate::value::DEFAULT_VALUE_SIZE,
-                batch_size: crate::ingest::DEFAULT_INGEST_BATCH_SIZE,
+                batch_size: crate::ingest::DEFAULT_INGEST_BATCH_SIZE.get(),
                 keyspace_layout_version: crate::keyspace::KEYSPACE_LAYOUT_VERSION,
                 value_generator_version: crate::value::VALUE_GENERATOR_VERSION,
                 workload_generator_version: crate::workload::WORKLOAD_GENERATOR_VERSION,
@@ -729,7 +729,7 @@ mod tests {
 
         assert_eq!(
             parsed.config.batch_size,
-            crate::ingest::DEFAULT_INGEST_BATCH_SIZE
+            crate::ingest::DEFAULT_INGEST_BATCH_SIZE.get()
         );
     }
 

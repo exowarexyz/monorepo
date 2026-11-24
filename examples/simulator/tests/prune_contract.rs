@@ -14,7 +14,10 @@ use exoware_sdk::{
 };
 use exoware_server::{Log, Prune, Query, Retention, Sequence};
 use exoware_simulator::RocksStore;
-use std::future::Future;
+use std::{
+    future::Future,
+    num::{NonZeroU64, NonZeroUsize},
+};
 use tempfile::tempdir;
 
 const TEST_PREFIX: u8 = 1;
@@ -153,7 +156,9 @@ fn keys_keep_latest_deletes_old_versions_without_advancing_sequence() {
 
     apply_prune(
         &store,
-        &[version_policy(RetainPolicy::KeepLatest { count: 1 })],
+        &[version_policy(RetainPolicy::KeepLatest {
+            count: NonZeroUsize::MIN,
+        })],
     );
 
     assert!(get_value(&store, &v1).is_none());
@@ -180,7 +185,9 @@ fn key_prune_is_idempotent_when_reapplied() {
             (v3.clone(), Bytes::from_static(b"v3")),
         ],
     );
-    let policy = version_policy(RetainPolicy::KeepLatest { count: 1 });
+    let policy = version_policy(RetainPolicy::KeepLatest {
+        count: NonZeroUsize::MIN,
+    });
 
     apply_prune(&store, std::slice::from_ref(&policy));
     let sequence_after_first_prune = store.current_sequence();
@@ -257,7 +264,12 @@ fn retention_keep_latest_tracks_frontier_continuously() {
 
     // One synchronous enforcement against frontier 3 keeps the newest two batches.
     assert_eq!(
-        set_retention(&store, Some(RetentionPolicy::KeepLatest { count: 2 })),
+        set_retention(
+            &store,
+            Some(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::new(2).unwrap()
+            })
+        ),
         Some(2)
     );
     assert!(!has_batch(&store, 1));
@@ -344,7 +356,12 @@ fn retention_clear_stops_enforcement() {
     put_one(&store, b"c", b"3");
 
     assert_eq!(
-        set_retention(&store, Some(RetentionPolicy::KeepLatest { count: 2 })),
+        set_retention(
+            &store,
+            Some(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::new(2).unwrap()
+            })
+        ),
         Some(2)
     );
     assert!(!has_batch(&store, 1));
@@ -381,10 +398,17 @@ fn keys_prune_and_retention_compose() {
         // Prune keeps only the newest key version; retention keeps only the newest log batch.
         apply_prune(
             &store,
-            &[version_policy(RetainPolicy::KeepLatest { count: 1 })],
+            &[version_policy(RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            })],
         );
         assert_eq!(
-            set_retention(&store, Some(RetentionPolicy::KeepLatest { count: 1 })),
+            set_retention(
+                &store,
+                Some(RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::MIN
+                })
+            ),
             Some(last)
         );
 
@@ -463,7 +487,9 @@ fn key_pruned_state_survives_reopen_when_versions_share_a_batch() {
 
         apply_prune(
             &store,
-            &[version_policy(RetainPolicy::KeepLatest { count: 1 })],
+            &[version_policy(RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            })],
         );
         assert!(get_value(&store, &v1).is_none());
         assert!(get_value(&store, &v2).is_none());

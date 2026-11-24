@@ -21,6 +21,7 @@ use commonware_parallel::Sequential;
 use commonware_utils::{non_empty, ordered::Set, N3f1, TestRng};
 use exoware_sdk::{StoreBatchUpload, StoreClient, StoreKeyPrefix, StoreWriteBatch};
 use exoware_simplex::{encode_block_data, keys, Finalized, Notarized, SimplexWriter};
+use std::num::NonZeroU64;
 use tracing::info;
 
 const DEMO_NAMESPACE: &[u8] = b"_EXOWARE_SIMPLEX_DEMO";
@@ -46,10 +47,10 @@ enum Command {
         store_url: String,
         #[arg(long, default_value = "")]
         store_prefix: String,
-        #[arg(long, default_value_t = 2)]
-        interval_secs: u64,
+        #[arg(long, default_value = "2")]
+        interval_secs: NonZeroU64,
         #[arg(long)]
-        start_height: Option<u64>,
+        start_height: Option<NonZeroU64>,
     },
 }
 
@@ -256,8 +257,8 @@ async fn upload_certificates(
 async fn seed(
     store_url: &str,
     store_prefix: String,
-    interval_secs: u64,
-    start_height: Option<u64>,
+    interval_secs: NonZeroU64,
+    start_height: Option<NonZeroU64>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!(store_url, interval_secs, "starting simplex seed");
 
@@ -283,16 +284,19 @@ async fn seed(
         hex::encode(&verification_material)
     );
 
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs.get()));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut height = start_height.unwrap_or_else(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock must be after unix epoch")
-            .as_secs()
-            .max(1)
-    });
+    let mut height = start_height.map_or_else(
+        || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock must be after unix epoch")
+                .as_secs()
+                .max(1)
+        },
+        NonZeroU64::get,
+    );
     let mut parent_view = View::new(height.saturating_sub(1));
     let mut parent_digest = Sha256Digest::EMPTY;
 

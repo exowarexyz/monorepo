@@ -20,14 +20,14 @@ use commonware_storage::merkle::{
     hasher::Hasher as MerkleHasher, mem::Mem, Family, Location, Position,
 };
 use exoware_sdk::{keys::Key, RangeMode, ReadSession};
-use std::sync::Mutex;
+use std::{num::NonZeroUsize, sync::Mutex};
 
 pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
     session: &ReadSession,
 ) -> Result<(Option<Location<F>>, u64), QmdbError> {
     let (start, end) = WATERMARK_PREFIX.bounds();
     let mut stream = session
-        .range_stream_with_mode(&start, &end, 1, 1, RangeMode::Reverse)
+        .range_stream_with_mode(&start, &end, 1, NonZeroUsize::MIN, RangeMode::Reverse)
         .await?;
     let chunk = stream.next_chunk().await?.ok_or_else(|| {
         QmdbError::CorruptData("watermark query returned no response frame".to_string())
@@ -232,7 +232,10 @@ pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(
             .collect();
         let peak_key_refs: Vec<&Key> = peak_keys.iter().collect();
         session
-            .get_many(&peak_key_refs, peak_key_refs.len() as u32)
+            .get_many(
+                &peak_key_refs,
+                crate::adapter::storage::get_many_batch_size(peak_key_refs.len()),
+            )
             .await?
             .collect()
             .await?

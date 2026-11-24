@@ -29,7 +29,7 @@ use commonware_utils::range::NonEmptyRange;
 use connectrpc::client::{ClientConfig, ClientTransport};
 use exoware_sdk::proto::PreferZstdHttpClient;
 use http_body::Body;
-use std::{collections::BTreeMap, fmt::Display};
+use std::{collections::BTreeMap, fmt::Display, num::NonZeroU32};
 
 /// Verifies unordered `KeyLookupService` responses: hits only, in request
 /// order.
@@ -266,7 +266,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
         root: &H::Digest,
     ) -> Result<VerifiedCurrentRange<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError>
@@ -276,7 +276,7 @@ where
                 GetCurrentOperationRangeRequest {
                     tip: tip.as_u64(),
                     start_location: start_location.as_u64(),
-                    max_locations,
+                    max_locations: max_locations.get(),
                     min_sequence_number,
                     ..Default::default()
                 },
@@ -301,7 +301,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
         root: &H::Digest,
     ) -> Result<VerifiedOperationRange<H::Digest, unordered::Operation<F, K, E>, F>, QmdbError>
@@ -311,7 +311,7 @@ where
                 GetOperationRangeRequest {
                     tip: tip.as_u64(),
                     start_location: start_location.as_u64(),
-                    max_locations,
+                    max_locations: max_locations.get(),
                     min_sequence_number,
                     ..Default::default()
                 },

@@ -15,7 +15,7 @@ use commonware_storage::{
     },
 };
 use connectrpc::{PreEncoded, RequestContext as Context, ServiceRequest};
-use std::{future::Future, sync::Arc};
+use std::{future::Future, num::NonZeroU32, sync::Arc};
 
 /// Read capabilities needed by [`KeyRangeServer`].
 pub(crate) trait KeyRangeReader<const N: usize>: Send + Sync + 'static {
@@ -30,7 +30,7 @@ pub(crate) trait KeyRangeReader<const N: usize>: Send + Sync + 'static {
         tip: Location<Self::Family>,
         start_key: Self::Key,
         end_key: Option<Self::Key>,
-        limit: u32,
+        limit: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> impl Future<
         Output = Result<
@@ -77,6 +77,8 @@ where
         let reader = self.reader.clone();
         let key_cfg = self.key_cfg.clone();
         async move {
+            let limit = NonZeroU32::new(request.limit)
+                .ok_or_else(|| qmdb_error_to_connect(QmdbError::InvalidRangeLength))?;
             let start_key = decode_key::<R::Key>(request.start_key, &key_cfg)?;
             let end_key = request
                 .end_key
@@ -87,7 +89,7 @@ where
                     Location::new(request.tip),
                     start_key,
                     end_key,
-                    request.limit,
+                    limit,
                     request.min_sequence_number,
                 )
                 .await

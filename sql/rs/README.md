@@ -150,7 +150,7 @@ To prune old versions, build a Store prune policy from the schema and apply it
 through the same `PrefixedStoreClient` that created the schema:
 
 ```rust
-let policy = schema.keep_latest_versions_policy("documents", 1)?;
+let policy = schema.keep_latest_versions_policy("documents", NonZeroUsize::MIN)?;
 ```
 
 This policy requires an unindexed table whose primary key is exactly

@@ -156,7 +156,12 @@ async fn balanced_h2c_supports_unary_and_long_lived_streaming_calls() {
 
     let mut stream = store
         .query()
-        .range_stream(&Key::from(b"a".to_vec()), &Key::from(b"z".to_vec()), 10, 1)
+        .range_stream(
+            &Key::from(b"a".to_vec()),
+            &Key::from(b"z".to_vec()),
+            10,
+            std::num::NonZeroUsize::MIN,
+        )
         .await
         .unwrap();
     let chunk = stream.next_chunk().await.unwrap().unwrap();
@@ -223,7 +228,12 @@ async fn custom_transport_routes_real_requests_across_origins() {
 
     let mut stream = store
         .query()
-        .range_stream(&Key::from(b"a".to_vec()), &Key::from(b"z".to_vec()), 10, 1)
+        .range_stream(
+            &Key::from(b"a".to_vec()),
+            &Key::from(b"z".to_vec()),
+            10,
+            std::num::NonZeroUsize::MIN,
+        )
         .await
         .unwrap();
     let _ = stream.next_chunk().await.unwrap();

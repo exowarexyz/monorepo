@@ -17,8 +17,14 @@ use exoware_sdk::{keys::Key, RangeMode, ReadSession};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     marker::PhantomData,
+    num::NonZeroU32,
     sync::Arc,
 };
+
+/// GetMany batch size that returns `keys` keys in one frame. `keys` must not be zero.
+pub(crate) fn get_many_batch_size(keys: usize) -> NonZeroU32 {
+    NonZeroU32::new(u32::try_from(keys).unwrap_or(u32::MAX)).expect("get_many needs a key")
+}
 
 pub(crate) struct KvMerkleStorage<'a, F: Family, D> {
     pub(crate) session: &'a ReadSession,
@@ -96,7 +102,7 @@ async fn load_node_rows<F: Family>(
         .collect::<Vec<_>>();
     let refs = keys.iter().collect::<Vec<_>>();
     let rows = session
-        .get_many(&refs, u32::try_from(keys.len()).unwrap_or(u32::MAX))
+        .get_many(&refs, get_many_batch_size(keys.len()))
         .await
         .map_err(|error| crate::error::store_read_error(error, "exoware-qmdb node fetch failed"))?
         .collect()

@@ -86,8 +86,8 @@ enum Command {
         store_url: String,
         #[arg(long, default_value = "")]
         store_prefix: String,
-        #[arg(long, default_value_t = 2)]
-        interval_secs: u64,
+        #[arg(long, default_value = "2")]
+        interval_secs: NonZeroU64,
         /// Directory for the local ordered-QMDB state. Reuse it to resume the
         /// same Store prefix after a restart, and use a fresh one for a reset
         /// Store or a different `--store-prefix`.
@@ -163,7 +163,7 @@ async fn run(
 async fn seed(
     store_url: &str,
     store_prefix: String,
-    interval_secs: u64,
+    interval_secs: NonZeroU64,
     directory: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!(
@@ -243,7 +243,8 @@ async fn seed(
                 "local source opened"
             );
 
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            let mut ticker =
+                tokio::time::interval(std::time::Duration::from_secs(interval_secs.get()));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             // Keep the signal listener registered while each batch is written and uploaded.

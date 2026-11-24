@@ -33,11 +33,12 @@ use exoware_sdk::{
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    num::{NonZeroU32, NonZeroUsize},
     sync::Arc,
 };
 
 /// Minimum fetch batch size, in rows, to amortize RPC framing and filter evaluation.
-const MIN_FETCH_BATCH_ROWS: usize = 64;
+const MIN_FETCH_BATCH_ROWS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 /// A physical predicate evaluated over the table columns it references.
 #[derive(Clone)]
@@ -736,11 +737,12 @@ pub(crate) async fn stream_kv_scan(
     if ctx.predicate.contradiction {
         return Ok(());
     }
-    if limit == Some(0) {
+    let Some(flush_threshold) =
+        NonZeroUsize::new(limit.unwrap_or(BATCH_FLUSH_ROWS).min(BATCH_FLUSH_ROWS))
+    else {
         return Ok(());
-    }
+    };
     let target_rows = limit.unwrap_or(usize::MAX);
-    let flush_threshold = limit.unwrap_or(BATCH_FLUSH_ROWS).min(BATCH_FLUSH_ROWS);
 
     // Complete primary-key constraints permit direct reads. Keep their sorted
     // order aligned with the requested traversal direction.
@@ -801,7 +803,11 @@ async fn get_rows(
     let refs = keys.iter().collect::<Vec<_>>();
     let mut stream = ctx
         .session
-        .get_many(&refs, keys.len() as u32)
+        .get_many(
+            &refs,
+            NonZeroU32::new(u32::try_from(keys.len()).unwrap_or(u32::MAX))
+                .expect("get_rows needs a key"),
+        )
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let mut values = HashMap::with_capacity(keys.len());
@@ -829,7 +835,7 @@ async fn stream_point_scan(
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
     ctx: &ScanCtx<'_>,
     keys: &[Key],
-    flush_threshold: usize,
+    flush_threshold: NonZeroUsize,
     target_rows: usize,
 ) -> DataFusionResult<()> {
     let mut remaining = target_rows;
@@ -843,11 +849,11 @@ async fn stream_point_scan(
     } else {
         flush_threshold.max(MIN_FETCH_BATCH_ROWS)
     };
-    for keys in keys.chunks(lookup_batch) {
+    for keys in keys.chunks(lookup_batch.get()) {
         let rows = get_rows(ctx, keys).await?;
 
         ctx.append_rows(&rows, &mut output, &mut remaining)?;
-        if output.row_count() >= flush_threshold
+        if output.row_count() >= flush_threshold.get()
             && !flush_projected_batch(tx, ctx, &mut output).await?
         {
             return Ok(());
@@ -866,7 +872,7 @@ pub(crate) async fn stream_index_lookup_scan(
     ctx: &ScanCtx<'_>,
     index_specs: &[ResolvedIndexSpec],
     plan: &IndexPlan,
-    flush_threshold: usize,
+    flush_threshold: NonZeroUsize,
     target_rows: usize,
 ) -> DataFusionResult<()> {
     let spec = &index_specs[plan.spec_idx];
@@ -937,7 +943,7 @@ pub(crate) async fn stream_index_lookup_scan(
                 if remaining == 0 {
                     break 'ranges;
                 }
-                if batch_builder.row_count() >= flush_threshold
+                if batch_builder.row_count() >= flush_threshold.get()
                     && !flush_projected_batch(tx, ctx, &mut batch_builder).await?
                 {
                     return Ok(());
@@ -955,7 +961,7 @@ async fn stream_range_scan(
     ctx: &ScanCtx<'_>,
     ranges: &[KeyRange],
     index: Option<&ResolvedIndexSpec>,
-    flush_threshold: usize,
+    flush_threshold: NonZeroUsize,
     target_rows: usize,
     direction: RangeMode,
 ) -> DataFusionResult<()> {
@@ -1047,7 +1053,7 @@ async fn stream_range_scan(
                 if ctx.filter.is_some() {
                     ctx.append_rows(&rows, &mut output, &mut remaining)?;
                 }
-                if output.row_count() >= flush_threshold
+                if output.row_count() >= flush_threshold.get()
                     && !flush_projected_batch(tx, ctx, &mut output).await?
                 {
                     return Ok(());
@@ -1102,7 +1108,7 @@ async fn range_stream_with_direction(
     session: &ReadSession,
     range: &KeyRange,
     limit: usize,
-    batch_size: usize,
+    batch_size: NonZeroUsize,
     direction: RangeMode,
 ) -> DataFusionResult<RangeStream> {
     session
@@ -1150,6 +1156,7 @@ mod tests {
     use futures::TryStreamExt;
     use std::{
         collections::BTreeMap,
+        num::NonZeroUsize,
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc, Mutex,
@@ -1206,8 +1213,8 @@ mod tests {
     }
 
     impl RangeScan for Cursor {
-        async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
-            let rows: Vec<_> = self.rows.by_ref().take(max_items).collect();
+        async fn next_batch(&mut self, max_items: NonZeroUsize) -> Result<RangeScanBatch, String> {
+            let rows: Vec<_> = self.rows.by_ref().take(max_items.get()).collect();
             self.returned_rows.fetch_add(rows.len(), Ordering::SeqCst);
             self.returned_bytes.fetch_add(
                 rows.iter()
