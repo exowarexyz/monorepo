@@ -172,8 +172,8 @@ use exoware_sdk::{
     },
     log::stream::v1::GetResponseView as StreamGetResponseView,
     prune_policy::{
-        decode_policy_document, encode_policy_document, validate_policy_document, KeysScope,
-        OrderEncoding, PrunePolicy, PrunePolicyDocument, RetainPolicy, PRUNE_POLICY_CONTROL_KEY,
+        decode_policy_document, encode_policy_document, KeysScope, OrderEncoding, PrunePolicy,
+        PrunePolicyDocument, RetainPolicy, PRUNE_POLICY_CONTROL_KEY,
     },
     retention::{validate_retention_policy, RetentionPolicy},
     selector::compile_payload_regex,
@@ -577,11 +577,6 @@ impl CompiledPolicy {
         let order = extract_order_value(&captures, &self.scope)?;
         Some((group, order))
     }
-}
-
-/// Compiles every policy of a document, in document order.
-fn compile_policies(policies: &[PrunePolicy]) -> Result<Arc<[CompiledPolicy]>, String> {
-    policies.iter().map(CompiledPolicy::compile).collect()
 }
 
 /// Decodes a prune policy row and compiles its policies, in document order. The compiled
@@ -1731,9 +1726,9 @@ fn read_retention_policy(db: &DB) -> Result<Option<RetentionPolicy>, String> {
     }
 }
 
-/// Reads the stored prune policies, or none when the row is absent. A row that fails to decode
-/// or validate is corruption and fails the open.
-fn read_prune_policies(db: &DB) -> Result<Vec<PrunePolicy>, String> {
+/// Reads the stored prune policy row and compiles its policies, or none when the row is absent.
+/// A row that fails to decode or validate is corruption and fails the open.
+fn read_prune_policies(db: &DB) -> Result<Arc<[CompiledPolicy]>, String> {
     let meta_cf = db
         .cf_handle(META_CF)
         .expect("meta CF must exist (created on open)");
@@ -1741,14 +1736,10 @@ fn read_prune_policies(db: &DB) -> Result<Vec<PrunePolicy>, String> {
         .get_cf(meta_cf, PRUNE_META_KEY)
         .map_err(|e| e.to_string())?
     {
-        Some(bytes) => {
-            let document = PrunePolicyDocument::decode(Copying(bytes.as_slice()))
-                .map_err(|e| format!("corrupt prune policy meta row: {e}"))?;
-            validate_policy_document(&document)
-                .map_err(|e| format!("corrupt prune policy meta row: {e}"))?;
-            Ok(document.policies)
+        Some(row) => {
+            compile_policy_row(&row).map_err(|e| format!("corrupt prune policy meta row: {e}"))
         }
-        None => Ok(Vec::new()),
+        None => Ok(Arc::default()),
     }
 }
 
@@ -2070,7 +2061,7 @@ impl RocksStore {
         let retention = Arc::new(Mutex::new(read_retention_policy(&db)?));
 
         // Restore the prune policies so compactions keep applying them after a reopen.
-        prune.publish(compile_policies(&read_prune_policies(&db)?)?);
+        prune.publish(read_prune_policies(&db)?);
 
         // The bottom-priority pool belongs to the process-wide default environment, so this
         // sizes it for every store that uses that environment.
