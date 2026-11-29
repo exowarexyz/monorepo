@@ -32,9 +32,14 @@
 //!   with a wall-clock timestamp, to line up with the RocksDB info log.
 //! - `LOAD_BACKGROUND_JOBS` and `LOAD_SUBCOMPACTIONS`, when set, override RocksDB's
 //!   `max_background_jobs` and `max_subcompactions`.
+//! - `LOAD_BUDGET_MIB`, the store's `max_ingest_bytes` in MiB (default 1,024, the store's
+//!   default). It bounds the memory of the Puts in flight, and the store refuses a Put that does
+//!   not fit.
 //!
 //! The driver caps open files at 16,384 and defaults to eight subcompactions. It sets both
-//! bytes per sync and compaction readahead to 8 MiB, and caps a commit batch at 256 MiB.
+//! bytes per sync and compaction readahead to 8 MiB, and caps a commit batch at 256 MiB. It
+//! allocates with the allocator of the simulator binary, so that it measures the store that
+//! binary runs.
 //!
 //! Each output row is
 //! `commits,elapsed_s,puts_per_s,mean_us,p50_us,p99_us,max_us,sst_files,disk_mib`. A window ends
@@ -42,6 +47,7 @@
 //! instant.
 
 use bytes::Bytes;
+use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use exoware_simulator::{
     rocksdb::Options, Log, Query, RocksConfig, RocksStore, RocksWritePipelineConfig, Sequence,
 };
@@ -55,6 +61,14 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc;
+
+// The allocator settings of the simulator binary (`src/main.rs`).
+#[global_allocator]
+static ALLOC: MiMalloc = MiMalloc::new(Config {
+    purge: Purge::After(Duration::from_secs(10)),
+    reserve: Some(Reserve::pinned(2 << 30)),
+    ..Config::DEFAULT
+});
 
 // Key namespaces of the chain indexer's rows.
 const NS_QMDB: u8 = 0x00;
@@ -284,6 +298,8 @@ fn open(dir: &Path, log_merge_files: usize) -> RocksStore {
             max_queued_waves: four,
             log_merge_files: NonZeroUsize::new(log_merge_files)
                 .expect("LOAD_MERGE_FILES must be nonzero"),
+            max_ingest_bytes: NonZeroUsize::new(setting("LOAD_BUDGET_MIB", 1_024usize) << 20)
+                .expect("LOAD_BUDGET_MIB must be nonzero"),
         },
     };
     RocksStore::open(dir, Some(config)).expect("open store")

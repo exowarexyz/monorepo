@@ -945,6 +945,8 @@ struct WriteLease {
 }
 
 struct WriteRequest {
+    /// The put's rows, until `prepare` moves them into the request's wave (see
+    /// `coalesce_queued_write`).
     kvs: Vec<(Bytes, Bytes)>,
     encoded_len: usize,
     response: oneshot::Sender<Result<u64, IngestError>>,
@@ -1017,6 +1019,10 @@ impl Writer {
         let stage_workers = write_pipeline.stage_workers.get();
         let max_queued_waves = write_pipeline.max_queued_waves.get();
         let log_merge_files = write_pipeline.log_merge_files.get();
+        let local_budget = IngestBudget::new(BudgetConfig {
+            max_bytes: write_pipeline.max_ingest_bytes.get(),
+            ..BudgetConfig::default()
+        });
 
         // Staged groups queue shallowly toward `commit`, which reorders them by sequence.
         let (staged_sender, staged_receiver) = mpsc::sync_channel(stage_workers);
@@ -1071,7 +1077,7 @@ impl Writer {
         Self {
             sender: Some(request_sender),
             handles,
-            local_budget: IngestBudget::new(BudgetConfig::default()),
+            local_budget,
         }
     }
 
@@ -1524,7 +1530,8 @@ fn run_log_merge(
 }
 
 /// Coalesces one wave from requests already queued behind `first` without waiting for new
-/// arrivals. Each wave shares one sequence number and preserves arrival order.
+/// arrivals. Each wave shares one sequence number and preserves arrival order. The wave owns the
+/// rows of its requests, and a request keeps what its reply needs.
 ///
 /// ```text
 ///   wave 6   +---------+-------------------+
@@ -1575,7 +1582,10 @@ fn coalesce_queued_write(
             .map(|(k, v)| k.len() + v.len())
             .sum::<usize>();
         leases.push(request.lease.clone());
-        rows.extend(request.kvs.iter().cloned());
+
+        // The wave takes the rows. The stage worker that drops the wave then frees them, and
+        // `commit`, the one thread every group passes through, replies without freeing a row.
+        rows.extend(std::mem::take(&mut request.kvs));
         requests.push(request);
         if staged_bytes >= max_batch_bytes {
             break;
@@ -2039,6 +2049,12 @@ pub struct RocksWritePipelineConfig {
     /// only leaves more files. Each wake-up also runs an eviction step, which drops log files
     /// that retention has evicted whole, so a larger value leaves them on disk for longer.
     pub log_merge_files: NonZeroUsize,
+    /// Most memory that the puts of [`RocksStore::put_batch`] hold at once, from admission to
+    /// reply. A put is charged the peak of what the pipeline allocates for it, twice its encoded
+    /// size and about 330 bytes a row, and one that does not fit is refused as resource-exhausted
+    /// for its caller to send again. Puts that arrive through the server are charged to the
+    /// server's budget instead. Defaults to the server's default budget.
+    pub max_ingest_bytes: NonZeroUsize,
 }
 
 impl Default for RocksWritePipelineConfig {
@@ -2052,6 +2068,8 @@ impl Default for RocksWritePipelineConfig {
                 .expect("default queued wave limit must be nonzero"),
             log_merge_files: NonZeroUsize::new(DEFAULT_LOG_MERGE_FILES)
                 .expect("default log merge file count must be nonzero"),
+            max_ingest_bytes: NonZeroUsize::new(BudgetConfig::default().max_bytes)
+                .expect("default ingest budget must be nonzero"),
         }
     }
 }
@@ -2850,7 +2868,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn published_receipt_can_precede_writer_admission_release() {
+    async fn writer_admission_is_held_until_the_rows_are_freed() {
         struct PausedOwner {
             started: Option<oneshot::Sender<()>>,
             release: mpsc::Receiver<()>,
@@ -2883,37 +2901,43 @@ mod tests {
         memory.reserve(&request, reserved_bytes).unwrap();
         drop(admission);
 
-        // Pausing the final payload drop makes the reply and cleanup ordering deterministic.
+        // The stage worker frees a group's rows before it hands the group to `commit`. Pausing
+        // the final payload drop holds the put there, staged and not yet committed.
         let (started, dropping) = oneshot::channel();
         let (release, resume) = mpsc::channel();
         let value = Bytes::from_owner(PausedOwner {
             started: Some(started),
             release: resume,
         });
-        let sequence = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            store.writer.submit(
-                vec![(Bytes::from_static(b"k"), value); 128],
-                encoded_len,
-                None,
-                memory,
-                request,
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let put = tokio::spawn({
+            let store = store.clone();
+            let kvs = vec![(Bytes::from_static(b"k"), value); 128];
+            async move {
+                store
+                    .writer
+                    .submit(kvs, encoded_len, None, memory, request)
+                    .await
+            }
+        });
         tokio::time::timeout(std::time::Duration::from_secs(5), dropping)
             .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.usage(), (1, reserved_bytes));
+        assert!(budget.try_admit(0).is_err());
+        assert_eq!(store.current_sequence(), 0);
+
+        // Once the rows are freed the put commits and replies, and only then gives up its
+        // admission.
+        release.send(()).unwrap();
+        let sequence = tokio::time::timeout(std::time::Duration::from_secs(5), put)
+            .await
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(sequence, 1);
         assert_eq!(store.current_sequence(), sequence);
         assert_eq!(store.db.get(b"k").unwrap().unwrap(), b"v");
-        assert_eq!(budget.usage(), (1, reserved_bytes));
-        assert!(budget.try_admit(0).is_err());
-
-        release.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while budget.usage() != (0, 0) {
                 tokio::task::yield_now().await;
@@ -3949,6 +3973,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn direct_put_is_refused_above_the_configured_ingest_budget() {
+        let row = || vec![(Bytes::from_static(b"key"), Bytes::from_static(b"value"))];
+        let charge = writer_memory(1, put_encoded_len([(&b"key"[..], &b"value"[..])]), 1);
+        for (max_ingest_bytes, admitted) in [(charge - 1, false), (charge, true)] {
+            let dir = tempdir().expect("tempdir");
+            let mut config = RocksConfig::default();
+            config.write_pipeline.max_ingest_bytes =
+                NonZeroUsize::new(max_ingest_bytes).expect("nonzero");
+            let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+            let result = store.put_batch(row()).await;
+            if admitted {
+                assert_eq!(result.expect("the put fits the budget"), 1);
+            } else {
+                assert!(matches!(result, Err(IngestError::ResourceExhausted { .. })));
+                assert_eq!(store.current_sequence(), 0);
+            }
+        }
+    }
+
     #[test]
     fn coalesce_queued_write_collects_all_pending_below_byte_cap() {
         let dir = tempdir().expect("tempdir");
@@ -3988,7 +4032,9 @@ mod tests {
         let (wave, carried) = coalesce_queued_write(&receiver, first, 0, 1);
 
         assert_eq!(wave.requests.len(), 1);
-        assert_eq!(wave.requests[0].kvs[0].0.as_ref(), b"a");
+        assert_eq!(wave.rows.len(), 1);
+        assert_eq!(wave.rows[0].0.as_ref(), b"a");
+        assert!(wave.requests[0].kvs.is_empty());
         assert!(carried.is_none());
         assert_eq!(
             receiver
@@ -4072,13 +4118,20 @@ mod tests {
             assert_eq!(second.rows.len(), if second_len == 1 { 1 } else { 3 });
             assert_eq!(first.rows[0].0.as_ref(), b"a");
             assert_eq!(second.rows.last().expect("last row").0.as_ref(), b"c");
-            let request_keys: Vec<_> = first
-                .requests
-                .iter()
-                .chain(&second.requests)
-                .map(|request| request.kvs[0].0.as_ref())
-                .collect();
-            assert_eq!(request_keys, [b"a", b"b", b"c"]);
+            // The second put joins the first wave only when it fits whole, and its rows follow
+            // the first put's.
+            assert_eq!(
+                (first.requests.len(), second.requests.len()),
+                if second_len == 1 { (2, 1) } else { (1, 2) }
+            );
+            assert_eq!(
+                first.rows.last().expect("last row").0.as_ref(),
+                if second_len == 1 { b"b" } else { b"a" }
+            );
+            assert_eq!(
+                second.rows[0].0.as_ref(),
+                if second_len == 1 { b"c" } else { b"b" }
+            );
             assert!(prepared.recv().is_err());
         }
     }
