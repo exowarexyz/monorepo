@@ -3350,6 +3350,90 @@ mod tests {
         caller.join().expect("the caller thread must not panic");
     }
 
+    fn last_handle_drops_during_shutdown(position: usize, role: &str) {
+        struct StopCommit;
+
+        impl StreamNotifier for StopCommit {
+            fn subscribe(&self) -> exoware_server::StreamNotification {
+                unreachable!()
+            }
+
+            fn current_sequence(&self) -> u64 {
+                unreachable!()
+            }
+
+            fn advance(&self, _: u64) {
+                panic!("stop the commit worker after publication");
+            }
+        }
+
+        // Each bounded queue holds one wave and each wave holds one Put.
+        let dir = tempdir().expect("tempdir");
+        let (released, reopened) = mpsc::channel();
+        let directory = ReopensOnRelease {
+            path: dir.path().to_path_buf(),
+            reopened: released,
+        };
+        let mut config = RocksConfig::default();
+        let one = NonZeroUsize::new(1).unwrap();
+        config.write_pipeline.stage_workers = one;
+        config.write_pipeline.max_queued_waves = one;
+        config.write_pipeline.max_commit_batch_bytes = one;
+        let store = RocksStore::open_owned(directory, Some(config)).expect("open db");
+        let frontiers = store.frontiers.clone();
+        let guard = frontiers.persist.lock();
+
+        // Keep commit at publication until the worker stages the third Put.
+        //
+        //   commit <- queue <- stage <- queue <- prepare / inbox
+        //      1        2        3        4            5, 6
+        let (dropped_on, dropped) = mpsc::channel();
+        for n in 1..=6 {
+            let mut request = write_request(b"queued");
+            if n == 1 {
+                request.notifier = Some(Arc::new(StopCommit));
+            } else if n == position {
+                request.notifier = Some(Arc::new(OwnsStore {
+                    store: Some(store.clone()),
+                    hub: Arc::new(exoware_server::StreamHub::new(0)),
+                    dropped_on: dropped_on.clone(),
+                }));
+            }
+            store.writer.sender.as_ref().unwrap().send(request).unwrap();
+        }
+        let third = dir
+            .path()
+            .join(LOG_INGEST_DIR)
+            .join(staged_file_name("state", 3));
+        wait_until(|| third.exists(), "the third Put must reach staging");
+
+        // The first notifier panics at publication. The closed channels release the others.
+        drop(store);
+        drop(guard);
+        let timeout = std::time::Duration::from_secs(30);
+        assert_eq!(
+            dropped
+                .recv_timeout(timeout)
+                .expect("the last handle must drop"),
+            Some(format!("{WRITER_THREAD_PREFIX}{role}"))
+        );
+        let store = reopened
+            .recv_timeout(timeout)
+            .expect("the directory must be released")
+            .expect("the database must close before directory release");
+        assert_eq!(store.current_sequence(), 1);
+    }
+
+    #[test]
+    fn stage_can_drop_the_last_store_handle() {
+        last_handle_drops_during_shutdown(3, "stage-0");
+    }
+
+    #[test]
+    fn prepare_can_drop_the_last_store_handle() {
+        last_handle_drops_during_shutdown(6, "prepare");
+    }
+
     #[test]
     fn only_pipeline_threads_carry_the_writer_mark() {
         let (sender, marked) = mpsc::channel();
