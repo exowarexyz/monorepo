@@ -55,7 +55,9 @@
 //! Each log row is ingested as its own file, bracketed by sentinel keys with empty values so that
 //! ingestion and retention enforcement can skip its payload block (see `stage_log_file`). RocksDB
 //! rebuilds a column family's file list on every ingestion into it, so commits slow down as the
-//! families gain files.
+//! families gain files. A log file lands in the bottom level, unless a file below it has a
+//! recorded upper bound equal to the new file's first key. The new file then lands in a level
+//! above the bottom, and it can join a merge of the run listed before it.
 //!
 //! ```text
 //!   log family, bottom level, without the merge
@@ -196,9 +198,9 @@ const LOG_MERGE_SMALL_BYTES: u64 = 64 * 1024 * 1024;
 /// the run and widens the compaction to every file it covers. The value is a round number.
 const LOG_MERGE_PASS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Most files one merge selects. RocksDB picks a manual compaction's files within one level in
-/// time quadratic in their number, while it holds the database mutex that every commit and
-/// snapshot needs. The value is four times the default merge trigger.
+/// Most files per pass, four times the default trigger. RocksDB picks them in quadratic time
+/// under the database mutex that commits and snapshots need. Planning also lists every live
+/// file in every family under that mutex, regardless of the pass bounds.
 const LOG_MERGE_PASS_FILES: usize = 4096;
 
 /// Size at which compaction cuts the state files it writes below level zero. Large files keep
@@ -206,10 +208,9 @@ const LOG_MERGE_PASS_FILES: usize = 4096;
 /// default target file size.
 const STATE_TARGET_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Threads in the bottom-priority pool of RocksDB's default environment. A store on that
-/// environment runs compactions into a family's last level there, apart from other compactions,
-/// and the second thread lets a log merge start while a last-level state compaction holds the
-/// first.
+/// Threads in the bottom-priority pool of RocksDB's default environment, which every database on
+/// it in the process shares. With one store on the pool and the default of two background jobs,
+/// the second thread helps a log merge start beside a last-level state compaction.
 const BOTTOM_POOL_THREADS: i32 = 2;
 
 /// Name prefix of every writer thread. A failed write is fatal to the store and panics its writer
@@ -940,16 +941,14 @@ fn plan_log_merge(files: &[LogFile], trigger: usize) -> Option<Range<usize>> {
             2
         };
         if run >= needed {
-            // One merge takes the first two files, then more until it holds
-            // `LOG_MERGE_PASS_FILES` files or the next file would pass `LOG_MERGE_PASS_BYTES`.
-            // A later call picks up the rest of the run.
+            // Two small files always fit. A later pass picks up any files beyond either bound.
             let mut bytes = 0;
             let taken = files[start..start + run]
                 .iter()
                 .enumerate()
                 .take_while(|(index, file)| {
                     bytes += file.size;
-                    *index < 2 || (*index < LOG_MERGE_PASS_FILES && bytes <= LOG_MERGE_PASS_BYTES)
+                    *index < LOG_MERGE_PASS_FILES && bytes <= LOG_MERGE_PASS_BYTES
                 })
                 .count();
             return Some(start..start + taken);
@@ -960,7 +959,8 @@ fn plan_log_merge(files: &[LogFile], trigger: usize) -> Option<Range<usize>> {
 }
 
 /// Merges the oldest run [`plan_log_merge`] picks by compacting its key range within the bottom
-/// level, and reports whether there was a run to merge.
+/// level, and reports whether there was a run to merge. Planning lists every family's live files
+/// under the database mutex, regardless of the pass bounds. Checking the result lists them again.
 //
 // RocksDB swaps a compaction's output files for its inputs in one manifest edit, so a reader or
 // a crash sees either the old files or the new ones, and every row stays readable by key. The
@@ -984,9 +984,6 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
     // twice and leaves the run merged after one call. `ForceOptimized` copies them once and leaves
     // that output apart from the rest of the run.
     options.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
-
-    // A non-exclusive manual compaction leaves automatic compactions running in every family.
-    options.set_exclusive_manual_compaction(false);
 
     let start = &files[run.start].start;
     let end = &files[run.end - 1].end;
@@ -1331,14 +1328,15 @@ fn commit_group(db: &DB, frontiers: &Frontiers, group: PreparedWrite) {
     }
 }
 
-/// Ingests one staged SST file into `cf`. Ingestion links the file into the column family and
-/// syncs the manifest, so the rows are durable and readable once this returns. Failure is fatal:
-/// see `commit_group`.
+/// Moves the staged file into `cf`, by a hard link or by a copy where a link is unsupported, and
+/// syncs the manifest. State reads use snapshots, and a snapshot must not see later state files.
+/// Log reads use the live database, so an open snapshot need not give a disjoint log file a
+/// sequence number. Failure is fatal to `commit_group`.
 fn ingest_staged_file(db: &DB, cf: &str, path: &Path) {
     let handle = db.cf_handle(cf).expect("CFs exist (created on open)");
     let mut ingest_options = IngestExternalFileOptions::default();
     ingest_options.set_move_files(true);
-    ingest_options.set_snapshot_consistency(true);
+    ingest_options.set_snapshot_consistency(cf != LOG_CF);
     db.ingest_external_file_cf_opts(handle, &ingest_options, vec![path])
         .unwrap_or_else(|error| {
             panic!(
@@ -1356,12 +1354,13 @@ fn write_synced_batch(db: &DB, batch: rocksdb::WriteBatch) -> Result<(), String>
         .map_err(|e| e.to_string())
 }
 
-/// Creates the SST staging directory and deletes files a crashed writer left behind. A
-/// leftover can exist even for an ingested group: move-ingestion hard-links the staged file
-/// into the database and unlinks the original afterward, so a crash in between leaves the
-/// original behind while its rows are already visible. Deleting leftovers is safe either way
-/// because the database owns its own link to every ingested file. Nothing here decides
-/// whether a group committed: the retained log rows alone do.
+/// Creates the SST staging directory and deletes files a crashed writer left behind. A leftover
+/// can exist even for an ingested group. Move-ingestion links the staged file into the database,
+/// or copies it where a hard link is unsupported, and unlinks the original afterward. So a crash
+/// in between leaves the original behind while its rows are already visible. Deleting leftovers
+/// is safe either way because the database owns its own link or copy of every ingested file.
+///
+/// Nothing here decides whether a group committed: the retained log rows alone do.
 ///
 /// Only a file that carries a [`staged_file_name`] is deleted. [`RocksConfig::db_options`] can
 /// place RocksDB's WAL, SST files and info log in this directory (`wal_dir`, `db_paths`,
@@ -1555,15 +1554,20 @@ impl Default for RocksWritePipelineConfig {
 /// RocksDB engine and application-level write pipeline options used by [`RocksStore::open`].
 #[derive(Default)]
 pub struct RocksConfig {
-    /// Database-wide options. `open` sets the bottom-priority thread pool of the process-wide
-    /// default environment to `BOTTOM_POOL_THREADS` threads, whatever its size was. A store on
-    /// that environment runs its log merges there.
+    /// Database-wide options. A successful open sizes the bottom-priority pool of the
+    /// process-wide default environment to `BOTTOM_POOL_THREADS` threads, whatever its size was.
+    /// Every database on that environment in the process then shares those threads for its
+    /// last-level compactions.
     ///
     /// RocksDB derives from `max_background_jobs` how many flushes and automatic compactions run
     /// at once. A running log merge counts as one of those compactions but does not wait for a
-    /// slot. `max_open_files` can be lower than the number of SST files. RocksDB closes the files
-    /// read least recently, and the log files are rarely read back. Below the number of state
-    /// files that reads probe, those reads reopen tables.
+    /// slot. At the default of two jobs, each compaction job of a merge holds the store's only
+    /// compaction slot while it is scheduled, even under level-zero pressure. A pass that
+    /// RocksDB runs as several jobs frees the slot between them.
+    ///
+    /// `max_open_files` can be lower than the number of SST files. RocksDB closes the files read
+    /// least recently, and the log files are rarely read back. Below the number of state files
+    /// that reads probe, those reads reopen tables.
     ///
     /// A rate limiter throttles flushes and compactions, log merges included, but not the files a
     /// commit stages. It spreads a compaction over more time without reducing what it writes, so
@@ -1598,13 +1602,14 @@ fn state_cf_options() -> Options {
 }
 
 /// Options for the log column family and for the log files staged for ingestion into it. Log rows
-/// are keyed by a monotonic sequence, so those files never overlap and settle in the bottom level,
-/// where the merge compacts small ones into files it cuts at about `LOG_MERGE_TARGET_BYTES`.
+/// have increasing keys and land in the bottom level. A file whose first key equals the recorded
+/// upper bound of a file below it, which only a range tombstone leaves, lands in a level above
+/// the bottom and can join a merge of the run listed before it. The merge cuts its output at
+/// about `LOG_MERGE_TARGET_BYTES`.
 fn log_cf_options() -> Options {
     let mut opts = Options::default();
     opts.set_compression_type(DBCompressionType::None);
     opts.set_bottommost_compression_type(DBCompressionType::None);
-    opts.set_num_levels(LOG_BOTTOM_LEVEL + 1);
     opts.set_target_file_size_base(LOG_MERGE_TARGET_BYTES);
 
     // Every key gets its own block. Ingestion reads a staged file's first and last data blocks
@@ -1678,16 +1683,12 @@ impl RocksStore {
         db_options.create_if_missing(true);
         db_options.create_missing_column_families(true);
 
-        // The bottom-priority pool belongs to the process-wide default environment, so this
-        // sizes it for every store that uses that environment.
-        let mut env = rocksdb::Env::new().map_err(|e| e.to_string())?;
-        env.set_bottom_priority_background_threads(BOTTOM_POOL_THREADS);
-
         let cf_state = ColumnFamilyDescriptor::new(STATE_CF, state_cf_options());
         let cf_meta = ColumnFamilyDescriptor::new(META_CF, Options::default());
         let cf_log = ColumnFamilyDescriptor::new(LOG_CF, log_cf_options());
         let db = DB::open_cf_descriptors(&db_options, path, vec![cf_state, cf_meta, cf_log])
             .map_err(|e| e.to_string())?;
+
         let db = Arc::new(Database {
             db,
             _closer: closer,
@@ -1701,6 +1702,11 @@ impl RocksStore {
 
         // Restore the retention rule so the ingest path keeps enforcing it after a reopen.
         let retention = Arc::new(Mutex::new(read_retention_policy(&db)?));
+
+        // The bottom-priority pool belongs to the process-wide default environment, so this
+        // sizes it for every store that uses that environment.
+        let mut env = rocksdb::Env::new().map_err(|e| e.to_string())?;
+        env.set_bottom_priority_background_threads(BOTTOM_POOL_THREADS);
 
         let frontiers = Arc::new(Frontiers::new(seq));
         let writer = Arc::new(Writer::start(
@@ -3842,6 +3848,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn releasing_a_state_snapshot_keeps_the_merged_log_file() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+
+        // The merged file spans a Put before the snapshot and a Put after it.
+        store.put_batch(small_batch(1)).await.expect("first put");
+        let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
+        store.put_batch(small_batch(2)).await.expect("second put");
+        assert_eq!(merge_log_run(&store.db, 2), Ok(true));
+        let merged = log_files(&store);
+        assert_eq!(merged.len(), 1);
+
+        // Releasing a state snapshot can schedule bottom-level compactions.
+        drop(snapshot);
+        store
+            .db
+            .wait_for_compact(&Default::default())
+            .expect("wait for compactions");
+        assert_eq!(
+            log_files(&store),
+            merged,
+            "the merged log file must survive"
+        );
+    }
+
+    #[tokio::test]
     async fn log_merge_bounds_live_files_and_keeps_every_row() {
         // A hundred commits try twelve wake-ups at this trigger, with four commits after the last.
         const MERGE_FILES: usize = 8;
@@ -4282,25 +4314,46 @@ mod tests {
             .expect("OPTIONS file exists");
         let options = std::fs::read_to_string(options_file).expect("read OPTIONS file");
 
-        let state = options
-            .split("[CFOptions \"default\"]")
-            .nth(1)
-            .expect("state CF section")
-            .split("[TableOptions")
-            .next()
-            .expect("state CF body");
-        assert!(state.contains("compaction_style=kCompactionStyleUniversal"));
-        assert!(state.contains("compression=kNoCompression"));
-        assert!(state.contains("level0_slowdown_writes_trigger=1024"));
-
-        let log = options
-            .split("[CFOptions \"log\"]")
-            .nth(1)
-            .expect("log CF section")
-            .split("[TableOptions")
-            .next()
-            .expect("log CF body");
-        assert!(log.contains("compression=kNoCompression"));
+        // Each option is compared as a whole line, so neither a longer name nor a longer value
+        // passes for it.
+        let assert_lines = |family: &str, expected: &[String]| {
+            let lines: Vec<&str> = options
+                .split(&format!("[CFOptions \"{family}\"]"))
+                .nth(1)
+                .expect("CF section")
+                .split("[TableOptions")
+                .next()
+                .expect("CF body")
+                .lines()
+                .map(str::trim)
+                .collect();
+            for line in expected {
+                assert!(
+                    lines.contains(&line.as_str()),
+                    "the {family} family must have the option line {line}"
+                );
+            }
+        };
+        assert_lines(
+            "default",
+            &[
+                "compaction_style=kCompactionStyleUniversal".to_string(),
+                "compression=kNoCompression".to_string(),
+                "bottommost_compression=kNoCompression".to_string(),
+                format!("target_file_size_base={STATE_TARGET_FILE_BYTES}"),
+                "level0_file_num_compaction_trigger=16".to_string(),
+                "level0_slowdown_writes_trigger=1024".to_string(),
+                "level0_stop_writes_trigger=2048".to_string(),
+            ],
+        );
+        assert_lines(
+            "log",
+            &[
+                "compression=kNoCompression".to_string(),
+                "bottommost_compression=kNoCompression".to_string(),
+                format!("target_file_size_base={LOG_MERGE_TARGET_BYTES}"),
+            ],
+        );
     }
 
     /// Ingested state SSTs serve reads before compaction rewrites them, so they must be
