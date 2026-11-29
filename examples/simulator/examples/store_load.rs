@@ -30,8 +30,8 @@
 //! - `LOAD_MERGE_FILES`, the store's `log_merge_files` (default 1,024).
 //! - `LOAD_SLOW_MS`, when set, reports every Put slower than that many milliseconds on stderr
 //!   with a wall-clock timestamp, to line up with the RocksDB info log.
-//! - `LOAD_BACKGROUND_JOBS` and `LOAD_SUBCOMPACTIONS`, when set, override RocksDB's
-//!   `max_background_jobs` and `max_subcompactions`.
+//! - `LOAD_BACKGROUND_JOBS` and `LOAD_SUBCOMPACTIONS`, the store's `max_background_jobs`
+//!   (default 8, the store's default) and `max_subcompactions` (default 8).
 //! - `LOAD_BUDGET_MIB`, the store's `max_ingest_bytes` in MiB (default 1,024, the store's
 //!   default). It bounds the memory of the Puts in flight, and the store refuses a Put that does
 //!   not fit.
@@ -49,10 +49,10 @@
 use bytes::Bytes;
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use exoware_simulator::{
-    rocksdb::Options, Log, Query, RocksConfig, RocksStore, RocksWritePipelineConfig, Sequence,
+    Log, Query, RocksConfig, RocksEngineConfig, RocksStore, RocksWritePipelineConfig, Sequence,
 };
 use std::{
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -271,27 +271,19 @@ impl Report {
 
 /// Opens the store with the load driver's settings and the environment's overrides.
 fn open(dir: &Path, log_merge_files: usize) -> RocksStore {
-    let mut db_options = Options::default();
-    db_options.set_max_open_files(16_384);
-    db_options.set_max_subcompactions(8);
-    if let Ok(jobs) = std::env::var("LOAD_BACKGROUND_JOBS") {
-        db_options.set_max_background_jobs(
-            jobs.parse()
-                .expect("LOAD_BACKGROUND_JOBS must be an integer"),
-        );
-    }
-    if let Ok(threads) = std::env::var("LOAD_SUBCOMPACTIONS") {
-        db_options.set_max_subcompactions(
-            threads
-                .parse()
-                .expect("LOAD_SUBCOMPACTIONS must be an integer"),
-        );
-    }
-    db_options.set_bytes_per_sync(8 * 1024 * 1024);
-    db_options.set_compaction_readahead_size(8 * 1024 * 1024);
+    let engine = RocksEngineConfig {
+        max_open_files: NonZeroU32::new(16_384),
+        max_background_jobs: setting(
+            "LOAD_BACKGROUND_JOBS",
+            RocksEngineConfig::default().max_background_jobs,
+        ),
+        max_subcompactions: setting("LOAD_SUBCOMPACTIONS", NonZeroU32::new(8).expect("nonzero")),
+        bytes_per_sync: 8 * 1024 * 1024,
+        compaction_readahead_size: 8 * 1024 * 1024,
+    };
     let four = NonZeroUsize::new(4).expect("nonzero");
     let config = RocksConfig {
-        db_options,
+        engine,
         write_pipeline: RocksWritePipelineConfig {
             max_commit_batch_bytes: NonZeroUsize::new(256 * 1024 * 1024).expect("nonzero"),
             stage_workers: four,

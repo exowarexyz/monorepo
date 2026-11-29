@@ -112,6 +112,22 @@
 //! that an eviction step raises to the published frontier before it drops a file. So the frontier
 //! never falls below a sequence the store issued, even after every log file is dropped.
 //!
+//! # Background jobs
+//!
+//! RocksDB compacts the state family on background threads, and each log merge is a manual
+//! compaction on them. [`RocksEngineConfig::max_background_jobs`] is the budget for the flushes
+//! and compactions that RocksDB starts by itself. A commit does not wait for the state family's
+//! compactions. When they fall behind, state files gather in level zero, where each adds to the
+//! work of a commit and a state read may have to look into each. A deployment whose Puts slow
+//! down while level zero grows needs more jobs or a disk that writes more.
+//!
+//! RocksDB stops every write that goes through its WAL while one column family holds as many
+//! level-zero files as its stop trigger, and a stopped write holds back every ingestion queued
+//! behind it. The store's meta rows go through the WAL. So the state family's triggers are out of
+//! reach (see `state_cf_options`), and a backlog of state files stops no write. The meta and log
+//! families keep RocksDB's limits, and a commit can still wait for another write, for a flush or
+//! for a lock inside RocksDB.
+//!
 //! # Key pruning
 //!
 //! Pruning is lazy by design. A Prune call stores the request's document in a meta row, in place of
@@ -214,15 +230,15 @@ use rocksdb::{
     compaction_filter_factory::{CompactionFilterContext, CompactionFilterFactory},
     BlockBasedOptions, BottommostLevelCompaction, ColumnFamily, ColumnFamilyDescriptor,
     CompactOptions, CompactionDecision, DBCompactionStyle, DBCompressionType, DBIterator,
-    Direction, IngestExternalFileOptions, IteratorMode, Options, Snapshot, SstFileWriter,
-    WriteOptions, DB,
+    DBRecoveryMode, Direction, IngestExternalFileOptions, IteratorMode, Options, Snapshot,
+    SstFileWriter, WriteOptions, DB,
 };
 use std::{
     cell::Cell,
     collections::BTreeMap,
     ffi::CStr,
     marker::PhantomPinned,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -322,9 +338,16 @@ const LOG_MERGE_PASS_FILES: usize = 4096;
 const STATE_TARGET_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Threads in the bottom-priority pool of RocksDB's default environment, which every database on
-/// it in the process shares. With one store on the pool and the default of two background jobs,
-/// the second thread helps a log merge start beside a last-level state compaction.
+/// it in the process shares. Two let a log merge run beside a last-level state compaction. A job
+/// on the pool counts against `max_background_jobs`, so a thread adds no compaction slot.
 const BOTTOM_POOL_THREADS: i32 = 2;
+
+/// Default for [`RocksEngineConfig::max_background_jobs`]. RocksDB gives six of eight jobs to
+/// compactions and two to flushes. The value is a round number.
+const DEFAULT_BACKGROUND_JOBS: u32 = 8;
+
+/// Default for [`RocksEngineConfig::compaction_readahead_size`], RocksDB's default.
+const DEFAULT_COMPACTION_READAHEAD_BYTES: usize = 2 * 1024 * 1024;
 
 /// Name prefix of every writer thread. A failed write is fatal to the store and panics its writer
 /// thread, so a process can abort when a thread with this prefix panics.
@@ -629,8 +652,7 @@ fn compile_policy_row(row: &[u8]) -> Result<Arc<[CompiledPolicy]>, String> {
 /// The installed prune policies, shared by the Prune call and the state family's filters.
 //
 // The two locks are separate so that a filter never waits for an install's write. An install
-// holds `install` across a synced write, and that write can wait on a write stall that ends
-// only when state compactions run. Every state compaction builds a filter first.
+// holds `install` across a synced write, and every state compaction builds a filter first.
 #[derive(Default)]
 struct PrunePolicies {
     /// Held by an install from its write of the meta row to its swap, so the row and `compiled`
@@ -1856,10 +1878,8 @@ fn write_synced_batch(db: &DB, batch: rocksdb::WriteBatch) -> Result<(), String>
 ///
 /// Nothing here decides whether a group committed. The log rows on disk and the state floor do.
 ///
-/// Only a file that carries a [`staged_file_name`] is deleted. [`RocksConfig::db_options`] can
-/// place RocksDB's WAL, SST files and info log in this directory (`wal_dir`, `db_paths`,
-/// `db_log_dir`). The open database is using those files, and RocksDB gives none of them such a
-/// name.
+/// Only a file that carries a [`staged_file_name`] is deleted. Any other file in the directory
+/// is not the store's to remove.
 fn prepare_ingest_dir(store_path: &Path) -> Result<PathBuf, String> {
     let ingest_dir = store_path.join(LOG_INGEST_DIR);
     std::fs::create_dir_all(&ingest_dir)
@@ -2074,51 +2094,144 @@ impl Default for RocksWritePipelineConfig {
     }
 }
 
-/// RocksDB engine and application-level write pipeline options used by [`RocksStore::open`].
+/// The RocksDB settings a deployment chooses, used by [`RocksStore::open`]. The store sets every
+/// other RocksDB option itself (see `db_options`), so no setting here changes what a reopened
+/// store recovers. RocksDB counts open files and jobs in a signed 32-bit integer, and the open
+/// fails for a setting of either above that range.
+///
+/// A successful open also sizes the bottom-priority pool of the process-wide default environment
+/// to `BOTTOM_POOL_THREADS` threads, whatever its size was. Every database on that environment
+/// in the process then shares those threads for its last-level compactions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RocksEngineConfig {
+    /// RocksDB's `max_open_files`, from which it sizes the cache of open table files. RocksDB
+    /// keeps the value between 20 and the open-file limit of the process, and gives the cache
+    /// ten files fewer, so this is not an exact cap on open files. It can be lower than the
+    /// number of SST files. RocksDB closes the files read least recently, and the log files are
+    /// rarely read back. Below the number of state files that reads probe, those reads reopen
+    /// tables. Defaults to `None`, as in RocksDB, and every file then stays open.
+    pub max_open_files: Option<NonZeroU32>,
+    /// Budget for the flushes and compactions that RocksDB starts by itself, its
+    /// `max_background_jobs`. RocksDB derives from this number how many compactions run at once.
+    /// At two there is one slot, and a long last-level compaction of the state family then holds
+    /// it while level-zero files pile up and ingestion slows. Compactions in the bottom-priority
+    /// pool count against the same limit. Defaults to eight.
+    ///
+    /// RocksDB allows one flush and one compaction under any budget. A log merge is a manual
+    /// compaction. RocksDB starts it without a free slot and counts it against the budget while
+    /// it runs.
+    ///
+    /// With more than one compaction at once, or with `max_subcompactions` above one, several
+    /// compaction filters run at once. Each counts only the rows of its own compaction or range,
+    /// so a group whose rows two of them share can keep extra rows (see `PruneFilter`).
+    pub max_background_jobs: NonZeroU32,
+    /// Most ranges RocksDB splits one compaction into, each on a thread of its own, its
+    /// `max_subcompactions`. Defaults to one, as in RocksDB, and no compaction is split.
+    pub max_subcompactions: NonZeroU32,
+    /// Bytes RocksDB writes to an SST file of its own, such as a compaction's output, between
+    /// its requests that the operating system start writing them to disk, its `bytes_per_sync`.
+    /// The requests spread the writeback of a file over the time it is written. They are hints,
+    /// and the sync at the end of the file can still have any amount left to write. The files a
+    /// commit stages make no such request. Defaults to zero, as in RocksDB, and no request is
+    /// made.
+    pub bytes_per_sync: u64,
+    /// Bytes a compaction reads ahead in each of its input files, its
+    /// `compaction_readahead_size`. Defaults to 2 MiB, RocksDB's default.
+    pub compaction_readahead_size: usize,
+}
+
+impl Default for RocksEngineConfig {
+    fn default() -> Self {
+        Self {
+            max_open_files: None,
+            max_background_jobs: NonZeroU32::new(DEFAULT_BACKGROUND_JOBS)
+                .expect("default background job count must be nonzero"),
+            max_subcompactions: NonZeroU32::MIN,
+            bytes_per_sync: 0,
+            compaction_readahead_size: DEFAULT_COMPACTION_READAHEAD_BYTES,
+        }
+    }
+}
+
+/// RocksDB settings and application-level write pipeline options used by [`RocksStore::open`].
 #[derive(Default)]
 pub struct RocksConfig {
-    /// Database-wide options. A successful open sizes the bottom-priority pool of the
-    /// process-wide default environment to `BOTTOM_POOL_THREADS` threads, whatever its size was.
-    /// Every database on that environment in the process then shares those threads for its
-    /// last-level compactions.
-    ///
-    /// RocksDB derives from `max_background_jobs` how many flushes and automatic compactions run
-    /// at once. A running log merge counts as one of those compactions but does not wait for a
-    /// slot. At the default of two jobs, each compaction job of a merge holds the store's only
-    /// compaction slot while it is scheduled, even under level-zero pressure. A pass that
-    /// RocksDB runs as several jobs frees the slot between them.
-    ///
-    /// A callback that the caller installs in these options, such as a logger, runs on RocksDB's
-    /// threads. It must not drop the last handle to the store or wait for the store to close,
-    /// because the close waits for that thread.
-    ///
-    /// With more than two jobs, or with `max_subcompactions` above one, several compaction
-    /// filters can run at once. Each counts only the rows of its own compaction or range, so a
-    /// group whose rows two of them share can keep extra rows (see `PruneFilter`).
-    ///
-    /// `max_open_files` can be lower than the number of SST files. RocksDB closes the files read
-    /// least recently, and the log files are rarely read back. Below the number of state files
-    /// that reads probe, those reads reopen tables.
-    ///
-    /// A rate limiter throttles flushes and compactions, log merges included, but not the files a
-    /// commit stages. It spreads a compaction over more time without reducing what it writes, so
-    /// under a limit below the store's average compaction rate the backlog only grows.
-    ///
-    /// `open` relies on RocksDB replaying its WAL, where the store's meta rows stay until a
-    /// flush. An option that skips the WAL at open (`best_efforts_recovery`) can bring the store
-    /// up without the newest of them. Without the retention rule or the log floor it serves
-    /// batches it had evicted, and without the state floor it can start at a frontier below
-    /// sequences it has issued.
-    pub db_options: Options,
+    /// The RocksDB settings a deployment chooses.
+    pub engine: RocksEngineConfig,
     /// Options for the application-level ingest write pipeline.
     pub write_pipeline: RocksWritePipelineConfig,
+    /// Options that `open` builds the database's options on, in place of RocksDB's defaults. A
+    /// test turns on RocksDB's statistics or moves the WAL through them. The store's own options
+    /// are set over them (see `db_options`).
+    #[cfg(test)]
+    pub(crate) base: Options,
+}
+
+/// Database-wide options, built on `base`. `open` reads the store's meta rows back from the WAL,
+/// where they stay until a flush, so the options that recovery and the WAL depend on are set
+/// here whatever RocksDB's defaults are. Without the retention rule or the log floor a reopened
+/// store would serve batches it had evicted, and without the state floor it could start at a
+/// frontier below sequences it has issued.
+///
+/// Fails for a setting that RocksDB's `int` cannot hold.
+fn db_options(mut base: Options, engine: &RocksEngineConfig) -> Result<Options, String> {
+    // Recovery replays the WAL, and it flushes what it replayed before the store serves. A row
+    // that an earlier process wrote and did not sync is then durable before a read applies it.
+    // The binding has no setter for either option, so RocksDB parses them.
+    let mut opts = base
+        .get_options_from_string("best_efforts_recovery=false;avoid_flush_during_recovery=false")
+        .expect("RocksDB must know its recovery options");
+
+    // The replay stops at the first record a crash left incomplete and keeps every record
+    // before it. A synced write is whole on disk before the store replies to its request.
+    opts.set_wal_recovery_mode(DBRecoveryMode::PointInTime);
+
+    // RocksDB records a failed write to the WAL as a background error, unless the failure is a
+    // busy or an incomplete write, and fails later writes while that error stands. Without the
+    // option it clears the file's error and goes on appending, so a row could be acknowledged
+    // behind a damaged record.
+    opts.set_paranoid_checks(true);
+    opts.create_if_missing(true);
+    opts.create_missing_column_families(true);
+
+    // The deployment's settings. RocksDB takes -1 files as no limit.
+    let int = |name: &str, count: NonZeroU32| {
+        i32::try_from(count.get())
+            .map_err(|_| format!("{name} must be at most {}, got {count}", i32::MAX))
+    };
+    opts.set_max_open_files(match engine.max_open_files {
+        Some(files) => int("max_open_files", files)?,
+        None => -1,
+    });
+    opts.set_max_background_jobs(int("max_background_jobs", engine.max_background_jobs)?);
+    opts.set_max_subcompactions(engine.max_subcompactions.get());
+    opts.set_bytes_per_sync(engine.bytes_per_sync);
+    opts.set_compaction_readahead_size(engine.compaction_readahead_size);
+    Ok(opts)
 }
 
 /// Options for the state column family. Ingested state SSTs can overlap one another, so compaction
 /// has to merge them. Universal compaction merges whole sorted runs, and compression stays off to
-/// match the staged files. The raised level-zero triggers let a larger compaction backlog build
-/// before RocksDB slows or stops writes such as a retention setter's. A ribbon filter lets a point
-/// read skip the runs that lack its key in fewer bytes than a bloom filter.
+/// match the staged files. A ribbon filter lets a point read skip the runs that lack its key in
+/// fewer bytes than a bloom filter.
+///
+/// RocksDB delays or stops every write that goes through its WAL, in any column family, while one
+/// family holds as many sorted runs as its level-zero slowdown or stop trigger. It applies neither
+/// trigger to an ingestion, so neither bounds the state family's backlog. A stopped write would
+/// only hold back the ingestions that queue behind it:
+///
+/// ```text
+///   RocksDB's write queue, under a stop trigger in reach
+///
+///   [ setter's meta write ] <-- [ log ingestion ] <-- [ state ingestion ] <-- ...
+///     waits until compactions     each waits for the one before it,
+///     shrink the backlog          and the setter holds the publication lock
+/// ```
+///
+/// So both triggers are out of reach, at the value RocksDB itself gives a family under FIFO
+/// compaction, and the state family's sorted runs stop and delay no write. The count at which
+/// RocksDB adds compaction threads stays at twice the compaction trigger, since the slowdown
+/// trigger only caps it.
 ///
 /// The family stores its keys in descending order, under RocksDB's own reverse comparator. A
 /// compaction then shows its filter the keys of a group newest first, where the group's keys sort
@@ -2140,8 +2253,8 @@ fn state_cf_options() -> Options {
     opts.set_bottommost_compression_type(DBCompressionType::None);
     opts.set_compaction_style(DBCompactionStyle::Universal);
     opts.set_level_zero_file_num_compaction_trigger(16);
-    opts.set_level_zero_slowdown_writes_trigger(1024);
-    opts.set_level_zero_stop_writes_trigger(2048);
+    opts.set_level_zero_slowdown_writes_trigger(i32::MAX);
+    opts.set_level_zero_stop_writes_trigger(i32::MAX);
     opts.set_target_file_size_base(STATE_TARGET_FILE_BYTES);
     let mut table = BlockBasedOptions::default();
     table.set_ribbon_filter(10.0);
@@ -2207,9 +2320,10 @@ pub struct RocksStore {
 }
 
 impl RocksStore {
-    /// Open the store with default options, unless `config` overrides the database or
-    /// write-pipeline options. Column families run options tuned to the store's write path
-    /// (see `state_cf_options` and `log_cf_options`).
+    /// Open the store with default options, unless `config` overrides the RocksDB settings or
+    /// the write-pipeline options. The database and its column families run options tuned to the
+    /// store's write path (see `db_options`, `state_cf_options` and `log_cf_options`).
+    ///
     /// Re-derives the durable frontier from the log rows on disk and the state-floor meta row,
     /// then re-applies the newest log row to the state column family so the current state is
     /// complete below the durable sequence even after a crash mid-commit. Restores the retention
@@ -2247,12 +2361,14 @@ impl RocksStore {
         closer: Option<Closer>,
     ) -> Result<Self, String> {
         let RocksConfig {
-            mut db_options,
+            engine,
             write_pipeline,
+            #[cfg(test)]
+            base,
         } = config.unwrap_or_default();
-
-        db_options.create_if_missing(true);
-        db_options.create_missing_column_families(true);
+        #[cfg(not(test))]
+        let base = Options::default();
+        let db_options = db_options(base, &engine)?;
 
         // The filter factory has to be in the options before the database opens, but the
         // policies are stored inside the database. So the factory starts with an empty cell,
@@ -4446,7 +4562,7 @@ mod tests {
         let ingest_dir = dir.path().join(LOG_INGEST_DIR);
         let open = || {
             let mut config = RocksConfig::default();
-            config.db_options.set_wal_dir(&ingest_dir);
+            config.base.set_wal_dir(&ingest_dir);
             RocksStore::open(dir.path(), Some(config)).expect("open db")
         };
 
@@ -4661,10 +4777,10 @@ mod tests {
     fn prune_install_syncs_the_wal() {
         let dir = tempdir().expect("tempdir");
         let mut config = RocksConfig::default();
-        config.db_options.enable_statistics();
+        config.base.enable_statistics();
 
         // The clone shares the database's statistics.
-        let statistics = config.db_options.clone();
+        let statistics = config.base.clone();
         let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
         let synced = || statistics.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced);
 
@@ -4811,7 +4927,7 @@ mod tests {
         ];
 
         // The test holds the write gate, so a second install stops right before its write with
-        // the install lock held, as it would while RocksDB stalls writes.
+        // the install lock held, as it would while its write waits for the disk.
         let gate = store.prune.write_gate.lock();
         thread::scope(|scope| {
             let second = scope
@@ -4821,8 +4937,8 @@ mod tests {
                 "the second install must reach its write",
             );
 
-            // A filter is built meanwhile, as a compaction that could end the stall builds one.
-            // It does not wait for the install, and it decides under the first request's list.
+            // A filter is built meanwhile, as a compaction that starts then builds one. It does
+            // not wait for the install, and it decides under the first request's list.
             let (sender, decided) = mpsc::channel();
             let (prune, keys) = (&store.prune, &keys);
             scope.spawn(move || {
@@ -5527,10 +5643,10 @@ mod tests {
         for seed in [1u64, 2, 3] {
             let dir = tempdir().expect("tempdir");
 
-            // The default of two background jobs runs one compaction at a time, and four let
-            // RocksDB run more. Whether two compactions run at once is up to RocksDB.
+            // Four background jobs let RocksDB run several compactions at once. Whether two
+            // run at once is up to RocksDB.
             let mut config = RocksConfig::default();
-            config.db_options.set_max_background_jobs(4);
+            config.engine.max_background_jobs = NonZeroU32::new(4).expect("nonzero");
             let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
             install(
                 &store,
@@ -6468,8 +6584,42 @@ mod tests {
     async fn column_family_options_apply() {
         let dir = tempdir().expect("tempdir");
         let _store = RocksStore::open(dir.path(), None).expect("open db");
+        let options = options_file(dir.path());
+        let family = |name: &str| format!("[CFOptions \"{name}\"]");
+        assert_option_lines(
+            &options,
+            &family("default"),
+            &[
+                "compaction_style=kCompactionStyleUniversal".to_string(),
+                "compression=kNoCompression".to_string(),
+                "bottommost_compression=kNoCompression".to_string(),
+                format!("target_file_size_base={STATE_TARGET_FILE_BYTES}"),
+                "level0_file_num_compaction_trigger=16".to_string(),
+                format!("level0_slowdown_writes_trigger={}", i32::MAX),
+                format!("level0_stop_writes_trigger={}", i32::MAX),
+                "comparator=rocksdb.ReverseBytewiseComparator".to_string(),
+            ],
+        );
+        assert_option_lines(
+            &options,
+            &family("meta"),
+            &["comparator=leveldb.BytewiseComparator".to_string()],
+        );
+        assert_option_lines(
+            &options,
+            &family("log"),
+            &[
+                "comparator=leveldb.BytewiseComparator".to_string(),
+                "compression=kNoCompression".to_string(),
+                "bottommost_compression=kNoCompression".to_string(),
+                format!("target_file_size_base={LOG_MERGE_TARGET_BYTES}"),
+            ],
+        );
+    }
 
-        let options_file = std::fs::read_dir(dir.path())
+    /// The newest OPTIONS file that the database at `path` has persisted.
+    fn options_file(path: &Path) -> String {
+        let file = std::fs::read_dir(path)
             .expect("read db dir")
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
@@ -6480,54 +6630,225 @@ mod tests {
             })
             .max()
             .expect("OPTIONS file exists");
-        let options = std::fs::read_to_string(options_file).expect("read OPTIONS file");
+        std::fs::read_to_string(file).expect("read OPTIONS file")
+    }
 
-        // Each option is compared as a whole line, so neither a longer name nor a longer value
-        // passes for it.
-        let assert_lines = |family: &str, expected: &[String]| {
-            let lines: Vec<&str> = options
-                .split(&format!("[CFOptions \"{family}\"]"))
-                .nth(1)
-                .expect("CF section")
-                .split("[TableOptions")
-                .next()
-                .expect("CF body")
-                .lines()
-                .map(str::trim)
-                .collect();
-            for line in expected {
-                assert!(
-                    lines.contains(&line.as_str()),
-                    "the {family} family must have the option line {line}"
-                );
-            }
+    /// Asserts that the section of `options` under `header` has every line of `expected`. Each
+    /// option is compared as a whole line, so neither a longer name nor a longer value passes for
+    /// it.
+    fn assert_option_lines(options: &str, header: &str, expected: &[String]) {
+        let lines: Vec<&str> = options
+            .split(header)
+            .nth(1)
+            .expect("the OPTIONS file must have the section")
+            .lines()
+            .map(str::trim)
+            .take_while(|line| !line.starts_with('['))
+            .collect();
+        for line in expected {
+            assert!(
+                lines.contains(&line.as_str()),
+                "the section {header} must have the option line {line}"
+            );
+        }
+    }
+
+    /// The database opens with the options that recovery and the WAL depend on, whatever the
+    /// options it is built on say.
+    #[test]
+    fn database_options_pin_recovery_over_their_base() {
+        let dir = tempdir().expect("tempdir");
+
+        // The base holds the opposite of each pinned value.
+        let mut config = RocksConfig::default();
+        config.base = config
+            .base
+            .get_options_from_string("best_efforts_recovery=true;avoid_flush_during_recovery=true")
+            .expect("RocksDB must know its recovery options");
+        config
+            .base
+            .set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);
+        config.base.set_paranoid_checks(false);
+        let _store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+        assert_option_lines(
+            &options_file(dir.path()),
+            "[DBOptions]",
+            &[
+                "best_efforts_recovery=false".to_string(),
+                "avoid_flush_during_recovery=false".to_string(),
+                "wal_recovery_mode=kPointInTimeRecovery".to_string(),
+                "paranoid_checks=true".to_string(),
+            ],
+        );
+    }
+
+    /// Where a deployment sets nothing, the database opens with the default settings.
+    #[test]
+    fn database_options_apply_the_default_settings() {
+        let dir = tempdir().expect("tempdir");
+        let _store = RocksStore::open(dir.path(), None).expect("open db");
+        assert_option_lines(
+            &options_file(dir.path()),
+            "[DBOptions]",
+            &[
+                "max_open_files=-1".to_string(),
+                "max_background_jobs=8".to_string(),
+                "max_subcompactions=1".to_string(),
+                "bytes_per_sync=0".to_string(),
+                "compaction_readahead_size=2097152".to_string(),
+            ],
+        );
+    }
+
+    /// Each setting of a deployment reaches the RocksDB option it names.
+    #[test]
+    fn database_options_apply_the_settings_of_a_deployment() {
+        let dir = tempdir().expect("tempdir");
+        let count = |count: u32| NonZeroU32::new(count).expect("nonzero");
+        let config = RocksConfig {
+            engine: RocksEngineConfig {
+                max_open_files: Some(count(4_096)),
+                max_background_jobs: count(3),
+                max_subcompactions: count(2),
+                bytes_per_sync: 1 << 20,
+                compaction_readahead_size: 4 << 20,
+            },
+            ..Default::default()
         };
-        assert_lines(
-            "default",
+        let _store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+        assert_option_lines(
+            &options_file(dir.path()),
+            "[DBOptions]",
             &[
-                "compaction_style=kCompactionStyleUniversal".to_string(),
-                "compression=kNoCompression".to_string(),
-                "bottommost_compression=kNoCompression".to_string(),
-                format!("target_file_size_base={STATE_TARGET_FILE_BYTES}"),
-                "level0_file_num_compaction_trigger=16".to_string(),
-                "level0_slowdown_writes_trigger=1024".to_string(),
-                "level0_stop_writes_trigger=2048".to_string(),
-                "comparator=rocksdb.ReverseBytewiseComparator".to_string(),
+                "max_open_files=4096".to_string(),
+                "max_background_jobs=3".to_string(),
+                "max_subcompactions=2".to_string(),
+                "bytes_per_sync=1048576".to_string(),
+                "compaction_readahead_size=4194304".to_string(),
             ],
         );
-        assert_lines(
-            "meta",
-            &["comparator=leveldb.BytewiseComparator".to_string()],
+    }
+
+    /// RocksDB counts open files and jobs in an `int`. A setting at the top of that range is
+    /// taken as it is, and one above it is refused.
+    #[test]
+    fn database_options_refuse_a_count_above_the_range_of_rocksdb() {
+        let count = |count: u32| NonZeroU32::new(count).expect("nonzero");
+        let (top, above) = (count(i32::MAX as u32), count(i32::MAX as u32 + 1));
+        let files = |max_open_files| RocksEngineConfig {
+            max_open_files: Some(max_open_files),
+            ..Default::default()
+        };
+        let jobs = |max_background_jobs| RocksEngineConfig {
+            max_background_jobs,
+            ..Default::default()
+        };
+        for (name, engine) in [("max_open_files", files), ("max_background_jobs", jobs)]
+            as [(&str, fn(NonZeroU32) -> RocksEngineConfig); 2]
+        {
+            assert!(
+                db_options(Options::default(), &engine(top)).is_ok(),
+                "{name} must take the largest count RocksDB can hold"
+            );
+            let Err(error) = db_options(Options::default(), &engine(above)) else {
+                panic!("{name} must refuse a count RocksDB cannot hold");
+            };
+            assert!(error.starts_with(name), "{error}");
+        }
+
+        // The open reports the refusal and creates no database.
+        let dir = tempdir().expect("tempdir");
+        let config = RocksConfig {
+            engine: files(above),
+            ..Default::default()
+        };
+        let Err(error) = RocksStore::open(dir.path(), Some(config)) else {
+            panic!("the open must refuse a count RocksDB cannot hold");
+        };
+        assert!(error.starts_with("max_open_files"), "{error}");
+        assert!(
+            std::fs::read_dir(dir.path())
+                .expect("read db dir")
+                .next()
+                .is_none(),
+            "a refused open must create no file"
         );
-        assert_lines(
-            "log",
-            &[
-                "comparator=leveldb.BytewiseComparator".to_string(),
-                "compression=kNoCompression".to_string(),
-                "bottommost_compression=kNoCompression".to_string(),
-                format!("target_file_size_base={LOG_MERGE_TARGET_BYTES}"),
-            ],
+    }
+
+    /// A backlog of state files in level zero neither stops nor delays the writes of the
+    /// database. A setter's synced write and a commit both finish while the backlog stands.
+    ///
+    /// ```text
+    ///   state family    [ run ] [ run ] [ run ] ... 2,048 sorted runs, compactions held
+    ///   setter          --[ synced meta write ]--> reply
+    ///   commit          --[ ingest log ][ ingest state ]--> publish
+    /// ```
+    #[test]
+    fn state_backlog_stops_no_write() {
+        // Far more sorted runs than the 16 that start a compaction.
+        const RUNS: u64 = 2_048;
+        let dir = tempdir().expect("tempdir");
+
+        // Two background jobs leave one compaction slot. So the test holds one thread of the
+        // pools that every store in the process shares, and no more.
+        let mut config = RocksConfig::default();
+        config.engine.max_background_jobs = NonZeroU32::new(2).expect("nonzero");
+        let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+        let property = |name: &str| {
+            store
+                .db
+                .property_int_value(name)
+                .expect("RocksDB must know the property")
+                .expect("the property must have a value")
+        };
+
+        // Every state compaction waits here to build its filter, so no file leaves level zero.
+        let compactions = store.prune.compiled.lock();
+
+        // Every file holds the same key, so RocksDB places each above the ones before it. Each of
+        // the six levels below zero takes one file at most. The others stay in level zero, each
+        // as a sorted run of its own. One ingestion takes them all.
+        let rows = [(Bytes::from_static(b"key"), Bytes::from_static(b"value"))];
+        let paths: Vec<PathBuf> = (0..RUNS + 6)
+            .map(|run| {
+                let path = dir
+                    .path()
+                    .join(LOG_INGEST_DIR)
+                    .join(format!("run-{run}.sst"));
+                stage_state_file(&path, &rows).expect("the state file must be staged");
+                path
+            })
+            .collect();
+        store
+            .db
+            .ingest_external_file(paths)
+            .expect("RocksDB must ingest the state files");
+        assert!(
+            property("rocksdb.num-files-at-level0") >= RUNS,
+            "the held compactions must leave the backlog in level zero"
         );
+
+        // The backlog throttles no write.
+        assert_eq!(
+            property("rocksdb.is-write-stopped"),
+            0,
+            "a state backlog must not stop the writes of the database"
+        );
+        assert_eq!(
+            property("rocksdb.actual-delayed-write-rate"),
+            0,
+            "a state backlog must not delay the writes of the database"
+        );
+
+        // A setter writes its rows and a group commits while the backlog stands.
+        assert_eq!(
+            store.set_retention(Some(RetentionPolicy::KeepLatest { count: 1 })),
+            Ok(None)
+        );
+        let group = prepared_write(&store, 0, small_batch(1));
+        assert_eq!(commit_and_apply(&store, group), 1);
+        assert!(property("rocksdb.num-files-at-level0") >= RUNS);
+        drop(compactions);
     }
 
     /// The state family holds its keys largest first, in a staged file as in the memtable. A
@@ -7011,10 +7332,10 @@ mod tests {
     async fn oldest_retained_lookup_does_not_seek_when_every_batch_is_evicted() {
         let dir = tempdir().expect("tempdir");
         let mut config = RocksConfig::default();
-        config.db_options.enable_statistics();
+        config.base.enable_statistics();
 
         // The clone shares the database's statistics.
-        let statistics = config.db_options.clone();
+        let statistics = config.base.clone();
         let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
         let seeks = || statistics.get_ticker_count(rocksdb::statistics::Ticker::NumberDbSeek);
         for sequence in 1..=2 {
@@ -7046,10 +7367,10 @@ mod tests {
     async fn oldest_retained_lookup_seeks_once_when_only_the_frontier_moves() {
         let dir = tempdir().expect("tempdir");
         let mut config = RocksConfig::default();
-        config.db_options.enable_statistics();
+        config.base.enable_statistics();
 
         // The clone shares the database's statistics.
-        let statistics = config.db_options.clone();
+        let statistics = config.base.clone();
         let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
         let seeks = || statistics.get_ticker_count(rocksdb::statistics::Ticker::NumberDbSeek);
         for sequence in 1..=2 {
@@ -7519,10 +7840,10 @@ mod tests {
     async fn eviction_step_syncs_the_published_frontier_as_the_state_floor() {
         let dir = tempdir().expect("tempdir");
         let mut config = RocksConfig::default();
-        config.db_options.enable_statistics();
+        config.base.enable_statistics();
 
         // The clone shares the database's statistics.
-        let statistics = config.db_options.clone();
+        let statistics = config.base.clone();
         let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
         let synced = || statistics.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced);
         for sequence in 1..=4 {
