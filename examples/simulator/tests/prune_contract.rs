@@ -257,7 +257,7 @@ fn keys_threshold_retention_rejects_i64_ordering() {
     )
     .expect_err("i64 threshold retention should be rejected");
 
-    assert!(err.contains("threshold retention requires order_by.encoding = u64_be"));
+    assert!(err.contains("threshold retention currently requires order_by.encoding = u64_be"));
     assert_eq!(get_value(&store, &v1).as_deref(), Some(b"v1".as_slice()));
 }
 

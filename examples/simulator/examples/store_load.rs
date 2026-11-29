@@ -12,10 +12,13 @@
 //!   barrier.
 //! - `mixed` makes the first Put of each block `LOAD_BLOCK_ROWS` rows of 90 bytes (default
 //!   14,000, or 1.26 MB) and issues blocks from `LOAD_WRITERS` tasks at once (default 4). It
-//!   issues whole blocks, so it rounds `LOAD_COMMITS` up to a multiple of three.
-//! - `verify` issues no Puts. It opens a store that a `small` run filled, checks that every
-//!   sequence is in the log and in the state exactly as that run wrote it, and prints the SST
-//!   file count before and after the checks. It fails on a store that holds no sequence.
+//!   issues whole blocks, so it rounds `LOAD_COMMITS` up to a multiple of three. The first CSV
+//!   column counts Puts. Several Puts can share one commit group. Stopping at the disk cap can
+//!   leave committed Puts unreported.
+//! - `verify` issues no Puts. It checks sequences 1 through `LOAD_COMMITS` in both the log and
+//!   the state against the rows a `small` run wrote. It prints the SST file count before and
+//!   after the checks and fails if the store is empty or its frontier is below `LOAD_COMMITS`.
+//!   It prints no output row and does not read `LOAD_WINDOW`.
 //!
 //! The other settings are:
 //!
@@ -30,8 +33,13 @@
 //! - `LOAD_BACKGROUND_JOBS` and `LOAD_SUBCOMPACTIONS`, when set, override RocksDB's
 //!   `max_background_jobs` and `max_subcompactions`.
 //!
+//! The driver caps open files at 16,384 and defaults to eight subcompactions. It sets both
+//! bytes per sync and compaction readahead to 8 MiB, and caps a commit batch at 256 MiB.
+//!
 //! Each output row is
-//! `commits,elapsed_s,puts_per_s,mean_us,p50_us,p99_us,max_us,sst_files,disk_mib`.
+//! `commits,elapsed_s,puts_per_s,mean_us,p50_us,p99_us,max_us,sst_files,disk_mib`. A window ends
+//! when its last Put is recorded, before the disk is measured, and the next window begins at that
+//! instant.
 
 use bytes::Bytes;
 use exoware_simulator::{
@@ -44,7 +52,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc;
 
@@ -196,12 +204,12 @@ impl Report {
 
     /// Records one Put and prints a row at each window boundary. Returns false once the store
     /// has outgrown the disk cap.
-    fn record(&mut self, latency: Duration) -> bool {
+    fn record(&mut self, (latency, finished): (Duration, SystemTime)) -> bool {
         self.commits += 1;
 
         // A slow Put is reported with the wall-clock time, to line up with the RocksDB info log.
         if self.slow.is_some_and(|slow| latency > slow) {
-            let finished = std::time::SystemTime::now()
+            let finished = finished
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("the clock must be after the Unix epoch");
             eprintln!(
@@ -218,6 +226,14 @@ impl Report {
         if self.latencies.len() < self.window {
             return true;
         }
+
+        // The window ends before the disk is measured, and the next one starts at the same
+        // instant, so the windows divide the run between them. In `mixed` mode the writers issue
+        // Puts while the disk is measured. Those Puts are recorded in a later window, the next one
+        // or, behind a backlog of more than a window, one after it.
+        let ended = Instant::now();
+        let elapsed = ended.duration_since(self.window_started);
+        self.window_started = ended;
         self.latencies.sort_unstable();
         let count = self.latencies.len();
         let mean = self.latencies.iter().sum::<u64>() / count as u64;
@@ -225,8 +241,8 @@ impl Report {
         println!(
             "{},{:.1},{:.0},{},{},{},{},{},{}",
             self.commits,
-            self.started.elapsed().as_secs_f64(),
-            count as f64 / self.window_started.elapsed().as_secs_f64(),
+            ended.duration_since(self.started).as_secs_f64(),
+            count as f64 / elapsed.as_secs_f64(),
             mean,
             self.latencies[count / 2],
             self.latencies[count * 99 / 100],
@@ -235,7 +251,6 @@ impl Report {
             bytes >> 20,
         );
         self.latencies.clear();
-        self.window_started = Instant::now();
         bytes <= self.max_bytes
     }
 }
@@ -274,11 +289,11 @@ fn open(dir: &Path, log_merge_files: usize) -> RocksStore {
     RocksStore::open(dir, Some(config)).expect("open store")
 }
 
-/// Puts `rows` and returns how long the Put took.
-async fn timed_put(store: &RocksStore, rows: Vec<(Bytes, Bytes)>) -> Duration {
+/// Returns the Put latency and its wall-clock finish time.
+async fn timed_put(store: &RocksStore, rows: Vec<(Bytes, Bytes)>) -> (Duration, SystemTime) {
     let start = Instant::now();
     store.put_batch(rows).await.expect("put");
-    start.elapsed()
+    (start.elapsed(), SystemTime::now())
 }
 
 /// The rows of the `commit`-th Put of a `small` run, three Puts per block.
@@ -302,15 +317,19 @@ async fn run_small(store: RocksStore, commits: usize, mut report: Report) {
     }
 }
 
-/// Checks every sequence of a `small` run against the rows that run wrote.
-async fn run_verify(store: RocksStore, dir: &Path) {
+/// Checks the requested sequences against the rows of a `small` run.
+async fn run_verify(store: RocksStore, dir: &Path, commits: u64) {
     let newest = store.current_sequence();
     assert!(newest > 0, "LOAD_DIR must hold the store of a small run");
+    assert!(
+        newest >= commits,
+        "the store frontier {newest} is below LOAD_COMMITS={commits}"
+    );
     eprintln!(
-        "verifying {newest} sequences, {} sst files",
+        "verifying {commits} sequences, {} sst files",
         disk_usage(dir).0
     );
-    for sequence in 1..=newest {
+    for sequence in 1..=commits {
         // The log row must hold exactly the rows that Put wrote.
         let rows = small_rows(sequence - 1);
         let logged = store
@@ -320,6 +339,10 @@ async fn run_verify(store: RocksStore, dir: &Path) {
             .unwrap_or_else(|| panic!("sequence {sequence} must be in the log"))
             .decode_response()
             .expect("decode batch");
+        assert_eq!(
+            logged.sequence_number, sequence,
+            "the stored sequence must match its log key"
+        );
         let logged: Vec<_> = logged
             .entries
             .into_iter()
@@ -341,7 +364,7 @@ async fn run_verify(store: RocksStore, dir: &Path) {
         }
     }
     eprintln!(
-        "verified {newest} sequences, {} sst files",
+        "verified {commits} sequences, {} sst files",
         disk_usage(dir).0
     );
 }
@@ -414,7 +437,6 @@ fn main() {
     let dir = PathBuf::from(std::env::var("LOAD_DIR").expect("LOAD_DIR must be set"));
     let mode = setting("LOAD_MODE", "small".to_string());
     let commits = setting("LOAD_COMMITS", 100_000usize);
-    let window = setting("LOAD_WINDOW", 1_000usize);
     let writers = setting("LOAD_WRITERS", 4u64);
     let max_bytes = setting("LOAD_MAX_GIB", 15u64) << 30;
     let log_merge_files = setting("LOAD_MERGE_FILES", 1_024usize);
@@ -433,12 +455,18 @@ fn main() {
         .expect("build runtime");
     runtime.block_on(async {
         let store = open(&dir, log_merge_files);
-        let report = Report::new(dir.clone(), window, max_bytes, slow);
+
+        // Only the modes that issue Puts report them. Building the report prints the header.
+        let report = || {
+            let window = setting("LOAD_WINDOW", 1_000usize);
+            assert!(window > 0, "LOAD_WINDOW must be nonzero");
+            Report::new(dir.clone(), window, max_bytes, slow)
+        };
         let started = Instant::now();
         match mode.as_str() {
-            "small" => run_small(store.clone(), commits, report).await,
-            "mixed" => run_mixed(store.clone(), commits, writers, rows_per_block, report).await,
-            "verify" => run_verify(store.clone(), &dir).await,
+            "small" => run_small(store.clone(), commits, report()).await,
+            "mixed" => run_mixed(store.clone(), commits, writers, rows_per_block, report()).await,
+            "verify" => run_verify(store.clone(), &dir, commits as u64).await,
             other => panic!("LOAD_MODE must be small, mixed, or verify, got {other}"),
         }
         let (files, bytes) = disk_usage(&dir);

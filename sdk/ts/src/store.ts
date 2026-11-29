@@ -1033,10 +1033,11 @@ export class StoreClient {
 
     /**
      * Sends `policies` in one Prune request, under this client's key prefix when it has one. The
-     * request replaces every policy installed on the Store, including policies sent under other
-     * key prefixes. An installed policy also applies to keys written after the request. A resolved
-     * call means the Store has accepted the policies. It does not mean the keys they remove are
-     * gone, because the Store can remove them later.
+     * request replaces every policy the Store holds, including policies sent under other key
+     * prefixes, so send every policy that should hold in one request. A stored policy also
+     * applies to keys written after the request. Pruning is best effort. Keys a policy selects
+     * can stay readable for a while, and keys can still be removed for a while after a request
+     * replaces the policy that selected them.
      */
     async prune(policies: Policy[]): Promise<void> {
         const req = create(PruneRequestSchema, { policies: prefixPolicies(policies, this.keyPrefix) });

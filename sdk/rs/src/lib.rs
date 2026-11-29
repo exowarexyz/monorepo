@@ -2812,10 +2812,11 @@ impl<'a> Query<'a> {
 
 impl<'a> Prune<'a> {
     /// Calls `store.prune.v1.Service.Prune` with `policies` under this client's key prefix. The
-    /// request replaces every policy installed on the store, including policies sent under other
-    /// key prefixes. An installed policy also applies to keys written after the request. `Ok`
-    /// means the store has accepted the policies. It does not mean the keys they remove are gone,
-    /// because the store can remove them later.
+    /// request replaces every policy the store holds, including policies sent under other key
+    /// prefixes, so send every policy that should hold in one request. A stored policy also
+    /// applies to keys written after the request. Pruning is best effort. Keys a policy selects
+    /// can stay readable for a while, and keys can still be removed for a while after a request
+    /// replaces the policy that selected them.
     pub async fn prune(
         &self,
         policies: &[crate::prune_policy::PrunePolicy],

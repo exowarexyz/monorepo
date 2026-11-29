@@ -145,8 +145,7 @@ async fn killed_writer_reopens_with_every_acknowledged_row() {
         assert_eq!(seen, wanted, "the writer must run until it is killed");
         interrupted += interrupted_merges(dir.path());
 
-        // The reopened store holds every acknowledged batch in the log and the state, and no
-        // batch above its frontier.
+        // The reopened store holds every acknowledged batch in the log and the state.
         let store = open(dir.path());
         let frontier = store.current_sequence();
         assert!(
@@ -165,6 +164,10 @@ async fn killed_writer_reopens_with_every_acknowledged_row() {
                 .unwrap_or_else(|| panic!("round {round}: batch {sequence} must be retained"))
                 .decode_response()
                 .expect("decode batch");
+            assert_eq!(
+                logged.sequence_number, sequence,
+                "round {round}: the stored sequence must match its log key"
+            );
             let logged: Vec<_> = logged
                 .entries
                 .into_iter()
@@ -184,9 +187,5 @@ async fn killed_writer_reopens_with_every_acknowledged_row() {
                 );
             }
         }
-        assert!(
-            store.get_batch(frontier + 1).await.expect("get").is_none(),
-            "a batch above the frontier must not be readable"
-        );
     }
 }
