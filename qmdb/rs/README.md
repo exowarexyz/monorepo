@@ -248,11 +248,11 @@ backend retention. Applications choose Store pruning and replay-log retention
 separately.
 
 The [`adapter::prune`](src/adapter/prune.rs) helpers build Store prune policies
-for update-index rows. A policy stays in force from the moment the Store accepts
-it until the next Prune request the Store accepts, and it also covers rows
-written later. That next request replaces every installed policy, so send every
-policy that should hold in one request. Rows a policy removes can stay readable
-for a while after the Store accepts it.
+for update-index rows. A Prune request replaces the stored policies as a whole,
+so send every policy that should hold in one request. A stored policy also
+covers rows written later. Pruning is best effort, so rows a policy selects can
+stay readable for a while, and rows can still be removed for a while after a
+request replaces the policy that selected them.
 
 ### Pin omission
 

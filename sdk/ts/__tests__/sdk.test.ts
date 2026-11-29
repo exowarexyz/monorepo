@@ -554,7 +554,14 @@ describe('Exoware TS SDK', () => {
 
             await store.prune([policy]);
 
-            // A reply means the Store has accepted the policy. It does not mean the older
+            // The Store refuses a request without policies. A client that sent nothing would
+            // resolve here too, so the refusal shows that a prune call reaches the Store.
+            await expect(store.prune([])).rejects.toMatchObject({
+                name: 'HttpError',
+                status: 400,
+            });
+
+            // A reply means the Store has stored the policy. It does not mean the older
             // versions are gone, so the test checks only the newest version of each group.
             const a3 = await store.get(alphaV3);
             expect(a3).not.toBeNull();

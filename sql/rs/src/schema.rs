@@ -133,8 +133,8 @@ impl KvSchema {
     /// End any primary-row retention policy, such as one from
     /// [`Self::keep_latest_versions_policy`], before adding indexes. Store
     /// pruning does not remove the corresponding secondary index entries, and
-    /// versions the policy had already selected can still disappear for a while
-    /// after it ends.
+    /// versions can still disappear for a while after a request replaces the
+    /// policy.
     ///
     /// Operational ordering requirement: start writing new rows with the new
     /// index specs before backfilling historical rows, or rows written during

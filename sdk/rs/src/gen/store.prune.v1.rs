@@ -411,8 +411,7 @@ pub const __PRUNE_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::bu
 pub struct PolicyGroupBy {
     /// Named capture groups from `common.kv.v1.Selector.payload_regex` whose
     /// matched bytes are concatenated (length-prefixed) to form each group's
-    /// identity. Must not contain duplicates. When empty, all matched keys
-    /// belong to a single group.
+    /// identity. Must not contain duplicates.
     ///
     /// Field 1: `capture_groups`
     #[serde(
@@ -2548,8 +2547,7 @@ pub mod __buffa {
         pub struct PolicyGroupByView<'a> {
             /// Named capture groups from `common.kv.v1.Selector.payload_regex` whose
             /// matched bytes are concatenated (length-prefixed) to form each group's
-            /// identity. Must not contain duplicates. When empty, all matched keys
-            /// belong to a single group.
+            /// identity. Must not contain duplicates.
             ///
             /// Field 1: `capture_groups`
             pub capture_groups: ::buffa::RepeatedView<'a, &'a str>,
@@ -2784,8 +2782,7 @@ pub mod __buffa {
             }
             /// Named capture groups from `common.kv.v1.Selector.payload_regex` whose
             /// matched bytes are concatenated (length-prefixed) to form each group's
-            /// identity. Must not contain duplicates. When empty, all matched keys
-            /// belong to a single group.
+            /// identity. Must not contain duplicates.
             ///
             /// Field 1: `capture_groups`
             #[must_use]
@@ -5816,10 +5813,11 @@ pub const SERVICE_PRUNE_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
 /// example` doc.
 #[allow(clippy::type_complexity)]
 pub trait Service: Send + Sync + 'static {
-    /// Installs the request's policies in place of every policy installed before.
-    /// An installed policy also applies to keys written after the request. A reply
-    /// means the store has accepted the policies. It does not mean the keys they
-    /// remove are gone, because the store can remove them later.
+    /// Stores the request's policies in place of every policy stored before, so
+    /// one request must carry every policy that should hold. A stored policy also
+    /// applies to keys written after the request. Pruning is best effort. Keys a
+    /// policy selects can stay readable for a while, and keys can still be removed
+    /// for a while after a request replaces the policy that selected them.
     ///
     /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
     ///
