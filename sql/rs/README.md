@@ -154,18 +154,17 @@ let policy = schema.keep_latest_versions_policy("documents", 1)?;
 ```
 
 This policy requires an unindexed table whose primary key is exactly
-`(entity, UInt64 version)`. It stays in force from the moment the Store accepts
-it until the next Prune request the Store accepts, and it also covers versions
-written later. That next request replaces every installed policy, so send the
-policies of all tables in one request. Old versions can stay readable for a
-while after the Store accepts the policy.
+`(entity, UInt64 version)`. A Prune request replaces the stored policies as a
+whole, so send the policies of all tables in one request. A stored policy also
+covers versions written later. Pruning is best effort, so old versions can stay
+readable for a while after the request.
 
 Store pruning removes base rows but leaves their index entries, so end the
-policy before adding an index to the table. Versions it had already selected can
-still disappear for a while after it ends, so an index added right away can hold
+policy before adding an index to the table. Versions can still disappear for a
+while after a request replaces the policy, so an index added right away can hold
 entries for versions that are gone. To end the policy, send a request that
 leaves it out. A request needs at least one policy, so if no other policy should
-stay installed, send the policy above with `retain` set to
+stay stored, send the policy above with `retain` set to
 `RetainPolicy::GreaterThanOrEqual { threshold: 0 }` to keep every version. The
 schema cannot check policies built directly with the SDK or schema changes made
 after the policy was applied.
