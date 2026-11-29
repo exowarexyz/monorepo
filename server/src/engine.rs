@@ -316,10 +316,13 @@ pub trait Log: Sequence {
     fn oldest_retained_batch(&self) -> impl Future<Output = Result<Option<u64>, String>> + Send;
 }
 
-/// Sequence-log retention capability (`log.stream.v1` SetRetention).
+/// Sequence-log retention capability (`log.retention.v1.SetRetention`).
 pub trait Retention: Send + Sync + 'static {
-    /// Persist and apply the retention rule; `None` clears it. Returns the oldest retained
-    /// sequence after one synchronous enforcement (`None` when the log is empty / no floor).
+    /// Store the retention rule, or clear it with `None`. The rule stays in force until it is
+    /// replaced or cleared, and the batches below its floor are evicted. They can stay readable
+    /// for a while after the call, and clearing a rule does not bring evicted batches back.
+    /// Returns the lowest sequence retained under the rule (`None` when the log is empty / no
+    /// floor).
     fn set_retention(
         &self,
         policy: Option<RetentionPolicy>,

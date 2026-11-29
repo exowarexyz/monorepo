@@ -2205,9 +2205,8 @@ impl StoreClient {
     }
 
     /// Install (`Some`) or clear (`None`) the sequence-log retention rule via
-    /// `log.retention.v1.SetRetention`. Returns the lowest retained sequence
-    /// after one synchronous enforcement of the new rule (`None` when the log is
-    /// empty / no floor exists yet).
+    /// `log.retention.v1.SetRetention`. Returns the lowest sequence retained
+    /// under the rule (`None` when the log is empty / no floor exists yet).
     async fn set_retention(
         &self,
         policy: Option<crate::retention::RetentionPolicy>,
@@ -2849,11 +2848,13 @@ impl<'a> Stream<'a> {
 
 impl<'a> Retention<'a> {
     /// Calls `log.retention.v1.Service.SetRetention` to install (`Some`) or
-    /// clear (`None`) the sequence-log retention rule. The rule is persistent
-    /// and continuously enforced as the log grows. Eviction surfaces to
-    /// `log.stream.v1` subscribers as `BATCH_EVICTED`. Returns the lowest
-    /// retained sequence after one synchronous enforcement (`None` when the log
-    /// is empty / no floor exists yet).
+    /// clear (`None`) the sequence-log retention rule. The rule is stored and
+    /// stays in force until it is replaced or cleared. Batches below its floor
+    /// are evicted, and they can stay readable for a while after the call.
+    /// Clearing a rule does not bring evicted batches back. Eviction surfaces
+    /// to `log.stream.v1` subscribers as `BATCH_EVICTED`. Returns the lowest
+    /// sequence retained under the rule (`None` when the log is empty / no
+    /// floor exists yet).
     pub async fn set_retention(
         &self,
         policy: Option<crate::retention::RetentionPolicy>,

@@ -261,9 +261,9 @@ fn keys_threshold_retention_rejects_i64_ordering() {
     assert_eq!(get_value(&store, &v1).as_deref(), Some(b"v1".as_slice()));
 }
 
-/// An installed rule keeps trimming as later batches arrive, with no further RPC:
-/// `keep_latest{2}`'s window follows the frontier across two enforcement rounds driven purely
-/// by ingest.
+/// An installed rule keeps evicting as later batches arrive, with no further RPC.
+/// The window of `keep_latest{2}` follows the frontier across two more batches, moved by ingest
+/// alone.
 #[test]
 fn retention_keep_latest_tracks_frontier_continuously() {
     let dir = tempdir().expect("tempdir");
@@ -272,7 +272,7 @@ fn retention_keep_latest_tracks_frontier_continuously() {
     put_one(&store, b"b", b"2");
     put_one(&store, b"c", b"3");
 
-    // One synchronous enforcement against frontier 3 keeps the newest two batches.
+    // Against frontier 3 the rule keeps the newest two batches as soon as the call returns.
     assert_eq!(
         set_retention(&store, Some(RetentionPolicy::KeepLatest { count: 2 })),
         Some(2)
@@ -282,7 +282,7 @@ fn retention_keep_latest_tracks_frontier_continuously() {
     assert!(has_batch(&store, 3));
     assert_eq!(store.current_sequence(), 3);
 
-    // Two more batches, no new RPC: the ingest path re-enforces each time, so the retained
+    // Two more batches, no new RPC. The cutoff follows the published frontier, so the retained
     // window slides forward to [4, 5].
     put_one(&store, b"d", b"4");
     put_one(&store, b"e", b"5");
@@ -370,7 +370,7 @@ fn retention_clear_stops_enforcement() {
     set_retention(&store, None);
     assert!(!has_batch(&store, 1));
 
-    // With the rule cleared the ingest path stops trimming: batches 4 and 5 join 2 and 3
+    // With the rule cleared the cutoff stops moving, so batches 4 and 5 join 2 and 3
     // untouched.
     put_one(&store, b"d", b"4");
     put_one(&store, b"e", b"5");
@@ -381,8 +381,8 @@ fn retention_clear_stops_enforcement() {
 }
 
 /// Key pruning (`Prune`) and sequence-log retention (`SetRetention`) target different data and
-/// compose. The prune's policy removes key rows, retention trims log rows, and neither advances
-/// the ingest frontier.
+/// compose. The prune's policy removes key rows, retention evicts log batches, and neither
+/// advances the ingest frontier.
 #[test]
 fn keys_prune_and_retention_compose() {
     let dir = tempdir().expect("tempdir");
@@ -416,8 +416,8 @@ fn keys_prune_and_retention_compose() {
         (v1, v2, v3, last)
     };
 
-    // Retention raised the state floor to the frontier, so reopening replays no log row. The
-    // pruned rows and the evicted log rows stay gone, and the frontier does not regress.
+    // The newest log row holds only the surviving version, so replaying it at the reopen brings
+    // no pruned row back. The evicted batches stay evicted, and the frontier does not regress.
     let store = RocksStore::open(dir.path(), None).expect("reopen db");
     assert_eq!(store.current_sequence(), last);
     assert!(get_value(&store, &v1).is_none());
@@ -447,8 +447,9 @@ fn retention_drop_all_survives_reopen() {
         last
     };
 
-    // Every log row is gone, so the floor written atomically with the tombstone is the only
-    // record of the frontier; without it a reopen would re-issue acked sequence numbers.
+    // Every batch is evicted. The reopened store derives the frontier from the log rows still
+    // on disk, or from the state floor once their files are dropped, so it never issues an
+    // acknowledged sequence number again.
     let store = RocksStore::open(dir.path(), None).expect("reopen db");
     assert_eq!(store.current_sequence(), last);
     let next = put_batch(
@@ -461,7 +462,7 @@ fn retention_drop_all_survives_reopen() {
 }
 
 /// All versions of the group are written in one batch. Its log row is the newest, and with no log
-/// trim it is above the state floor, so reopening re-applies it and the pruned versions are
+/// eviction it is above the state floor, so reopening re-applies it and the pruned versions are
 /// readable again. The stored `KeepLatest` policy removes them again at the next compaction.
 #[test]
 fn keep_latest_prunes_replayed_versions_after_reopen() {
@@ -679,9 +680,9 @@ fn prune_policies_survive_reopen() {
     assert_eq!(get_value(&store, &v5).as_deref(), Some(b"v5".as_slice()));
 }
 
-/// With no log trim, the newest log row is above the state floor, so reopening re-applies it and
-/// brings back the rows of that batch that a compaction had pruned. The stored threshold policy
-/// removes them again at the next compaction.
+/// With no log eviction, the newest log row is above the state floor, so reopening re-applies it
+/// and brings back the rows of that batch that a compaction had pruned. The stored threshold
+/// policy removes them again at the next compaction.
 #[test]
 fn reopen_restores_pruned_rows_of_the_newest_batch_until_a_compaction() {
     let dir = tempdir().expect("tempdir");

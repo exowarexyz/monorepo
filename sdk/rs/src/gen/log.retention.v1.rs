@@ -889,8 +889,8 @@ pub mod retention_policy {
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct SetRetentionRequest {
-    /// The rule to install. Absent -\> clear the rule: enforcement stops and no
-    /// further eviction happens.
+    /// The rule to install. Absent -\> clear the rule: no further batch is
+    /// evicted, and the batches already evicted stay evicted.
     ///
     /// Field 1: `policy`
     #[serde(
@@ -1025,13 +1025,14 @@ pub const __SET_RETENTION_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry
     from_json: ::buffa::type_registry::any_from_json::<SetRetentionRequest>,
     is_wkt: false,
 };
-/// Result of applying the rule change once, synchronously.
+/// Result of a rule change.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct SetRetentionResponse {
-    /// Lowest sequence number still retained after that application. Absent when
-    /// the log is empty / no floor exists yet.
+    /// Lowest sequence number retained under the rule. Batches below it can stay
+    /// readable for a while after the call. Absent when the log is empty / no
+    /// floor exists yet.
     ///
     /// Field 1: `oldest_retained_sequence`
     #[serde(
@@ -2776,8 +2777,8 @@ pub mod __buffa {
         /// Request to change the installed rule.
         #[derive(Clone, Debug, Default)]
         pub struct SetRetentionRequestView<'a> {
-            /// The rule to install. Absent -\> clear the rule: enforcement stops and no
-            /// further eviction happens.
+            /// The rule to install. Absent -\> clear the rule: no further batch is
+            /// evicted, and the batches already evicted stay evicted.
             ///
             /// Field 1: `policy`
             pub policy: ::buffa::MessageFieldView<
@@ -3042,8 +3043,8 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
-            /// The rule to install. Absent -\> clear the rule: enforcement stops and no
-            /// further eviction happens.
+            /// The rule to install. Absent -\> clear the rule: no further batch is
+            /// evicted, and the batches already evicted stay evicted.
             ///
             /// Field 1: `policy`
             #[must_use]
@@ -3087,11 +3088,12 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// Result of applying the rule change once, synchronously.
+        /// Result of a rule change.
         #[derive(Clone, Debug, Default)]
         pub struct SetRetentionResponseView<'a> {
-            /// Lowest sequence number still retained after that application. Absent when
-            /// the log is empty / no floor exists yet.
+            /// Lowest sequence number retained under the rule. Batches below it can stay
+            /// readable for a while after the call. Absent when the log is empty / no
+            /// floor exists yet.
             ///
             /// Field 1: `oldest_retained_sequence`
             pub oldest_retained_sequence: ::core::option::Option<u64>,
@@ -3323,8 +3325,9 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
-            /// Lowest sequence number still retained after that application. Absent when
-            /// the log is empty / no floor exists yet.
+            /// Lowest sequence number retained under the rule. Batches below it can stay
+            /// readable for a while after the call. Absent when the log is empty / no
+            /// floor exists yet.
             ///
             /// Field 1: `oldest_retained_sequence`
             #[must_use]
@@ -3580,10 +3583,10 @@ pub const SERVICE_SET_RETENTION_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::s
 /// Retention over the sequence log that `log.ingest.v1` appends to and
 /// `log.stream.v1` serves.
 ///
-/// Retention is a persistent, continuously-enforced rule.
-/// Once installed it keeps tracking the live
-/// frontier, evicting whatever falls below the rule's
-/// floor.
+/// Retention is a stored rule. It stays in force until it is replaced or
+/// cleared, and as the log grows it evicts whatever falls below the rule's
+/// floor. A batch below the floor can stay readable for a while after the
+/// floor has passed it.
 ///
 /// Evicted batches surface to `log.stream.v1` subscribers and
 /// point-lookups as `OUT_OF_RANGE` with an `ErrorInfo { reason:
@@ -3638,8 +3641,8 @@ pub const SERVICE_SET_RETENTION_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::s
 /// example` doc.
 #[allow(clippy::type_complexity)]
 pub trait Service: Send + Sync + 'static {
-    /// Install or clear the sequence-log retention rule, and apply it once
-    /// synchronously.
+    /// Install or clear the sequence-log retention rule. The rule is stored when
+    /// the call returns.
     ///
     /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
     ///
