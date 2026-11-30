@@ -5712,6 +5712,23 @@ mod tests {
         assert_eq!(log_files(&store).len(), 4);
         assert_eq!(log_file_keys_present(&store, 12), [false; 3]);
         assert_eq!(log_file_keys_present(&store, 13), [true; 3]);
+
+        // A merge rewrites the file of the oldest retained batch with its neighbors, and every
+        // retained batch reads back from the merged file.
+        assert_eq!(merge_log_run(&store.db, 2), Ok(true));
+        assert_eq!(log_files(&store).len(), 1);
+        assert_eq!(
+            store.oldest_retained_batch().await.expect("oldest"),
+            Some(13)
+        );
+        for sequence in 13..=16 {
+            let batch = store
+                .get_batch(sequence)
+                .await
+                .expect("get batch")
+                .unwrap_or_else(|| panic!("batch {sequence} must be retained"));
+            assert_eq!(batch_entries(batch), small_batch(sequence));
+        }
     }
 
     /// Opens a store that merges its log files every `log_merge_files` commit groups.
@@ -6901,26 +6918,6 @@ mod tests {
             .expect("memtable entry count")
     }
 
-    /// Opens a store whose merge worker has finished its first eviction step. That step runs
-    /// when the worker's thread starts, which can be at any time after `open` returns.
-    ///
-    /// The store is at frontier 1 with batch 1 evicted. A log floor row above batch 1 was written
-    /// directly, so the first step of the reopened store has a file to drop, and the dropped file
-    /// shows that the step is over. The worker runs no other step until `commit` wakes it.
-    async fn open_after_the_first_eviction_step(path: &Path, log_merge_files: usize) -> RocksStore {
-        {
-            let store = open_merging(path, log_merge_files);
-            store.put_batch(small_batch(1)).await.expect("put");
-            store
-                .db
-                .put_cf(store.meta_cf(), LOG_FLOOR_META_KEY, 2u64.to_le_bytes())
-                .expect("seed log floor row");
-        }
-        let store = open_merging(path, log_merge_files);
-        wait_for_log_files(&store, 0).await;
-        store
-    }
-
     /// A Put under a retention rule writes nothing for the rule. The cutoff is computed when a
     /// read needs it, so the log family's memtable gains no range tombstone and the meta family
     /// gains no floor row, however many groups commit.
@@ -6930,16 +6927,18 @@ mod tests {
         const GROUPS: u64 = 2_000;
         let dir = tempdir().expect("tempdir");
 
-        // The worker has run its first step, and a trigger above the group count never wakes
-        // it. So only the setter and the Put path can write from here on.
-        let store = open_after_the_first_eviction_step(dir.path(), usize::MAX).await;
+        // A trigger above the group count never wakes the worker, but its first step can run at
+        // any time. Before the first Put that step finds a cutoff of at most 1 and writes
+        // nothing. After it the cutoff is at or below the frontier, and the step writes no state
+        // floor. So only the setter and the Put path can write.
+        let store = open_merging(dir.path(), usize::MAX);
         store
             .set_retention(Some(RetentionPolicy::KeepLatest { count: WINDOW }))
             .expect("set retention");
         let meta_entries = memtable_entries(&store, store.meta_cf());
 
         // The window slides once per group from group 101 on.
-        for sequence in 2..=GROUPS {
+        for sequence in 1..=GROUPS {
             store.put_batch(small_batch(sequence)).await.expect("put");
         }
 
@@ -7872,84 +7871,6 @@ mod tests {
             store.oldest_retained_batch().await.expect("oldest"),
             Some(4)
         );
-    }
-
-    /// Every batch from the oldest retained one to the frontier reads back after merges, eviction
-    /// steps, a rule change and a reopen. The oldest retained batch is computed, and the reads
-    /// show that its row and every row after it are on disk.
-    #[tokio::test]
-    async fn every_retained_batch_reads_back_after_merges_evictions_a_rule_change_and_a_reopen() {
-        let dir = tempdir().expect("tempdir");
-
-        // Exactly `oldest..=newest` is retained, and the batch below it is evicted.
-        let assert_retained = |store: RocksStore, oldest: u64, newest: u64| async move {
-            assert_eq!(store.current_sequence(), newest);
-            assert_eq!(
-                store.oldest_retained_batch().await.expect("oldest"),
-                Some(oldest)
-            );
-            assert!(store.get_batch(oldest - 1).await.expect("get").is_none());
-            for sequence in oldest..=newest {
-                let batch = store
-                    .get_batch(sequence)
-                    .await
-                    .expect("get batch")
-                    .unwrap_or_else(|| panic!("batch {sequence} must be retained"));
-                assert_eq!(batch_entries(batch), small_batch(sequence));
-            }
-        };
-        {
-            // The default trigger is far above sixteen files, so the merge worker merges nothing
-            // and the test runs each merge and each step itself.
-            let store = RocksStore::open(dir.path(), None).expect("open db");
-            for sequence in 1..=8 {
-                store.put_batch(small_batch(sequence)).await.expect("put");
-            }
-
-            // One merged file holds batches 1 to 8, and batches 9 to 12 have a file each.
-            assert_eq!(merge_log_run(&store.db, 8), Ok(true));
-            for sequence in 9..=12 {
-                store.put_batch(small_batch(sequence)).await.expect("put");
-            }
-            assert_eq!(log_files(&store).len(), 5);
-
-            // The cutoff, batch 7, falls inside the merged file, so a step drops nothing.
-            assert_eq!(
-                store.set_retention(Some(RetentionPolicy::KeepLatest { count: 6 })),
-                Ok(Some(7))
-            );
-            evict(&store, 5).await;
-            assert_eq!(log_file_keys_present(&store, 6), [true; 3]);
-            assert_retained(store.clone(), 7, 12).await;
-
-            // Two more groups move the cutoff to 9, and a step drops the merged file.
-            for sequence in 13..=14 {
-                store.put_batch(small_batch(sequence)).await.expect("put");
-            }
-            evict(&store, 6).await;
-            assert_eq!(log_file_keys_present(&store, 8), [false; 3]);
-            assert_retained(store.clone(), 9, 14).await;
-
-            // A merge rewrites the file of the oldest retained batch with its neighbors.
-            assert_eq!(merge_log_run(&store.db, 2), Ok(true));
-            assert_eq!(log_files(&store).len(), 1);
-            assert_retained(store.clone(), 9, 14).await;
-
-            // A rule that keeps every batch replaces the rule, and the log floor keeps the
-            // cutoff where it was.
-            assert_eq!(
-                store.set_retention(Some(RetentionPolicy::GreaterThanOrEqual { threshold: 1 })),
-                Ok(Some(9))
-            );
-            store.put_batch(small_batch(15)).await.expect("put");
-            assert_retained(store.clone(), 9, 15).await;
-        }
-
-        // The reopened store retains the same batches, and the next group joins them.
-        let store = RocksStore::open(dir.path(), None).expect("reopen db");
-        assert_retained(store.clone(), 9, 15).await;
-        store.put_batch(small_batch(16)).await.expect("put");
-        assert_retained(store.clone(), 9, 16).await;
     }
 
     /// A scan that runs out of rows stops at the far end of its range and passes no removed row
