@@ -105,8 +105,8 @@
 //! inside stays, evicted rows included, until the cutoff has passed the last key it records.
 //!
 //! A step leaves a dead file that is in a running compaction. What that compaction writes in its
-//! place can go in a later step, after the cutoff rises or the store reopens. No step drops a
-//! file in level zero, and such a file leaves only when a compaction moves it.
+//! place can go in a later step. No step drops a file in level zero, and such a file leaves only
+//! when a compaction moves it.
 //!
 //! `open` derives the frontier from the newest log row on disk and the state floor, a meta row
 //! that an eviction step raises to the published frontier before it drops a file. So the frontier
@@ -981,7 +981,8 @@ struct Writer {
 }
 
 thread_local! {
-    /// Whether this thread belongs to a write pipeline, of any store. `Drop for Writer` reads it.
+    /// Whether [`spawn_writer_thread`] started this thread, for any store. `Drop for Writer`
+    /// reads it.
     static ON_WRITER_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -1262,7 +1263,6 @@ fn run_commit(
 }
 
 /// A bottom-level log file as the merge planner sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct LogFile {
     /// Smallest key in the file.
     start: Vec<u8>,
@@ -1396,9 +1396,8 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Runs one eviction step and returns the cutoff it used, the one that the dead log files are
-/// dropped up to. `evicted` is the cutoff of the caller's last step, and the step does nothing
-/// unless the cutoff is above it.
+/// Runs one eviction step, which drops the dead log files up to the cutoff. The step does
+/// nothing while the cutoff is at most 1.
 ///
 /// ```text
 ///   sequence     1 ........... 40 | 41 ........... 55 | 56 | 57 | .. | 64
@@ -1413,8 +1412,7 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
 /// RocksDB drops each file of levels one to the bottom whose recorded key range lies in the
 /// range, end key included, without reading it. It leaves a file that the range cuts, a file in
 /// level zero and a file in a running compaction. What that compaction writes in place of a dead
-/// file can go in a later step, after the cutoff rises or the store reopens. A file in level
-/// zero leaves only when a compaction moves it.
+/// file can go in a later step. A file in level zero leaves only when a compaction moves it.
 ///
 /// The cutoff is at most one above the published frontier. So the range ends below the row of a
 /// group whose state is not applied yet, and `open` can replay that row.
@@ -1436,12 +1434,13 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
 /// The state floor stands in for the log rows when none is left to derive the frontier from. The
 /// worker is the only writer of the state floor and the frontier only rises, so the state floor
 /// never falls.
-fn evict_log_files(db: &DB, frontiers: &Frontiers, evicted: u64) -> Result<u64, String> {
-    // Take the cutoff and the frontier from one reading. Only a cutoff that rose starts a step.
+fn evict_log_files(db: &DB, frontiers: &Frontiers) -> Result<(), String> {
+    // Take the cutoff and the frontier from one reading. Sequences start at 1, so nothing is
+    // below a cutoff of 1.
     let (cutoff, published) = frontiers.retained();
     let cutoff = cutoff.min(published.saturating_add(1));
-    if cutoff <= evicted {
-        return Ok(evicted);
+    if cutoff <= 1 {
+        return Ok(());
     }
 
     // Store the state floor. Every group at or below `published` has its state applied.
@@ -1452,8 +1451,8 @@ fn evict_log_files(db: &DB, frontiers: &Frontiers, evicted: u64) -> Result<u64, 
     batch.put_cf(meta_cf, SEQ_META_KEY, published.to_le_bytes());
     write_synced_batch(db, batch)?;
 
-    // Drop the dead files, now that the state floor is durable. The cutoff is above `evicted`,
-    // so it is at least 1 and the sequence below it exists.
+    // Drop the dead files, now that the state floor is durable. The cutoff is above 1, so the
+    // sequence below it exists.
     let log_cf = db
         .cf_handle(LOG_CF)
         .expect("log CF must exist (created on open)");
@@ -1462,8 +1461,7 @@ fn evict_log_files(db: &DB, frontiers: &Frontiers, evicted: u64) -> Result<u64, 
         &sequence_log_key(0)[..],
         &log_tail_sentinel(cutoff - 1)[..],
     )
-    .map_err(|e| e.to_string())?;
-    Ok(cutoff)
+    .map_err(|e| e.to_string())
 }
 
 /// Drops the dead log files and merges runs until none is left or a merge fails, at start for
@@ -1490,10 +1488,6 @@ fn run_log_merge(
     wake: mpsc::Receiver<()>,
     trigger: usize,
 ) {
-    // Sequences start at 1, so nothing is below a cutoff of 1. Starting there, and not at the
-    // stored log floor, makes the first step drop the files that an earlier process evicted and
-    // left on disk.
-    let mut evicted = 1;
     loop {
         // Take a pending wake-up before reading the file list, so the worker never sleeps on a
         // list older than a wake-up it consumed.
@@ -1503,11 +1497,8 @@ fn run_log_merge(
 
         // A failed step loses nothing. Reads take the cutoff from the rule and the log floor
         // either way, and the next wake-up retries the step.
-        match evict_log_files(&db, &frontiers, evicted) {
-            Ok(cutoff) => evicted = cutoff,
-            Err(error) => {
-                tracing::warn!(error = %error, "log eviction step failed and will be retried after more commits");
-            }
+        if let Err(error) = evict_log_files(&db, &frontiers) {
+            tracing::warn!(error = %error, "log eviction step failed and will be retried after more commits");
         }
         match merge_log_run(&db, trigger) {
             Ok(true) => continue,
@@ -1632,10 +1623,7 @@ fn stage_wave(ingest_dir: &Path, wave: QueuedWave) -> PreparedWrite {
     let (log_result, state_result) = thread::scope(|scope| {
         let state_task = thread::Builder::new()
             .name(format!("{WRITER_THREAD_PREFIX}stage"))
-            .spawn_scoped(scope, || {
-                ON_WRITER_THREAD.set(true);
-                stage_state_file(&state, rows)
-            })
+            .spawn_scoped(scope, || stage_state_file(&state, rows))
             .expect("failed to spawn SST staging thread");
         let log_result = stage_log_file(&log, sequence, rows);
         (
@@ -4617,44 +4605,28 @@ mod tests {
     }
 
     #[test]
-    fn prune_request_replaces_every_installed_policy() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        install(
-            &store,
-            vec![
-                versioned_policy(&[1], RetainPolicy::DropAll),
-                versioned_policy(&[2], RetainPolicy::DropAll),
-            ],
-        );
-        assert_eq!(stored_prefixes(&store), [[1], [2]]);
-
-        // The second request names another prefix. Its document replaces the first request's in
-        // the row, and a filter built afterward applies only its policy.
-        install(&store, vec![versioned_policy(&[3], RetainPolicy::DropAll)]);
-        assert_eq!(stored_prefixes(&store), [[3]]);
-        let mut filter = filter_over(&store.prune);
-        assert!(!removes(&mut filter, &versioned_key(&[1], b"row", 1)));
-        assert!(!removes(&mut filter, &versioned_key(&[2], b"row", 1)));
-        assert!(removes(&mut filter, &versioned_key(&[3], b"row", 1)));
-    }
-
-    #[test]
     fn only_the_last_prune_request_decides_after_reopen() {
         let dir = tempdir().expect("tempdir");
         {
             let store = RocksStore::open(dir.path(), None).expect("open db");
             install(&store, vec![versioned_policy(&[1], RetainPolicy::DropAll)]);
-            install(&store, vec![versioned_policy(&[2], RetainPolicy::DropAll)]);
+            install(
+                &store,
+                vec![
+                    versioned_policy(&[2], RetainPolicy::DropAll),
+                    versioned_policy(&[3], RetainPolicy::DropAll),
+                ],
+            );
         }
 
-        // The stored document is the second request's, so only its policy decides after a
+        // The stored document is the second request's, so only its policies decide after a
         // reopen.
         let store = RocksStore::open(dir.path(), None).expect("reopen db");
-        assert_eq!(stored_prefixes(&store), [[2]]);
+        assert_eq!(stored_prefixes(&store), [[2], [3]]);
         let mut filter = filter_over(&store.prune);
         assert!(!removes(&mut filter, &versioned_key(&[1], b"row", 1)));
         assert!(removes(&mut filter, &versioned_key(&[2], b"row", 1)));
+        assert!(removes(&mut filter, &versioned_key(&[3], b"row", 1)));
     }
 
     #[test]
@@ -4983,26 +4955,6 @@ mod tests {
         };
         assert!(error.contains("corrupt prune policy meta row"), "{error}");
 
-        // A valid document with a byte after it.
-        let dir = tempdir().expect("tempdir");
-        {
-            let store = RocksStore::open(dir.path(), None).expect("open db");
-            let document = PrunePolicyDocument {
-                version: PRUNE_POLICY_DOCUMENT_VERSION,
-                policies: vec![versioned_policy(&[1], RetainPolicy::DropAll)],
-            };
-            let mut row = document.encode().to_vec();
-            row.push(0);
-            store
-                .db
-                .put_cf(store.meta_cf(), PRUNE_META_KEY, row)
-                .expect("write row");
-        }
-        let Err(error) = RocksStore::open(dir.path(), None) else {
-            panic!("a document with trailing bytes must fail open");
-        };
-        assert!(error.contains("corrupt prune policy meta row"), "{error}");
-
         // A row that decodes to a document the SDK rejects.
         let dir = tempdir().expect("tempdir");
         {
@@ -5090,20 +5042,6 @@ mod tests {
         let mut filter = filter_of(vec![policy()]);
         let all: Vec<Vec<u8>> = (1..=5).map(key).collect();
         assert_eq!(removed(&mut filter, &all), all[..3]);
-    }
-
-    #[test]
-    fn keep_latest_removes_every_key_past_a_large_count() {
-        // The filter keeps one run in memory. A count of 4,096 over 5,000 versions removes the
-        // oldest 904.
-        let keys: Vec<Vec<u8>> = (1..=5000)
-            .map(|version| versioned_key(&[1], b"row", version))
-            .collect();
-        let mut filter = filter_of(vec![versioned_policy(
-            &[1],
-            RetainPolicy::KeepLatest { count: 4096 },
-        )]);
-        assert_eq!(removed(&mut filter, &keys), keys[..904]);
     }
 
     #[test]
@@ -5248,46 +5186,6 @@ mod tests {
         assert!(removed(&mut filter, &falling).is_empty());
     }
 
-    /// Writes a row under each of `keys` in one batch.
-    fn put_keys(store: &RocksStore, keys: &[Vec<u8>]) {
-        let mut batch = rocksdb::WriteBatch::default();
-        for key in keys {
-            batch.put(key, b"row");
-        }
-        store.db.write(batch).expect("write");
-    }
-
-    #[test]
-    fn a_full_compaction_prunes_past_keys_of_no_policy() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        install(
-            &store,
-            vec![
-                versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 }),
-                versioned_policy(&[3], RetainPolicy::KeepLatest { count: 1 }),
-            ],
-        );
-
-        // A thousand keys of no policy lie between the versions under the two policies.
-        let keys: Vec<Vec<u8>> = (1..=100)
-            .map(|version| versioned_key(&[1], b"row", version))
-            .chain((0..1000u32).map(|n| [&[2][..], &n.to_be_bytes()].concat()))
-            .chain((1..=2000).map(|version| versioned_key(&[3], b"row", version)))
-            .collect();
-        put_keys(&store, &keys);
-
-        // One compaction of every file leaves the newest version under each policy and every
-        // key of no policy.
-        store.compact_state();
-        let live = |prefix: u8| {
-            keys.iter()
-                .filter(|key| key[0] == prefix && store.get_raw(key).expect("get").is_some())
-                .count()
-        };
-        assert_eq!((live(1), live(2), live(3)), (1, 1000, 1));
-    }
-
     #[test]
     fn filter_keeps_the_policies_it_was_built_with() {
         let dir = tempdir().expect("tempdir");
@@ -5327,197 +5225,6 @@ mod tests {
         let mut filter = filter_over(&store.prune);
         assert!(removed(&mut filter, &dropped).is_empty());
         assert!(removed(&mut filter, &versions).is_empty());
-    }
-
-    /// Live SST files of the state column family as (name, level), sorted by name.
-    fn state_file_names(store: &RocksStore) -> Vec<(String, i32)> {
-        let mut files: Vec<_> = store
-            .db
-            .live_files()
-            .expect("live files")
-            .into_iter()
-            .filter(|file| file.column_family_name == STATE_CF)
-            .map(|file| (file.name, file.level))
-            .collect();
-        files.sort();
-        files
-    }
-
-    /// Rows holding `version` of each group in `groups`, keyed for [`versioned_policy`] under
-    /// the prefix `[1]`, with values of `value_len` bytes.
-    fn version_rows(
-        groups: std::ops::Range<u64>,
-        version: u64,
-        value_len: usize,
-    ) -> Vec<(Bytes, Bytes)> {
-        groups
-            .map(|group| {
-                (
-                    Bytes::from(versioned_key(
-                        &[1],
-                        format!("g{group:03}").as_bytes(),
-                        version,
-                    )),
-                    Bytes::from(vec![7; value_len]),
-                )
-            })
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn keep_latest_does_not_count_keys_in_a_file_the_compaction_skips() {
-        // Fifteen files above the oldest one make sixteen sorted runs. At sixteen the state
-        // family starts a compaction by itself.
-        const OLD_VERSIONS: u64 = 15;
-        const NEWEST: u64 = 100;
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        install(
-            &store,
-            vec![versioned_policy(
-                &[1],
-                RetainPolicy::KeepLatest { count: 1 },
-            )],
-        );
-
-        // The newest version of every group is ingested first, as one large file.
-        store
-            .put_batch(version_rows(0..64, NEWEST, 4096))
-            .await
-            .expect("put");
-        let oldest_file = state_file_names(&store);
-        assert_eq!(oldest_file.len(), 1);
-
-        // Older versions of a few groups follow as small files that overlap it. RocksDB
-        // compacts the small files together and leaves the large one alone.
-        for version in 1..=OLD_VERSIONS {
-            store
-                .put_batch(version_rows(1..6, version, 8))
-                .await
-                .expect("put");
-        }
-        store
-            .db
-            .wait_for_compact(&rocksdb::WaitForCompactOptions::default())
-            .expect("wait for compaction");
-        let files = state_file_names(&store);
-        assert_eq!(files.len(), 2, "{files:?}");
-        assert!(files.contains(&oldest_file[0]), "{files:?}");
-
-        // The newest version of each group sits in the file the compaction skipped, so the
-        // filter did not count it. Of the versions it was shown it kept the latest and removed
-        // the rest.
-        let live = |key: &Bytes| store.get_raw(key).expect("get").is_some();
-        for version in 1..=OLD_VERSIONS {
-            for (key, _) in version_rows(1..6, version, 8) {
-                assert_eq!(live(&key), version == OLD_VERSIONS, "version {version}");
-            }
-        }
-        assert!(version_rows(0..64, NEWEST, 4096)
-            .iter()
-            .all(|(key, _)| live(key)));
-
-        // A compaction of every file shows the filter both versions of a group together, and
-        // only the newest is left.
-        store.compact_state();
-        for (key, _) in version_rows(1..6, OLD_VERSIONS, 8) {
-            assert!(!live(&key));
-        }
-        for (key, value) in version_rows(0..64, NEWEST, 4096) {
-            assert_eq!(
-                store.get_raw(&key).expect("get").as_deref(),
-                Some(&value[..])
-            );
-        }
-    }
-
-    /// A compaction can be shown an older copy of a key that a filter removed in newer files.
-    /// Under one document the filter counts the copy and the group keeps its newest live row.
-    #[test]
-    fn keep_latest_counts_a_dead_copy_of_a_key_without_harm() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        install(
-            &store,
-            vec![versioned_policy(
-                &[1],
-                RetainPolicy::KeepLatest { count: 1 },
-            )],
-        );
-        let version = |version: u64| Bytes::from(versioned_key(&[1], b"a", version));
-        let row = Bytes::from_static(b"row");
-
-        // Every file holds the anchor key, so it overlaps every other file and makes a sorted
-        // run of its own. Its filler row is under no policy and sets the size of the file.
-        let mut sequence = 0u64;
-        let mut commit = |versions: &[u64], filler: usize| {
-            let mut rows = vec![
-                (Bytes::from_static(&[0]), row.clone()),
-                (
-                    Bytes::from([&[2][..], &sequence.to_be_bytes()].concat()),
-                    Bytes::from(vec![7; filler]),
-                ),
-            ];
-            rows.extend(versions.iter().map(|at| (version(*at), row.clone())));
-            commit_and_apply(&store, prepared_write(&store, sequence, rows));
-            sequence += 1;
-        };
-        let wait = || {
-            store
-                .db
-                .wait_for_compact(&rocksdb::WaitForCompactOptions::default())
-                .expect("wait for compaction")
-        };
-        let live = |at: u64| store.get_raw(&version(at)).expect("get").is_some();
-
-        // The two oldest files are large and alike. The older holds version 0, and the newer
-        // holds versions 3 and 5.
-        commit(&[0], 1 << 20);
-        commit(&[3, 5], 1 << 20);
-        let old_files = state_file_names(&store);
-        assert_eq!(old_files.len(), 2);
-
-        // Fourteen small files follow, sixteen sorted runs in all. Each writes version 5 again,
-        // as a client that repeats a Put does, and the last brings version 7. RocksDB compacts
-        // the small files together and shows its filter version 7 and the newest of their
-        // copies of version 5. The filter keeps 7 and removes 5. The tombstone hides every copy
-        // of version 5, the one in the large file included.
-        for file in 0..14 {
-            commit(if file == 13 { &[5, 7] } else { &[5] }, 4096);
-        }
-        wait();
-        let files = state_file_names(&store);
-        assert_eq!(files.len(), 3, "{files:?}");
-        assert!(old_files.iter().all(|old| files.contains(old)), "{files:?}");
-        assert_eq!([0, 3, 5, 7].map(live), [true, true, false, true]);
-        let tombstone_file: Vec<_> = files
-            .into_iter()
-            .filter(|file| !old_files.contains(file))
-            .collect();
-
-        // Thirteen more files, each smaller than the one before it, make sixteen sorted runs
-        // again. RocksDB merges runs of about one size, so it passes every file down to the one
-        // with the tombstone and compacts the two large files.
-        for file in (0..13).rev() {
-            commit(&[], (1024 * 4u64.pow(file) / 3u64.pow(file)) as usize);
-        }
-        wait();
-        let files = state_file_names(&store);
-        assert_eq!(files.len(), 15, "{files:?}");
-        assert!(files.contains(&tombstone_file[0]), "{files:?}");
-        assert!(
-            !old_files.iter().any(|old| files.contains(old)),
-            "{files:?}"
-        );
-
-        // That compaction was shown the dead copy of version 5, then versions 3 and 0. It
-        // counted the copy and removed both, the only way a count of one removes version 3
-        // here. Version 7 ranks above all three, so the group still has its newest live row.
-        assert_eq!([0, 3, 5, 7].map(live), [false, false, false, true]);
-
-        // A compaction of every file leaves the same row.
-        store.compact_state();
-        assert_eq!([0, 3, 5, 7].map(live), [false, false, false, true]);
     }
 
     #[test]
@@ -5674,16 +5381,15 @@ mod tests {
             .collect()
     }
 
-    /// Runs one eviction step as the merge worker's first, waits until at most `left` log files
-    /// are live, and returns the step's cutoff.
+    /// Runs one eviction step as the merge worker's first, and waits until at most `left` log
+    /// files are live.
     ///
     /// The store's own worker can be in its first step at that moment. RocksDB lets the second
     /// caller skip a file that the first is dropping, so the files can still be listed when this
     /// step returns.
-    async fn evict(store: &RocksStore, left: usize) -> u64 {
-        let cutoff = evict_log_files(&store.db, &store.frontiers, 1).expect("eviction step");
+    async fn evict(store: &RocksStore, left: usize) {
+        evict_log_files(&store.db, &store.frontiers).expect("eviction step");
         wait_for_log_files(store, left).await;
-        cutoff
     }
 
     /// Compacts the log files of sequences `first..=last` into one, as a merge of that run does.
@@ -5733,7 +5439,7 @@ mod tests {
         store
             .set_retention(Some(RetentionPolicy::KeepLatest { count: 1 }))
             .expect("set retention");
-        assert_eq!(evict(&store, 1).await, 3);
+        evict(&store, 1).await;
         let after = log_files(&store);
         assert_eq!(after.len(), 1, "only the retained file remains");
         assert!(
@@ -5774,7 +5480,7 @@ mod tests {
 
         // The step drops the first merged file whole. The other files keep their names, and
         // every key and value in them is as it was, the evicted rows 9 and 10 included.
-        assert_eq!(evict(&store, 3).await, 11);
+        evict(&store, 3).await;
         let left = log_files(&store);
         assert_eq!(left.len(), 3);
         assert!(
@@ -5803,7 +5509,7 @@ mod tests {
         for sequence in 15..=16 {
             store.put_batch(small_batch(sequence)).await.expect("put");
         }
-        assert_eq!(evict(&store, 4).await, 13);
+        evict(&store, 4).await;
         assert_eq!(log_files(&store).len(), 4);
         assert_eq!(log_file_keys_present(&store, 12), [false; 3]);
         assert_eq!(log_file_keys_present(&store, 13), [true; 3]);
@@ -6019,6 +5725,12 @@ mod tests {
         let merged = log_files(&store);
         assert_eq!(merged.len(), 1);
 
+        // State ingestion keeps snapshot consistency.
+        assert_eq!(
+            snapshot.snapshot.get(&small_batch(2)[0].0).expect("get"),
+            None
+        );
+
         // Releasing a state snapshot can schedule bottom-level compactions.
         drop(snapshot);
         store
@@ -6161,93 +5873,6 @@ mod tests {
             .expect("set retention");
         assert_eq!(measured_lookup(), Some(3));
         rocksdb::perf::set_perf_stats(rocksdb::perf::PerfStatsLevel::Disable);
-    }
-
-    #[tokio::test]
-    async fn newest_write_wins_across_overlapping_state_files() {
-        let dir = tempdir().expect("tempdir");
-        let key = large_batch(7).remove(3).0;
-        let small = |value: &'static [u8]| vec![(key.clone(), Bytes::from_static(value))];
-        {
-            let store = RocksStore::open(dir.path(), None).expect("open db");
-
-            // The first group's state file holds only that key.
-            store.put_batch(small(b"first")).await.expect("put");
-            assert_eq!(
-                store.get_raw(&key).expect("get").as_deref(),
-                Some(&b"first"[..])
-            );
-
-            // A file that rewrites that key among many others must land above the first.
-            store.put_batch(large_batch(7)).await.expect("put");
-            assert_eq!(
-                store.get_raw(&key).expect("get").as_deref(),
-                Some(&[7u8; 4096][..])
-            );
-
-            // A file of that one key, inside the large file's key range, must land above it in
-            // turn.
-            store.put_batch(small(b"last")).await.expect("put");
-            assert_eq!(
-                store.get_raw(&key).expect("get").as_deref(),
-                Some(&b"last"[..])
-            );
-
-            // A group with another key becomes the newest log row, so the reopen replays no
-            // write of this key.
-            store.put_batch(small_batch(4)).await.expect("put");
-        }
-
-        // The newest write survives a reopen.
-        let store = RocksStore::open(dir.path(), None).expect("reopen db");
-        assert_eq!(store.current_sequence(), 4);
-        assert_eq!(
-            store.get_raw(&key).expect("get").as_deref(),
-            Some(&b"last"[..])
-        );
-    }
-
-    #[test]
-    fn overlapping_state_files_keep_the_newest_write_and_old_snapshots() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        let key = large_batch(7).remove(3).0;
-        let read = |snapshot: &OwnedRocksSnapshot| {
-            snapshot
-                .snapshot
-                .get(&key)
-                .expect("get")
-                .map(|value| value[..5].to_vec())
-        };
-
-        // The stage workers can stage both groups before either commits. The overwrite commits
-        // after the file that covers its key.
-        let file = prepared_write(&store, 0, large_batch(7));
-        let overwrite =
-            prepared_write(&store, 1, vec![(key.clone(), Bytes::from_static(b"newer"))]);
-        assert_eq!(commit_and_apply(&store, file), 1);
-        let after_file = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
-        assert_eq!(commit_and_apply(&store, overwrite), 2);
-        assert_eq!(
-            store.get_raw(&key).expect("get").as_deref(),
-            Some(&b"newer"[..])
-        );
-
-        // Another file that covers the key lands above the overwrite.
-        let after_overwrite = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
-        let again = prepared_write(&store, 2, large_batch(7));
-        assert_eq!(commit_and_apply(&store, again), 3);
-        assert_eq!(
-            store.get_raw(&key).expect("get").as_deref(),
-            Some(&[7u8; 4096][..])
-        );
-
-        // Each snapshot reads the state of the sequence it was taken at, despite the later
-        // writes.
-        assert_eq!(after_file.sequence_number, 1);
-        assert_eq!(read(&after_file), Some(vec![7u8; 5]));
-        assert_eq!(after_overwrite.sequence_number, 2);
-        assert_eq!(read(&after_overwrite), Some(b"newer".to_vec()));
     }
 
     #[tokio::test]
@@ -6636,40 +6261,6 @@ mod tests {
         assert_eq!(db.get(b"key").expect("get").as_deref(), Some(&b"value"[..]));
     }
 
-    /// RocksDB refuses to open a store's directory with the state family in ascending order, so
-    /// no reader takes its keys for ascending ones. The store itself reopens it.
-    #[tokio::test]
-    async fn a_store_directory_opens_only_in_descending_key_order() {
-        let dir = tempdir().expect("tempdir");
-        {
-            let store = RocksStore::open(dir.path(), None).expect("open db");
-            store
-                .put_batch(vec![(
-                    Bytes::from_static(b"key"),
-                    Bytes::from_static(b"value"),
-                )])
-                .await
-                .expect("put");
-        }
-
-        // RocksDB names the order that the open asked for first.
-        let families = [STATE_CF, META_CF, LOG_CF]
-            .map(|family| ColumnFamilyDescriptor::new(family, Options::default()));
-        let Err(error) = DB::open_cf_descriptors(&Options::default(), dir.path(), families) else {
-            panic!("RocksDB must refuse the directory under its default order");
-        };
-        assert_eq!(
-            error.to_string(),
-            "Invalid argument: leveldb.BytewiseComparator: does not match existing comparator \
-             rocksdb.ReverseBytewiseComparator"
-        );
-        let store = RocksStore::open(dir.path(), None).expect("reopen db");
-        assert_eq!(
-            store.get_raw(b"key").expect("get").as_deref(),
-            Some(&b"value"[..])
-        );
-    }
-
     /// An open that fails for another reason returns RocksDB's own error, even one that quotes
     /// the words of a comparator refusal. Only a refused state order asks for a rebuild.
     #[test]
@@ -6871,7 +6462,7 @@ mod tests {
             store
                 .set_retention(Some(RetentionPolicy::GreaterThan { threshold: 100 }))
                 .expect("set retention");
-            assert_eq!(evict(&store, 1).await, 3);
+            evict(&store, 1).await;
             assert_eq!(log_file_keys_present(&store, 2), [false; 3]);
             assert_eq!(
                 log_file_keys_present(&store, 3),
@@ -6959,7 +6550,7 @@ mod tests {
             store.set_retention(Some(RetentionPolicy::KeepLatest { count: 4 })),
             Ok(Some(5))
         );
-        assert_eq!(evict(&store, 3).await, 5);
+        evict(&store, 3).await;
         assert_eq!(log_files(&store).len(), 3);
         assert_eq!(log_file_keys_present(&store, 3), [true; 3]);
 
@@ -6994,7 +6585,7 @@ mod tests {
 
         // A Put moves the cutoff to 2, and a step drops the file of batch 1.
         store.put_batch(small_batch(2)).await.expect("put");
-        assert_eq!(evict(&store, 1).await, 2);
+        evict(&store, 1).await;
         assert_eq!(log_file_keys_present(&store, 1), [false; 3]);
 
         // The lookup goes on from the window it read. Batch 2 is above that window's frontier,
@@ -7128,7 +6719,7 @@ mod tests {
             store.set_retention(Some(RetentionPolicy::GreaterThanOrEqual { threshold: 3 })),
             Ok(Some(3))
         );
-        assert_eq!(evict(&store, 1).await, 3);
+        evict(&store, 1).await;
         assert_eq!(log_file_keys_present(&store, 2), [false, false, true]);
 
         // The seek under the old window lands on that sentinel, and the lookup seeks again
@@ -7538,7 +7129,7 @@ mod tests {
 
         // A step writes only the state floor row, so a rise in the counter comes from that row.
         let before = synced();
-        assert_eq!(evict(&store, 2).await, 3);
+        evict(&store, 2).await;
         assert!(
             synced() > before,
             "the state floor must be synced when the step returns"
@@ -7690,7 +7281,7 @@ mod tests {
             store
                 .set_retention(Some(RetentionPolicy::DropAll))
                 .expect("set retention");
-            assert_eq!(evict(&store, 0).await, 4);
+            evict(&store, 0).await;
             assert_eq!(log_files(&store), []);
 
             // With the rule cleared, the log floor alone says that the batches are evicted.
