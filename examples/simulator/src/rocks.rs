@@ -564,18 +564,12 @@ impl CompiledPolicy {
         })
     }
 
-    /// The group and the order value of `key`, or `None` when the policy does not select it.
-    /// The policy selects a key under its prefix when the regex's match spans the whole payload
-    /// and holds every capture the policy names, with the order value in the declared encoding.
-    fn member(&self, key: &[u8]) -> Option<(Vec<u8>, Order)> {
+    /// The captures of `key`, or `None` when the policy does not select it. The policy selects a
+    /// key under its prefix when the regex's match spans the whole payload.
+    fn member<'k>(&self, key: &'k [u8]) -> Option<Captures<'k>> {
         let payload = self.prefix.strip_slice(key)?;
         let captures = self.regex.captures(payload)?;
-        if captures.get(0)?.len() != payload.len() {
-            return None;
-        }
-        let group = extract_group_key(&captures, &self.scope)?;
-        let order = extract_order_value(&captures, &self.scope)?;
-        Some((group, order))
+        (captures.get(0)?.len() == payload.len()).then_some(captures)
     }
 }
 
@@ -757,16 +751,29 @@ impl CompactionFilter for PruneFilter {
         {
             return CompactionDecision::Keep;
         }
-        let Some((group, order)) = policy.member(key) else {
+        let Some(captures) = policy.member(key) else {
             return CompactionDecision::Keep;
         };
+
+        // A rule reads only the captures it uses, as kv-mk1 does. A key that lacks one of them
+        // stays.
+        let order = || extract_order_value(&captures, &policy.scope);
         let removes = match policy.retain {
             RetainPolicy::DropAll => true,
 
             // The SDK accepts a threshold only over `u64_be` order values.
-            RetainPolicy::GreaterThan { threshold } => order <= Order::U64(threshold),
-            RetainPolicy::GreaterThanOrEqual { threshold } => order < Order::U64(threshold),
+            RetainPolicy::GreaterThan { threshold } => {
+                order().is_some_and(|order| order <= Order::U64(threshold))
+            }
+            RetainPolicy::GreaterThanOrEqual { threshold } => {
+                order().is_some_and(|order| order < Order::U64(threshold))
+            }
             RetainPolicy::KeepLatest { count } => {
+                let (Some(group), Some(order)) =
+                    (extract_group_key(&captures, &policy.scope), order())
+                else {
+                    return CompactionDecision::Keep;
+                };
                 let mut run = run
                     .filter(|run| run.policy == index && run.group == group)
                     .unwrap_or(Run {
@@ -4206,13 +4213,15 @@ mod tests {
         assert!(!removes(&mut at_least, &key(4)));
         assert!(!removes(&mut at_least, &key(5)));
 
-        // A key is left alone when its group capture took no part in the match, and when its
-        // order capture is not the eight bytes of the declared encoding.
+        // A threshold reads no group capture, so a key whose group capture took no part in the
+        // match is decided by its order value. A key is left alone when its order capture is not
+        // the eight bytes of the declared encoding.
         let mut loose = versioned_policy(&[1], RetainPolicy::GreaterThanOrEqual { threshold: 1 });
         loose.scope.selector.payload_regex =
             Utf8::from("(?s-u)^(?:(?P<group>a)|b)(?P<version>.*)$");
         let mut loose = filter(loose);
-        assert!(!removes(&mut loose, &[1, b'b', 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(removes(&mut loose, &[1, b'b', 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!removes(&mut loose, &[1, b'b', 0, 0, 0, 0, 0, 0, 0, 1]));
         assert!(!removes(&mut loose, &[1, b'a', 9, 9, 9]));
         assert!(removes(&mut loose, &[1, b'a', 0, 0, 0, 0, 0, 0, 0, 0]));
         assert!(!removes(&mut loose, &[1, b'a', 0, 0, 0, 0, 0, 0, 0, 1]));
@@ -4245,11 +4254,24 @@ mod tests {
     }
 
     #[test]
-    fn policy_does_not_select_a_key_without_the_order_value_it_declares() {
+    fn keep_latest_keeps_a_key_without_its_group_capture() {
+        // The group capture takes no part in the match of a payload that starts with `b`.
+        // `KeepLatest` reads the group, so such a key stays, also after a newer one.
+        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        policy.scope.selector.payload_regex =
+            Utf8::from("(?s-u)^(?:(?P<group>a)|b)(?P<version>.{8})$");
+        let mut filter = filter_of(vec![policy]);
+        let key = |version: u64| [&[1, b'b'][..], &version.to_be_bytes()].concat();
+        assert!(!removes(&mut filter, &key(9)));
+        assert!(!removes(&mut filter, &key(1)));
+    }
+
+    #[test]
+    fn rule_keeps_a_key_without_the_order_value_it_reads() {
         // The order capture takes any number of bytes, and it takes no part in the match of a
         // payload that ends in a dash.
-        let filter = |encoding: Option<OrderEncoding>| {
-            let mut policy = versioned_policy(&[1], RetainPolicy::DropAll);
+        let filter = |retain: RetainPolicy, encoding: Option<OrderEncoding>| {
+            let mut policy = versioned_policy(&[1], retain);
             policy.scope.selector.payload_regex =
                 Utf8::from("(?s-u)^(?P<group>[a-z])(?:-|(?P<version>.*))$");
             policy.scope.order_by = encoding.map(|encoding| OrderBy {
@@ -4262,26 +4284,49 @@ mod tests {
         let three_bytes = [1, b'a', 9, 9, 9];
         let no_capture = [1, b'a', b'-'];
 
-        // An integer order value is exactly eight bytes. A key with any other capture, or with
-        // none, is not selected, so even a rule that drops every selected key keeps it.
-        for encoding in [OrderEncoding::U64Be, OrderEncoding::I64Be] {
-            let mut filter = filter(Some(encoding));
+        // `DropAll` reads no capture, so it removes every key its regex matches.
+        for encoding in [
+            None,
+            Some(OrderEncoding::U64Be),
+            Some(OrderEncoding::I64Be),
+            Some(OrderEncoding::BytesAsc),
+        ] {
+            let mut filter = filter(RetainPolicy::DropAll, encoding);
             assert!(removes(&mut filter, &eight_bytes));
-            assert!(!removes(&mut filter, &three_bytes));
-            assert!(!removes(&mut filter, &no_capture));
+            assert!(removes(&mut filter, &three_bytes));
+            assert!(removes(&mut filter, &no_capture));
+        }
+
+        // A threshold reads the order value. An integer order value is exactly eight bytes. A
+        // key with any other capture, or with none, is kept.
+        let mut threshold = filter(
+            RetainPolicy::GreaterThanOrEqual {
+                threshold: u64::MAX,
+            },
+            Some(OrderEncoding::U64Be),
+        );
+        assert!(removes(&mut threshold, &eight_bytes));
+        assert!(!removes(&mut threshold, &three_bytes));
+        assert!(!removes(&mut threshold, &no_capture));
+
+        // `KeepLatest` reads the order value too. Each key is shown after a newer key of its
+        // group, so its own order value decides.
+        let newest = [1, b'a', 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let removes_after_newest = |encoding, key: &[u8]| {
+            let mut filter = filter(RetainPolicy::KeepLatest { count: 1 }, Some(encoding));
+            assert!(!removes(&mut filter, &newest));
+            removes(&mut filter, key)
+        };
+        for encoding in [OrderEncoding::U64Be, OrderEncoding::I64Be] {
+            assert!(removes_after_newest(encoding.clone(), &eight_bytes));
+            assert!(!removes_after_newest(encoding.clone(), &three_bytes));
+            assert!(!removes_after_newest(encoding, &no_capture));
         }
 
         // A byte order value has any length, and the capture still has to take part.
-        let mut bytes = filter(Some(OrderEncoding::BytesAsc));
-        assert!(removes(&mut bytes, &eight_bytes));
-        assert!(removes(&mut bytes, &three_bytes));
-        assert!(!removes(&mut bytes, &no_capture));
-
-        // A policy that declares no order selects every key its regex matches.
-        let mut unordered = filter(None);
-        assert!(removes(&mut unordered, &eight_bytes));
-        assert!(removes(&mut unordered, &three_bytes));
-        assert!(removes(&mut unordered, &no_capture));
+        assert!(removes_after_newest(OrderEncoding::BytesAsc, &eight_bytes));
+        assert!(removes_after_newest(OrderEncoding::BytesAsc, &three_bytes));
+        assert!(!removes_after_newest(OrderEncoding::BytesAsc, &no_capture));
     }
 
     #[test]
