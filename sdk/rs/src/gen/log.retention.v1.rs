@@ -889,8 +889,8 @@ pub mod retention_policy {
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct SetRetentionRequest {
-    /// The rule to install. Absent -\> clear the rule: no further batch is
-    /// evicted, and the batches already evicted stay evicted.
+    /// The rule to install. Absent -\> clear the rule: the batches already evicted
+    /// stay evicted.
     ///
     /// Field 1: `policy`
     #[serde(
@@ -2777,8 +2777,8 @@ pub mod __buffa {
         /// Request to change the installed rule.
         #[derive(Clone, Debug, Default)]
         pub struct SetRetentionRequestView<'a> {
-            /// The rule to install. Absent -\> clear the rule: no further batch is
-            /// evicted, and the batches already evicted stay evicted.
+            /// The rule to install. Absent -\> clear the rule: the batches already evicted
+            /// stay evicted.
             ///
             /// Field 1: `policy`
             pub policy: ::buffa::MessageFieldView<
@@ -3043,8 +3043,8 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
-            /// The rule to install. Absent -\> clear the rule: no further batch is
-            /// evicted, and the batches already evicted stay evicted.
+            /// The rule to install. Absent -\> clear the rule: the batches already evicted
+            /// stay evicted.
             ///
             /// Field 1: `policy`
             #[must_use]
