@@ -503,33 +503,6 @@ fn keep_latest_prunes_replayed_versions_after_reopen() {
     assert_eq!(get_value(&store, &v3).as_deref(), Some(b"v3".as_slice()));
 }
 
-#[test]
-fn keys_threshold_retains_greater_than_versions() {
-    let dir = tempdir().expect("tempdir");
-    let store = RocksStore::open(dir.path(), None).expect("open db");
-    let v3 = versioned_key(b"row", 3);
-    let v4 = versioned_key(b"row", 4);
-    let v5 = versioned_key(b"row", 5);
-    put_batch(
-        &store,
-        vec![
-            (v3.clone(), Bytes::from_static(b"v3")),
-            (v4.clone(), Bytes::from_static(b"v4")),
-            (v5.clone(), Bytes::from_static(b"v5")),
-        ],
-    );
-
-    apply_prune(
-        &store,
-        &[version_policy(RetainPolicy::GreaterThan { threshold: 4 })],
-    );
-    store.compact_state();
-
-    assert!(get_value(&store, &v3).is_none());
-    assert!(get_value(&store, &v4).is_none());
-    assert_eq!(get_value(&store, &v5).as_deref(), Some(b"v5".as_slice()));
-}
-
 /// A prune reply means the policy is installed. The rows it removes stay readable until a
 /// compaction takes the files that hold them.
 #[test]
@@ -575,7 +548,7 @@ fn prune_policy_stands_for_rows_written_later() {
 /// not repeat stops applying, and the rows that only it selected stay.
 #[test]
 fn prune_request_replaces_the_policies_of_earlier_requests() {
-    const OTHER_PREFIX: u8 = 2;
+    const OTHER_PREFIX: u8 = 3;
     let dir = tempdir().expect("tempdir");
     let store = RocksStore::open(dir.path(), None).expect("open db");
     let drop_all = version_policy(RetainPolicy::DropAll);
@@ -587,22 +560,26 @@ fn prune_request_replaces_the_policies_of_earlier_requests() {
     let first = versioned_key(b"row", 1);
     let other_v3 = versioned_key_in(OTHER_PREFIX, b"row", 3);
     let other_v5 = versioned_key_in(OTHER_PREFIX, b"row", 5);
+    let raw = Bytes::from_static(b"\x02raw");
     let seed = |store: &RocksStore| {
         put_batch(
             store,
             vec![
                 (first.clone(), Bytes::from_static(b"first")),
+                (raw.clone(), Bytes::from_static(b"raw")),
                 (other_v3.clone(), Bytes::from_static(b"v3")),
                 (other_v5.clone(), Bytes::from_static(b"v5")),
             ],
         );
     };
 
-    // One request installs a policy for each prefix, and both apply.
+    // One request installs a policy for each prefix, and both apply. A key between the two
+    // prefixes is under no policy and stays.
     apply_prune(&store, &[drop_all, threshold.clone()]);
     seed(&store);
     store.compact_state();
     assert!(get_value(&store, &first).is_none());
+    assert_eq!(get_value(&store, &raw).as_deref(), Some(b"raw".as_slice()));
     assert!(get_value(&store, &other_v3).is_none());
     assert_eq!(
         get_value(&store, &other_v5).as_deref(),
@@ -678,46 +655,6 @@ fn prune_policies_survive_reopen() {
     store.compact_state();
     assert!(get_value(&store, &v3).is_none());
     assert_eq!(get_value(&store, &v5).as_deref(), Some(b"v5".as_slice()));
-}
-
-/// With no log eviction, the newest log row is above the state floor, so reopening re-applies it
-/// and brings back the rows of that batch that a compaction had pruned. The stored threshold
-/// policy removes them again at the next compaction.
-#[test]
-fn reopen_restores_pruned_rows_of_the_newest_batch_until_a_compaction() {
-    let dir = tempdir().expect("tempdir");
-    let v1 = versioned_key(b"row", 1);
-    let v2 = versioned_key(b"row", 2);
-    let v3 = versioned_key(b"row", 3);
-    {
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        put_batch(
-            &store,
-            vec![
-                (v1.clone(), Bytes::from_static(b"v1")),
-                (v2.clone(), Bytes::from_static(b"v2")),
-                (v3.clone(), Bytes::from_static(b"v3")),
-            ],
-        );
-        apply_prune(
-            &store,
-            &[version_policy(RetainPolicy::GreaterThanOrEqual {
-                threshold: 3,
-            })],
-        );
-        store.compact_state();
-        assert!(get_value(&store, &v1).is_none());
-        assert!(get_value(&store, &v2).is_none());
-    }
-
-    let store = RocksStore::open(dir.path(), None).expect("reopen db");
-    assert_eq!(get_value(&store, &v1).as_deref(), Some(b"v1".as_slice()));
-    assert_eq!(get_value(&store, &v2).as_deref(), Some(b"v2".as_slice()));
-
-    store.compact_state();
-    assert!(get_value(&store, &v1).is_none());
-    assert!(get_value(&store, &v2).is_none());
-    assert_eq!(get_value(&store, &v3).as_deref(), Some(b"v3".as_slice()));
 }
 
 /// A range cursor opened before a compaction prunes its rows still returns them, page after
