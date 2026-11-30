@@ -2976,8 +2976,9 @@ mod tests {
     }
 
     /// An index range whose lower bound is longer than any key of the namespace is not read. A
-    /// listed value too long for an index key of the namespace has no range, and the other
-    /// values keep theirs.
+    /// listed value too long for an index key of the namespace, but within the Store's key
+    /// limit, has no range, and the other values keep theirs. A listed value past the Store's
+    /// key limit leaves the index unused.
     #[tokio::test]
     async fn index_ranges_respect_namespace_capacity() {
         // An index key holds the family byte, the name with its terminator, and the 8-byte id.
@@ -2999,6 +3000,7 @@ mod tests {
         assert_eq!(1 + 234 + 8, fixture.prefix.max_logical_key_len());
         let too_long = "x".repeat(234);
         let longer = "y".repeat(240);
+        let past_store = "z".repeat(245);
         for (predicate, indexed) in [
             (format!("name IN ('a', '{too_long}')"), true),
             (
@@ -3009,6 +3011,7 @@ mod tests {
             (format!("name = '{longest}'"), true),
             (format!("name = '{too_long}'"), false),
             (format!("name IN ('{too_long}', '{longer}')"), false),
+            (format!("name IN ('a', '{past_store}')"), false),
         ] {
             let sql = format!("SELECT id FROM orders WHERE {predicate} ORDER BY id");
             fixture.check(&sql).await;
@@ -3016,7 +3019,8 @@ mod tests {
             assert_eq!(
                 scan.plan.index.is_some(),
                 indexed,
-                "an index is read exactly when a listed value fits one of its keys: {sql}"
+                "an index is read exactly when a listed value fits a key of the namespace and \
+                 none passes the Store's key limit: {sql}"
             );
             fixture
                 .check(&format!("SELECT COUNT(*) FROM orders WHERE {predicate}"))
