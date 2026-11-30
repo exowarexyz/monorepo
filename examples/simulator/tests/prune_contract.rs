@@ -353,7 +353,7 @@ fn retention_drop_all_keeps_log_empty_as_batches_arrive() {
 }
 
 #[test]
-fn retention_clear_stops_enforcement() {
+fn retention_clear_stops_the_cutoff_moving() {
     let dir = tempdir().expect("tempdir");
     let store = RocksStore::open(dir.path(), None).expect("open db");
     put_one(&store, b"a", b"1");
@@ -366,7 +366,7 @@ fn retention_clear_stops_enforcement() {
     );
     assert!(!has_batch(&store, 1));
 
-    // Clearing stops enforcement; already-evicted batches stay evicted.
+    // Clearing keeps the cutoff where it is, so already-evicted batches stay evicted.
     set_retention(&store, None);
     assert!(!has_batch(&store, 1));
 
