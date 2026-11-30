@@ -5,7 +5,9 @@ import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { GetRequestSchema, GetResponseSchema, GetManyRequestSchema, GetManyResponseSchema } from '../dist/generated/proto/qmdb/v1/key_lookup_pb.js';
 import { GetRangeRequestSchema, GetRangeResponseSchema } from '../dist/generated/proto/qmdb/v1/key_range_pb.js';
 import { GetCurrentOperationRangeRequestSchema, GetCurrentOperationRangeResponseSchema } from '../dist/generated/proto/qmdb/v1/current_operation_pb.js';
-import { SubscribeRequestSchema, SubscribeResponseSchema } from '../dist/generated/proto/qmdb/v1/operation_log_pb.js';
+import {
+  GetOperationsRequestSchema, GetOperationsResponseSchema, SubscribeRequestSchema, SubscribeResponseSchema,
+} from '../dist/generated/proto/qmdb/v1/operation_log_pb.js';
 import { CurrentKeyValueProofSchema, CurrentOperationRangeProofSchema, OperationMultiProofSchema } from '../dist/generated/proto/qmdb/v1/proof_pb.js';
 import { QmdbOrderedClient } from '../dist/client.js';
 import {
@@ -73,7 +75,9 @@ for (const family of ['mmr', 'mmb']) {
     const get = fixture(family, 'get', GetRequestSchema, GetResponseSchema);
     const proof = toBinary(CurrentKeyValueProofSchema, get.response.proof);
     const verifyGet = (root, key) => verify_key_value_proof(proof, root, family, 'sha256', get.chunkSize, key);
-    assertHit(verifyGet(get.root, get.request.key), get.expected[0]);
+    const value = verifyGet(get.root, get.request.key);
+    assertHit(value, get.expected[0]);
+    assert.deepEqual(Buffer.from(value.root), get.root);
     const wrongRoot = Buffer.from(get.root);
     wrongRoot[0] ^= 1;
     assert.throws(() => verifyGet(wrongRoot, get.request.key));
@@ -88,6 +92,8 @@ for (const family of ['mmr', 'mmb']) {
       const [key, value] = many.expected[index].split(' ');
       assert.equal(Buffer.from(result.key).toString('hex'), key);
       if (value !== '-') assertHit(result, many.expected[index]);
+      // A miss carries the root its exclusion was verified against, as a hit does.
+      assert.deepEqual(Buffer.from(result.root), many.root);
     });
     assert.throws(() => verifyMany(many.responseBytes, wrongRoot));
     const [hit, miss, otherHit] = many.response.results;
@@ -117,11 +123,14 @@ for (const family of ['mmr', 'mmb']) {
     const empty = fixture(family, 'range_empty', GetRangeRequestSchema, GetRangeResponseSchema);
     const page = verifyRange(first);
     assertRange(page, first.expected);
+    assert.deepEqual(Buffer.from(page.root), first.root);
     assert.ok(page.nextStartKey !== null);
     const continuation = encode_vec_key(page.nextStartKey);
     assert.deepEqual(Buffer.from(continuation), Buffer.from(last.request.startKey));
     assertRange(verifyRange(last, last.responseBytes, last.root, continuation), last.expected);
-    assertRange(verifyRange(empty), empty.expected);
+    const emptyPage = verifyRange(empty);
+    assertRange(emptyPage, empty.expected);
+    assert.deepEqual(Buffer.from(emptyPage.root), empty.root);
     assert.throws(() => verifyRange(first, first.responseBytes, wrongRoot));
     first.response.startProof = undefined;
     assert.throws(() => verifyRange(first, toBinary(GetRangeResponseSchema, first.response)));
@@ -215,6 +224,7 @@ for (const family of ['mmr', 'mmb']) {
         options,
       );
       assertHit(one, get.expected[0]);
+      assert.deepEqual(Buffer.from(one.root), get.root);
       assertForwarded('Get', get.request.tip, minimum);
 
       const lookup = await client.getMany(
@@ -223,6 +233,7 @@ for (const family of ['mmr', 'mmb']) {
         options,
       );
       assert.deepEqual(lookup.results.map((result) => result.type), ['hit', 'miss', 'hit']);
+      assert.ok(lookup.results.every((result) => Buffer.from(result.root).equals(many.root)));
       assertForwarded('GetMany', many.request.tip, minimum);
 
       const page = await client.getRange(
@@ -231,6 +242,7 @@ for (const family of ['mmr', 'mmb']) {
         options,
       );
       assertRange(page, range.expected);
+      assert.deepEqual(Buffer.from(page.root), range.root);
       assertForwarded('GetRange', range.request.tip, minimum);
 
       await assert.rejects(client.currentOperationRange({
@@ -259,6 +271,54 @@ for (const family of ['mmr', 'mmb']) {
     assertForwarded('Get', get.request.tip, undefined);
     assert.equal(fetchSignal.aborted, true);
     assert.equal(forwarded.length, 0);
+  });
+
+  test(`test_current_${family}_ordered_operations_client_verifies_decoded_operations`, async (t) => {
+    // A subscription frame's proof is an operation multi-proof of ordered operations, and its
+    // ops-root witness binds it to the fixture's current root.
+    const subscribe = fixture(family, 'subscribe', SubscribeRequestSchema, SubscribeResponseSchema);
+    const proof = subscribe.response.proof;
+    const tip = BigInt(subscribe.expected[0]);
+    const locations = proof.operations.map(({ location }) => location);
+    const minSequenceNumber = (1n << 53n) + 100n;
+    const request = { tip, locations, minSequenceNumber };
+
+    // Serves the frame's proof, checking the forwarded request unless `checkRequest` is false.
+    function serve(checkRequest) {
+      t.mock.method(globalThis, 'fetch', async (input, init) => {
+        const sent = new Request(input, init);
+        assert.ok(sent.url.endsWith('/qmdb.v1.OperationLogService/GetOperations'));
+        if (checkRequest) {
+          const decoded = fromBinary(GetOperationsRequestSchema, await requestBody(sent));
+          assert.equal(decoded.tip, tip);
+          assert.deepEqual(decoded.locations, locations);
+          assert.equal(decoded.minSequenceNumber, minSequenceNumber);
+        }
+        return rpcResponse(GetOperationsResponseSchema, create(GetOperationsResponseSchema, { proof }));
+      });
+    }
+
+    // The operations decode in request order and carry the trusted root.
+    serve(true);
+    const client = new QmdbOrderedClient('http://qmdb.test', { merkleFamily: family });
+    const verified = await client.operations(request, subscribe.root);
+    assert.deepEqual(Buffer.from(verified.root), subscribe.root);
+    assert.deepEqual(verified.operations.map(({ location }) => location), locations);
+    assert.equal(verified.operations.length, subscribe.expected.length - 1);
+    verified.operations.forEach((entry, index) => assertHit(entry, subscribe.expected[index + 1]));
+    assert.equal(verified.proofSizeBytes, toBinary(OperationMultiProofSchema, proof).length);
+
+    // A wrong root is rejected.
+    const wrongRoot = Buffer.from(subscribe.root);
+    wrongRoot[0] ^= 1;
+    await assert.rejects(client.operations(request, wrongRoot), /root/);
+
+    // A proof for other locations than requested is rejected.
+    // The transport captures `fetch` at construction, so use a fresh client.
+    t.mock.restoreAll();
+    serve(false);
+    const mismatched = new QmdbOrderedClient('http://qmdb.test', { merkleFamily: family });
+    await assert.rejects(mismatched.operations({ tip, locations: locations.slice(1) }, subscribe.root), /locations/);
   });
 }
 

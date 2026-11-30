@@ -152,6 +152,7 @@ test('test_operations_requests_reject_invalid_locations_before_dispatch', async 
     throw new Error('request must not be sent');
   });
   const client = new QmdbLogClient('http://127.0.0.1:1');
+  const ordered = new QmdbOrderedClient('http://127.0.0.1:1');
   for (const request of [
     { tip: 10n, locations: [] },
     { tip: 10n, locations: [2n, 1n] },
@@ -163,6 +164,7 @@ test('test_operations_requests_reject_invalid_locations_before_dispatch', async 
     { tip: 2000n, locations: Array.from({ length: 1025 }, (_, index) => BigInt(index)) },
   ]) {
     await assert.rejects(client.operations(request, ''), /locations|location|64-bit|ascending|tip/);
+    await assert.rejects(ordered.operations(request, ''), /locations|location|64-bit|ascending|tip/);
   }
   await assert.rejects(
     client.getFixedKeylessAppends({ tip: 10n }, '', [{ location: 1n, value: 'a' }, { location: 2n, value: 'bb' }]),

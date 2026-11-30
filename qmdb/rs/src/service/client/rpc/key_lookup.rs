@@ -74,7 +74,6 @@ impl<L: LookupVerifier> KeyLookupClient<PreferZstdHttpClient, L> {
 impl<T, L> KeyLookupClient<T, L>
 where
     T: ClientTransport,
-    T::ResponseBody: Body<Data = Bytes> + Unpin,
     <T::ResponseBody as Body>::Error: Display,
     L: LookupVerifier,
 {

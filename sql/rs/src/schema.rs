@@ -482,7 +482,6 @@ impl TableProvider for KvTable {
 #[cfg(test)]
 mod tests {
     use crate::{KvSchema, SqlContext, TableColumnConfig};
-    use async_trait::async_trait;
     use datafusion::{
         arrow::{
             array::{
@@ -493,12 +492,8 @@ mod tests {
             record_batch::RecordBatch,
             util::pretty::pretty_format_batches,
         },
-        common::{internal_err, DataFusionError, Result as DataFusionResult},
+        common::{DataFusionError, Result as DataFusionResult},
         dataframe::DataFrameWriteOptions,
-        logical_expr::{
-            async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl},
-            ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
-        },
     };
     use std::sync::Arc;
 
@@ -670,40 +665,6 @@ mod tests {
         assert_eq!(query(&ctx, "SELECT id FROM items").await.len(), 5);
     }
 
-    /// Async identity function over Int64 that has no synchronous implementation.
-    #[derive(Debug, PartialEq, Eq, Hash)]
-    struct AsyncIdentity {
-        signature: Signature,
-    }
-
-    impl ScalarUDFImpl for AsyncIdentity {
-        fn name(&self) -> &str {
-            "async_identity"
-        }
-
-        fn signature(&self) -> &Signature {
-            &self.signature
-        }
-
-        fn return_type(&self, _arg_types: &[DataType]) -> DataFusionResult<DataType> {
-            Ok(DataType::Int64)
-        }
-
-        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
-            internal_err!("async_identity only runs asynchronously")
-        }
-    }
-
-    #[async_trait]
-    impl AsyncScalarUDFImpl for AsyncIdentity {
-        async fn invoke_async_with_args(
-            &self,
-            args: ScalarFunctionArgs,
-        ) -> DataFusionResult<ColumnarValue> {
-            Ok(args.args[0].clone())
-        }
-    }
-
     /// A filter that calls an async function stays above the scan, where DataFusion
     /// evaluates it asynchronously.
     #[tokio::test]
@@ -725,12 +686,7 @@ mod tests {
             .unwrap();
         let ctx = SqlContext::new(store);
         ctx.register_schema(schema).unwrap();
-        ctx.register_udf(
-            AsyncScalarUDF::new(Arc::new(AsyncIdentity {
-                signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
-            }))
-            .into_scalar_udf(),
-        );
+        ctx.register_udf(crate::tests::async_identity());
         ctx.sql("INSERT INTO items VALUES (1, 2), (2, 5), (3, 4), (4, 1)")
             .await
             .unwrap()

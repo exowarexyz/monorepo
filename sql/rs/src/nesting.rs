@@ -29,8 +29,8 @@ use datafusion::{
         sqlparser::{
             ast::{
                 DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-                ObjectName, Query, SetExpr, Statement, TableFactor, UnaryOperator, Value, Visit,
-                Visitor, WindowType,
+                ObjectName, Query, Select, SetExpr, Statement, TableFactor, UnaryOperator, Value,
+                Visit, Visitor, WindowType,
             },
             dialect::dialect_from_str,
             keywords::Keyword,
@@ -233,7 +233,8 @@ struct QueryScope {
     size: Size,
     /// Share of [`NESTING_BUDGET`] the query spends on what it holds.
     cost: usize,
-    /// Windows that the query's window functions are computed over.
+    /// Windows that the window functions of the `SELECT` being visited, and of an `ORDER BY`
+    /// that follows it, are computed over.
     windows: Vec<WindowType>,
 }
 
@@ -310,10 +311,10 @@ impl NestingVisitor {
             })
     }
 
-    /// Counts the window of a window function toward the query that computes it. DataFusion
-    /// plans one window step for every distinct partitioning and ordering among a query's
+    /// Counts the window of a window function toward the `SELECT` that computes it. DataFusion
+    /// plans one window step for every distinct partitioning and ordering among a `SELECT`'s
     /// windows, and it takes time that grows with the cube of their number to do so, so a
-    /// query with more of them than a plan has room for is rejected before it is planned.
+    /// `SELECT` with more of them than a plan has room for is rejected before it is planned.
     fn compute(&mut self, expr: &Expr) -> ControlFlow<Exceeded> {
         let Expr::Function(Function {
             over: Some(window), ..
@@ -408,6 +409,14 @@ impl Visitor for NestingVisitor {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_select(&mut self, _select: &Select) -> ControlFlow<Exceeded> {
+        // DataFusion plans the windows of each `SELECT` apart, and the `SELECT`s of a set
+        // operation lie on different paths of the plan.
+        let scope = self.queries.last_mut().unwrap_or(&mut self.statement);
+        scope.windows.clear();
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_table_factor(&mut self, relation: &TableFactor) -> ControlFlow<Exceeded> {
         // A derived table and a parenthesized join read through the relations inside them,
         // and a common table expression is at least the one relation that names it.
@@ -442,12 +451,19 @@ fn expression_cost(expr: &Expr) -> usize {
         Expr::CompoundIdentifier(parts) => NESTING_COST * parts.len(),
         Expr::CompoundFieldAccess { access_chain, .. } => NESTING_COST * access_chain.len().max(1),
         // DataFusion turns a searched `CASE` into `OR`s when every result simplifies to a
-        // Boolean literal, which no result of another type can.
+        // Boolean literal, which no result of another type can. The results and the `ELSE`
+        // share one type, so an `ELSE` of another type rules it out as well.
         Expr::Case {
             operand: None,
             conditions,
+            else_result,
             ..
-        } if !conditions.iter().any(|when| is_other_literal(&when.result)) => {
+        } if !conditions
+            .iter()
+            .map(|when| &when.result)
+            .chain(else_result.as_deref())
+            .any(is_other_literal) =>
+        {
             NESTING_COST + OPERATOR_COST * conditions.len()
         }
         _ => NESTING_COST,
@@ -1293,6 +1309,26 @@ mod tests {
         ] {
             verify_sql(&case(result)(1_000)).unwrap_or_else(|error| panic!("{result}: {error}"));
         }
+
+        // An ELSE that is a literal of another type keeps the CASE a CASE as well.
+        let case_else = |otherwise: &'static str| {
+            move |n: usize| {
+                let whens: String = (0..n)
+                    .map(|when| format!(" WHEN x = {when} THEN y"))
+                    .collect();
+                format!("SELECT CASE{whens} ELSE {otherwise} END FROM t")
+            }
+        };
+        for otherwise in ["0", "'none'", "CAST(0 AS BIGINT)"] {
+            verify_sql(&case_else(otherwise)(1_000))
+                .unwrap_or_else(|error| panic!("ELSE {otherwise}: {error}"));
+        }
+        plan_sql(&case_else("0")(whens + 1)).unwrap();
+
+        // An ELSE that may be a Boolean leaves the limit in place.
+        for otherwise in ["false", "NULL", "y"] {
+            assert_limit(otherwise, "expressions nested", whens, case_else(otherwise));
+        }
     }
 
     #[test]
@@ -1581,6 +1617,40 @@ mod tests {
             let error = verify_sql(&sql).unwrap_err().to_string();
             assert!(error.contains("plans nested"), "{sql:.40}: {error}");
         }
+    }
+
+    #[test]
+    fn windows_are_counted_for_each_select() {
+        let allowed = PLAN_BUDGET / JOIN_COST;
+        let windows = |orderings: std::ops::Range<usize>| {
+            let windows: Vec<_> = orderings
+                .map(|i| format!("count(*) OVER (ORDER BY x + {i})"))
+                .collect();
+            windows.join(", ")
+        };
+
+        // The SELECTs of a set operation are planned apart, so each has the whole allowance.
+        let half = allowed / 2 + 1;
+        plan_sql(&format!(
+            "SELECT {} FROM t UNION ALL SELECT {} FROM t",
+            windows(0..half),
+            windows(half..2 * half)
+        ))
+        .unwrap();
+        let branches: Vec<_> = (0..allowed / 4 + 1)
+            .map(|branch| format!("SELECT {} FROM t", windows(4 * branch..4 * branch + 4)))
+            .collect();
+        plan_sql(&branches.join(" UNION ALL ")).unwrap();
+
+        // The windows of an ORDER BY count with those of the SELECT it follows.
+        let error = verify_sql(&format!(
+            "SELECT {} FROM t ORDER BY {}",
+            windows(0..half),
+            windows(half..allowed + 1)
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("plans nested"), "{error}");
     }
 
     #[test]
