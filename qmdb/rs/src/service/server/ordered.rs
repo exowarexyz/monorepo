@@ -30,13 +30,13 @@ use connectrpc::{Chain, ConnectRpcService};
 use exoware_sdk::PrefixedStoreClient;
 use std::{future::Future, sync::Arc};
 
-impl<F, H, K, V, const N: usize, E> OperationLogReader for Ordered<F, H, K, V, N, E>
+impl<F, H, K, const N: usize, E> OperationLogReader for Ordered<F, H, K, E::Value, N, E>
 where
     F: Graftable,
-    H: Hasher + Send + Sync + 'static,
-    K: QmdbKey + commonware_codec::Codec + Send + Sync + 'static,
-    V: commonware_codec::Codec + Clone + AsRef<[u8]> + Send + Sync + 'static,
-    E: ValueEncoding<Value = V> + Send + Sync + 'static,
+    H: Hasher,
+    K: QmdbKey,
+    E: ValueEncoding,
+    E::Value: AsRef<[u8]>,
     ordered::Operation<F, K, E>: Encode + Decode,
 {
     type Family = F;
@@ -81,13 +81,12 @@ where
     }
 }
 
-impl<F, H, K, V, const N: usize, E> CurrentOperationReader<N> for Ordered<F, H, K, V, N, E>
+impl<F, H, K, const N: usize, E> CurrentOperationReader<N> for Ordered<F, H, K, E::Value, N, E>
 where
     F: Graftable,
-    H: Hasher + Send + Sync + 'static,
-    K: QmdbKey + commonware_codec::Codec + Send + Sync + 'static,
-    V: commonware_codec::Codec + Clone + AsRef<[u8]> + Send + Sync + 'static,
-    E: ValueEncoding<Value = V> + Send + Sync + 'static,
+    H: Hasher,
+    K: QmdbKey,
+    E: ValueEncoding,
     ordered::Operation<F, K, E>: Encode + Decode,
 {
     type Family = F;
@@ -113,13 +112,12 @@ where
     }
 }
 
-impl<F, H, K, V, const N: usize, E> KeyLookupReader<N> for Ordered<F, H, K, V, N, E>
+impl<F, H, K, const N: usize, E> KeyLookupReader<N> for Ordered<F, H, K, E::Value, N, E>
 where
     F: Graftable,
-    H: Hasher + Send + Sync + 'static,
-    K: QmdbKey + commonware_codec::Codec + Send + Sync + 'static,
-    V: commonware_codec::Codec + Clone + AsRef<[u8]> + Send + Sync + 'static,
-    E: ValueEncoding<Value = V> + Send + Sync + 'static,
+    H: Hasher,
+    K: QmdbKey,
+    E: ValueEncoding,
     ordered::Operation<F, K, E>: Encode + Decode,
     ExclusionProof<F, K, E, H::Digest, N>: Encode,
 {
@@ -127,7 +125,7 @@ where
     type Digest = H::Digest;
     type Key = K;
     type Operation = ordered::Operation<F, K, E>;
-    type Lookup = KeyLookupProof<H::Digest, K, V, N, F, E>;
+    type Lookup = KeyLookupProof<H::Digest, K, E::Value, N, F, E>;
 
     fn key_value_proof(
         &self,
@@ -149,20 +147,18 @@ where
     }
 }
 
-impl<F, H, K, V, const N: usize, E> KeyRangeReader<N> for Ordered<F, H, K, V, N, E>
+impl<F, H, K, const N: usize, E> KeyRangeReader<N> for Ordered<F, H, K, E::Value, N, E>
 where
     F: Graftable,
-    H: Hasher + Send + Sync + 'static,
-    K: QmdbKey + commonware_codec::Codec + Send + Sync + 'static,
-    V: commonware_codec::Codec + Clone + AsRef<[u8]> + Send + Sync + 'static,
-    E: ValueEncoding<Value = V> + Send + Sync + 'static,
+    H: Hasher,
+    K: QmdbKey,
+    E: ValueEncoding,
     ordered::Operation<F, K, E>: Encode + Decode,
-    ExclusionProof<F, K, E, H::Digest, N>: Encode,
 {
     type Family = F;
     type Digest = H::Digest;
     type Key = K;
-    type Value = V;
+    type Value = E::Value;
     type Encoding = E;
 
     fn key_range_proof(
@@ -172,7 +168,7 @@ where
         end_key: Option<K>,
         limit: u32,
         min_sequence_number: Option<u64>,
-    ) -> impl Future<Output = Result<KeyRangeProof<H::Digest, K, V, N, F, E>, QmdbError>> + Send
+    ) -> impl Future<Output = Result<KeyRangeProof<H::Digest, K, E::Value, N, F, E>, QmdbError>> + Send
     {
         Self::get_range_proof(self, tip, start_key, end_key, limit, min_sequence_number)
     }
@@ -182,11 +178,11 @@ where
 /// ranges, current operation ranges, and the operation log.
 pub fn ordered_stack<
     F: Graftable,
-    H: Hasher + Send + Sync + 'static,
-    K: QmdbKey + commonware_codec::Codec + Send + Sync + 'static,
-    V: commonware_codec::Codec + Clone + AsRef<[u8]> + Send + Sync + 'static,
+    H: Hasher,
+    K: QmdbKey,
+    V: AsRef<[u8]> + 'static,
     const N: usize,
-    E: ValueEncoding<Value = V> + Send + Sync + 'static,
+    E: ValueEncoding<Value = V>,
 >(
     store: PrefixedStoreClient,
     op_cfg: <ordered::Operation<F, K, E> as Read>::Cfg,
@@ -221,11 +217,11 @@ where
 /// Mount only the ordered-QMDB operation log.
 pub fn ordered_operation_log_stack<
     F: Graftable,
-    H: Hasher + Send + Sync + 'static,
-    K: QmdbKey + commonware_codec::Codec + Send + Sync + 'static,
-    V: commonware_codec::Codec + Clone + AsRef<[u8]> + Send + Sync + 'static,
+    H: Hasher,
+    K: QmdbKey,
+    V: AsRef<[u8]> + 'static,
     const N: usize,
-    E: ValueEncoding<Value = V> + Send + Sync + 'static,
+    E: ValueEncoding<Value = V>,
 >(
     store: PrefixedStoreClient,
     op_cfg: <ordered::Operation<F, K, E> as Read>::Cfg,

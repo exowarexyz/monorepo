@@ -6,11 +6,10 @@ use crate::{
     service::proto::qmdb::v1::{GetOperationRangeRequest, GetOperationsRequest, SubscribeRequest},
     QmdbError,
 };
-use bytes::Bytes;
-use commonware_codec::{Decode, DecodeExt, Encode, Read};
+use commonware_codec::{Encode, Read};
 use commonware_cryptography::Hasher;
 use commonware_storage::{
-    merkle::{Graftable, Location},
+    merkle::{Family, Graftable, Location},
     qmdb::{
         immutable,
         operation::Key as QmdbKey,
@@ -25,13 +24,13 @@ use std::fmt::Display;
 /// Verifying client for an immutable-QMDB endpoint: the operation log.
 pub struct Immutable<
     T,
-    F: Graftable,
-    H: Hasher,
+    F: Family,
+    H,
     K: QmdbKey,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    V,
     E: ValueEncoding<Value = V> = VariableEncoding<V>,
 > where
-    immutable::Operation<F, K, E>: Encode + Read,
+    immutable::Operation<F, K, E>: Read,
 {
     operation_log: OperationLogClient<T, F, H, immutable::Operation<F, K, E>>,
 }
@@ -40,11 +39,9 @@ impl<F, H, K, V, E> Immutable<PreferZstdHttpClient, F, H, K, V, E>
 where
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
     K: QmdbKey,
-    V: commonware_codec::Codec + Clone + Send + Sync,
     E: ValueEncoding<Value = V>,
-    immutable::Operation<F, K, E>: Decode + Encode + Read,
+    immutable::Operation<F, K, E>: Encode + Read,
 {
     /// Client for the endpoint at `base` over plaintext HTTP.
     ///
@@ -63,15 +60,12 @@ where
 impl<T, F, H, K, V, E> Immutable<T, F, H, K, V, E>
 where
     T: ClientTransport,
-    T::ResponseBody: Body<Data = Bytes> + Unpin,
     <T::ResponseBody as Body>::Error: Display,
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
     K: QmdbKey,
-    V: commonware_codec::Codec + Clone + Send + Sync,
     E: ValueEncoding<Value = V>,
-    immutable::Operation<F, K, E>: Decode + Encode + Read,
+    immutable::Operation<F, K, E>: Encode + Read,
 {
     pub fn new(
         transport: T,
@@ -137,7 +131,10 @@ where
     ) -> Result<
         OperationLogSubscription<T::ResponseBody, F, H, immutable::Operation<F, K, E>>,
         QmdbError,
-    > {
+    >
+    where
+        T::ResponseBody: Unpin,
+    {
         self.operation_log.subscribe(request).await
     }
 }
