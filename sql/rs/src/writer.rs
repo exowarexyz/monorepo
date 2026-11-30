@@ -389,7 +389,7 @@ impl DataSink for KvIngestSink {
                 let value_len = value.len();
                 staged
                     .push(store, &key, value)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
                 check_put_limits(value_len, staged.len(), staged.encoded_len())?;
             }
             logical_rows_written += batch.num_rows() as u64;
@@ -418,14 +418,14 @@ pub(crate) fn encode_insert_entries(
     for row_idx in 0..batch.num_rows() {
         let row = extract_row(&columns, row_idx, model)?;
         let base_key = encode_primary_key_from_row(model.table_prefix, &row, model)
-            .map_err(DataFusionError::Execution)?;
+            .map_err(DataFusionError::Plan)?;
         let mut stored = stored_row_from_cells(&row, model)?;
         let pk_payload = base_key.slice(model.primary_key_prefix.len()..);
         out.push((base_key, stored.encode()));
 
         for spec in index_specs {
             let secondary_key = encode_secondary_index_key_with_pk(spec, model, &row, &pk_payload)
-                .map_err(DataFusionError::Execution)?;
+                .map_err(DataFusionError::Plan)?;
             out.push((secondary_key, encode_index_value(&mut stored, spec)));
         }
     }
@@ -1416,14 +1416,17 @@ mod tests {
             }
         }
 
-        fn client(&self) -> PrefixedStoreClient {
+        fn store_client(&self) -> StoreClient {
             StoreClient::builder()
                 .url("http://acking-store.test")
                 .client_transport(self.clone())
                 .retry_config(RetryConfig::disabled())
                 .build()
                 .unwrap()
-                .unprefixed()
+        }
+
+        fn client(&self) -> PrefixedStoreClient {
+            self.store_client().unprefixed()
         }
 
         fn puts(&self) -> usize {
@@ -1660,6 +1663,53 @@ mod tests {
             "{error}"
         );
         assert_eq!(store.puts(), 0, "a rejected INSERT must send no Put");
+    }
+
+    #[tokio::test]
+    async fn insert_of_a_key_over_a_limit_fails_as_the_writer_does() {
+        let store = AckingStore::new(7);
+        let namespace = StoreKeyPrefix::new(Bytes::from_static(b"ns/")).unwrap();
+        let orders = |client: PrefixedStoreClient, indexes: Vec<IndexSpec>| {
+            let ctx = SqlContext::new(client.clone());
+            let columns = vec![
+                TableColumnConfig::new("id", DataType::Utf8, false),
+                TableColumnConfig::new("tag", DataType::Utf8, false),
+            ];
+            let schema = KvSchema::new(client)
+                .table("orders", columns, vec!["id".into()], indexes)
+                .unwrap();
+            ctx.register_schema(schema).unwrap();
+            ctx
+        };
+        let tag_index = || vec![IndexSpec::new("tag_idx", vec!["tag".into()]).unwrap()];
+
+        for (name, ctx, id_len) in [
+            // The primary key alone is longer than a Store key.
+            ("primary key", orders(store.client(), vec![]), 300),
+            // The base key fits, and the index key that appends it to the tag does not.
+            ("index key", orders(store.client(), tag_index()), 251),
+            // The base key fits a Store key but not the keys the namespace leaves.
+            (
+                "namespace",
+                orders(store.store_client().prefixed(namespace), vec![]),
+                251,
+            ),
+        ] {
+            let error = ctx
+                .sql(&format!(
+                    "INSERT INTO orders VALUES (repeat('i', {id_len}), 't')"
+                ))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .expect_err("an INSERT of a key over a limit must fail");
+            assert!(
+                matches!(error.find_root(), DataFusionError::Plan(_)),
+                "{name}: {error}"
+            );
+            assert_eq!(store.puts(), 0, "a rejected INSERT must send no Put");
+        }
     }
 
     #[tokio::test]

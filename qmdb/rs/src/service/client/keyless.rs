@@ -6,11 +6,10 @@ use crate::{
     service::proto::qmdb::v1::{GetOperationRangeRequest, GetOperationsRequest, SubscribeRequest},
     QmdbError,
 };
-use bytes::Bytes;
-use commonware_codec::{Decode, DecodeExt, Encode, Read};
+use commonware_codec::{Encode, Read};
 use commonware_cryptography::Hasher;
 use commonware_storage::{
-    merkle::{Graftable, Location},
+    merkle::{Family, Graftable, Location},
     qmdb::{
         keyless,
         value::{ValueEncoding, VariableEncoding},
@@ -22,14 +21,9 @@ use http_body::Body;
 use std::fmt::Display;
 
 /// Verifying client for a keyless-QMDB endpoint: the operation log.
-pub struct Keyless<
-    T,
-    F: Graftable,
-    H: Hasher,
-    V: commonware_codec::Codec + Clone + Send + Sync,
-    E: ValueEncoding<Value = V> = VariableEncoding<V>,
-> where
-    keyless::Operation<F, E>: Encode + Read,
+pub struct Keyless<T, F: Family, H, V, E: ValueEncoding<Value = V> = VariableEncoding<V>>
+where
+    keyless::Operation<F, E>: Read,
 {
     operation_log: OperationLogClient<T, F, H, keyless::Operation<F, E>>,
 }
@@ -38,10 +32,8 @@ impl<F, H, V, E> Keyless<PreferZstdHttpClient, F, H, V, E>
 where
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    V: commonware_codec::Codec + Clone + Send + Sync,
     E: ValueEncoding<Value = V>,
-    keyless::Operation<F, E>: Decode + Encode + Read,
+    keyless::Operation<F, E>: Encode + Read,
 {
     /// Client for the endpoint at `base` over plaintext HTTP.
     ///
@@ -60,14 +52,11 @@ where
 impl<T, F, H, V, E> Keyless<T, F, H, V, E>
 where
     T: ClientTransport,
-    T::ResponseBody: Body<Data = Bytes> + Unpin,
     <T::ResponseBody as Body>::Error: Display,
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    V: commonware_codec::Codec + Clone + Send + Sync,
     E: ValueEncoding<Value = V>,
-    keyless::Operation<F, E>: Decode + Encode + Read,
+    keyless::Operation<F, E>: Encode + Read,
 {
     pub fn new(
         transport: T,
@@ -130,6 +119,8 @@ where
         &self,
         request: SubscribeRequest,
     ) -> Result<OperationLogSubscription<T::ResponseBody, F, H, keyless::Operation<F, E>>, QmdbError>
+    where
+        T::ResponseBody: Unpin,
     {
         self.operation_log.subscribe(request).await
     }

@@ -55,6 +55,7 @@ import {
   type OrderedOperation,
   type LocatedOrderedOperation,
   type VerifiedOrderedOperationRange,
+  type VerifiedOrderedOperations,
   type VerifiedRawOperationRange,
   type VerifiedRawOperations,
   type VerifiedFixedKeylessAppends,
@@ -73,6 +74,7 @@ export type {
   OrderedOperation,
   LocatedOrderedOperation,
   VerifiedOrderedOperationRange,
+  VerifiedOrderedOperations,
   LocatedRawOperation,
   VerifiedRawOperationRange,
   VerifiedRawOperations,
@@ -97,11 +99,15 @@ export interface OperationsTipRequest extends OperationsTipContext {
 }
 
 export interface VerifiedCurrentOperationRange {
+  /** The trusted root supplied to verification. */
+  root: Uint8Array;
   operations: LocatedOrderedOperation[];
   proofSizeBytes: number;
 }
 
 export interface VerifiedKeyValue {
+  /** The trusted root supplied to verification. */
+  root: Uint8Array;
   location: bigint;
   operation: OrderedOperation;
   proofSizeBytes: number;
@@ -110,12 +116,14 @@ export interface VerifiedKeyValue {
 export type VerifiedKeyLookup =
   | {
       type: 'hit';
+      root: Uint8Array;
       key: Uint8Array;
       location: bigint;
       operation: OrderedOperation;
     }
   | {
       type: 'miss';
+      root: Uint8Array;
       key: Uint8Array;
     };
 
@@ -131,6 +139,8 @@ export interface VerifiedKeyRangeEntry {
 }
 
 export interface VerifiedKeyRange {
+  /** The trusted root supplied to verification, also when `entries` is empty. */
+  root: Uint8Array;
   entries: VerifiedKeyRangeEntry[];
   nextStartKey: Uint8Array | null;
   proofSizeBytes: number;
@@ -621,6 +631,22 @@ export class QmdbOrderedClient {
       operationRangeProofBytes(this.operationLog, request, options),
     ]);
     return this.verifier.verifyOrderedOperationRange(proofBytes, request, expectedRoot);
+  }
+
+  /** Fetch, verify, and decode the ordered operations at `request.locations` of one tip. */
+  async operations(
+    request: OperationsRequest,
+    expectedRoot: BytesLike,
+    options?: CallOptions,
+  ): Promise<VerifiedOrderedOperations> {
+    assertOperationsRequestSize(request.locations.length);
+    assertOperationLocations(request);
+    assertOptionalMinSequenceNumber(request.minSequenceNumber);
+    const [, proofBytes] = await Promise.all([
+      initQmdbWasm(),
+      operationsProofBytes(this.operationLog, request, options),
+    ]);
+    return this.verifier.verifyOrderedOperations(proofBytes, request, expectedRoot);
   }
 
   async currentOperationRange(
