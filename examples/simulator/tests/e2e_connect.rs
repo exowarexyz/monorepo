@@ -840,7 +840,7 @@ async fn prune_greater_than_retains_above_threshold() {
                 retain: Some(PolicyRetain {
                     kind: Some(policy_retain::Kind::GreaterThan(Box::new(
                         RetainGreaterThan {
-                            threshold: 15,
+                            threshold: 20,
                             ..Default::default()
                         },
                     ))),
@@ -856,6 +856,6 @@ async fn prune_greater_than_retains_above_threshold() {
     compact_state(&store).await;
 
     assert!(client.query().get(&k_a10).await.expect("get a10").is_none());
-    assert!(client.query().get(&k_a20).await.expect("get a20").is_some());
+    assert!(client.query().get(&k_a20).await.expect("get a20").is_none());
     assert!(client.query().get(&k_a30).await.expect("get a30").is_some());
 }
