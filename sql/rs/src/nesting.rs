@@ -442,12 +442,19 @@ fn expression_cost(expr: &Expr) -> usize {
         Expr::CompoundIdentifier(parts) => NESTING_COST * parts.len(),
         Expr::CompoundFieldAccess { access_chain, .. } => NESTING_COST * access_chain.len().max(1),
         // DataFusion turns a searched `CASE` into `OR`s when every result simplifies to a
-        // Boolean literal, which no result of another type can.
+        // Boolean literal, which no result of another type can. The results and the `ELSE`
+        // share one type, so an `ELSE` of another type rules it out as well.
         Expr::Case {
             operand: None,
             conditions,
+            else_result,
             ..
-        } if !conditions.iter().any(|when| is_other_literal(&when.result)) => {
+        } if !conditions
+            .iter()
+            .map(|when| &when.result)
+            .chain(else_result.as_deref())
+            .any(is_other_literal) =>
+        {
             NESTING_COST + OPERATOR_COST * conditions.len()
         }
         _ => NESTING_COST,
@@ -1292,6 +1299,26 @@ mod tests {
             "TRY_CAST('1' AS INT)",
         ] {
             verify_sql(&case(result)(1_000)).unwrap_or_else(|error| panic!("{result}: {error}"));
+        }
+
+        // An ELSE that is a literal of another type keeps the CASE a CASE as well.
+        let case_else = |otherwise: &'static str| {
+            move |n: usize| {
+                let whens: String = (0..n)
+                    .map(|when| format!(" WHEN x = {when} THEN y"))
+                    .collect();
+                format!("SELECT CASE{whens} ELSE {otherwise} END FROM t")
+            }
+        };
+        for otherwise in ["0", "'none'", "CAST(0 AS BIGINT)"] {
+            verify_sql(&case_else(otherwise)(1_000))
+                .unwrap_or_else(|error| panic!("ELSE {otherwise}: {error}"));
+        }
+        plan_sql(&case_else("0")(whens + 1)).unwrap();
+
+        // An ELSE that may be a Boolean leaves the limit in place.
+        for otherwise in ["false", "NULL", "y"] {
+            assert_limit(otherwise, "expressions nested", whens, case_else(otherwise));
         }
     }
 
