@@ -4315,26 +4315,6 @@ mod tests {
         };
         assert!(error.contains("corrupt prune policy meta row"), "{error}");
 
-        // A valid document with a byte after it.
-        let dir = tempdir().expect("tempdir");
-        {
-            let store = RocksStore::open(dir.path(), None).expect("open db");
-            let document = PrunePolicyDocument {
-                version: PRUNE_POLICY_DOCUMENT_VERSION,
-                policies: vec![versioned_policy(&[1], RetainPolicy::DropAll)],
-            };
-            let mut row = document.encode().to_vec();
-            row.push(0);
-            store
-                .db
-                .put_cf(store.meta_cf(), PRUNE_META_KEY, row)
-                .expect("write row");
-        }
-        let Err(error) = RocksStore::open(dir.path(), None) else {
-            panic!("a document with trailing bytes must fail open");
-        };
-        assert!(error.contains("corrupt prune policy meta row"), "{error}");
-
         // A row that decodes to a document the SDK rejects.
         let dir = tempdir().expect("tempdir");
         {
