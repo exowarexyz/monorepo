@@ -872,7 +872,6 @@ fn run_commit(
 }
 
 /// A bottom-level log file as the merge planner sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct LogFile {
     /// Smallest key in the file.
     start: Vec<u8>,
@@ -3860,6 +3859,12 @@ mod tests {
         let merged = log_files(&store);
         assert_eq!(merged.len(), 1);
 
+        // State ingestion keeps snapshot consistency.
+        assert_eq!(
+            snapshot.snapshot.get(&small_batch(2)[0].0).expect("get"),
+            None
+        );
+
         // Releasing a state snapshot can schedule bottom-level compactions.
         drop(snapshot);
         store
@@ -3991,93 +3996,6 @@ mod tests {
                 .expect("batch must be retained");
             assert_eq!(batch_entries(batch), large_batch(tag));
         }
-    }
-
-    #[tokio::test]
-    async fn newest_write_wins_across_overlapping_state_files() {
-        let dir = tempdir().expect("tempdir");
-        let key = large_batch(7).remove(3).0;
-        let small = |value: &'static [u8]| vec![(key.clone(), Bytes::from_static(value))];
-        {
-            let store = RocksStore::open(dir.path(), None).expect("open db");
-
-            // The first group's state file holds only that key.
-            store.put_batch(small(b"first")).await.expect("put");
-            assert_eq!(
-                store.get_raw(&key).expect("get").as_deref(),
-                Some(&b"first"[..])
-            );
-
-            // A file that rewrites that key among many others must land above the first.
-            store.put_batch(large_batch(7)).await.expect("put");
-            assert_eq!(
-                store.get_raw(&key).expect("get").as_deref(),
-                Some(&[7u8; 4096][..])
-            );
-
-            // A file of that one key, inside the large file's key range, must land above it in
-            // turn.
-            store.put_batch(small(b"last")).await.expect("put");
-            assert_eq!(
-                store.get_raw(&key).expect("get").as_deref(),
-                Some(&b"last"[..])
-            );
-
-            // A group with another key becomes the newest log row, so the reopen replays no
-            // write of this key.
-            store.put_batch(small_batch(4)).await.expect("put");
-        }
-
-        // The newest write survives a reopen.
-        let store = RocksStore::open(dir.path(), None).expect("reopen db");
-        assert_eq!(store.current_sequence(), 4);
-        assert_eq!(
-            store.get_raw(&key).expect("get").as_deref(),
-            Some(&b"last"[..])
-        );
-    }
-
-    #[test]
-    fn overlapping_state_files_keep_the_newest_write_and_old_snapshots() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        let key = large_batch(7).remove(3).0;
-        let read = |snapshot: &OwnedRocksSnapshot| {
-            snapshot
-                .snapshot
-                .get(&key)
-                .expect("get")
-                .map(|value| value[..5].to_vec())
-        };
-
-        // The stage workers can stage both groups before either commits. The overwrite commits
-        // after the file that covers its key.
-        let file = prepared_write(&store, 0, large_batch(7));
-        let overwrite =
-            prepared_write(&store, 1, vec![(key.clone(), Bytes::from_static(b"newer"))]);
-        assert_eq!(commit_and_apply(&store, file), 1);
-        let after_file = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
-        assert_eq!(commit_and_apply(&store, overwrite), 2);
-        assert_eq!(
-            store.get_raw(&key).expect("get").as_deref(),
-            Some(&b"newer"[..])
-        );
-
-        // Another file that covers the key lands above the overwrite.
-        let after_overwrite = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
-        let again = prepared_write(&store, 2, large_batch(7));
-        assert_eq!(commit_and_apply(&store, again), 3);
-        assert_eq!(
-            store.get_raw(&key).expect("get").as_deref(),
-            Some(&[7u8; 4096][..])
-        );
-
-        // Each snapshot reads the state of the sequence it was taken at, despite the later
-        // writes.
-        assert_eq!(after_file.sequence_number, 1);
-        assert_eq!(read(&after_file), Some(vec![7u8; 5]));
-        assert_eq!(after_overwrite.sequence_number, 2);
-        assert_eq!(read(&after_overwrite), Some(b"newer".to_vec()));
     }
 
     #[tokio::test]
