@@ -1318,25 +1318,43 @@ fn run_prepare(
     }
 }
 
+/// Reports a stage worker panic to `commit`.
+struct StageFailure<'a>(&'a mpsc::SyncSender<Option<PreparedWrite>>);
+
+impl Drop for StageFailure<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            // The send waits for room as the send of a group does, so a full queue cannot lose
+            // it. It fails only when `commit` is gone, and nothing waits for a group then.
+            let _ = self.0.send(None);
+        }
+    }
+}
+
 /// Stages waves pulled from the queue shared with the other workers and hands each group to
 /// `commit`. The lock is held only while waiting on the channel, never while staging. Exits
 /// when the wave channel closes (store drop); panics if `commit` died, since that only
 /// happens on a fatal write error. It holds the database, which it never reads, so that the
 /// database stays open, and a directory the store owns stays in place, until it has finished
 /// with the directory.
+///
+/// A worker that panics takes its group with it, and the other workers keep the channel to
+/// `commit` open. `commit` would then wait without end for that group's sequence, with every
+/// later group behind it.
 fn run_stage(
     _db: Arc<Database>,
     ingest_dir: PathBuf,
     options: Arc<StageOptions>,
     receiver: Arc<Mutex<mpsc::Receiver<QueuedWave>>>,
-    sender: mpsc::SyncSender<PreparedWrite>,
+    sender: mpsc::SyncSender<Option<PreparedWrite>>,
 ) {
+    let _failure = StageFailure(&sender);
     loop {
         let Ok(wave) = receiver.lock().recv() else {
             break;
         };
         let group = stage_wave(&ingest_dir, &options, wave);
-        if sender.send(group).is_err() {
+        if sender.send(Some(group)).is_err() {
             panic!("rocks commit worker died");
         }
     }
@@ -1346,10 +1364,13 @@ fn run_stage(
 /// ack), buffering groups whose predecessors are still staging, until the group channel closes
 /// (store drop). Any write failure panics inside `commit_group`. Wakes the merge worker after
 /// every `log_merge_files` groups, since each adds one log file.
+///
+/// Panics when a stage worker died (see `run_stage`). The panic drops the groups that wait here
+/// and closes the group channel, so their puts and every later put get an error.
 fn run_commit(
     db: Arc<Database>,
     frontiers: Arc<Frontiers>,
-    receiver: mpsc::Receiver<PreparedWrite>,
+    receiver: mpsc::Receiver<Option<PreparedWrite>>,
     mut committed: u64,
     merge: mpsc::SyncSender<()>,
     log_merge_files: usize,
@@ -1357,6 +1378,7 @@ fn run_commit(
     let mut pending: BTreeMap<u64, PreparedWrite> = BTreeMap::new();
     let mut unmerged = 0;
     while let Ok(group) = receiver.recv() {
+        let group = group.expect("rocks stage worker died");
         pending.insert(group.sequence, group);
         while let Some(group) = pending.remove(&(committed + 1)) {
             committed = group.sequence;
@@ -4551,6 +4573,101 @@ mod tests {
         );
         std::fs::remove_file(&group.state).expect("sabotage staged state file");
         commit_and_apply(&store, group);
+    }
+
+    /// A stage worker that fails leaves no put waiting.
+    #[tokio::test]
+    async fn a_failed_stage_worker_fails_the_puts_behind_it() {
+        let dir = tempdir().expect("tempdir");
+
+        // A second worker outlives the failed one and keeps the channel to `commit` open.
+        let mut config = RocksConfig::default();
+        config.write_pipeline.stage_workers = NonZeroUsize::new(2).expect("two workers");
+        let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+
+        // A directory in the place of the first group's log file makes its staging fail.
+        let blocked = dir
+            .path()
+            .join(LOG_INGEST_DIR)
+            .join(staged_file_name("log", 1));
+        std::fs::create_dir(&blocked).expect("block the staged log file");
+
+        // The other worker can stage the second group, and the first never reaches `commit`.
+        for sequence in 1..=2 {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                store.put_batch(small_batch(sequence)),
+            )
+            .await
+            .expect("a put of a failed group or behind one must not wait")
+            .expect_err("no group from the failed one on commits");
+        }
+        assert_eq!(store.current_sequence(), 0);
+    }
+
+    /// `commit` panics when a stage worker dies, whether or not it holds a group, and that fails
+    /// the groups it holds.
+    #[test]
+    fn commit_fails_the_groups_it_holds_when_a_stage_worker_dies() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        for holds_a_group in [false, true] {
+            let (staged, groups) = mpsc::sync_channel(2);
+            let (merge, _wake) = mpsc::sync_channel(1);
+            let commit = thread::spawn({
+                let (db, frontiers) = (store.db.clone(), store.frontiers.clone());
+                move || run_commit(db, frontiers, groups, 0, merge, 1)
+            });
+
+            // Group 2 waits in `commit` for group 1, which its stage worker took with it.
+            let reply = holds_a_group.then(|| {
+                let mut group = prepared_write(&store, 1, small_batch(2));
+                let (response, reply) = oneshot::channel();
+                group.requests[0].response = response;
+                staged.send(Some(group)).expect("commit takes the group");
+                reply
+            });
+            staged.send(None).expect("commit takes the report");
+
+            // The queue is still open, as it is while another worker lives.
+            wait_until(|| commit.is_finished(), "commit must stop on the report");
+            assert!(commit.join().is_err(), "commit must panic on the report");
+            if let Some(mut reply) = reply {
+                assert!(matches!(
+                    reply.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ));
+            }
+        }
+    }
+
+    /// The guard of a stage worker sends its `None` only from a panic, and then it waits for room
+    /// in the queue. A worker that exits as the store closes sends nothing, so `commit` still
+    /// takes the groups of the other workers.
+    #[test]
+    fn stage_failure_is_sent_only_from_a_panic() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        drop(StageFailure(&sender));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        // This channel has no room, and it takes a message only from a sender that waits.
+        let (sender, receiver) = mpsc::sync_channel(0);
+        thread::scope(|scope| {
+            // A failed wait drops the receiver, so the worker's send ends and the scope can end.
+            let receiver = receiver;
+            let worker = scope.spawn(|| {
+                let _failure = StageFailure(&sender);
+                panic!("a stage worker dies");
+            });
+            wait_until(
+                || matches!(receiver.try_recv(), Ok(None)),
+                "the guard must wait until its message is taken",
+            );
+            assert!(worker.join().is_err());
+        });
     }
 
     /// One multi-megabyte batch, sized to exercise multi-block ingested log rows.
