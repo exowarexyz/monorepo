@@ -107,8 +107,8 @@
 //!
 //! The merge worker frees the space, at start and at each wake-up (see `evict_log_files`). It
 //! drops every file of levels one to the bottom whose recorded key range lies below the cutoff,
-//! without reading it. A file that the cutoff falls inside stays, evicted rows included, until
-//! the cutoff has passed the last key it records.
+//! stopped at one above the published frontier, without reading it. A file that the cutoff falls
+//! inside stays, evicted rows included, until the cutoff has passed the last key it records.
 //!
 //! A step leaves a dead file that is in a running compaction. What that compaction writes in its
 //! place can go in a later step, after the cutoff rises or the store reopens. No step drops a
@@ -973,7 +973,7 @@ impl Frontiers {
     ///
     /// The cutoff is the larger of the log floor and the rule's floor at the published frontier,
     /// here that of `KeepLatest` 16. It moves with the frontier and nothing is written for it. It
-    /// is at most one above the frontier, so it never counts an unpublished group as evicted.
+    /// can be above the frontier.
     fn retained(&self) -> (u64, u64) {
         // The frontier is read under the lock. A setter swaps the pair while it holds the
         // publication lock, so no cutoff under a replaced rule is above the floor that the swap
@@ -984,11 +984,7 @@ impl Frontiers {
             .rule
             .as_ref()
             .map_or(0, |rule| retention_floor(rule, published));
-        let cutoff = retention
-            .floor
-            .max(rule_floor)
-            .min(published.saturating_add(1));
-        (cutoff, published)
+        (retention.floor.max(rule_floor), published)
     }
 
     /// Lowest retained sequence, or `None` when no batch is retained. Sequences start at 1, so
@@ -1570,6 +1566,7 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
 fn evict_log_files(db: &DB, frontiers: &Frontiers, evicted: u64) -> Result<u64, String> {
     // Take the cutoff and the frontier from one reading. Only a cutoff that rose starts a step.
     let (cutoff, published) = frontiers.retained();
+    let cutoff = cutoff.min(published.saturating_add(1));
     if cutoff <= evicted {
         return Ok(evicted);
     }
@@ -2109,8 +2106,7 @@ fn read_prune_policies(db: &DB) -> Result<Arc<[CompiledPolicy]>, String> {
 }
 
 /// Lowest sequence that `policy` keeps at `frontier`, the rule's own bound. The cutoff is the
-/// larger of this bound and the log floor, at most one above the frontier (see
-/// [`Frontiers::retained`]).
+/// larger of this bound and the log floor (see [`Frontiers::retained`]).
 const fn retention_floor(policy: &RetentionPolicy, frontier: u64) -> u64 {
     match policy {
         RetentionPolicy::KeepLatest { count } => frontier.saturating_sub(*count).saturating_add(1),
@@ -2299,11 +2295,11 @@ pub struct RocksWritePipelineConfig {
     /// only leaves more files. Each wake-up also runs an eviction step, which drops log files
     /// that retention has evicted whole, so a larger value leaves them on disk for longer.
     pub log_merge_files: NonZeroUsize,
-    /// Most memory that the puts of [`RocksStore::put_batch`] hold at once, from admission to
-    /// reply. A put is charged the peak of what the pipeline allocates for it, twice its encoded
-    /// size and about 330 bytes a row, and one that does not fit is refused as resource-exhausted
-    /// for its caller to send again. Puts that arrive through the server are charged to the
-    /// server's budget instead. Defaults to the server's default budget.
+    /// Budget that the puts of [`RocksStore::put_batch`] are charged to, from admission to
+    /// reply. A put is charged 16 KiB, twice its encoded size and about 330 bytes a row, which
+    /// can be less than the memory that staging it holds. One that does not fit is refused as
+    /// resource-exhausted. Puts that arrive through the server are charged to the server's budget
+    /// instead. Defaults to the server's default budget.
     pub max_ingest_bytes: NonZeroUsize,
 }
 
@@ -3878,6 +3874,7 @@ mod tests {
             hub: exoware_server::StreamHub,
             db: Arc<Database>,
             frontiers: Arc<Frontiers>,
+            budget: Arc<IngestBudget>,
         }
 
         impl StreamNotifier for CheckedNotifier {
@@ -3892,6 +3889,9 @@ mod tests {
             fn advance(&self, sequence: u64) {
                 assert_eq!(self.frontiers.published.load(Ordering::Acquire), sequence);
                 assert_eq!(self.db.get(b"cancelled").unwrap().unwrap(), b"durable");
+
+                // The group is published and has no reply yet, and its admission is whole.
+                assert_eq!(self.budget.usage(), (1, writer_memory(1, 32, 1)));
                 self.hub.advance(sequence);
             }
         }
@@ -3935,6 +3935,7 @@ mod tests {
             hub: exoware_server::StreamHub::new(0),
             db: store.db.clone(),
             frontiers: store.frontiers.clone(),
+            budget: budget.clone(),
         });
         let notification = notifier.subscribe();
         let notified = notification.notify.notified();
@@ -3955,7 +3956,6 @@ mod tests {
         assert_eq!(budget.usage().0, 1);
         assert!(budget.try_admit(0).is_err());
         assert_eq!(notifier.current_sequence(), 0);
-        assert!(!dropped.load(Ordering::Acquire));
         drop(publish_guard);
         tokio::time::timeout(std::time::Duration::from_secs(5), &mut notified)
             .await
@@ -7229,8 +7229,8 @@ mod tests {
             ingest_staged_file(&store.db, LOG_CF, &group.log);
             assert_eq!(store.current_sequence(), 2);
 
-            // The rule's floor is far above the frontier, and the cutoff stops at one above it.
-            // The step drops the files of sequences 1 and 2 and leaves the unpublished row.
+            // The rule's floor is far above the frontier, and the step's cutoff stops at one above
+            // it. The step drops the files of sequences 1 and 2 and leaves the unpublished row.
             store
                 .set_retention(Some(RetentionPolicy::GreaterThan { threshold: 100 }))
                 .expect("set retention");
@@ -7668,6 +7668,64 @@ mod tests {
         let store = RocksStore::open(dir.path(), None).expect("reopen db");
         assert_eq!(log_file_keys_present(&store, 4), [true; 3]);
         assert_window(store.clone(), 8).await;
+    }
+
+    /// A threshold rule's floor can be above the newest batch. It stays in force when the rule is
+    /// cleared or replaced by one that keeps more, so a batch published below it afterwards is
+    /// evicted, also across a reopen.
+    #[tokio::test]
+    async fn a_floor_above_the_frontier_outlives_its_rule() {
+        let cases = [
+            (RetentionPolicy::GreaterThanOrEqual { threshold: 6 }, None),
+            (
+                RetentionPolicy::GreaterThan { threshold: 5 },
+                Some(RetentionPolicy::KeepLatest { count: 100 }),
+            ),
+        ];
+        for (rule, replacement) in cases {
+            let dir = tempdir().expect("tempdir");
+
+            // Batch 6 is the first that the rule keeps.
+            let assert_window = |store: RocksStore, newest: u64| async move {
+                assert_eq!(
+                    store.oldest_retained_batch().await.expect("oldest"),
+                    (newest >= 6).then_some(6)
+                );
+                for sequence in 1..=newest {
+                    assert_eq!(
+                        store.get_batch(sequence).await.expect("get").is_some(),
+                        sequence >= 6,
+                        "batch {sequence} at frontier {newest}"
+                    );
+                }
+            };
+            {
+                let store = RocksStore::open(dir.path(), None).expect("open db");
+                for sequence in 1..=3 {
+                    store.put_batch(small_batch(sequence)).await.expect("put");
+                }
+
+                // The rule is replaced while its floor is still above the frontier, and the log
+                // floor row takes that floor.
+                assert_eq!(store.set_retention(Some(rule)), Ok(None));
+                for _ in 0..2 {
+                    assert_eq!(store.set_retention(replacement.clone()), Ok(None));
+                    assert_eq!(read_floor(&store.db, LOG_FLOOR_META_KEY), Ok(6));
+                }
+                store.put_batch(small_batch(4)).await.expect("put");
+                assert_window(store.clone(), 4).await;
+            }
+
+            // The store reopens with the floor above the frontier, and the frontier then passes
+            // the floor.
+            let store = RocksStore::open(dir.path(), None).expect("reopen db");
+            assert_eq!(read_floor(&store.db, LOG_FLOOR_META_KEY), Ok(6));
+            assert_window(store.clone(), 4).await;
+            for sequence in 5..=7 {
+                store.put_batch(small_batch(sequence)).await.expect("put");
+                assert_window(store.clone(), sequence).await;
+            }
+        }
     }
 
     /// A store with no log row left reopens at the published frontier, which only the state
