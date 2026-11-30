@@ -4,6 +4,7 @@ import initWasm, {
   verify_fixed_keyless_append_range_proof,
   verify_fixed_unordered_update_multi_proof,
   verify_fixed_unordered_update_range_proof,
+  verify_ordered_operation_multi_proof,
   verify_ordered_operation_range_proof,
   verify_raw_operation_multi_proof,
   verify_raw_operation_range_proof,
@@ -37,6 +38,13 @@ export interface LocatedOrderedOperation {
 
 export interface VerifiedOrderedOperationRange {
   /** The trusted root supplied to verification. */
+  root: Uint8Array;
+  operations: LocatedOrderedOperation[];
+  proofSizeBytes: number;
+}
+
+/** Operations in request order. `root` is the trusted root supplied to verification. */
+export interface VerifiedOrderedOperations {
   root: Uint8Array;
   operations: LocatedOrderedOperation[];
   proofSizeBytes: number;
@@ -237,8 +245,8 @@ export function fixedOperationExpectations(
  * Verify operation-log membership against a trusted root and expected request context.
  *
  * Range and single-operation methods accept serialized `OperationRangeProof` protobuf
- * messages. `verifyRawOperations`, `verifyFixedKeylessAppends`, and `verifyFixedUnorderedUpdates`
- * accept serialized `OperationMultiProof` protobuf messages.
+ * messages. `verifyRawOperations`, `verifyOrderedOperations`, `verifyFixedKeylessAppends`, and
+ * `verifyFixedUnorderedUpdates` accept serialized `OperationMultiProof` protobuf messages.
  *
  * Unordered updates prove log membership, not that a value is the latest for its key.
  */
@@ -368,6 +376,26 @@ export class QmdbProofVerifier {
       request.tip,
       BigUint64Array.from(request.locations),
     ) as Omit<VerifiedRawOperations, 'proofSizeBytes'>;
+    return { ...verified, proofSizeBytes: proofBytes.length };
+  }
+
+  /** Verify and decode exactly the requested ordered operation locations. */
+  async verifyOrderedOperations(
+    proofBytes: Uint8Array,
+    request: OperationsContext,
+    expectedRoot: BytesLike,
+  ): Promise<VerifiedOrderedOperations> {
+    assertOperationLocations(request);
+    await initQmdbWasm();
+
+    const verified = verify_ordered_operation_multi_proof(
+      proofBytes,
+      toBytes(expectedRoot),
+      this.merkleFamily,
+      this.hashFamily,
+      request.tip,
+      BigUint64Array.from(request.locations),
+    ) as Omit<VerifiedOrderedOperations, 'proofSizeBytes'>;
     return { ...verified, proofSizeBytes: proofBytes.length };
   }
 

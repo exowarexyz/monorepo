@@ -29,6 +29,7 @@ export {
   type VerifiedFixedUnorderedUpdate,
   type VerifiedFixedUnorderedUpdates,
   type VerifiedOrderedOperationRange,
+  type VerifiedOrderedOperations,
   type VerifiedRawOperationRange,
   type VerifiedRawOperations,
 } from './client.js';

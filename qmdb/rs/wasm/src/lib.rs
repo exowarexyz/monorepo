@@ -838,6 +838,28 @@ where
     Ok((*root, operations))
 }
 
+/// Verify like [`verify_raw_operations`], then decode the proven operations as ordered ones.
+fn verify_ordered_operations<F, H>(
+    proto: &OperationMultiProof,
+    root: &H::Digest,
+    locations: &OperationLocations<'_>,
+) -> Result<
+    (
+        H::Digest,
+        Vec<(Location<F>, OrderedOperation<F, Vec<u8>, Vec<u8>>)>,
+    ),
+    String,
+>
+where
+    F: merkle::Graftable,
+    H: commonware_cryptography::Hasher,
+{
+    // Verification succeeds only when `proto.operations` are exactly the requested entries, so
+    // nothing unauthenticated is decoded.
+    let (root, _) = verify_raw_operations::<F, H>(proto, root, locations)?;
+    Ok((root, decode_multi_operations_from_proto::<F>(proto)?))
+}
+
 /// Split concatenated fixed-size expectations into one slice per location.
 fn fixed_size_parts<'a>(
     bytes: &'a [u8],
@@ -1360,6 +1382,44 @@ pub fn verify_raw_operation_multi_proof(
                     verify_raw_operations::<mmb::Family, H>(&proto, &root, &locations)
                         .map_err(js_err)?;
                 raw_operations_to_js(root, operations)
+            }
+            _ => unreachable!("normalize_family only returns supported values"),
+        }
+    })
+}
+
+/// Verify a serialized `qmdb.v1.OperationMultiProof` like [`verify_raw_operation_multi_proof`].
+/// Return decoded ordered operations in location order.
+#[wasm_bindgen]
+pub fn verify_ordered_operation_multi_proof(
+    bytes: Vec<u8>,
+    root: &[u8],
+    merkle_family: &str,
+    hash_family: &str,
+    expected_tip: u64,
+    expected_locations: Vec<u64>,
+) -> Result<JsValue, JsValue> {
+    let locations = OperationLocations::new(expected_tip, &expected_locations)
+        .map_err(|err| js_err(err.to_string()))?;
+    let proto = decode_proto::<OperationMultiProof>(bytes, "operation multi proof")?;
+    with_hash_family!(hash_family, "operation multi proof", {
+        let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
+            root,
+            "operation multi proof root",
+        )
+        .map_err(js_err)?;
+        match normalize_family(merkle_family, "operation multi proof").map_err(js_err)? {
+            "mmr" => {
+                let (root, operations) =
+                    verify_ordered_operations::<mmr::Family, H>(&proto, &root, &locations)
+                        .map_err(js_err)?;
+                operation_proof_to_js(root, operations)
+            }
+            "mmb" => {
+                let (root, operations) =
+                    verify_ordered_operations::<mmb::Family, H>(&proto, &root, &locations)
+                        .map_err(js_err)?;
+                operation_proof_to_js(root, operations)
             }
             _ => unreachable!("normalize_family only returns supported values"),
         }
@@ -3029,6 +3089,88 @@ mod tests {
             verify_raw_operations::<mmb::Family, Sha256>(&proto, &ops_root, &locations)
                 .unwrap_err()
                 .contains("witness")
+        );
+    }
+
+    fn assert_ordered_operations_proof_verifies<F>()
+    where
+        F: merkle::Graftable,
+        OrderedVariableOperation<F>: Decode
+            + Encode
+            + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>
+            + PartialEq
+            + std::fmt::Debug,
+    {
+        let (proto, ops_root, expected) = operation_multi_fixture::<F>();
+        let locations = OperationLocations::new(4, &[0, 2]).unwrap();
+        let (root, verified) =
+            verify_ordered_operations::<F, Sha256>(&proto, &ops_root, &locations).unwrap();
+        assert_eq!(root, ops_root);
+        assert_eq!(verified, expected);
+    }
+
+    #[test]
+    fn test_ordered_operations_proof_decodes_requested_locations() {
+        assert_ordered_operations_proof_verifies::<mmr::Family>();
+        assert_ordered_operations_proof_verifies::<mmb::Family>();
+    }
+
+    #[test]
+    fn test_ordered_operations_proof_rejects_mismatched_requests() {
+        let (proto, ops_root, _) = operation_multi_fixture::<mmr::Family>();
+        let verify = |tip: u64, locations: &[u64], root| {
+            let locations = OperationLocations::new(tip, locations).unwrap();
+            verify_ordered_operations::<mmr::Family, Sha256>(&proto, root, &locations).map(|_| ())
+        };
+
+        assert!(verify(5, &[0, 2], &ops_root)
+            .unwrap_err()
+            .contains("requested tip"));
+        assert!(verify(4, &[0, 1], &ops_root)
+            .unwrap_err()
+            .contains("requested locations"));
+        assert!(verify(4, &[0, 2], &Sha256::fill(0x42))
+            .unwrap_err()
+            .contains("expected root"));
+    }
+
+    #[test]
+    fn test_ordered_operations_proof_rejects_authenticated_undecodable_operation() {
+        // Commit leaves that are not ordered operations, then prove one of them.
+        let hasher = commonware_storage::qmdb::hasher::<Sha256>();
+        let mut merkle = Mem::<mmr::Family, Sha256Digest>::new();
+        let leaves = [vec![0xff], vec![0xfe]];
+        let mut batch = merkle.new_batch();
+        for leaf in &leaves {
+            batch = batch.add(&hasher, leaf);
+        }
+        let batch = batch.merkleize(&merkle, &hasher);
+        merkle.apply_batch(&batch).unwrap();
+        let root = merkle.root(&hasher, 0).unwrap();
+        let proof = futures::executor::block_on(merkle::verification::multi_proof(
+            &merkle,
+            0,
+            &[Location::new(1)],
+        ))
+        .unwrap();
+        let proto = OperationMultiProof {
+            proof: proof.encode(),
+            operations: vec![proto::qmdb::v1::MultiProofOperation {
+                location: 1,
+                encoded_operation: Bytes::from(leaves[1].clone()),
+                ..Default::default()
+            }],
+            ops_root: root.encode(),
+            ..Default::default()
+        };
+        let locations = OperationLocations::new(1, &[1]).unwrap();
+
+        // The proof authenticates the bytes, so only decoding rejects them.
+        assert!(verify_raw_operations::<mmr::Family, Sha256>(&proto, &root, &locations).is_ok());
+        assert!(
+            verify_ordered_operations::<mmr::Family, Sha256>(&proto, &root, &locations)
+                .unwrap_err()
+                .contains("failed to decode")
         );
     }
 

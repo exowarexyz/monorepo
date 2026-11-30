@@ -86,10 +86,11 @@ against, including a key miss and an empty key range. For other database kinds
 and encodings, use raw log verification. It verifies encoded operations without
 decoding them as ordered operations or supplying generic current-state queries.
 
-`QmdbLogClient.operationRange` returns encoded operations and
-`QmdbOrderedClient.operationRange` returns decoded ordered ones.
-`QmdbProofVerifier` verifies encoded operations with `verifyRawOperationRange` and
-`verifyRawOperations`, and ordered ones with `verifyOrderedOperationRange`.
+`QmdbLogClient.operationRange` and `QmdbLogClient.operations` return encoded
+operations, and the same methods of `QmdbOrderedClient` return decoded ordered
+ones. `QmdbProofVerifier` verifies encoded operations with
+`verifyRawOperationRange` and `verifyRawOperations`, and ordered ones with
+`verifyOrderedOperationRange` and `verifyOrderedOperations`.
 `getFixedKeylessAppend` and `getFixedUnorderedUpdate` check one operation, while
 `getFixedKeylessAppends` and `getFixedUnorderedUpdates` check many in one proof.
 
@@ -98,9 +99,9 @@ decoding them as ordered operations or supplying generic current-state queries.
 When your application transports proofs itself, pass the original request
 context and trusted root to [`QmdbProofVerifier`](src/verification.ts). Its range
 methods accept `OperationRangeProof` protobuf bytes, while `verifyRawOperations`,
-`verifyFixedKeylessAppends`, and `verifyFixedUnorderedUpdates` accept
-`OperationMultiProof` bytes. For example, this verifies a batch of expected
-fixed-size keyless appends:
+`verifyOrderedOperations`, `verifyFixedKeylessAppends`, and
+`verifyFixedUnorderedUpdates` accept `OperationMultiProof` bytes. For example,
+this verifies a batch of expected fixed-size keyless appends:
 
 ```ts
 import { QmdbProofVerifier } from '@exowarexyz/qmdb';
