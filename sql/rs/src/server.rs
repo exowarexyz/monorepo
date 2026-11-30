@@ -14,7 +14,8 @@
 //! DataFusion compiles each predicate once and filters incoming Arrow batches.
 //! Stable functions such as `now()` use the subscription start time. Volatile
 //! functions are evaluated for each batch. Subqueries, aggregates, window
-//! functions, and row-expanding expressions are not subscription predicates.
+//! functions, async functions, and row-expanding expressions are not
+//! subscription predicates.
 
 #![allow(refining_impl_trait)]
 
@@ -654,25 +655,26 @@ fn compile_subscription_predicate(
     let df_schema = DFSchema::try_from_qualified_schema(TableReference::bare(table_name), schema)?;
     let expression = ctx.parse_sql_expr(where_sql, &df_schema)?;
     expression.apply(|expr| {
-        if matches!(
-            expr,
+        let reason = match expr {
             Expr::AggregateFunction(_)
-                | Expr::WindowFunction(_)
-                | Expr::Exists(_)
-                | Expr::InSubquery(_)
-                | Expr::SetComparison(_)
-                | Expr::ScalarSubquery(_)
-                | Expr::GroupingSet(_)
-                | Expr::Placeholder(_)
-                | Expr::OuterReferenceColumn(_, _)
-                | Expr::Unnest(_)
-        ) {
-            return Err(DataFusionError::Plan(
-                "subscription predicate must be a scalar boolean expression over the named table"
-                    .to_string(),
-            ));
-        }
-        Ok(TreeNodeRecursion::Continue)
+            | Expr::WindowFunction(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::SetComparison(_)
+            | Expr::ScalarSubquery(_)
+            | Expr::GroupingSet(_)
+            | Expr::Placeholder(_)
+            | Expr::OuterReferenceColumn(_, _)
+            | Expr::Unnest(_) => "must be a scalar boolean expression over the named table",
+            // The predicate runs synchronously on each batch.
+            Expr::ScalarFunction(function) if function.func.as_async().is_some() => {
+                "cannot call an async function"
+            }
+            _ => return Ok(TreeNodeRecursion::Continue),
+        };
+        Err(DataFusionError::Plan(format!(
+            "subscription predicate {reason}"
+        )))
     })?;
     let context = SimplifyContext::builder()
         .with_schema(Arc::new(df_schema.clone()))
@@ -2329,6 +2331,28 @@ mod tests {
             compile_subscription_predicate(&ctx, &batch.schema(), "orders", "  ")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn subscription_rejects_predicates_that_call_async_functions() {
+        let ctx = DataFusionContext::new();
+        ctx.register_udf(crate::tests::async_identity());
+        let batch = predicate_batch();
+        let error = compile_subscription_predicate(
+            &ctx,
+            &batch.schema(),
+            "orders",
+            "async_identity(id) > 3",
+        )
+        .expect_err("a predicate that calls an async function must be refused");
+        assert!(
+            matches!(
+                &error,
+                DataFusionError::Plan(message)
+                    if message == "subscription predicate cannot call an async function"
+            ),
+            "{error}"
         );
     }
 

@@ -42,6 +42,7 @@ mod tests {
         aggregate::*, builder::*, codec::*, diagnostics::*, filter::*, predicate::*, scan::*,
         types::*, writer::*, *,
     };
+    use async_trait::async_trait;
     use axum::{
         serve::{Listener, ListenerExt},
         Router,
@@ -60,9 +61,18 @@ mod tests {
             datatypes::{i256, DataType, Field, TimeUnit},
             record_batch::RecordBatch,
         },
-        common::{config::ConfigOptions, DataFusionError, ScalarValue},
+        common::{
+            config::ConfigOptions, internal_err, DataFusionError, Result as DataFusionResult,
+            ScalarValue,
+        },
         functions_aggregate::expr_fn::sum,
-        logical_expr::{col, expr::Case, in_list, Cast, Expr, Operator, TryCast},
+        logical_expr::{
+            async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl},
+            col,
+            expr::Case,
+            in_list, Cast, ColumnarValue, Expr, Operator, ScalarFunctionArgs, ScalarUDF,
+            ScalarUDFImpl, Signature, TryCast, Volatility,
+        },
         physical_expr::{expressions::Column, LexOrdering, PhysicalSortExpr},
         physical_optimizer::{
             limit_pushdown::LimitPushdown, pushdown_sort::PushdownSort, PhysicalOptimizerRule,
@@ -229,6 +239,48 @@ mod tests {
             .resolve_index_specs(&config.index_specs)
             .expect("specs");
         (model, specs)
+    }
+
+    /// Async identity function over Int64 that has no synchronous implementation.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct AsyncIdentity {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for AsyncIdentity {
+        fn name(&self) -> &str {
+            "async_identity"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> DataFusionResult<DataType> {
+            Ok(DataType::Int64)
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
+            internal_err!("async_identity only runs asynchronously")
+        }
+    }
+
+    #[async_trait]
+    impl AsyncScalarUDFImpl for AsyncIdentity {
+        async fn invoke_async_with_args(
+            &self,
+            args: ScalarFunctionArgs,
+        ) -> DataFusionResult<ColumnarValue> {
+            Ok(args.args[0].clone())
+        }
+    }
+
+    /// The scalar function `async_identity`, which only runs asynchronously.
+    pub(super) fn async_identity() -> ScalarUDF {
+        AsyncScalarUDF::new(Arc::new(AsyncIdentity {
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+        }))
+        .into_scalar_udf()
     }
 
     pub(super) fn decode_reduce_request(body: &[u8]) -> exoware_sdk::query::ReduceRequest {

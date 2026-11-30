@@ -377,9 +377,9 @@ before it plans the statement, and the plan before it optimizes it:
 
 `Subscribe` streams rows from each Store batch that writes to a table and matches
 a scalar SQL predicate. Predicates cannot use subqueries, aggregates, window
-functions, or row-expanding expressions. Each frame is an independent Arrow IPC
-stream with the batch's sequence number. To resume after a disconnect, set
-`since_sequence_number` to the last frame's sequence plus one.
+functions, async functions, or row-expanding expressions. Each frame is an
+independent Arrow IPC stream with the batch's sequence number. To resume after a
+disconnect, set `since_sequence_number` to the last frame's sequence plus one.
 
 To discover the schema, use `Tables`. It lists each table's columns, primary key,
 and indexes with their layout and cover columns.
