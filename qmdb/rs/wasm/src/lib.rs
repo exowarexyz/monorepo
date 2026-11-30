@@ -641,24 +641,6 @@ where
     Ok(verified.into())
 }
 
-fn operations_to_js<F>(
-    decoded_operations: Vec<(Location<F>, OrderedOperation<F, Vec<u8>, Vec<u8>>)>,
-) -> Result<JsValue, JsValue>
-where
-    F: merkle::Family,
-{
-    let operations = Array::new();
-    for (location, operation) in decoded_operations {
-        let entry = Object::new();
-        set_field(&entry, "location", &location_to_bigint(location))?;
-        set_field(&entry, "operation", &to_js_operation(operation)?)?;
-        operations.push(&entry.into());
-    }
-    let verified = Object::new();
-    set_field(&verified, "operations", &operations.into())?;
-    Ok(verified.into())
-}
-
 fn raw_operations_to_js<F, D>(
     root: D,
     raw_operations: Vec<(Location<F>, &[u8])>,
@@ -998,6 +980,7 @@ where
                     verify_key_value_for_key_from_proto::<F, H>(proof, requested_key, root, config)
                         .map_err(js_err)?;
                 set_field(&entry, "type", &JsValue::from_str("hit"))?;
+                set_field(&entry, "root", &bytes_to_js(root.as_ref()))?;
                 set_field(&entry, "location", &location_to_bigint(location))?;
                 set_field(&entry, "operation", &to_js_operation(operation)?)?;
             }
@@ -1005,6 +988,7 @@ where
                 verify_key_exclusion_from_proto::<F, H>(proof, requested_key, root, config)
                     .map_err(js_err)?;
                 set_field(&entry, "type", &JsValue::from_str("miss"))?;
+                set_field(&entry, "root", &bytes_to_js(root.as_ref()))?;
             }
         }
         results.push(&entry.into());
@@ -1074,6 +1058,7 @@ where
     }
 
     let verified = Object::new();
+    set_field(&verified, "root", &bytes_to_js(root.as_ref()))?;
     set_field(&verified, "entries", &entries.into())?;
     set_field(
         &verified,
@@ -1083,14 +1068,17 @@ where
     Ok(verified.into())
 }
 
-fn current_to_js<F>(
+fn current_to_js<F, D>(
+    root: D,
     location: Location<F>,
     operation: OrderedOperation<F, Vec<u8>, Vec<u8>>,
 ) -> Result<JsValue, JsValue>
 where
     F: merkle::Family,
+    D: Digest,
 {
     let verified = Object::new();
+    set_field(&verified, "root", &bytes_to_js(root.as_ref()))?;
     set_field(&verified, "location", &location_to_bigint(location))?;
     set_field(&verified, "operation", &to_js_operation(operation)?)?;
     Ok(verified.into())
@@ -1506,13 +1494,15 @@ pub fn verify_current_operation_range_proof(
         )
         .map_err(js_err)?;
         match normalize_family(merkle_family, "current operation range proof").map_err(js_err)? {
-            "mmr" => operations_to_js(
+            "mmr" => operation_proof_to_js(
+                root,
                 verify_current_operation_range_from_proto::<mmr::Family, H>(
                     &proto, &root, &config, window,
                 )
                 .map_err(js_err)?,
             ),
-            "mmb" => operations_to_js(
+            "mmb" => operation_proof_to_js(
+                root,
                 verify_current_operation_range_from_proto::<mmb::Family, H>(
                     &proto, &root, &config, window,
                 )
@@ -1556,7 +1546,7 @@ pub fn verify_key_value_proof(
                     &config,
                 )
                 .map_err(js_err)?;
-                current_to_js(location, operation)
+                current_to_js(root, location, operation)
             }
             "mmb" => {
                 let (location, operation) = verify_key_value_for_key_from_proto::<mmb::Family, H>(
@@ -1566,7 +1556,7 @@ pub fn verify_key_value_proof(
                     &config,
                 )
                 .map_err(js_err)?;
-                current_to_js(location, operation)
+                current_to_js(root, location, operation)
             }
             _ => unreachable!("normalize_family only returns supported values"),
         }

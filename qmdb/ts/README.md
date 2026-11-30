@@ -81,9 +81,10 @@ tip can be older than the latest published watermark.
 and values. Its current key lookups, exclusions, key ranges, and operation ranges
 require the source's `currentChunkSize`, which defaults to 32 bytes. Key range
 verification checks bounds and forward pagination over authenticated successor
-links. For other database kinds and encodings, use raw log verification. It
-verifies encoded operations without decoding them as ordered operations or
-supplying generic current-state queries.
+links. Each current-state result carries the trusted `root` it was verified
+against, including a key miss and an empty key range. For other database kinds
+and encodings, use raw log verification. It verifies encoded operations without
+decoding them as ordered operations or supplying generic current-state queries.
 
 `QmdbLogClient.operationRange` returns encoded operations and
 `QmdbOrderedClient.operationRange` returns decoded ordered ones.

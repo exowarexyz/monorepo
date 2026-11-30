@@ -97,11 +97,15 @@ export interface OperationsTipRequest extends OperationsTipContext {
 }
 
 export interface VerifiedCurrentOperationRange {
+  /** The trusted root supplied to verification. */
+  root: Uint8Array;
   operations: LocatedOrderedOperation[];
   proofSizeBytes: number;
 }
 
 export interface VerifiedKeyValue {
+  /** The trusted root supplied to verification. */
+  root: Uint8Array;
   location: bigint;
   operation: OrderedOperation;
   proofSizeBytes: number;
@@ -110,12 +114,14 @@ export interface VerifiedKeyValue {
 export type VerifiedKeyLookup =
   | {
       type: 'hit';
+      root: Uint8Array;
       key: Uint8Array;
       location: bigint;
       operation: OrderedOperation;
     }
   | {
       type: 'miss';
+      root: Uint8Array;
       key: Uint8Array;
     };
 
@@ -131,6 +137,8 @@ export interface VerifiedKeyRangeEntry {
 }
 
 export interface VerifiedKeyRange {
+  /** The trusted root supplied to verification, also when `entries` is empty. */
+  root: Uint8Array;
   entries: VerifiedKeyRangeEntry[];
   nextStartKey: Uint8Array | null;
   proofSizeBytes: number;

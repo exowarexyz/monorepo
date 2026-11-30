@@ -73,7 +73,9 @@ for (const family of ['mmr', 'mmb']) {
     const get = fixture(family, 'get', GetRequestSchema, GetResponseSchema);
     const proof = toBinary(CurrentKeyValueProofSchema, get.response.proof);
     const verifyGet = (root, key) => verify_key_value_proof(proof, root, family, 'sha256', get.chunkSize, key);
-    assertHit(verifyGet(get.root, get.request.key), get.expected[0]);
+    const value = verifyGet(get.root, get.request.key);
+    assertHit(value, get.expected[0]);
+    assert.deepEqual(Buffer.from(value.root), get.root);
     const wrongRoot = Buffer.from(get.root);
     wrongRoot[0] ^= 1;
     assert.throws(() => verifyGet(wrongRoot, get.request.key));
@@ -88,6 +90,8 @@ for (const family of ['mmr', 'mmb']) {
       const [key, value] = many.expected[index].split(' ');
       assert.equal(Buffer.from(result.key).toString('hex'), key);
       if (value !== '-') assertHit(result, many.expected[index]);
+      // A miss carries the root its exclusion was verified against, as a hit does.
+      assert.deepEqual(Buffer.from(result.root), many.root);
     });
     assert.throws(() => verifyMany(many.responseBytes, wrongRoot));
     const [hit, miss, otherHit] = many.response.results;
@@ -117,11 +121,14 @@ for (const family of ['mmr', 'mmb']) {
     const empty = fixture(family, 'range_empty', GetRangeRequestSchema, GetRangeResponseSchema);
     const page = verifyRange(first);
     assertRange(page, first.expected);
+    assert.deepEqual(Buffer.from(page.root), first.root);
     assert.ok(page.nextStartKey !== null);
     const continuation = encode_vec_key(page.nextStartKey);
     assert.deepEqual(Buffer.from(continuation), Buffer.from(last.request.startKey));
     assertRange(verifyRange(last, last.responseBytes, last.root, continuation), last.expected);
-    assertRange(verifyRange(empty), empty.expected);
+    const emptyPage = verifyRange(empty);
+    assertRange(emptyPage, empty.expected);
+    assert.deepEqual(Buffer.from(emptyPage.root), empty.root);
     assert.throws(() => verifyRange(first, first.responseBytes, wrongRoot));
     first.response.startProof = undefined;
     assert.throws(() => verifyRange(first, toBinary(GetRangeResponseSchema, first.response)));
@@ -215,6 +222,7 @@ for (const family of ['mmr', 'mmb']) {
         options,
       );
       assertHit(one, get.expected[0]);
+      assert.deepEqual(Buffer.from(one.root), get.root);
       assertForwarded('Get', get.request.tip, minimum);
 
       const lookup = await client.getMany(
@@ -223,6 +231,7 @@ for (const family of ['mmr', 'mmb']) {
         options,
       );
       assert.deepEqual(lookup.results.map((result) => result.type), ['hit', 'miss', 'hit']);
+      assert.ok(lookup.results.every((result) => Buffer.from(result.root).equals(many.root)));
       assertForwarded('GetMany', many.request.tip, minimum);
 
       const page = await client.getRange(
@@ -231,6 +240,7 @@ for (const family of ['mmr', 'mmb']) {
         options,
       );
       assertRange(page, range.expected);
+      assert.deepEqual(Buffer.from(page.root), range.root);
       assertForwarded('GetRange', range.request.tip, minimum);
 
       await assert.rejects(client.currentOperationRange({
