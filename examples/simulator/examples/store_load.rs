@@ -32,8 +32,6 @@
 //!   with a wall-clock timestamp, to line up with the RocksDB info log.
 //! - `LOAD_BACKGROUND_JOBS` and `LOAD_SUBCOMPACTIONS`, when set, override RocksDB's
 //!   `max_background_jobs` and `max_subcompactions`.
-//! - `LOAD_BUDGET_MIB`, the store's `max_ingest_bytes` in MiB (default 1,024, the store's
-//!   default). The store charges each Put in flight to it and refuses a Put that does not fit.
 //!
 //! The driver caps open files at 16,384 and defaults to eight subcompactions. It sets both
 //! bytes per sync and compaction readahead to 8 MiB, and caps a commit batch at 256 MiB. It
@@ -297,8 +295,6 @@ fn open(dir: &Path, log_merge_files: usize) -> RocksStore {
             max_queued_waves: four,
             log_merge_files: NonZeroUsize::new(log_merge_files)
                 .expect("LOAD_MERGE_FILES must be nonzero"),
-            max_ingest_bytes: NonZeroUsize::new(setting("LOAD_BUDGET_MIB", 1_024usize) << 20)
-                .expect("LOAD_BUDGET_MIB must be nonzero"),
         },
     };
     RocksStore::open(dir, Some(config)).expect("open store")

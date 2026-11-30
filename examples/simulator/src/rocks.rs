@@ -1016,10 +1016,6 @@ impl Writer {
         let stage_workers = write_pipeline.stage_workers.get();
         let max_queued_waves = write_pipeline.max_queued_waves.get();
         let log_merge_files = write_pipeline.log_merge_files.get();
-        let local_budget = IngestBudget::new(BudgetConfig {
-            max_bytes: write_pipeline.max_ingest_bytes.get(),
-            ..BudgetConfig::default()
-        });
 
         // Staged groups queue shallowly toward `commit`, which reorders them by sequence.
         let (staged_sender, staged_receiver) = mpsc::sync_channel(stage_workers);
@@ -1074,7 +1070,7 @@ impl Writer {
         Self {
             sender: Some(request_sender),
             handles,
-            local_budget,
+            local_budget: IngestBudget::new(BudgetConfig::default()),
         }
     }
 
@@ -2033,12 +2029,6 @@ pub struct RocksWritePipelineConfig {
     /// only leaves more files. Each wake-up also runs an eviction step, which drops log files
     /// that retention has evicted whole, so a larger value leaves them on disk for longer.
     pub log_merge_files: NonZeroUsize,
-    /// Budget that the puts of [`RocksStore::put_batch`] are charged to, from admission to
-    /// reply. A put is charged 16 KiB, twice its encoded size and about 330 bytes a row, which
-    /// can be less than the memory that staging it holds. One that does not fit is refused as
-    /// resource-exhausted. Puts that arrive through the server are charged to the server's budget
-    /// instead. Defaults to the server's default budget.
-    pub max_ingest_bytes: NonZeroUsize,
 }
 
 impl Default for RocksWritePipelineConfig {
@@ -2052,8 +2042,6 @@ impl Default for RocksWritePipelineConfig {
                 .expect("default queued wave limit must be nonzero"),
             log_merge_files: NonZeroUsize::new(DEFAULT_LOG_MERGE_FILES)
                 .expect("default log merge file count must be nonzero"),
-            max_ingest_bytes: NonZeroUsize::new(BudgetConfig::default().max_bytes)
-                .expect("default ingest budget must be nonzero"),
         }
     }
 }
@@ -3959,26 +3947,6 @@ mod tests {
                 .get(),
             16 * 1024 * 1024
         );
-    }
-
-    #[tokio::test]
-    async fn direct_put_is_refused_above_the_configured_ingest_budget() {
-        let row = || vec![(Bytes::from_static(b"key"), Bytes::from_static(b"value"))];
-        let charge = writer_memory(1, put_encoded_len([(&b"key"[..], &b"value"[..])]), 1);
-        for (max_ingest_bytes, admitted) in [(charge - 1, false), (charge, true)] {
-            let dir = tempdir().expect("tempdir");
-            let mut config = RocksConfig::default();
-            config.write_pipeline.max_ingest_bytes =
-                NonZeroUsize::new(max_ingest_bytes).expect("nonzero");
-            let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
-            let result = store.put_batch(row()).await;
-            if admitted {
-                assert_eq!(result.expect("the put fits the budget"), 1);
-            } else {
-                assert!(matches!(result, Err(IngestError::ResourceExhausted { .. })));
-                assert_eq!(store.current_sequence(), 0);
-            }
-        }
     }
 
     #[test]
