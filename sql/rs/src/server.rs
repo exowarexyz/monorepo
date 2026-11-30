@@ -1993,20 +1993,34 @@ mod tests {
             Arc::new(Int64Array::from_iter_values(0..1024)) as ArrayRef,
         )])
         .unwrap();
+        let copies = |count: usize, pulled: &Arc<AtomicUsize>| -> SendableRecordBatchStream {
+            let batches = stream::iter((0..count).map({
+                let (batch, pulled) = (batch.clone(), pulled.clone());
+                move |_| {
+                    pulled.fetch_add(1, Ordering::Relaxed);
+                    Ok(batch.clone())
+                }
+            }));
+            Box::pin(RecordBatchStreamAdapter::new(batch.schema(), batches))
+        };
         let pulled = Arc::new(AtomicUsize::new(0));
-        let batches = stream::iter((0..3).map({
-            let (batch, pulled) = (batch.clone(), pulled.clone());
-            move |_| {
-                pulled.fetch_add(1, Ordering::Relaxed);
-                Ok(batch.clone())
-            }
-        }));
-        let batches = Box::pin(RecordBatchStreamAdapter::new(batch.schema(), batches));
-        let Err(error) = encode_query_results(batches, 1024).await else {
+        let Err(error) = encode_query_results(copies(3, &pulled), 1024).await else {
             panic!("an 8 KiB batch must not encode under a 1 KiB limit");
         };
         assert_eq!(error.code, connectrpc::ErrorCode::ResourceExhausted);
         assert_eq!(pulled.load(Ordering::Relaxed), 1);
+
+        // The limit counts the bytes of every batch written so far. A complete stream of one
+        // batch fits it, and the second of three batches passes it.
+        let one = encode_query_results(copies(1, &Arc::default()), MAX_CONNECTRPC_BODY_BYTES)
+            .await
+            .unwrap();
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let Err(error) = encode_query_results(copies(3, &pulled), one.len()).await else {
+            panic!("three batches must not encode under the length of a stream of one");
+        };
+        assert_eq!(error.code, connectrpc::ErrorCode::ResourceExhausted);
+        assert_eq!(pulled.load(Ordering::Relaxed), 2);
 
         // The limit covers the complete stream, including its end-of-stream marker.
         let ctx = DataFusionContext::new();

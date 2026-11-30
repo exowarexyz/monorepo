@@ -749,8 +749,9 @@ mod tests {
 
     #[test]
     fn stored_value_round_trips_at_list_depth_limit() {
+        // Lists nested eight levels deep decode.
         let mut value = StoredValue::Int64(7);
-        for _ in 0..MAX_STORED_LIST_DEPTH {
+        for _ in 0..8 {
             value = StoredValue::List(vec![value]);
         }
         let bytes = value.encode();
@@ -761,7 +762,8 @@ mod tests {
 
     #[test]
     fn stored_value_rejects_excessive_list_nesting() {
-        let bytes = nested_list_bytes(MAX_STORED_LIST_DEPTH + 1);
+        // Lists nested nine levels deep are one level too many.
+        let bytes = nested_list_bytes(9);
         let error = StoredValue::read(&mut Copying(&bytes)).expect_err("excessive list nesting");
         assert!(matches!(
             error,

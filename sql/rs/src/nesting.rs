@@ -1722,7 +1722,8 @@ mod tests {
         let (fan, chain) = (4usize, 5);
         assert_eq!(fan.pow(chain), MAX_RELATIONS);
         let chain = chain as usize;
-        assert_limit("a chain", "relations", chain, |n| fan_out(n, fan));
+        let relations = "read more than 1024 relations";
+        assert_limit("a chain", relations, chain, |n| fan_out(n, fan));
 
         // One more relation beside the expression at the limit is one too many, also when
         // the name differs in case or is quoted and when a subquery does the reading.
@@ -1738,12 +1739,12 @@ mod tests {
             let sql = limit.replace(&format!("FROM {last}"), &format!("FROM {from}"));
             assert_ne!(sql, limit, "{from}");
             let error = verify_sql(&sql).unwrap_err().to_string();
-            assert!(error.contains("relations"), "{from}: {error}");
+            assert!(error.contains(relations), "{from}: {error}");
         }
 
         // DataFusion finds an expression by the parts of a name joined with dots, so a name
         // of two parts reads the expression whose quoted name has the dot.
-        assert_limit("a chain of dotted names", "relations", chain, |n| {
+        assert_limit("a chain of dotted names", relations, chain, |n| {
             dotted_fan_out(n, fan)
         });
 
@@ -1760,7 +1761,7 @@ mod tests {
         };
         let side = MAX_RELATIONS.isqrt();
         assert_eq!(side * side, MAX_RELATIONS);
-        assert_limit("subqueries", "relations", side, reads);
+        assert_limit("subqueries", relations, side, reads);
 
         // A name is in scope only inside the query whose WITH clause defines it. Outside it
         // the same name is one relation.
@@ -1793,6 +1794,18 @@ mod tests {
         assert_limit("a select list", "expressions and relations", each, |n| {
             copies(format!("SELECT {}", vec!["1"; n].join(", ")))
         });
+
+        // At that size a statement holds exactly the 65,536 expressions and relations it may.
+        // One more expression in the outer select list is one too many.
+        let limit = copies(format!("SELECT {}", vec!["1"; each].join(", ")));
+        verify_sql(&limit).unwrap();
+        let past = limit.replace("SELECT * FROM c5", "SELECT *, 1 FROM c5");
+        assert_ne!(past, limit);
+        let error = verify_sql(&past).unwrap_err().to_string();
+        assert!(
+            error.contains("hold more than 65536 expressions and relations"),
+            "{error}"
+        );
 
         // A statement of the greatest length holds fewer without such expressions.
         let widest = format!("SELECT {}1", "-1,".repeat(21_842));
