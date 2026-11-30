@@ -241,6 +241,73 @@ fn keys_threshold_retains_greater_than_or_equal_versions() {
     assert_eq!(get_value(&store, &v5).as_deref(), Some(b"v5".as_slice()));
 }
 
+/// A rule reads only the captures it uses, as kv-mk1 decides. `DropAll` removes a key whose
+/// payload the regex matches whole, and a threshold reads the order value alone.
+#[test]
+fn retention_rules_ignore_unused_captures() {
+    let dir = tempdir().expect("tempdir");
+    let store = RocksStore::open(dir.path(), None).expect("open db");
+    let version = || {
+        Some(OrderBy {
+            capture_group: Utf8::from("version"),
+            encoding: OrderEncoding::U64Be,
+        })
+    };
+    let drop_all = PrunePolicy {
+        scope: KeysScope {
+            selector: Selector {
+                prefix: Bytes::from(vec![0x21]),
+                payload_regex: Utf8::from("(?s-u)^(?P<version>.*)$"),
+            },
+            group_by: GroupBy::default(),
+            order_by: version(),
+        },
+        retain: RetainPolicy::DropAll,
+    };
+    let threshold = PrunePolicy {
+        scope: KeysScope {
+            selector: Selector {
+                prefix: Bytes::from(vec![0x22]),
+                payload_regex: Utf8::from("(?s-u)^(?P<tag>t)?(?P<version>.{8})$"),
+            },
+            group_by: GroupBy {
+                capture_groups: vec![Utf8::from("tag")],
+            },
+            order_by: version(),
+        },
+        retain: RetainPolicy::GreaterThan { threshold: 5 },
+    };
+
+    // The first key has no eight-byte version, and the other two have no tag.
+    let short = Prefix::from_byte(0x21)
+        .encode(b"short")
+        .expect("encode key");
+    let below = Prefix::from_byte(0x22)
+        .encode(&4u64.to_be_bytes())
+        .expect("encode key");
+    let above = Prefix::from_byte(0x22)
+        .encode(&9u64.to_be_bytes())
+        .expect("encode key");
+    put_batch(
+        &store,
+        vec![
+            (short.clone(), Bytes::from_static(b"dropped")),
+            (below.clone(), Bytes::from_static(b"below")),
+            (above.clone(), Bytes::from_static(b"above")),
+        ],
+    );
+
+    apply_prune(&store, &[drop_all, threshold]);
+    store.compact_state();
+
+    assert!(get_value(&store, &short).is_none());
+    assert!(get_value(&store, &below).is_none());
+    assert_eq!(
+        get_value(&store, &above).as_deref(),
+        Some(b"above".as_slice())
+    );
+}
+
 #[test]
 fn keys_threshold_retention_rejects_i64_ordering() {
     let dir = tempdir().expect("tempdir");
