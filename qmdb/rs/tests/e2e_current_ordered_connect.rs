@@ -712,7 +712,7 @@ async fn test_ordered_connect_rejects_malformed_request_keys() {
 }
 
 #[tokio::test]
-async fn test_ordered_connect_rejects_get_range_limit_above_maximum() {
+async fn test_ordered_connect_validates_get_range_limit() {
     let raw_store = PrefixedStoreClient::empty(StoreClient::new("http://127.0.0.1:1"));
     let (server, url) = spawn_qmdb_server(raw_store).await;
     let ranges = range_rpc_client(&url);
@@ -722,6 +722,9 @@ async fn test_ordered_connect_rejects_get_range_limit_above_maximum() {
         tip: 1,
         ..Default::default()
     };
+    let zero = ranges.get_range(request(0)).await.unwrap_err();
+    assert_eq!(zero.code, connectrpc::ErrorCode::InvalidArgument);
+    assert_eq!(zero.message.as_deref(), Some("limit must be in 1..=1000"));
     let too_large = ranges.get_range(request(1001)).await.unwrap_err();
     assert_eq!(too_large.code, connectrpc::ErrorCode::InvalidArgument);
     // The maximum passes validation and fails at the unreachable Store.

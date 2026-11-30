@@ -35,7 +35,7 @@ use exoware_sdk::{
 };
 use std::{
     net::{IpAddr, SocketAddr},
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     path::PathBuf,
 };
 use tower_http::cors::CorsLayer;
@@ -87,7 +87,7 @@ enum Command {
         #[arg(long, default_value = "")]
         store_prefix: String,
         #[arg(long, default_value = "2")]
-        interval_secs: NonZeroU64,
+        interval_secs: NonZeroU32,
         /// Directory for the local ordered-QMDB state. Reuse it to resume the
         /// same Store prefix after a restart, and use a fresh one for a reset
         /// Store or a different `--store-prefix`.
@@ -163,7 +163,7 @@ async fn run(
 async fn seed(
     store_url: &str,
     store_prefix: String,
-    interval_secs: NonZeroU64,
+    interval_secs: NonZeroU32,
     directory: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!(
@@ -243,8 +243,9 @@ async fn seed(
                 "local source opened"
             );
 
-            let mut ticker =
-                tokio::time::interval(std::time::Duration::from_secs(interval_secs.get()));
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(u64::from(
+                interval_secs.get(),
+            )));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             // Keep the signal listener registered while each batch is written and uploaded.

@@ -21,7 +21,7 @@ use commonware_parallel::Sequential;
 use commonware_utils::{non_empty, ordered::Set, N3f1, TestRng};
 use exoware_sdk::{StoreBatchUpload, StoreClient, StoreKeyPrefix, StoreWriteBatch};
 use exoware_simplex::{encode_block_data, keys, Finalized, Notarized, SimplexWriter};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use tracing::info;
 
 const DEMO_NAMESPACE: &[u8] = b"_EXOWARE_SIMPLEX_DEMO";
@@ -48,7 +48,7 @@ enum Command {
         #[arg(long, default_value = "")]
         store_prefix: String,
         #[arg(long, default_value = "2")]
-        interval_secs: NonZeroU64,
+        interval_secs: NonZeroU32,
         #[arg(long)]
         start_height: Option<NonZeroU64>,
     },
@@ -257,7 +257,7 @@ async fn upload_certificates(
 async fn seed(
     store_url: &str,
     store_prefix: String,
-    interval_secs: NonZeroU64,
+    interval_secs: NonZeroU32,
     start_height: Option<NonZeroU64>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!(store_url, interval_secs, "starting simplex seed");
@@ -284,10 +284,12 @@ async fn seed(
         hex::encode(&verification_material)
     );
 
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs.get()));
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(u64::from(
+        interval_secs.get(),
+    )));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut height = start_height.map_or_else(
+    let first_height = start_height.map_or_else(
         || {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -297,13 +299,13 @@ async fn seed(
         },
         NonZeroU64::get,
     );
-    let mut parent_view = View::new(height.saturating_sub(1));
+    let mut parent_view = View::new(first_height - 1);
     let mut parent_digest = Sha256Digest::EMPTY;
 
     // Keep the signal listener registered while each batch is written and uploaded.
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
-    loop {
+    for height in first_height..=u64::MAX {
         tokio::select! {
             biased;
             _ = &mut shutdown => {
@@ -336,7 +338,6 @@ async fn seed(
 
         parent_view = finalized.proof.view();
         parent_digest = finalized.header.digest();
-        height = height.saturating_add(1);
     }
 
     Ok(())

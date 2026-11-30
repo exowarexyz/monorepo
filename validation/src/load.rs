@@ -128,14 +128,14 @@ async fn run_load(config: Config) -> anyhow::Result<()> {
             let mut last_error = None;
             let mut i = key_range.start;
             while i < key_range.end {
-                let batch_end = std::cmp::min(i + batch_size.get() as u64, key_range.end);
-                let mut records = Vec::with_capacity(batch_size.get());
-                for j in i..batch_end {
-                    records.push(Record {
+                let count = (key_range.end - i).min(batch_size.get() as u64);
+                let batch_end = i + count;
+                let records: Vec<_> = (i..batch_end)
+                    .map(|j| Record {
                         key: keyspace.inserted_key(j),
                         value: value_for_index(namespace, j, value_size),
-                    });
-                }
+                    })
+                    .collect();
 
                 let label = format!("worker {worker} batch [{i}, {batch_end})");
                 match ingest_with_retry(
@@ -376,6 +376,19 @@ mod tests {
             2,
             "permanent errors must not be retried"
         );
+    }
+
+    #[tokio::test]
+    async fn load_limits_large_batches_to_each_workers_remaining_keys() {
+        let (url, puts) = spawn_ingest_harness(IngestFault::UnavailableFirst(0)).await;
+        let mut args = sample_args();
+        args.client.url = url;
+        args.keys = NonZeroU64::new(2).unwrap();
+        args.concurrency = NonZeroUsize::new(2).unwrap();
+        args.batch_size = NonZeroUsize::MAX;
+
+        run(args).await.expect("load two single-key batches");
+        assert_eq!(puts.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

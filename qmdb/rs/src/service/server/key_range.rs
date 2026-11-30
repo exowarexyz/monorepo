@@ -4,7 +4,7 @@ use super::{encode, key_lookup::decode_key, qmdb_error_to_connect};
 use crate::{
     proof::RawKeyRangeProof,
     service::proto::qmdb::v1::{GetRangeRequest, GetRangeResponse, OrderedKeyRangeService},
-    QmdbError,
+    QmdbError, MAX_RANGE_LIMIT,
 };
 use commonware_codec::{Codec, Encode, Read};
 use commonware_storage::{
@@ -77,8 +77,11 @@ where
         let reader = self.reader.clone();
         let key_cfg = self.key_cfg.clone();
         async move {
-            let limit = NonZeroU32::new(request.limit)
-                .ok_or_else(|| qmdb_error_to_connect(QmdbError::InvalidRangeLength))?;
+            let limit = NonZeroU32::new(request.limit).ok_or_else(|| {
+                connectrpc::ConnectError::invalid_argument(format!(
+                    "limit must be in 1..={MAX_RANGE_LIMIT}"
+                ))
+            })?;
             let start_key = decode_key::<R::Key>(request.start_key, &key_cfg)?;
             let end_key = request
                 .end_key

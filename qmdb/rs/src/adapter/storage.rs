@@ -21,7 +21,7 @@ use std::{
     sync::Arc,
 };
 
-/// GetMany batch size that returns `keys` keys in one frame. `keys` must not be zero.
+/// Requested GetMany frame size for `keys` keys. `keys` must not be zero.
 pub(crate) fn get_many_batch_size(keys: usize) -> NonZeroU32 {
     NonZeroU32::new(u32::try_from(keys).unwrap_or(u32::MAX)).expect("get_many needs a key")
 }

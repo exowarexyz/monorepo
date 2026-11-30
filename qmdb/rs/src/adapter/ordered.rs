@@ -17,7 +17,7 @@ use crate::{
         VerifiedKeyValue, VerifiedOperationRange,
     },
     request::validate_key_range,
-    PublishedWatermark, VersionedValue,
+    PublishedWatermark, VersionedValue, MAX_RANGE_LIMIT,
 };
 use commonware_codec::{Codec, Copying, Decode, Encode};
 use commonware_cryptography::Hasher;
@@ -34,8 +34,6 @@ use commonware_utils::range::contains_cyclic;
 use exoware_sdk::{keys::Key, PrefixedStoreClient, RangeMode, ReadSession};
 use std::{collections::BTreeSet, marker::PhantomData, num::NonZeroU32, sync::Arc};
 
-/// Maximum number of entries in one key range proof request.
-const MAX_RANGE_LIMIT: u32 = 1000;
 /// Update-index rows in a walk's first request. An exclusion walk usually
 /// reads the probed key's own overwritten or deleted versions and stops at
 /// its neighbour's newest one.

@@ -80,14 +80,14 @@ pub struct Args {
     #[arg(long, value_enum, default_value_t = Scenario::Balanced)]
     scenario: Scenario,
     /// Range query length for scan-heavy workloads.
-    #[arg(long, default_value_t = 25)]
-    scan_length: usize,
+    #[arg(long, default_value = "25")]
+    scan_length: NonZeroUsize,
     /// Key distribution strategy for read/scan operations.
     #[arg(long, value_enum, default_value_t = KeyDistribution::Uniform)]
     key_dist: KeyDistribution,
     /// Size of "latest" key window for recency-tuned workloads.
-    #[arg(long, default_value_t = 5_000)]
-    latest_window: u64,
+    #[arg(long, default_value = "5000")]
+    latest_window: NonZeroU64,
     /// Probability of sampling from latest window when key-dist=latest.
     #[arg(long, default_value_t = 0.90)]
     latest_prob: f64,
@@ -810,9 +810,9 @@ mod tests {
                         write_ratio: 0.1,
                         scan_ratio: 0.5,
                     },
-                    25,
+                    NonZeroUsize::new(25).unwrap(),
                     KeyDistribution::Latest,
-                    500,
+                    NonZeroU64::new(500).unwrap(),
                     0.8,
                     0.99,
                 )
@@ -843,9 +843,9 @@ mod tests {
             batch_size: DEFAULT_INGEST_BATCH_SIZE,
             concurrency: NonZeroUsize::new(8).unwrap(),
             scenario: Scenario::Balanced,
-            scan_length: 25,
+            scan_length: NonZeroUsize::new(25).unwrap(),
             key_dist: KeyDistribution::Uniform,
-            latest_window: 5_000,
+            latest_window: NonZeroU64::new(5_000).unwrap(),
             latest_prob: 0.90,
             zipf_theta: 0.99,
             read_ratio: None,
@@ -972,8 +972,15 @@ mod tests {
             write_ratio: 0.5,
             scan_ratio: 0.0,
         };
-        let workload = WorkloadSpec::new(mix, 1, KeyDistribution::Latest, 10, 1.0, 0.99)
-            .expect("latest workload should validate");
+        let workload = WorkloadSpec::new(
+            mix,
+            NonZeroUsize::MIN,
+            KeyDistribution::Latest,
+            NonZeroU64::new(10).unwrap(),
+            1.0,
+            0.99,
+        )
+        .expect("latest workload should validate");
         let mut replay = WorkerPlan::new(
             seed,
             0,
@@ -1012,7 +1019,7 @@ mod tests {
         args.batch_size = NonZeroUsize::new(batch_size).unwrap();
         args.concurrency = NonZeroUsize::new(1).unwrap();
         args.key_dist = KeyDistribution::Latest;
-        args.latest_window = 10;
+        args.latest_window = NonZeroU64::new(10).unwrap();
         args.latest_prob = 1.0;
         args.read_ratio = Some(mix.read_ratio);
         args.write_ratio = Some(mix.write_ratio);
@@ -1056,7 +1063,7 @@ mod tests {
         args.batch_size = NonZeroUsize::new(3).unwrap();
         args.concurrency = NonZeroUsize::new(1).unwrap();
         args.key_dist = KeyDistribution::Latest;
-        args.latest_window = 10;
+        args.latest_window = NonZeroU64::new(10).unwrap();
         args.latest_prob = 1.0;
         args.read_ratio = Some(0.5);
         args.write_ratio = Some(0.5);
@@ -1082,7 +1089,7 @@ mod tests {
     async fn scan_operations_send_prefix_bound_and_limit_and_count_rows() {
         let (url, ranges) = spawn_query_harness().await;
         let initial_keys = 100;
-        let scan_length = 7;
+        let scan_length = NonZeroUsize::new(7).unwrap();
         let batch_size = 3;
         let mix = crate::workload::WorkloadMix {
             read_ratio: 0.0,
@@ -1093,7 +1100,7 @@ mod tests {
             mix,
             scan_length,
             KeyDistribution::Uniform,
-            5_000,
+            NonZeroU64::new(5_000).unwrap(),
             0.90,
             0.99,
         )
@@ -1138,7 +1145,7 @@ mod tests {
             [CapturedRange {
                 start: expected_start.to_vec(),
                 end: expected_end.to_vec(),
-                limit: Some(scan_length as u32),
+                limit: Some(scan_length.get() as u32),
             }]
         );
         assert_eq!(report.operations, 1);

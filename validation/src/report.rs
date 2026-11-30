@@ -451,6 +451,7 @@ fn temporary_output_path(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::workload::{KeyDistribution, WorkloadMix};
+    use std::num::{NonZeroU64, NonZeroUsize};
 
     #[derive(Debug, Deserialize)]
     struct ParsedBenchReportJson {
@@ -483,9 +484,9 @@ mod tests {
                         write_ratio: 0.3,
                         scan_ratio: 0.0,
                     },
-                    scan_length: 25,
+                    scan_length: NonZeroUsize::new(25).unwrap(),
                     key_dist: KeyDistribution::Uniform,
-                    latest_window: 5_000,
+                    latest_window: NonZeroU64::new(5_000).unwrap(),
                     latest_prob: 0.9,
                     zipf_theta: 0.99,
                 },

@@ -3,7 +3,11 @@ use anyhow::{ensure, Context};
 use clap::ValueEnum;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
-use std::{num::NonZeroUsize, ops::Range, sync::Arc};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    ops::Range,
+    sync::Arc,
+};
 
 /// Default seed used when the caller does not provide one.
 pub const DEFAULT_BENCH_RNG_SEED: u64 = 0x5eed_c0de;
@@ -54,11 +58,11 @@ pub struct WorkloadSpec {
     /// Operation mix used by every worker.
     pub mix: WorkloadMix,
     /// Maximum number of physical rows returned by a generated scan.
-    pub scan_length: usize,
+    pub scan_length: NonZeroUsize,
     /// Distribution used when selecting existing-key indexes.
     pub key_dist: KeyDistribution,
     /// Width of the recency window used by latest-biased sampling.
-    pub latest_window: u64,
+    pub latest_window: NonZeroU64,
     /// Probability of sampling from the latest window.
     pub latest_prob: f64,
     /// Skew parameter used by Zipfian sampling.
@@ -143,9 +147,9 @@ impl WorkloadSpec {
     /// Constructs and validates a workload spec from normalized inputs.
     pub fn new(
         mix: WorkloadMix,
-        scan_length: usize,
+        scan_length: NonZeroUsize,
         key_dist: KeyDistribution,
-        latest_window: u64,
+        latest_window: NonZeroU64,
         latest_prob: f64,
         zipf_theta: f64,
     ) -> anyhow::Result<Self> {
@@ -175,7 +179,6 @@ impl WorkloadSpec {
             (0.0..=1.0).contains(&self.mix.scan_ratio),
             "scan_ratio must be in [0, 1]"
         );
-        ensure!(self.scan_length > 0, "scan_length must be > 0");
         ensure!(
             (0.0..=1.0).contains(&self.latest_prob),
             "latest_prob must be in [0, 1]"
@@ -184,7 +187,6 @@ impl WorkloadSpec {
             self.zipf_theta > 0.0 && self.zipf_theta < 1.0,
             "zipf_theta must be in (0, 1)"
         );
-        ensure!(self.latest_window > 0, "latest_window must be > 0");
         ensure!(
             approx_eq(
                 self.mix.read_ratio + self.mix.write_ratio + self.mix.scan_ratio,
@@ -277,7 +279,7 @@ impl WorkerPlan {
 
             return Operation::Scan {
                 start,
-                limit: self.spec.scan_length,
+                limit: self.spec.scan_length.get(),
             };
         }
 
@@ -449,7 +451,7 @@ impl WorkerPlan {
                     self.prior_written_key_index(initial_keys, window.last_write_number)
                 })
                 .unwrap_or_else(|| initial_keys.saturating_sub(1));
-            latest_key.saturating_sub(self.spec.latest_window.saturating_sub(1))
+            latest_key.saturating_sub(self.spec.latest_window.get() - 1)
         } else {
             0
         };
@@ -621,9 +623,9 @@ mod tests {
                 write_ratio: 0.1,
                 scan_ratio: 0.5,
             },
-            25,
+            nz(25),
             KeyDistribution::Uniform,
-            5_000,
+            NonZeroU64::new(5_000).unwrap(),
             0.9,
             0.99,
         )
@@ -731,7 +733,7 @@ mod tests {
         let window = 100;
         let spec = WorkloadSpec {
             key_dist: KeyDistribution::Latest,
-            latest_window: window,
+            latest_window: NonZeroU64::new(window).unwrap(),
             latest_prob: 1.0,
             ..sample_spec()
         };
@@ -924,9 +926,9 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.0,
             },
-            1,
+            nz(1),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
@@ -957,9 +959,9 @@ mod tests {
     fn same_workload_config_and_seed_replays_logical_operations() {
         let spec = WorkloadSpec::new(
             resolve_mix(Scenario::ScanHeavy, None, None, None).unwrap(),
-            32,
+            nz(32),
             KeyDistribution::Latest,
-            1_000,
+            NonZeroU64::new(1_000).unwrap(),
             0.8,
             0.99,
         )
@@ -990,9 +992,9 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.0,
             },
-            25,
+            nz(25),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
@@ -1037,9 +1039,9 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.0,
             },
-            25,
+            nz(25),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
@@ -1108,9 +1110,9 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.0,
             },
-            25,
+            nz(25),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
@@ -1141,9 +1143,9 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.5,
             },
-            25,
+            nz(25),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
@@ -1174,9 +1176,9 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.0,
             },
-            25,
+            nz(25),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )

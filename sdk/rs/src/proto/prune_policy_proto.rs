@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_and_validate_rejects_invalid_policy_document() {
+    fn parse_rejects_zero_keep_latest_count() {
         use buffa::{view::MessageView as _, Message as _};
 
         let policy = PrunePolicy {
@@ -308,7 +308,8 @@ mod tests {
         let bytes = request.encode_to_vec();
         let view = PruneRequestView::decode_view(&bytes).expect("decode view");
 
-        let err = parse_and_validate_policy_document(&view).expect_err("invalid policy");
+        let err =
+            parse_prune_policy_document_from_prune_request_view(&view).expect_err("zero count");
 
         assert!(err.contains("keep_latest count must be > 0"));
     }

@@ -2362,7 +2362,7 @@ mod tests {
     async fn prune_rejects_invalid_policy_before_engine_prune() {
         let prune = Arc::new(PruneOnlyEngine::default());
         let connect = PruneConnect::new(PruneState::new(prune.clone()));
-        let request = prune_request(vec![keys_keep_latest_policy(0)]);
+        let request = prune_request(vec![keys_keep_latest_policy(1)]);
 
         let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
         let err = PruneApi::prune(&connect, Context::default(), request)
@@ -2370,6 +2370,10 @@ mod tests {
             .expect_err("invalid prune");
 
         assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
+        assert_eq!(
+            err.message.as_deref(),
+            Some("keep_latest requires order_by to be configured")
+        );
         assert_eq!(prune.applied_count(), 0);
     }
 
