@@ -456,20 +456,21 @@ impl OwnedRocksIterator {
 struct RocksRangeScanState {
     iterator: OwnedRocksIterator,
     start: Bytes,
-    end: Bytes,
     limit: usize,
     forward: bool,
     /// Whether a reverse scan compares each key with `start`, because the iterator has no bound
     /// that stands for it.
     checks_start: bool,
-    /// Whether the iterator has sought. It then stands on the row returned last.
-    sought: bool,
+    /// Whether the iterator stands on a row that no page has returned. The seek leaves it so.
+    unread: bool,
     emitted: usize,
     done: bool,
 }
 
 impl RocksRangeScanState {
-    /// Creates the scan of a range. Its iterator seeks when the first row is wanted.
+    /// Creates the scan of a range and seeks its iterator to the first row. The seek runs on the
+    /// caller's thread, as the lookup of a point read does. A scan with a limit of zero does not
+    /// seek.
     ///
     /// ```text
     ///   stored order         e      d      c      b      a
@@ -517,30 +518,40 @@ impl RocksRangeScanState {
                 Some(_) => checks_start = true,
             }
         }
+        let mut iterator = OwnedRocksIterator::new(snapshot, options);
+        let done = limit == 0;
+        if !done {
+            if forward {
+                iterator.iter.seek_for_prev(&start);
+            } else if end.is_empty() {
+                iterator.iter.seek_to_first();
+            } else {
+                iterator.iter.seek(&end);
+            }
+        }
         Self {
-            iterator: OwnedRocksIterator::new(snapshot, options),
+            iterator,
             start,
-            end,
             limit,
             forward,
             checks_start,
-            sought: false,
+            unread: !done,
             emitted: 0,
-            done: limit == 0,
+            done,
         }
     }
 
-    /// Moves the iterator onto the next row of the scan. The first move is the seek.
+    /// Moves the iterator onto the next row of the scan, unless it stands on a row that no page
+    /// has returned.
     fn advance(&mut self) {
-        let iter = &mut self.iterator.iter;
-        match (self.sought, self.forward) {
-            (false, true) => iter.seek_for_prev(&self.start),
-            (false, false) if self.end.is_empty() => iter.seek_to_first(),
-            (false, false) => iter.seek(&self.end),
-            (true, true) => iter.prev(),
-            (true, false) => iter.next(),
+        if std::mem::take(&mut self.unread) {
+            return;
         }
-        self.sought = true;
+        if self.forward {
+            self.iterator.iter.prev();
+        } else {
+            self.iterator.iter.next();
+        }
     }
 
     /// Reads one page and stops at the range or item limit. The iterator moves only when another
