@@ -909,7 +909,8 @@ struct Writer {
 }
 
 thread_local! {
-    /// Whether this thread belongs to a write pipeline, of any store. `Drop for Writer` reads it.
+    /// Whether [`spawn_writer_thread`] started this thread, for any store. `Drop for Writer`
+    /// reads it.
     static ON_WRITER_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -1458,10 +1459,7 @@ fn stage_wave(ingest_dir: &Path, wave: QueuedWave) -> PreparedWrite {
     let (log_result, state_result) = thread::scope(|scope| {
         let state_task = thread::Builder::new()
             .name(format!("{WRITER_THREAD_PREFIX}stage"))
-            .spawn_scoped(scope, || {
-                ON_WRITER_THREAD.set(true);
-                stage_state_file(&state, rows)
-            })
+            .spawn_scoped(scope, || stage_state_file(&state, rows))
             .expect("failed to spawn SST staging thread");
         let log_result = stage_log_file(&log, sequence, rows);
         (
