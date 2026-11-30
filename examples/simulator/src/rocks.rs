@@ -57,10 +57,7 @@
 //! Each log row is ingested as its own file, bracketed by sentinel keys with empty values so that
 //! ingestion and the oldest-retained lookup can skip its payload block (see `stage_log_file`).
 //! RocksDB rebuilds a column family's file list on every ingestion into it, so commits slow down
-//! as the families gain files. A log file lands in the bottom level, unless a file below it has a
-//! recorded upper bound equal to the new file's first key. Only a store that still holds a range
-//! tombstone has such a file. The new file then lands in a level above the bottom, and it can
-//! join a merge of the run listed before it.
+//! as the families gain files. A log file lands in the bottom level.
 //!
 //! ```text
 //!   log family, bottom level, without the merge
@@ -80,8 +77,7 @@
 //!
 //! `commit` wakes the merge every `log_merge_files` groups, 1,024 by default (see
 //! `plan_log_merge`). The merge copies each row with its sentinels, evicted rows included. The
-//! store writes no range tombstone. One that a store already holds still hides the rows under it,
-//! and a merge whose run it overlaps drops them.
+//! store writes no range tombstone.
 //!
 //! # Floor and retention
 //!
@@ -105,8 +101,7 @@
 //! inside stays, evicted rows included, until the cutoff has passed the last key it records.
 //!
 //! A step leaves a dead file that is in a running compaction. What that compaction writes in its
-//! place can go in a later step. No step drops a file in level zero, and such a file leaves only
-//! when a compaction moves it.
+//! place can go in a later step.
 //!
 //! `open` derives the frontier from the newest log row on disk and the state floor, a meta row
 //! that an eviction step raises to the published frontier before it drops a file. So the frontier
@@ -322,9 +317,7 @@ const LOG_MERGE_TARGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const LOG_MERGE_SMALL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Most bytes of bottom-level files one merge selects. This bounds a merge's temporary disk use
-/// and the size of each merge a closing store waits for, unless a range tombstone that the store
-/// already holds overlaps the run and widens the compaction to every file it covers. The value
-/// is a round number.
+/// and the size of each merge a closing store waits for. The value is a round number.
 const LOG_MERGE_PASS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Most files per pass, four times the default trigger. RocksDB picks them in quadratic time
@@ -1372,10 +1365,8 @@ fn plan_log_merge(files: &[LogFile], trigger: usize) -> Option<Range<usize>> {
 //
 // RocksDB swaps a compaction's output files for its inputs in one manifest edit, so a reader or
 // a crash sees either the old files or the new ones, and every row stays readable by key. The
-// compaction copies every row and sentinel, evicted ones included, except those under a range
-// tombstone that the store already holds. Files ingested meanwhile sort above the range. They
-// stay out of the compaction, unless one lands above the bottom level beside the run (see the
-// module docs).
+// compaction copies every row and sentinel, evicted ones included. Files ingested meanwhile
+// sort above the range. They stay out of the compaction.
 fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
     let files = bottom_log_files(db)?;
     let Some(run) = plan_log_merge(&files, trigger) else {
@@ -1387,12 +1378,7 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
     let mut options = CompactOptions::default();
 
     // By default a manual compaction skips files that are already in the bottom level, and `Force`
-    // makes it rewrite them. The store writes no range tombstone, and a store can hold one all the
-    // same. When one overlaps the run, RocksDB first rewrites the bottom-level files under the
-    // tombstone without their deleted rows, and `Force` then merges that output with the rest of
-    // the run. That copies the surviving rows of those files twice and leaves the run merged after
-    // one call. `ForceOptimized` copies them once and leaves that output apart from the rest of
-    // the run.
+    // makes it rewrite them.
     options.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
 
     let start = &files[run.start].start;
@@ -1428,9 +1414,9 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
 /// ```
 ///
 /// RocksDB drops each file of levels one to the bottom whose recorded key range lies in the
-/// range, end key included, without reading it. It leaves a file that the range cuts, a file in
-/// level zero and a file in a running compaction. What that compaction writes in place of a dead
-/// file can go in a later step. A file in level zero leaves only when a compaction moves it.
+/// range, end key included, without reading it. It leaves a file that the range cuts and a file
+/// in a running compaction. What that compaction writes in place of a dead file can go in a later
+/// step.
 ///
 /// The cutoff is at most one above the published frontier. So the range ends below the row of a
 /// group whose state is not applied yet, and `open` can replay that row.
@@ -2237,10 +2223,8 @@ fn state_order_error(path: &Path, error: rocksdb::Error) -> String {
 }
 
 /// Options for the log column family and for the log files staged for ingestion into it. Log rows
-/// have increasing keys and land in the bottom level. A file whose first key equals the recorded
-/// upper bound of a file below it, which only a range tombstone leaves, lands in a level above
-/// the bottom and can join a merge of the run listed before it. The merge cuts its output at
-/// about `LOG_MERGE_TARGET_BYTES`.
+/// have increasing keys and land in the bottom level. The merge cuts its output at about
+/// `LOG_MERGE_TARGET_BYTES`.
 fn log_cf_options() -> Options {
     let mut opts = Options::default();
     opts.set_compression_type(DBCompressionType::None);
@@ -5472,24 +5456,6 @@ mod tests {
         );
     }
 
-    /// Deletes the log rows below `cutoff` with a range tombstone and stores the published
-    /// frontier as the state floor, in one unsynced batch. The store writes no range tombstone,
-    /// and a store that holds one has it from a batch like this.
-    fn seed_range_tombstone(store: &RocksStore, cutoff: u64) {
-        let mut batch = rocksdb::WriteBatch::default();
-        batch.put_cf(
-            store.meta_cf(),
-            SEQ_META_KEY,
-            store.current_sequence().to_le_bytes(),
-        );
-        batch.delete_range_cf(
-            store.log_cf(),
-            &sequence_log_key(0)[..],
-            &log_head_sentinel(cutoff)[..],
-        );
-        store.db.write(batch).expect("seed range tombstone");
-    }
-
     /// An eviction step drops the files below the cutoff. The oldest retained file is outside
     /// the dropped range, so it keeps its name and is not rewritten.
     #[tokio::test]
@@ -6000,46 +5966,6 @@ mod tests {
                 store.get_raw(&key).expect("get").as_deref(),
                 Some(&value[..])
             );
-        }
-    }
-
-    #[tokio::test]
-    async fn log_merge_joins_a_file_that_a_range_tombstone_cut_with_its_neighbor() {
-        let dir = tempdir().expect("tempdir");
-
-        // The default trigger is far above nine files, so the merge worker stays idle and the
-        // test runs each merge itself.
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        for sequence in 1..=8 {
-            store.put_batch(small_batch(sequence)).await.expect("put");
-        }
-        assert_eq!(merge_log_run(&store.db, 8), Ok(true));
-        store.put_batch(small_batch(9)).await.expect("put");
-        assert_eq!(log_files(&store).len(), 2);
-
-        // A range tombstone over the rows below sequence 5 ends inside the merged file, and it
-        // is still in the memtable when the next merge compacts the run of two.
-        seed_range_tombstone(&store, 5);
-
-        // One call joins the two files. A run of two that stayed two files would be planned
-        // again at every wake-up, ahead of every newer run.
-        assert_eq!(merge_log_run(&store.db, 2), Ok(true));
-        assert_eq!(log_files(&store).len(), 1);
-
-        // The merged file holds exactly the rows that the tombstone left.
-        assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
-            Some(5)
-        );
-        assert_eq!(log_file_keys_present(&store, 4), [false; 3]);
-        for sequence in 5..=9 {
-            let batch = store
-                .get_batch(sequence)
-                .await
-                .expect("get batch")
-                .unwrap_or_else(|| panic!("batch {sequence} must be retained"));
-            assert_eq!(batch_entries(batch), small_batch(sequence));
-            assert_eq!(log_file_keys_present(&store, sequence), [true; 3]);
         }
     }
 
@@ -7618,50 +7544,5 @@ mod tests {
                 .expect("put"),
             BATCHES + 1
         );
-    }
-
-    /// A store that holds a range tombstone over its evicted rows and no log floor row reopens
-    /// with the same oldest retained batch, with the rule that evicted them and without a rule.
-    #[tokio::test]
-    async fn store_with_a_range_tombstone_reopens_with_the_same_oldest_batch() {
-        for rule in [Some(RetentionPolicy::KeepLatest { count: 2 }), None] {
-            let dir = tempdir().expect("tempdir");
-            {
-                let store = RocksStore::open(dir.path(), None).expect("open db");
-                for sequence in 1..=6 {
-                    store.put_batch(small_batch(sequence)).await.expect("put");
-                }
-
-                // The store closes with the rule row, the state floor and a tombstone over
-                // batches 1 to 4 in its memtables, and without a log floor row.
-                if let Some(rule) = &rule {
-                    store
-                        .db
-                        .put_cf(store.meta_cf(), RETENTION_META_KEY, rule.encode())
-                        .expect("seed rule row");
-                }
-                seed_range_tombstone(&store, 5);
-            }
-
-            // The tombstone still hides the rows, and the rule gives the same cutoff.
-            let store = RocksStore::open(dir.path(), None).expect("reopen db");
-            assert_eq!(store.current_sequence(), 6);
-            assert_eq!(
-                store.oldest_retained_batch().await.expect("oldest"),
-                Some(5),
-                "oldest batch under {rule:?}"
-            );
-            assert!(store.get_batch(4).await.expect("get").is_none());
-            for sequence in 5..=6 {
-                assert!(store.get_batch(sequence).await.expect("get").is_some());
-            }
-
-            // The next group moves the cutoff of the rule, and without a rule nothing moves.
-            store.put_batch(small_batch(7)).await.expect("put");
-            assert_eq!(
-                store.oldest_retained_batch().await.expect("oldest"),
-                Some(if rule.is_some() { 6 } else { 5 })
-            );
-        }
     }
 }
