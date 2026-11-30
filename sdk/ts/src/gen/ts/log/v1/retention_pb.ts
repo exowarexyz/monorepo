@@ -138,8 +138,8 @@ export const RetentionPolicySchema: GenMessage<RetentionPolicy> = /*@__PURE__*/
  */
 export type SetRetentionRequest = Message<"log.retention.v1.SetRetentionRequest"> & {
   /**
-   * The rule to install. Absent -> clear the rule: no further batch is
-   * evicted, and the batches already evicted stay evicted.
+   * The rule to install. Absent -> clear the rule: the batches already evicted
+   * stay evicted.
    *
    * @generated from field: log.retention.v1.RetentionPolicy policy = 1;
    */
