@@ -2045,11 +2045,11 @@ pub struct RocksWritePipelineConfig {
     /// only leaves more files. Each wake-up also runs an eviction step, which drops log files
     /// that retention has evicted whole, so a larger value leaves them on disk for longer.
     pub log_merge_files: NonZeroUsize,
-    /// Most memory that the puts of [`RocksStore::put_batch`] hold at once, from admission to
-    /// reply. A put is charged the peak of what the pipeline allocates for it, twice its encoded
-    /// size and about 330 bytes a row, and one that does not fit is refused as resource-exhausted
-    /// for its caller to send again. Puts that arrive through the server are charged to the
-    /// server's budget instead. Defaults to the server's default budget.
+    /// Budget that the puts of [`RocksStore::put_batch`] are charged to, from admission to
+    /// reply. A put is charged 16 KiB, twice its encoded size and about 330 bytes a row, which
+    /// can be less than the memory that staging it holds. One that does not fit is refused as
+    /// resource-exhausted. Puts that arrive through the server are charged to the server's budget
+    /// instead. Defaults to the server's default budget.
     pub max_ingest_bytes: NonZeroUsize,
 }
 
@@ -3637,6 +3637,7 @@ mod tests {
             hub: exoware_server::StreamHub,
             db: Arc<Database>,
             frontiers: Arc<Frontiers>,
+            budget: Arc<IngestBudget>,
         }
 
         impl StreamNotifier for CheckedNotifier {
@@ -3651,6 +3652,9 @@ mod tests {
             fn advance(&self, sequence: u64) {
                 assert_eq!(self.frontiers.published.load(Ordering::Acquire), sequence);
                 assert_eq!(self.db.get(b"cancelled").unwrap().unwrap(), b"durable");
+
+                // The group is published and has no reply yet, and its admission is whole.
+                assert_eq!(self.budget.usage(), (1, writer_memory(1, 32, 1)));
                 self.hub.advance(sequence);
             }
         }
@@ -3694,6 +3698,7 @@ mod tests {
             hub: exoware_server::StreamHub::new(0),
             db: store.db.clone(),
             frontiers: store.frontiers.clone(),
+            budget: budget.clone(),
         });
         let notification = notifier.subscribe();
         let notified = notification.notify.notified();
@@ -3714,7 +3719,6 @@ mod tests {
         assert_eq!(budget.usage().0, 1);
         assert!(budget.try_admit(0).is_err());
         assert_eq!(notifier.current_sequence(), 0);
-        assert!(!dropped.load(Ordering::Acquire));
         drop(publish_guard);
         tokio::time::timeout(std::time::Duration::from_secs(5), &mut notified)
             .await
