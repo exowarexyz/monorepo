@@ -27,7 +27,7 @@
   ],
   "scripts": {
     "build:proto": "buf generate --template buf.gen.yaml",
-    "build": "npm run build:proto && rm -rf dist && tsc",
+    "build": "rm -rf dist && tsc",
     "lint": "tsc --noEmit",
     "prepublishOnly": "npm run build",
     "test": "npm run build && node --test tests/*.test.mjs"
