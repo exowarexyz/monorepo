@@ -230,8 +230,8 @@ use rocksdb::{
     compaction_filter_factory::{CompactionFilterContext, CompactionFilterFactory},
     BlockBasedOptions, BottommostLevelCompaction, ColumnFamily, ColumnFamilyDescriptor,
     CompactOptions, CompactionDecision, DBCompactionStyle, DBCompressionType, DBIterator,
-    DBRecoveryMode, Direction, IngestExternalFileOptions, IteratorMode, Options, Snapshot,
-    SstFileWriter, WriteOptions, DB,
+    Direction, IngestExternalFileOptions, IteratorMode, Options, Snapshot, SstFileWriter,
+    WriteOptions, DB,
 };
 use std::{
     cell::Cell,
@@ -2066,10 +2066,10 @@ impl Default for RocksWritePipelineConfig {
     }
 }
 
-/// The RocksDB settings a deployment chooses, used by [`RocksStore::open`]. The store sets every
-/// other RocksDB option itself (see `db_options`), so no setting here changes what a reopened
-/// store recovers. RocksDB counts open files and jobs in a signed 32-bit integer, and the open
-/// fails for a setting of either above that range.
+/// The RocksDB settings a deployment chooses, used by [`RocksStore::open`]. Every other RocksDB
+/// option is set by the store or left at RocksDB's default (see `db_options`), so no setting
+/// here changes what a reopened store recovers. RocksDB counts open files and jobs in a signed
+/// 32-bit integer, and the open fails for a setting of either above that range.
 ///
 /// A successful open also sizes the bottom-priority pool of the process-wide default environment
 /// to `BOTTOM_POOL_THREADS` threads, whatever its size was. Every database on that environment
@@ -2140,46 +2140,30 @@ pub struct RocksConfig {
 }
 
 /// Database-wide options, built on `base`. `open` reads the store's meta rows back from the WAL,
-/// where they stay until a flush, so the options that recovery and the WAL depend on are set
-/// here whatever RocksDB's defaults are. Without the retention rule or the log floor a reopened
+/// where they stay until a flush, so the store relies on RocksDB's defaults for the options that
+/// recovery and the WAL depend on. Without the retention rule or the log floor a reopened
 /// store would serve batches it had evicted, and without the state floor it could start at a
 /// frontier below sequences it has issued.
 ///
 /// Fails for a setting that RocksDB's `int` cannot hold.
 fn db_options(mut base: Options, engine: &RocksEngineConfig) -> Result<Options, String> {
-    // Recovery replays the WAL, and it flushes what it replayed before the store serves. A row
-    // that an earlier process wrote and did not sync is then durable before a read applies it.
-    // The binding has no setter for either option, so RocksDB parses them.
-    let mut opts = base
-        .get_options_from_string("best_efforts_recovery=false;avoid_flush_during_recovery=false")
-        .expect("RocksDB must know its recovery options");
-
-    // The replay stops at the first record a crash left incomplete and keeps every record
-    // before it. A synced write is whole on disk before the store replies to its request.
-    opts.set_wal_recovery_mode(DBRecoveryMode::PointInTime);
-
-    // RocksDB records a failed write to the WAL as a background error, unless the failure is a
-    // busy or an incomplete write, and fails later writes while that error stands. Without the
-    // option it clears the file's error and goes on appending, so a row could be acknowledged
-    // behind a damaged record.
-    opts.set_paranoid_checks(true);
-    opts.create_if_missing(true);
-    opts.create_missing_column_families(true);
+    base.create_if_missing(true);
+    base.create_missing_column_families(true);
 
     // The deployment's settings. RocksDB takes -1 files as no limit.
     let int = |name: &str, count: NonZeroU32| {
         i32::try_from(count.get())
             .map_err(|_| format!("{name} must be at most {}, got {count}", i32::MAX))
     };
-    opts.set_max_open_files(match engine.max_open_files {
+    base.set_max_open_files(match engine.max_open_files {
         Some(files) => int("max_open_files", files)?,
         None => -1,
     });
-    opts.set_max_background_jobs(int("max_background_jobs", engine.max_background_jobs)?);
-    opts.set_max_subcompactions(engine.max_subcompactions.get());
-    opts.set_bytes_per_sync(engine.bytes_per_sync);
-    opts.set_compaction_readahead_size(engine.compaction_readahead_size);
-    Ok(opts)
+    base.set_max_background_jobs(int("max_background_jobs", engine.max_background_jobs)?);
+    base.set_max_subcompactions(engine.max_subcompactions.get());
+    base.set_bytes_per_sync(engine.bytes_per_sync);
+    base.set_compaction_readahead_size(engine.compaction_readahead_size);
+    Ok(base)
 }
 
 /// Options for the state column family. Ingested state SSTs can overlap one another, so compaction
@@ -6246,35 +6230,6 @@ mod tests {
         }
     }
 
-    /// The database opens with the options that recovery and the WAL depend on, whatever the
-    /// options it is built on say.
-    #[test]
-    fn database_options_pin_recovery_over_their_base() {
-        let dir = tempdir().expect("tempdir");
-
-        // The base holds the opposite of each pinned value.
-        let mut config = RocksConfig::default();
-        config.base = config
-            .base
-            .get_options_from_string("best_efforts_recovery=true;avoid_flush_during_recovery=true")
-            .expect("RocksDB must know its recovery options");
-        config
-            .base
-            .set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);
-        config.base.set_paranoid_checks(false);
-        let _store = RocksStore::open(dir.path(), Some(config)).expect("open db");
-        assert_option_lines(
-            &options_file(dir.path()),
-            "[DBOptions]",
-            &[
-                "best_efforts_recovery=false".to_string(),
-                "avoid_flush_during_recovery=false".to_string(),
-                "wal_recovery_mode=kPointInTimeRecovery".to_string(),
-                "paranoid_checks=true".to_string(),
-            ],
-        );
-    }
-
     /// Where a deployment sets nothing, the database opens with the default settings.
     #[test]
     fn database_options_apply_the_default_settings() {
@@ -6289,6 +6244,10 @@ mod tests {
                 "max_subcompactions=1".to_string(),
                 "bytes_per_sync=0".to_string(),
                 "compaction_readahead_size=2097152".to_string(),
+                "best_efforts_recovery=false".to_string(),
+                "avoid_flush_during_recovery=false".to_string(),
+                "wal_recovery_mode=kPointInTimeRecovery".to_string(),
+                "paranoid_checks=true".to_string(),
             ],
         );
     }
