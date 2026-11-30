@@ -105,8 +105,8 @@
 //! inside stays, evicted rows included, until the cutoff has passed the last key it records.
 //!
 //! A step leaves a dead file that is in a running compaction. What that compaction writes in its
-//! place can go in a later step, after the cutoff rises or the store reopens. No step drops a
-//! file in level zero, and such a file leaves only when a compaction moves it.
+//! place can go in a later step. No step drops a file in level zero, and such a file leaves only
+//! when a compaction moves it.
 //!
 //! `open` derives the frontier from the newest log row on disk and the state floor, a meta row
 //! that an eviction step raises to the published frontier before it drops a file. So the frontier
@@ -1390,9 +1390,8 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Runs one eviction step and returns the cutoff it used, the one that the dead log files are
-/// dropped up to. `evicted` is the cutoff of the caller's last step, and the step does nothing
-/// unless the cutoff is above it.
+/// Runs one eviction step, which drops the dead log files up to the cutoff. The step does
+/// nothing while the cutoff is at most 1.
 ///
 /// ```text
 ///   sequence     1 ........... 40 | 41 ........... 55 | 56 | 57 | .. | 64
@@ -1407,8 +1406,7 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
 /// RocksDB drops each file of levels one to the bottom whose recorded key range lies in the
 /// range, end key included, without reading it. It leaves a file that the range cuts, a file in
 /// level zero and a file in a running compaction. What that compaction writes in place of a dead
-/// file can go in a later step, after the cutoff rises or the store reopens. A file in level
-/// zero leaves only when a compaction moves it.
+/// file can go in a later step. A file in level zero leaves only when a compaction moves it.
 ///
 /// The cutoff is at most one above the published frontier. So the range ends below the row of a
 /// group whose state is not applied yet, and `open` can replay that row.
@@ -1430,12 +1428,13 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
 /// The state floor stands in for the log rows when none is left to derive the frontier from. The
 /// worker is the only writer of the state floor and the frontier only rises, so the state floor
 /// never falls.
-fn evict_log_files(db: &DB, frontiers: &Frontiers, evicted: u64) -> Result<u64, String> {
-    // Take the cutoff and the frontier from one reading. Only a cutoff that rose starts a step.
+fn evict_log_files(db: &DB, frontiers: &Frontiers) -> Result<(), String> {
+    // Take the cutoff and the frontier from one reading. Sequences start at 1, so nothing is
+    // below a cutoff of 1.
     let (cutoff, published) = frontiers.retained();
     let cutoff = cutoff.min(published.saturating_add(1));
-    if cutoff <= evicted {
-        return Ok(evicted);
+    if cutoff <= 1 {
+        return Ok(());
     }
 
     // Store the state floor. Every group at or below `published` has its state applied.
@@ -1446,8 +1445,8 @@ fn evict_log_files(db: &DB, frontiers: &Frontiers, evicted: u64) -> Result<u64, 
     batch.put_cf(meta_cf, SEQ_META_KEY, published.to_le_bytes());
     write_synced_batch(db, batch)?;
 
-    // Drop the dead files, now that the state floor is durable. The cutoff is above `evicted`,
-    // so it is at least 1 and the sequence below it exists.
+    // Drop the dead files, now that the state floor is durable. The cutoff is above 1, so the
+    // sequence below it exists.
     let log_cf = db
         .cf_handle(LOG_CF)
         .expect("log CF must exist (created on open)");
@@ -1456,8 +1455,7 @@ fn evict_log_files(db: &DB, frontiers: &Frontiers, evicted: u64) -> Result<u64, 
         &sequence_log_key(0)[..],
         &log_tail_sentinel(cutoff - 1)[..],
     )
-    .map_err(|e| e.to_string())?;
-    Ok(cutoff)
+    .map_err(|e| e.to_string())
 }
 
 /// Drops the dead log files and merges runs until none is left or a merge fails, at start for
@@ -1484,10 +1482,6 @@ fn run_log_merge(
     wake: mpsc::Receiver<()>,
     trigger: usize,
 ) {
-    // Sequences start at 1, so nothing is below a cutoff of 1. Starting there, and not at the
-    // stored log floor, makes the first step drop the files that an earlier process evicted and
-    // left on disk.
-    let mut evicted = 1;
     loop {
         // Take a pending wake-up before reading the file list, so the worker never sleeps on a
         // list older than a wake-up it consumed.
@@ -1497,11 +1491,8 @@ fn run_log_merge(
 
         // A failed step loses nothing. Reads take the cutoff from the rule and the log floor
         // either way, and the next wake-up retries the step.
-        match evict_log_files(&db, &frontiers, evicted) {
-            Ok(cutoff) => evicted = cutoff,
-            Err(error) => {
-                tracing::warn!(error = %error, "log eviction step failed and will be retried after more commits");
-            }
+        if let Err(error) = evict_log_files(&db, &frontiers) {
+            tracing::warn!(error = %error, "log eviction step failed and will be retried after more commits");
         }
         match merge_log_run(&db, trigger) {
             Ok(true) => continue,
@@ -5333,16 +5324,15 @@ mod tests {
             .collect()
     }
 
-    /// Runs one eviction step as the merge worker's first, waits until at most `left` log files
-    /// are live, and returns the step's cutoff.
+    /// Runs one eviction step as the merge worker's first, and waits until at most `left` log
+    /// files are live.
     ///
     /// The store's own worker can be in its first step at that moment. RocksDB lets the second
     /// caller skip a file that the first is dropping, so the files can still be listed when this
     /// step returns.
-    async fn evict(store: &RocksStore, left: usize) -> u64 {
-        let cutoff = evict_log_files(&store.db, &store.frontiers, 1).expect("eviction step");
+    async fn evict(store: &RocksStore, left: usize) {
+        evict_log_files(&store.db, &store.frontiers).expect("eviction step");
         wait_for_log_files(store, left).await;
-        cutoff
     }
 
     /// Compacts the log files of sequences `first..=last` into one, as a merge of that run does.
@@ -5392,7 +5382,7 @@ mod tests {
         store
             .set_retention(Some(RetentionPolicy::KeepLatest { count: 1 }))
             .expect("set retention");
-        assert_eq!(evict(&store, 1).await, 3);
+        evict(&store, 1).await;
         let after = log_files(&store);
         assert_eq!(after.len(), 1, "only the retained file remains");
         assert!(
@@ -5433,7 +5423,7 @@ mod tests {
 
         // The step drops the first merged file whole. The other files keep their names, and
         // every key and value in them is as it was, the evicted rows 9 and 10 included.
-        assert_eq!(evict(&store, 3).await, 11);
+        evict(&store, 3).await;
         let left = log_files(&store);
         assert_eq!(left.len(), 3);
         assert!(
@@ -5462,7 +5452,7 @@ mod tests {
         for sequence in 15..=16 {
             store.put_batch(small_batch(sequence)).await.expect("put");
         }
-        assert_eq!(evict(&store, 4).await, 13);
+        evict(&store, 4).await;
         assert_eq!(log_files(&store).len(), 4);
         assert_eq!(log_file_keys_present(&store, 12), [false; 3]);
         assert_eq!(log_file_keys_present(&store, 13), [true; 3]);
@@ -6415,7 +6405,7 @@ mod tests {
             store
                 .set_retention(Some(RetentionPolicy::GreaterThan { threshold: 100 }))
                 .expect("set retention");
-            assert_eq!(evict(&store, 1).await, 3);
+            evict(&store, 1).await;
             assert_eq!(log_file_keys_present(&store, 2), [false; 3]);
             assert_eq!(
                 log_file_keys_present(&store, 3),
@@ -6503,7 +6493,7 @@ mod tests {
             store.set_retention(Some(RetentionPolicy::KeepLatest { count: 4 })),
             Ok(Some(5))
         );
-        assert_eq!(evict(&store, 3).await, 5);
+        evict(&store, 3).await;
         assert_eq!(log_files(&store).len(), 3);
         assert_eq!(log_file_keys_present(&store, 3), [true; 3]);
 
@@ -6538,7 +6528,7 @@ mod tests {
 
         // A Put moves the cutoff to 2, and a step drops the file of batch 1.
         store.put_batch(small_batch(2)).await.expect("put");
-        assert_eq!(evict(&store, 1).await, 2);
+        evict(&store, 1).await;
         assert_eq!(log_file_keys_present(&store, 1), [false; 3]);
 
         // The lookup goes on from the window it read. Batch 2 is above that window's frontier,
@@ -6672,7 +6662,7 @@ mod tests {
             store.set_retention(Some(RetentionPolicy::GreaterThanOrEqual { threshold: 3 })),
             Ok(Some(3))
         );
-        assert_eq!(evict(&store, 1).await, 3);
+        evict(&store, 1).await;
         assert_eq!(log_file_keys_present(&store, 2), [false, false, true]);
 
         // The seek under the old window lands on that sentinel, and the lookup seeks again
@@ -7082,7 +7072,7 @@ mod tests {
 
         // A step writes only the state floor row, so a rise in the counter comes from that row.
         let before = synced();
-        assert_eq!(evict(&store, 2).await, 3);
+        evict(&store, 2).await;
         assert!(
             synced() > before,
             "the state floor must be synced when the step returns"
@@ -7234,7 +7224,7 @@ mod tests {
             store
                 .set_retention(Some(RetentionPolicy::DropAll))
                 .expect("set retention");
-            assert_eq!(evict(&store, 0).await, 4);
+            evict(&store, 0).await;
             assert_eq!(log_files(&store), []);
 
             // With the rule cleared, the log floor alone says that the batches are evicted.
