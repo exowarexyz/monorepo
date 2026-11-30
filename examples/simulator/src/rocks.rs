@@ -55,9 +55,9 @@
 //! # Log files
 //!
 //! Each log row is ingested as its own file, bracketed by sentinel keys with empty values so that
-//! ingestion and the oldest-retained lookup can skip its payload block (see `stage_log_file`).
-//! RocksDB rebuilds a column family's file list on every ingestion into it, so commits slow down
-//! as the families gain files. A log file lands in the bottom level.
+//! ingestion can skip its payload block (see `stage_log_file`). RocksDB rebuilds a column family's
+//! file list on every ingestion into it, so commits slow down as the families gain files. A log
+//! file lands in the bottom level.
 //!
 //! ```text
 //!   log family, bottom level, without the merge
@@ -86,6 +86,10 @@
 //! `Frontiers::retained`). The cutoff follows the published frontier by itself, so a Put does no
 //! work for a rule. The log floor keeps a batch evicted when the rule that evicted it is replaced
 //! or cleared.
+//!
+//! A read finds every batch from the cutoff to the published frontier. So the oldest retained batch
+//! is the one at the cutoff, or batch 1 under a cutoff of 0, and a lookup of it reads nothing (see
+//! `Frontiers::oldest_retained`).
 //!
 //! ```text
 //!   sequence      1 ......................... 40 | 41 ........ 55 | 56 ...... 64
@@ -254,12 +258,6 @@ const RETENTION_META_KEY: &[u8] = b"retention";
 /// Meta row holding the installed prune policies as the SDK encodes a
 /// [`PrunePolicyDocument`]. Absence of the row means no policy is installed.
 const PRUNE_META_KEY: &[u8] = PRUNE_POLICY_CONTROL_KEY.as_bytes();
-
-/// Attempts the oldest-retained lookup makes without the publication lock before it takes that
-/// lock for one more (see [`RocksStore::oldest_retained_from`]). An attempt is repeated only when
-/// a retention setter or a Put under a rule moved the cutoff during it. The value is a round
-/// number.
-const OLDEST_RETAINED_TRIES: usize = 3;
 
 /// Default for [`RocksWritePipelineConfig::max_commit_batch_bytes`]. A larger wave commits
 /// more requests at once and holds more memory while it is queued or staged. The value is a
@@ -851,7 +849,7 @@ struct Frontiers {
     /// Serializes state ingestion, publication, and snapshot capture. A retention setter holds it
     /// from its reading of the cutoff until it has computed its reply. So the published frontier
     /// stands still while a rule is replaced, and one setter at a time writes the rule row and
-    /// the log floor row. An oldest-retained lookup that is out of tries holds it for one seek.
+    /// the log floor row.
     persist: Mutex<()>,
     /// The rule and the log floor that reads apply. Only a setter swaps the pair, after its
     /// rows are durable. The lock is held to read the pair or to swap it, never across a disk
@@ -892,6 +890,30 @@ impl Frontiers {
             .as_ref()
             .map_or(0, |rule| retention_floor(rule, published));
         (retention.floor.max(rule_floor), published)
+    }
+
+    /// Lowest retained sequence, or `None` when no batch is retained. Sequences start at 1, so
+    /// under a cutoff of 0 the lowest is 1.
+    ///
+    /// The retained batches are one unbroken run, so the answer comes from the cutoff and nothing
+    /// is read. A read finds the row of every sequence from the cutoff to the frontier:
+    ///
+    /// ```text
+    ///   open        takes the frontier from the newest row or the state floor, and writes no
+    ///               log row
+    ///   commit      gives a group the sequence after the last one and ingests its row before
+    ///               it publishes the group
+    ///   merge       copies every row of the files it rewrites
+    ///   eviction    drops only files whose rows are all below a cutoff it read, and no cutoff
+    ///               read later is lower (see `evict_log_files`)
+    /// ```
+    ///
+    /// RocksDB applies an ingestion, each compaction of a merge and a drop of files as one
+    /// manifest edit, so a crash leaves each of them whole or undone.
+    fn oldest_retained(&self) -> Option<u64> {
+        let (cutoff, published) = self.retained();
+        let oldest = cutoff.max(1);
+        (oldest <= published).then_some(oldest)
     }
 }
 
@@ -1670,8 +1692,7 @@ fn stage_log_file(path: &Path, sequence: u64, rows: &[(Bytes, Bytes)]) -> Result
 
 /// The head sentinel is the previous sequence's key with a trailing `1`, so the files of
 /// consecutive sequences stay disjoint (see the figure on `stage_log_file`). Readers that iterate
-/// rows skip keys of this length, and the oldest-retained lookup seeks to the head sentinel of
-/// the cutoff and reads it in place of the row.
+/// rows skip keys of this length.
 fn log_head_sentinel(sequence: u64) -> [u8; LOG_BATCH_KEY_LEN + 1] {
     // Sequences start at 1. A wrapped subtraction here would name a key above every row.
     assert!(sequence > 0, "log sequences must start at 1");
@@ -1744,10 +1765,9 @@ fn stage_state_file(path: &Path, rows: &[(Bytes, Bytes)]) -> Result<usize, Strin
 /// ```
 ///
 /// The lock is `Frontiers::persist`. A state read takes it in `OwnedRocksSnapshot::capture`. A
-/// log read does not, except an oldest-retained lookup that is out of tries
-/// (`RocksStore::oldest_retained_from`). A retention setter holds it from its cutoff until it has
-/// computed its reply (`RocksStore::set_retention`). The merge worker's eviction step and key
-/// pruning never take it (see `evict_log_files` and `PruneFilter`).
+/// log read does not. A retention setter holds it from its cutoff until it has computed its
+/// reply (`RocksStore::set_retention`). The merge worker's eviction step and key pruning never
+/// take it (see `evict_log_files` and `PruneFilter`).
 //
 // The panic drops the group's response channels, so waiting callers observe an error even
 // though the open-time repair may restore the group. This at-least-once ambiguity is accepted
@@ -2135,11 +2155,9 @@ fn log_cf_options() -> Options {
     opts.set_target_file_size_base(LOG_MERGE_TARGET_BYTES);
 
     // Every key gets its own block. Ingestion reads a staged file's first and last data blocks
-    // to learn its key range, and the oldest-retained lookup reads the block of the key it seeks
-    // to, in a merged file as in a staged one. Those keys are sentinels with empty values, so
-    // neither read loads a payload. A lookup that lands on a row written without sentinels reads
-    // that row's block. In return the index holds an entry per key, and RocksDB keeps a file's
-    // index in memory while the file is open.
+    // to learn its key range. Those keys are sentinels with empty values, so neither read loads a
+    // payload. In return the index holds an entry per key, and RocksDB keeps a file's index in
+    // memory while the file is open.
     let mut table = BlockBasedOptions::default();
     table.set_block_size(1);
     opts.set_block_based_table_factory(&table);
@@ -2330,104 +2348,6 @@ impl RocksStore {
             .map_err(|e| e.to_string())
     }
 
-    /// Lowest retained log sequence, or `None` when the log holds no row from the cutoff to the
-    /// published frontier.
-    fn oldest_retained_sequence(&self) -> Result<Option<u64>, String> {
-        self.oldest_retained_from(self.frontiers.retained(), OLDEST_RETAINED_TRIES)
-    }
-
-    /// The lookup of [`Self::oldest_retained_sequence`], begun with a reading of the retained
-    /// window that the caller took. The answer is the oldest retained sequence of one window. It
-    /// makes at most `tries` attempts without the publication lock.
-    ///
-    /// ```text
-    ///   lookup  --[ 2..8 ]----------------------[ seek ]--[ 5..8 ]--[ seek ]--[ 5..9 ]--> 5
-    ///   setter  ----------[ cutoff 5 ]-------------------------------------------------->
-    ///   step    ----------------------[ drop ]------------------------------------------>
-    ///   commit  ----------------------------------------------------[ publish 9 ]------->
-    ///
-    ///   [ 2..8 ] a reading of the window, cutoff 2 and frontier 8
-    /// ```
-    ///
-    /// The cutoff only rises, and a step drops only rows below a cutoff it read. So a row that a
-    /// seek finds at or above the cutoff read after it is the oldest retained under that reading,
-    /// whatever was published meanwhile. Any other result counts only when the cutoff did not
-    /// move.
-    ///
-    /// Under a cutoff that moved, a step can have dropped the rows the seek was aimed at. The
-    /// seek then lands on a row below the later cutoff, on nothing, or on the tail sentinel of a
-    /// dropped row that a merge had cut from its row. That sentinel names no sequence. The
-    /// result is discarded, an error included, and the seek is repeated under the later reading.
-    fn oldest_retained_from(
-        &self,
-        mut window: (u64, u64),
-        tries: usize,
-    ) -> Result<Option<u64>, String> {
-        for _ in 0..tries {
-            let found = self.first_row_in(window);
-            let after = self.frontiers.retained();
-
-            // A row stands unless the cutoff has passed it. Any other result stands only under
-            // a cutoff that did not move.
-            let stands = match &found {
-                Ok(Some(sequence)) => *sequence >= after.0,
-                _ => after.0 == window.0,
-            };
-            if stands {
-                return found;
-            }
-            window = after;
-        }
-
-        // The cutoff moved past the answer of every try. Neither the cutoff nor the frontier
-        // moves under the publication lock, so one more seek is exact.
-        let _publication = self.frontiers.persist.lock();
-        self.first_row_in(self.frontiers.retained())
-    }
-
-    /// Sequence of the first log row on disk from `cutoff` to `published`, if there is one.
-    ///
-    /// ```text
-    ///   keys     ..|  row 47  |  47+00  ||  47+01  |  row 48  |  48+00  |..
-    ///   cutoff 48                         ^ seek here, read this key only
-    /// ```
-    ///
-    /// Keys are drawn as on `stage_log_file`.
-    fn first_row_in(&self, (cutoff, published): (u64, u64)) -> Result<Option<u64>, String> {
-        // No batch is retained when the cutoff is above the frontier, whatever is on disk.
-        if cutoff > published {
-            return Ok(None);
-        }
-
-        // The head sentinel of the cutoff names the sequence by itself, so the row's block stays
-        // unread. A raw iterator keeps it that way, since the wrapping iterator steps onto the
-        // row when it yields the sentinel. The seek passes every row below the cutoff that is
-        // still on disk. Sequences start at 1, so a cutoff of 0 seeks like a cutoff of 1.
-        let mut it = self.db.raw_iterator_cf(self.log_cf());
-        it.seek(log_head_sentinel(cutoff.max(1)));
-        let Some(key) = it.key() else {
-            it.status().map_err(|e| e.to_string())?;
-            return Ok(None);
-        };
-
-        // A bare row key belongs to a row written without sentinels. The seek lands on it when
-        // it is the first row at or above the cutoff, and it reads the block that holds the row.
-        let sequence = match key {
-            [below @ .., 1] if below.len() == LOG_BATCH_KEY_LEN => {
-                sequence_from_log_key(below)? + 1
-            }
-            key => sequence_from_log_key(key)?,
-        };
-
-        // Gate on the published frontier, so this never advertises an oldest batch that
-        // `get_batch` would then hide. A log row can outrun the published frontier while its
-        // group's state ingestion is in flight or has failed.
-        if sequence > published {
-            return Ok(None);
-        }
-        Ok(Some(sequence))
-    }
-
     /// Installs (`Some`) or clears (`None`) the retention rule and returns the oldest retained
     /// sequence under it. Once this returns `Ok`, the rule is durable and every read that starts
     /// from then on applies it, until another setter replaces it. A rule that the SDK's
@@ -2472,9 +2392,9 @@ impl RocksStore {
             floor: cutoff,
         };
 
-        // The window stands still under the lock, so one seek answers for the rule that the
-        // swap installed.
-        self.first_row_in(self.frontiers.retained())
+        // The window stands still under the lock, so the reply is the oldest sequence under the
+        // rule that the swap installed.
+        Ok(self.frontiers.oldest_retained())
     }
 
     /// Flushes the state column family and then compacts the files that RocksDB picks for the
@@ -2699,7 +2619,7 @@ impl Log for RocksStore {
     }
 
     async fn oldest_retained_batch(&self) -> Result<Option<u64>, String> {
-        self.oldest_retained_sequence()
+        Ok(self.frontiers.oldest_retained())
     }
 }
 
@@ -5449,40 +5369,6 @@ mod tests {
         assert_eq!(log_file_keys_present(&store, 13), [true; 3]);
     }
 
-    #[tokio::test]
-    async fn oldest_retained_lookup_reads_only_the_head_sentinel() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        for tag in 1..=2u8 {
-            store.put_batch(large_batch(tag)).await.expect("put");
-        }
-
-        // The stream service runs this lookup when a read finds no batch, so it must not load any
-        // row's payload block. The counter is the bytes RocksDB reads from its files on this
-        // thread, and one payload block is far above the bound.
-        rocksdb::perf::set_perf_stats(rocksdb::perf::PerfStatsLevel::EnableCount);
-        let mut perf = rocksdb::perf::PerfContext::default();
-        let mut measured_lookup = || {
-            perf.reset();
-            let oldest = store.oldest_retained_sequence().expect("oldest");
-            let read = perf.metric(rocksdb::perf::PerfMetric::BlockReadByte);
-            assert!(
-                read < 4096,
-                "the oldest-retained lookup must read only sentinel blocks, read {read} bytes"
-            );
-            oldest
-        };
-        assert_eq!(measured_lookup(), Some(1));
-
-        // With a rule installed, the lookup seeks to the head sentinel of the cutoff. It passes
-        // every evicted file that is still on disk without reading its rows.
-        store
-            .set_retention(Some(RetentionPolicy::KeepLatest { count: 1 }))
-            .expect("set retention");
-        assert_eq!(measured_lookup(), Some(2));
-        rocksdb::perf::set_perf_stats(rocksdb::perf::PerfStatsLevel::Disable);
-    }
-
     /// Opens a store that merges its log files every `log_merge_files` commit groups.
     fn open_merging(path: &Path, log_merge_files: usize) -> RocksStore {
         RocksStore::open(
@@ -5761,52 +5647,6 @@ mod tests {
         // The reopen replays that group's log row above the merged files.
         let store = open_merging(dir.path(), MERGE_FILES);
         assert_small_batches(&store, BATCHES + 1).await;
-    }
-
-    #[tokio::test]
-    async fn merged_log_files_keep_payloads_out_of_sentinel_reads() {
-        let dir = tempdir().expect("tempdir");
-        let store = open_merging(dir.path(), 4);
-
-        // Four large groups merge into one file.
-        for tag in 1..=4u8 {
-            store.put_batch(large_batch(tag)).await.expect("put");
-        }
-        wait_for_log_files(&store, 1).await;
-
-        // The merged file starts with sequence 1's head sentinel, directly followed by its
-        // multi-megabyte row. If the two shared a block, the lookup would load the row.
-        rocksdb::perf::set_perf_stats(rocksdb::perf::PerfStatsLevel::EnableCount);
-        let mut perf = rocksdb::perf::PerfContext::default();
-        let mut measured_lookup = || {
-            perf.reset();
-            let oldest = store.oldest_retained_sequence().expect("oldest");
-            let read = perf.metric(rocksdb::perf::PerfMetric::BlockReadByte);
-            assert!(
-                read < 4096,
-                "the oldest-retained lookup must not load a payload, but read {read} bytes"
-            );
-            oldest
-        };
-        assert_eq!(measured_lookup(), Some(1));
-
-        // Every payload stays readable from the merged file.
-        for tag in 1..=4u8 {
-            let batch = store
-                .get_batch(u64::from(tag))
-                .await
-                .expect("get batch")
-                .expect("batch must be retained");
-            assert_eq!(batch_entries(batch), large_batch(tag));
-        }
-
-        // A cutoff inside the merged file moves the lookup to sequence 3's head sentinel, which
-        // sits between two multi-megabyte rows.
-        store
-            .set_retention(Some(RetentionPolicy::KeepLatest { count: 2 }))
-            .expect("set retention");
-        assert_eq!(measured_lookup(), Some(3));
-        rocksdb::perf::set_perf_stats(rocksdb::perf::PerfStatsLevel::Disable);
     }
 
     #[tokio::test]
@@ -6385,273 +6225,6 @@ mod tests {
         // must stay invisible to both the point read and the oldest-retained probe.
         assert!(store.get_batch(1).await.expect("get").is_none());
         assert_eq!(store.oldest_retained_batch().await.expect("oldest"), None);
-    }
-
-    /// The oldest-retained lookup lands on a row written without sentinels when that row is the
-    /// first at or above the cutoff.
-    #[tokio::test]
-    async fn oldest_retained_lookup_finds_a_row_without_sentinels() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-
-        // Three published groups have bare log rows.
-        for sequence in 1..=3 {
-            seed_log_row(&store, sequence, &encoded_log_entry(sequence, b"k", b"v"));
-        }
-        store.frontiers.published.store(3, Ordering::Release);
-        assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
-            Some(1)
-        );
-
-        // The seek to the head sentinel of cutoff 2 passes row 1 and lands on row 2.
-        assert_eq!(
-            store.set_retention(Some(RetentionPolicy::KeepLatest { count: 2 })),
-            Ok(Some(2))
-        );
-        assert!(store.get_batch(1).await.expect("get").is_none());
-        assert!(store.get_batch(2).await.expect("get").is_some());
-    }
-
-    /// A lookup that read the window before a setter and an eviction step moved it answers for
-    /// the window as it stands after them. The first row the old window's seek finds is neither
-    /// the oldest batch before the setter nor the oldest after it.
-    #[tokio::test]
-    async fn oldest_retained_lookup_repeats_when_a_setter_and_a_step_move_the_window() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        for sequence in 1..=8 {
-            store.put_batch(small_batch(sequence)).await.expect("put");
-        }
-
-        // Two merged files hold sequences 1 to 2 and 3 to 6.
-        merge_log_rows(&store, 1, 2);
-        merge_log_rows(&store, 3, 6);
-        assert_eq!(log_files(&store).len(), 4);
-
-        // The lookup reads its window under a rule that retains batches 2 to 8.
-        assert_eq!(
-            store.set_retention(Some(RetentionPolicy::KeepLatest { count: 7 })),
-            Ok(Some(2))
-        );
-        let window = store.frontiers.retained();
-        assert_eq!(window, (2, 8));
-
-        // A setter moves the cutoff to 5, and a step drops the first merged file. The second
-        // one stays, since the cutoff falls inside it, so row 3 is the first row at or above
-        // the old cutoff.
-        assert_eq!(
-            store.set_retention(Some(RetentionPolicy::KeepLatest { count: 4 })),
-            Ok(Some(5))
-        );
-        evict(&store, 3).await;
-        assert_eq!(log_files(&store).len(), 3);
-        assert_eq!(log_file_keys_present(&store, 3), [true; 3]);
-
-        // The lookup goes on from the window it read. Its seek finds row 3, below the cutoff
-        // it reads next, so it seeks again.
-        assert_eq!(
-            store.oldest_retained_from(window, OLDEST_RETAINED_TRIES),
-            Ok(Some(5)),
-            "the lookup must answer for one window, and batch 3 was never the oldest retained"
-        );
-
-        // A lookup that is out of tries answers under the publication lock, for the window as it
-        // stands then.
-        assert_eq!(store.oldest_retained_from(window, 0), Ok(Some(5)));
-    }
-
-    /// A lookup that read the window before a Put and an eviction step moved it still finds the
-    /// oldest retained batch. Under the old window the first row left on disk is unpublished.
-    #[tokio::test]
-    async fn oldest_retained_lookup_repeats_when_a_put_and_a_step_move_the_window() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        store.put_batch(small_batch(1)).await.expect("put");
-
-        // The lookup reads its window while batch 1 is the only one and is retained.
-        assert_eq!(
-            store.set_retention(Some(RetentionPolicy::KeepLatest { count: 1 })),
-            Ok(Some(1))
-        );
-        let window = store.frontiers.retained();
-        assert_eq!(window, (1, 1));
-
-        // A Put moves the cutoff to 2, and a step drops the file of batch 1.
-        store.put_batch(small_batch(2)).await.expect("put");
-        evict(&store, 1).await;
-        assert_eq!(log_file_keys_present(&store, 1), [false; 3]);
-
-        // The lookup goes on from the window it read. Batch 2 is above that window's frontier,
-        // so its seek finds nothing under a cutoff that has moved, and it seeks again.
-        assert_eq!(
-            store.oldest_retained_from(window, OLDEST_RETAINED_TRIES),
-            Ok(Some(2)),
-            "a rule that keeps the latest batch never leaves the log without a retained one"
-        );
-    }
-
-    /// With every batch evicted the lookup answers from the window alone, without a seek.
-    #[tokio::test]
-    async fn oldest_retained_lookup_does_not_seek_when_every_batch_is_evicted() {
-        let dir = tempdir().expect("tempdir");
-        let mut config = RocksConfig::default();
-        config.db_options.enable_statistics();
-
-        // The clone shares the database's statistics.
-        let statistics = config.db_options.clone();
-        let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
-        let seeks = || statistics.get_ticker_count(rocksdb::statistics::Ticker::NumberDbSeek);
-        for sequence in 1..=2 {
-            store.put_batch(small_batch(sequence)).await.expect("put");
-        }
-
-        // A lookup with retained batches seeks once.
-        let before = seeks();
-        assert_eq!(store.oldest_retained_sequence(), Ok(Some(1)));
-        assert_eq!(seeks(), before + 1);
-
-        // Under a rule that evicts every batch the cutoff is above the published frontier.
-        let before = seeks();
-        assert_eq!(
-            store.set_retention(Some(RetentionPolicy::DropAll)),
-            Ok(None)
-        );
-        assert_eq!(store.oldest_retained_sequence(), Ok(None));
-        assert_eq!(
-            seeks(),
-            before,
-            "a lookup must not seek when the cutoff is above the frontier"
-        );
-    }
-
-    /// A lookup keeps the row it found when only the frontier moved meanwhile. The cutoff is
-    /// where it was, so the row is still the oldest retained and the lookup does not seek again.
-    #[tokio::test]
-    async fn oldest_retained_lookup_seeks_once_when_only_the_frontier_moves() {
-        let dir = tempdir().expect("tempdir");
-        let mut config = RocksConfig::default();
-        config.db_options.enable_statistics();
-
-        // The clone shares the database's statistics.
-        let statistics = config.db_options.clone();
-        let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
-        let seeks = || statistics.get_ticker_count(rocksdb::statistics::Ticker::NumberDbSeek);
-        for sequence in 1..=2 {
-            store.put_batch(small_batch(sequence)).await.expect("put");
-        }
-
-        // The lookup reads its window, and a Put is published before it seeks.
-        let window = store.frontiers.retained();
-        assert_eq!(window, (0, 2));
-        store.put_batch(small_batch(3)).await.expect("put");
-        assert_eq!(store.frontiers.retained(), (0, 3));
-        let before = seeks();
-        assert_eq!(
-            store.oldest_retained_from(window, OLDEST_RETAINED_TRIES),
-            Ok(Some(1))
-        );
-        assert_eq!(
-            seeks(),
-            before + 1,
-            "a Put alone must not make the lookup seek again"
-        );
-    }
-
-    /// A merge can cut its output between a row and the row's tail sentinel. A lookup whose
-    /// window is behind can then land on that sentinel after the file with the row is dropped.
-    /// It answers for the window as it stands, not with an error.
-    #[tokio::test]
-    async fn oldest_retained_lookup_passes_the_tail_sentinel_of_a_dropped_row() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-
-        // Two files hold three published groups, cut between row 2 and its tail sentinel.
-        let ingest = |name: &str, keys: &[&[u8]]| {
-            let path = dir.path().join(LOG_INGEST_DIR).join(name);
-            let options = log_cf_options();
-            let mut writer = SstFileWriter::create(&options);
-            writer.open(&path).expect("open file");
-            for key in keys {
-                let value: &[u8] = if key.len() == LOG_BATCH_KEY_LEN {
-                    b"row"
-                } else {
-                    b""
-                };
-                writer.put(key, value).expect("put key");
-            }
-            writer.finish().expect("finish file");
-            ingest_staged_file(&store.db, LOG_CF, &path);
-        };
-        ingest(
-            "first.sst",
-            &[
-                &log_head_sentinel(1),
-                &sequence_log_key(1),
-                &log_tail_sentinel(1),
-                &log_head_sentinel(2),
-                &sequence_log_key(2),
-            ],
-        );
-        ingest(
-            "second.sst",
-            &[
-                &log_tail_sentinel(2),
-                &log_head_sentinel(3),
-                &sequence_log_key(3),
-                &log_tail_sentinel(3),
-            ],
-        );
-        store.frontiers.published.store(3, Ordering::Release);
-
-        // The lookup reads its window. A setter then moves the cutoff to 3, and a step drops
-        // the first file. The second file stays, with the tail sentinel of row 2 as its first
-        // key.
-        let window = store.frontiers.retained();
-        assert_eq!(window, (0, 3));
-        assert_eq!(
-            store.set_retention(Some(RetentionPolicy::GreaterThanOrEqual { threshold: 3 })),
-            Ok(Some(3))
-        );
-        evict(&store, 1).await;
-        assert_eq!(log_file_keys_present(&store, 2), [false, false, true]);
-
-        // The seek under the old window lands on that sentinel, and the lookup seeks again
-        // under the window it reads next.
-        assert_eq!(
-            store.oldest_retained_from(window, OLDEST_RETAINED_TRIES),
-            Ok(Some(3))
-        );
-    }
-
-    /// A lookup that is out of tries waits for the publication lock, so no setter and no Put
-    /// moves the window under its last seek. The test shows that the lookup has no answer while
-    /// another holder has the lock. It cannot show that the seek itself runs under the lock, and
-    /// a lookup thread that starts late also has no answer yet.
-    #[test]
-    fn oldest_retained_lookup_takes_the_publication_lock_after_its_tries() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        let publication = store.frontiers.persist.lock();
-        let reader = store.clone();
-        let (result_tx, result_rx) = mpsc::channel();
-        let task = thread::spawn(move || {
-            let window = reader.frontiers.retained();
-            result_tx
-                .send(reader.oldest_retained_from(window, 0))
-                .expect("result");
-        });
-
-        // While another holder has the lock, the lookup has no answer.
-        assert!(matches!(
-            result_rx.recv_timeout(std::time::Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-
-        // Once it is released the lookup finishes.
-        drop(publication);
-        assert_eq!(result_rx.recv().expect("lookup result"), Ok(None));
-        task.join().expect("lookup");
     }
 
     #[tokio::test]
@@ -7263,6 +6836,39 @@ mod tests {
                 .await
                 .expect("put"),
             BATCHES + 1
+        );
+    }
+
+    /// The oldest retained batch is computed from the cutoff and the frontier. Neither the lookup
+    /// nor a setter's reply seeks in the log, whatever the rule retains.
+    #[tokio::test]
+    async fn oldest_retained_batch_is_computed_without_a_seek() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = RocksConfig::default();
+        config.db_options.enable_statistics();
+
+        // The clone shares the database's statistics.
+        let statistics = config.db_options.clone();
+        let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+        let seeks = || statistics.get_ticker_count(rocksdb::statistics::Ticker::NumberDbSeek);
+        for sequence in 1..=2 {
+            store.put_batch(small_batch(sequence)).await.expect("put");
+        }
+
+        // Without a rule, under a rule that retains one batch and under one that retains none.
+        let before = seeks();
+        assert_eq!(store.oldest_retained_batch().await, Ok(Some(1)));
+        for (rule, oldest) in [
+            (RetentionPolicy::KeepLatest { count: 1 }, Some(2)),
+            (RetentionPolicy::DropAll, None),
+        ] {
+            assert_eq!(store.set_retention(Some(rule)), Ok(oldest));
+            assert_eq!(store.oldest_retained_batch().await, Ok(oldest));
+        }
+        assert_eq!(
+            seeks(),
+            before,
+            "the oldest retained batch must be computed without a seek"
         );
     }
 }
