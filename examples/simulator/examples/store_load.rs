@@ -33,8 +33,7 @@
 //! - `LOAD_BACKGROUND_JOBS` and `LOAD_SUBCOMPACTIONS`, the store's `max_background_jobs`
 //!   (default 8, the store's default) and `max_subcompactions` (default 8).
 //! - `LOAD_BUDGET_MIB`, the store's `max_ingest_bytes` in MiB (default 1,024, the store's
-//!   default). It bounds the memory of the Puts in flight, and the store refuses a Put that does
-//!   not fit.
+//!   default). The store charges each Put in flight to it and refuses a Put that does not fit.
 //!
 //! The driver caps open files at 16,384 and defaults to eight subcompactions. It sets both
 //! bytes per sync and compaction readahead to 8 MiB, and caps a commit batch at 256 MiB. It
