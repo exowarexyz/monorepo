@@ -84,9 +84,9 @@
 //! # Floor and retention
 //!
 //! `open` derives the frontier from the newest retained log row and the state floor, a meta row
-//! that retention enforcement raises (see `RocksStore::prune_log`). A separate meta row persists
-//! the active retention rule (see the [`Retention`] impl), and the ingest path re-enforces that
-//! rule as the log grows.
+//! that retention enforcement raises (see `RocksStore::prune_log`), and `open` raises it to a row
+//! it re-applies. A separate meta row persists the active retention rule (see the [`Retention`]
+//! impl), and the ingest path re-enforces that rule as the log grows.
 //!
 //! # Key pruning
 //!
@@ -150,9 +150,10 @@
 //!
 //! `open` loads the document before the store serves. Re-applying the newest log row at open (see
 //! `replay_newest_log_row`) can bring back rows of its commit group that a compaction had removed.
-//! A policy that is still installed can remove them again when a compaction takes them. A
-//! `KeepLatest` policy does so only when that compaction also shows it `count` newer rows of their
-//! group. A row that no installed policy removes stays.
+//! It does so once for a row, since it stores the row's sequence as the state floor. A policy that
+//! is still installed can remove them again when a compaction takes them. A `KeepLatest` policy
+//! does so only when that compaction also shows it `count` newer rows of their group. A row that
+//! no installed policy removes stays.
 
 #[cfg(test)]
 use buffa::Message;
@@ -1688,7 +1689,7 @@ fn sequence_from_log_key(key: &[u8]) -> Result<u64, String> {
     Ok(u64::from_be_bytes(raw))
 }
 
-/// Reads the state-floor meta row, defaulting to zero when no log trim has written it yet. A
+/// Reads the state-floor meta row, defaulting to zero when the row was never written. A
 /// malformed row is corruption and fails the open. Reading it as zero would let `open` derive a
 /// frontier below sequences the store has already issued.
 fn read_state_floor(db: &DB) -> Result<u64, String> {
@@ -1761,14 +1762,16 @@ const fn retention_floor(policy: &RetentionPolicy, frontier: u64) -> u64 {
     }
 }
 
-/// Re-applies the newest retained log row to the state column family and returns its sequence
-/// (zero when the log is empty). `open` takes the larger of that and `floor` as the frontier.
+/// Re-applies the newest retained log row to the state column family when it is above `floor`,
+/// the state floor, and stores its sequence as the state floor in the same write. Returns its
+/// sequence (zero when the log is empty). `open` takes the larger of that and `floor` as the
+/// frontier.
 ///
 /// ```text
 ///   sequence           5     6     7     8
 ///   log rows                [6]   [7]   [8]
 ///
-///   floor 7      ####################]   ^ re-applied       frontier 8
+///   floor 7      ####################]   ^ re-applied       frontier 8, floor 8
 ///   floor 8      ##########################]   left alone   frontier 8
 ///
 ///   log rows                (none)
@@ -1784,16 +1787,23 @@ const fn retention_floor(policy: &RetentionPolicy, frontier: u64) -> u64 {
 /// their keys.
 ///
 /// A row at or below `floor` is not replayed. A log trim takes the floor from the published
-/// frontier, so the state of every group at or below it is already applied. Ingestion is atomic,
-/// so no row is partial, and a re-applied row that fails to decode is corrupt and fails the open.
+/// frontier, and this function takes it from the row whose state it writes in the same batch. So
+/// the state of every group at or below the floor is already applied. A crash before that batch
+/// is durable leaves the floor below the row, and the next `open` repeats the repair. Ingestion
+/// is atomic, so no row is partial, and a re-applied row that fails to decode is corrupt and fails
+/// the open.
 ///
 /// Re-applying can bring back rows of the group that a compaction had removed (see
 /// `PruneFilter`). A policy that is still installed can remove them again when a compaction takes
-/// them, and a row that no installed policy removes stays.
+/// them, and a row that no installed policy removes stays. The stored floor keeps a later `open`
+/// from bringing them back again.
 fn replay_newest_log_row(db: &DB, floor: u64) -> Result<u64, String> {
     let log_cf = db
         .cf_handle(LOG_CF)
         .expect("log CF must exist (created on open)");
+    let meta_cf = db
+        .cf_handle(META_CF)
+        .expect("meta CF must exist (created on open)");
 
     // Skip the sentinel rows that bracket each log row.
     let mut newest = db.iterator_cf(log_cf, IteratorMode::End).filter(|item| {
@@ -1817,6 +1827,7 @@ fn replay_newest_log_row(db: &DB, floor: u64) -> Result<u64, String> {
     for entry in response.entries.iter() {
         batch.put(entry.key, entry.value);
     }
+    batch.put_cf(meta_cf, SEQ_META_KEY, sequence.to_le_bytes());
 
     // Synced: once a later commit moves the newest row past this group, a repair lost to power
     // loss would never be re-run.
@@ -5349,7 +5360,7 @@ mod tests {
             );
         }
 
-        // A second reopen replays again (only a log trim advances the floor); idempotent.
+        // A second reopen finds the row at the state floor and leaves the state as it is.
         drop(store);
         let store = RocksStore::open(dir.path(), None).expect("reopen db again");
         assert_eq!(store.current_sequence(), 2);
@@ -5357,6 +5368,78 @@ mod tests {
             store.get_raw(b"k2").expect("get").as_deref(),
             Some(b"v2" as &[u8])
         );
+    }
+
+    /// `open` re-applies a log row once. It stores the row's sequence as the state floor with
+    /// the rows, in one synced write, so the next `open` leaves the row alone and brings back
+    /// none of its rows that left the state since.
+    #[tokio::test]
+    async fn open_replays_a_log_row_once() {
+        let dir = tempdir().expect("tempdir");
+        let (key, value) = small_batch(3).remove(0);
+
+        // Opens the store and returns it with the number of WAL syncs of the open.
+        let open = || {
+            let mut config = RocksConfig::default();
+            config.db_options.enable_statistics();
+
+            // The clone shares the database's statistics.
+            let statistics = config.db_options.clone();
+            let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+            let synced = statistics.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced);
+            (store, synced)
+        };
+        {
+            let (store, _) = open();
+            for sequence in 1..=2 {
+                store.put_batch(small_batch(sequence)).await.expect("put");
+            }
+
+            // Group 3 has its log row and not its state, as a crash between the two ingestions
+            // would leave it.
+            let group = prepared_write(&store, 2, small_batch(3));
+            ingest_staged_file(&store.db, LOG_CF, &group.log);
+        }
+        let replay = {
+            // The reopen re-applies row 3 and stores its sequence as the state floor.
+            let (store, synced) = open();
+            assert_eq!(store.current_sequence(), 3);
+            assert_eq!(
+                store.get_raw(&key).expect("get").as_deref(),
+                Some(&value[..])
+            );
+            assert_eq!(read_state_floor(&store.db), Ok(3));
+
+            // The row leaves the state, as a compaction under a prune policy removes it.
+            store
+                .db
+                .delete(&key)
+                .expect("the state row must be deleted");
+            synced
+        };
+        {
+            // Row 3 is at the state floor, so the next reopen does not re-apply it. The reopen
+            // before it synced one write more, its replay.
+            let (store, synced) = open();
+            assert_eq!(store.current_sequence(), 3);
+            assert_eq!(
+                store.get_raw(&key).expect("get"),
+                None,
+                "a row at the state floor must not be re-applied"
+            );
+            assert_eq!(
+                replay,
+                synced + 1,
+                "the re-applied rows and the state floor must be synced"
+            );
+            store.put_batch(small_batch(4)).await.expect("put");
+        }
+
+        // Row 4 is above the state floor, so the reopen re-applies it and raises the floor.
+        let (store, _) = open();
+        assert_eq!(store.current_sequence(), 4);
+        assert_eq!(read_state_floor(&store.db), Ok(4));
+        assert_eq!(store.get_raw(&key).expect("get"), None);
     }
 
     #[tokio::test]
