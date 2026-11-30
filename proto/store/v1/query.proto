@@ -69,7 +69,7 @@ message KvFieldRef {
     uint32 bit_offset = 1;
     // Zero-based position of this dimension within the Z-order interleaving.
     uint32 field_position = 2;
-    // Bit widths of each dimension in the Z-order curve, in order.
+    // Byte widths of each dimension in the Z-order curve, in order.
     repeated uint32 field_widths = 3;
     // Scalar type used to decode the de-interleaved value.
     KvFieldKind kind = 4;
@@ -176,7 +176,7 @@ message KvPredicateConstraint {
     optional FloatBound max = 2;
   }
 
-  // Inclusive Decimal128 range (16-byte little-endian).
+  // Inclusive Decimal128 range (16-byte big-endian).
   message Decimal128Range {
     optional bytes min = 1;
     optional bytes max = 2;
@@ -223,9 +223,9 @@ message KvPredicateConstraint {
     FloatRange float_range = 6;
     // Inclusive Decimal128 range.
     Decimal128Range decimal128_range = 7;
-    // True if the field must be NULL.
+    // The field must be NULL. The value is ignored.
     bool is_null = 8;
-    // True if the field must be non-NULL.
+    // The field must be non-NULL. The value is ignored.
     bool is_not_null = 9;
     // UTF-8 set membership.
     StringIn string_in = 10;
