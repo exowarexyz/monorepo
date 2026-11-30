@@ -1113,6 +1113,10 @@ where
         request: ServiceRequest<'_, exoware_proto::log::stream::v1::GetRequest>,
     ) -> connectrpc::ServiceResult<LogBatch> {
         let seq = request.sequence_number;
+
+        // The frontier is read before the batch, so a publication during the lookup cannot turn a
+        // miss into an eviction.
+        let current = self.state.log.current_sequence();
         match self
             .state
             .log
@@ -1122,7 +1126,6 @@ where
         {
             Some(batch) => connectrpc::Response::ok(batch),
             None => {
-                let current = self.state.log.current_sequence();
                 // Distinguish "never existed" (seq > current) vs "evicted".
                 if seq > current {
                     Err(self.batch_not_found_error())
@@ -3695,6 +3698,46 @@ mod tests {
 
         assert_eq!(engine.get_batch_calls.load(Ordering::Relaxed), 1);
         assert_eq!(engine.get_batch_filtered_calls.load(Ordering::Relaxed), 3);
+    }
+
+    /// A Get that misses a batch published during its lookup reports the batch as not found, and
+    /// never as evicted.
+    #[tokio::test]
+    async fn get_that_misses_a_batch_published_during_its_lookup_reports_not_found() {
+        let engine = Arc::new(GatedLog::default());
+        engine.gate(1);
+        let notifier = Arc::new(ManualNotifier::new(0));
+        let connect = StreamConnect::new(StreamState::new(engine.clone(), notifier));
+
+        let request = buffa::view::OwnedView::<GetRequestView<'static>>::decode(
+            StreamGetRequest {
+                sequence_number: 1,
+                ..Default::default()
+            }
+            .encode_to_vec()
+            .into(),
+        )
+        .expect("decode get request");
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+
+        // The lookup has missed batch 1 and waits at its gate while the batch is published.
+        let publish = async {
+            engine.wait_for_started(1).await;
+            engine.set_batch(1, vec![matching_kv(b"k", b"v")]);
+            engine.release(1);
+        };
+        let (reply, ()) = tokio::join!(
+            StreamApi::get(&connect, Context::default(), request),
+            publish
+        );
+        let Err(err) = reply else {
+            panic!("the lookup missed the batch");
+        };
+
+        assert_eq!(err.code, connectrpc::ErrorCode::NotFound);
+        let decoded = decode_connect_error(&err).expect("decode connect error");
+        let info = decoded.error_info.expect("error info");
+        assert_eq!(info.reason, crate::stream::REASON_BATCH_NOT_FOUND);
     }
 
     #[tokio::test]
