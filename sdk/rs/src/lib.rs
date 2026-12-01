@@ -2210,9 +2210,8 @@ impl StoreClient {
     }
 
     /// Install (`Some`) or clear (`None`) the sequence-log retention rule via
-    /// `log.retention.v1.SetRetention`. Returns the lowest retained sequence
-    /// after one synchronous enforcement of the new rule (`None` when the log is
-    /// empty / no floor exists yet).
+    /// `log.retention.v1.SetRetention`. Returns the lowest sequence retained
+    /// under the rule (`None` when the log is empty / no floor exists yet).
     async fn set_retention(
         &self,
         policy: Option<crate::retention::RetentionPolicy>,
@@ -2856,10 +2855,11 @@ impl<'a> Stream<'a> {
 
 impl<'a> Retention<'a> {
     /// Install the sequence-log retention rule through
-    /// `log.retention.v1.Service.SetRetention`. The rule is persistent and
-    /// continuously enforced as the log grows, and eviction surfaces to
-    /// `log.stream.v1` subscribers as `BATCH_EVICTED`. Returns the lowest
-    /// retained sequence after one synchronous enforcement (`None` when the
+    /// `log.retention.v1.Service.SetRetention`. The rule is stored and stays
+    /// in force until it is replaced or cleared. Batches below its floor are
+    /// evicted, and they can stay readable for a while after the call.
+    /// Eviction surfaces to `log.stream.v1` subscribers as `BATCH_EVICTED`.
+    /// Returns the lowest sequence retained under the rule (`None` when the
     /// log is empty / no floor exists yet).
     pub async fn set_retention(
         &self,
@@ -2869,8 +2869,9 @@ impl<'a> Retention<'a> {
     }
 
     /// Remove the sequence-log retention rule by sending
-    /// `log.retention.v1.Service.SetRetention` with no policy. Returns the
-    /// lowest retained sequence (`None` when the log is empty).
+    /// `log.retention.v1.Service.SetRetention` with no policy. Clearing a rule
+    /// does not bring evicted batches back. Returns the lowest retained
+    /// sequence (`None` when the log is empty).
     pub async fn clear_retention(&self) -> Result<Option<u64>, ClientError> {
         self.c.set_retention(None).await
     }
