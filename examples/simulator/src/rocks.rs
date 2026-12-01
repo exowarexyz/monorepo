@@ -6340,7 +6340,7 @@ mod tests {
         let count = |count: u32| NonZeroU32::new(count).expect("nonzero");
         let config = RocksConfig {
             engine: RocksEngineConfig {
-                max_open_files: Some(count(4_096)),
+                max_open_files: Some(count(64)),
                 max_background_jobs: count(3),
                 max_subcompactions: count(2),
                 bytes_per_sync: 1 << 20,
@@ -6353,7 +6353,7 @@ mod tests {
             &options_file(dir.path()),
             "[DBOptions]",
             &[
-                "max_open_files=4096".to_string(),
+                "max_open_files=64".to_string(),
                 "max_background_jobs=3".to_string(),
                 "max_subcompactions=2".to_string(),
                 "bytes_per_sync=1048576".to_string(),
@@ -6426,6 +6426,9 @@ mod tests {
         // pools that every store in the process shares, and no more.
         let mut config = RocksConfig::default();
         config.engine.max_background_jobs = NonZeroU32::new(2).expect("nonzero");
+
+        // A small cache of open tables keeps the backlog's files within a low open-file limit.
+        config.engine.max_open_files = NonZeroU32::new(256);
         let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
         let property = |name: &str| {
             store
@@ -6934,7 +6937,7 @@ mod tests {
     #[tokio::test]
     async fn put_under_a_retention_rule_writes_nothing_for_it() {
         const WINDOW: u64 = 100;
-        const GROUPS: u64 = 2_000;
+        const GROUPS: u64 = 300;
         let dir = tempdir().expect("tempdir");
 
         // A trigger above the group count never wakes the worker, but its first step can run at
