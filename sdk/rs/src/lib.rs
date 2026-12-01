@@ -573,24 +573,74 @@ impl PrefixedStoreClient {
         batch_size: usize,
         options: QueryStreamReadOptions,
     ) -> Result<RangeManyStream, ClientError> {
-        let mut physical = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            let (start, end) = self.encode_store_range(&range.start, &range.end)?;
-            physical.push(ProtoRangeManyRange {
-                start: start.into(),
-                end: end.into(),
-                limit: (range.limit != usize::MAX)
-                    .then(|| u32::try_from(range.limit).unwrap_or(u32::MAX)),
-                mode: range.mode.to_proto().into(),
-                ..Default::default()
-            });
+        if !(1..=limits::MAX_RANGE_MANY_RANGES).contains(&ranges.len()) {
+            return Err(ClientError::WireFormat(format!(
+                "range_many needs between 1 and {} ranges, got {}",
+                limits::MAX_RANGE_MANY_RANGES,
+                ranges.len()
+            )));
         }
-        let mut stream = self
+        if batch_size == 0 {
+            return Err(ClientError::WireFormat(
+                "batch_size must be positive".to_string(),
+            ));
+        }
+        let config = self
             .client
-            .range_many_internal(physical, batch_size, options)
-            .await?;
-        stream.key_prefix = Some(self.prefix.clone());
-        Ok(stream)
+            .streaming_client_config(self.client.query_uri.clone());
+        let client = QueryServiceClient::new(self.client.connect_http.clone(), config);
+        let range_count = ranges.len();
+        let max_attempts = self.client.retry_config.max_attempts;
+        let mut attempt = 1usize;
+        loop {
+            let mut physical = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let (start, end) = self.encode_store_range(&range.start, &range.end)?;
+                physical.push(ProtoRangeManyRange {
+                    start: start.into(),
+                    end: end.into(),
+                    limit: (range.limit != usize::MAX)
+                        .then(|| u32::try_from(range.limit).unwrap_or(u32::MAX)),
+                    mode: range.mode.to_proto().into(),
+                    ..Default::default()
+                });
+            }
+            // As for range: retry opening the stream and its first frame only.
+            let result = self
+                .client
+                .with_streaming_timeout(async {
+                    let response = client
+                        .range_many(ProtoRangeManyRequest {
+                            ranges: physical,
+                            min_sequence_number: options.min_sequence_number,
+                            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
+                            ..Default::default()
+                        })
+                        .await?;
+                    let mut stream = RangeManyStream::from_connect_stream(
+                        response,
+                        range_count,
+                        options.observed_sequence.clone(),
+                        self.client.credential,
+                    );
+                    stream.key_prefix = Some(self.prefix.clone());
+                    stream.pending_frame = stream.read_frame().await?;
+                    Ok(stream)
+                })
+                .await;
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    if attempt < max_attempts && is_retryable_error(&err) {
+                        let delay = retry_delay_for_error(&err, attempt, self.client.retry_config);
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(client_error_from_connect(err, self.client.credential));
+                }
+            }
+        }
     }
 
     pub(crate) async fn range(
@@ -1394,14 +1444,14 @@ pub struct RangeManyStream {
     >,
     pending_frame: Option<exoware_proto::query::RangeManyFrame>,
     finished: bool,
-    range_count: usize,
+    reported: Vec<bool>,
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
 }
 
 impl RangeManyStream {
-    const fn from_connect_stream(
+    fn from_connect_stream(
         stream: ConnectServerStream<
             ProtoErasedResponseBody,
             exoware_proto::query::RangeManyFrameView<'static>,
@@ -1414,37 +1464,23 @@ impl RangeManyStream {
             stream,
             pending_frame: None,
             finished: false,
-            range_count,
+            reported: vec![false; range_count],
             observed_sequence,
             key_prefix: None,
             credential,
         }
     }
 
-    async fn prefetch_first_frame(&mut self) -> Result<(), ConnectError> {
-        if self.pending_frame.is_some() || self.finished {
-            return Ok(());
+    async fn read_frame(&mut self) -> Result<Option<proto_query::RangeManyFrame>, ConnectError> {
+        let Some(frame) = self.stream.message().await? else {
+            return Ok(None);
+        };
+        let frame = frame.to_owned_message();
+        if let (Some(sequence), Some(detail)) = (&self.observed_sequence, frame.detail.as_option())
+        {
+            sequence.observe(detail.sequence_number);
         }
-        match self.stream.message().await? {
-            Some(frame) => {
-                let frame = frame.to_owned_message();
-                if let (Some(sequence_store), Some(detail)) =
-                    (&self.observed_sequence, frame.detail.as_option())
-                {
-                    sequence_store.observe(detail.sequence_number);
-                }
-                self.pending_frame = Some(frame);
-                Ok(())
-            }
-            None => {
-                self.finished = true;
-                if let Some(err) = self.stream.error() {
-                    Err(err.clone())
-                } else {
-                    Ok(())
-                }
-            }
-        }
+        Ok(Some(frame))
     }
 
     /// The next frame's results. Rows of one range arrive in that range's order, and a range
@@ -1457,25 +1493,22 @@ impl RangeManyStream {
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let Some(frame) = self
-                    .stream
-                    .message()
-                    .await
-                    .map_err(|err| client_error_from_connect(err, self.credential))?
-                else {
-                    self.finished = true;
-                    if let Some(err) = self.stream.error() {
-                        return Err(client_error_from_connect(err.clone(), self.credential));
+                match self.read_frame().await {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        self.finished = true;
+                        if let Some(range) = self.reported.iter().position(|seen| !seen) {
+                            return Err(ClientError::WireFormat(format!(
+                                "range_many stream ended without reporting range {range}"
+                            )));
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
-                };
-                let frame = frame.to_owned_message();
-                if let (Some(sequence_store), Some(detail)) =
-                    (&self.observed_sequence, frame.detail.as_option())
-                {
-                    sequence_store.observe(detail.sequence_number);
+                    Err(err) => {
+                        self.finished = true;
+                        return Err(client_error_from_connect(err, self.credential));
+                    }
                 }
-                frame
             };
 
             let detail = frame.detail.as_option().cloned();
@@ -1488,10 +1521,10 @@ impl RangeManyStream {
             let mut results = Vec::with_capacity(frame.results.len());
             for result in frame.results {
                 let range = result.range as usize;
-                if range >= self.range_count {
+                if range >= self.reported.len() {
                     return Err(ClientError::WireFormat(format!(
                         "range_many result names range {range}, but the request has {} ranges",
-                        self.range_count
+                        self.reported.len()
                     )));
                 }
                 let mut rows = Vec::with_capacity(result.entries.len());
@@ -1503,27 +1536,21 @@ impl RangeManyStream {
                     };
                     rows.push((key, entry.value));
                 }
+                self.reported[range] = true;
                 results.push((range, rows));
             }
             return Ok(Some(RangeManyChunk { results, detail }));
         }
     }
 
-    /// Every range's rows, indexed like the request. Fails if the stream ends without
+    /// Each range's remaining rows, indexed like the request. Fails if the stream ends without
     /// reporting some range.
     pub async fn collect(mut self) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
-        let mut ranges = vec![Vec::new(); self.range_count];
-        let mut reported = vec![false; self.range_count];
+        let mut ranges = vec![Vec::new(); self.reported.len()];
         while let Some(chunk) = self.next_chunk().await? {
             for (range, rows) in chunk.results {
-                reported[range] = true;
                 ranges[range].extend(rows);
             }
-        }
-        if let Some(range) = reported.iter().position(|reported| !reported) {
-            return Err(ClientError::WireFormat(format!(
-                "range_many stream ended without reporting range {range}"
-            )));
         }
         Ok(ranges)
     }
@@ -2274,75 +2301,6 @@ impl StoreClient {
                         response,
                         observed_sequence.clone(),
                         None,
-                        self.credential,
-                    );
-                    stream.prefetch_first_frame().await?;
-                    Ok(stream)
-                })
-                .await;
-            match result {
-                Ok(stream) => return Ok(stream),
-                Err(err) => {
-                    if attempt < max_attempts && is_retryable_error(&err) {
-                        let delay = retry_delay_for_error(&err, attempt, self.retry_config);
-                        tokio::time::sleep(delay).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(client_error_from_connect(err, self.credential));
-                }
-            }
-        }
-    }
-
-    /// Physical `range_many` over already-encoded wire ranges. The
-    /// [`PrefixedStoreClient`] wrapper encodes them and attaches the prefix to
-    /// the returned stream for decoding.
-    async fn range_many_internal(
-        &self,
-        ranges: Vec<ProtoRangeManyRange>,
-        batch_size: usize,
-        options: QueryStreamReadOptions,
-    ) -> Result<RangeManyStream, ClientError> {
-        if ranges.is_empty() {
-            return Err(ClientError::WireFormat(
-                "range_many needs at least one range".to_string(),
-            ));
-        }
-        if ranges.iter().any(|range| {
-            !is_valid_key_size(range.start.len()) || !is_valid_key_size(range.end.len())
-        }) {
-            return Err(ClientError::WireFormat(
-                "range start/end key length is outside valid store key range".to_string(),
-            ));
-        }
-        if batch_size == 0 {
-            return Err(ClientError::WireFormat(
-                "batch_size must be positive".to_string(),
-            ));
-        }
-
-        let config = self.streaming_client_config(self.query_uri.clone());
-        let client = QueryServiceClient::new(self.connect_http.clone(), config);
-        let range_count = ranges.len();
-        let max_attempts = self.retry_config.max_attempts;
-        let mut attempt = 1usize;
-        loop {
-            // As for range: retry opening the stream and its first frame only.
-            let result = self
-                .with_streaming_timeout(async {
-                    let response = client
-                        .range_many(ProtoRangeManyRequest {
-                            ranges: ranges.clone(),
-                            min_sequence_number: options.min_sequence_number,
-                            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
-                            ..Default::default()
-                        })
-                        .await?;
-                    let mut stream = RangeManyStream::from_connect_stream(
-                        response,
-                        range_count,
-                        options.observed_sequence.clone(),
                         self.credential,
                     );
                     stream.prefetch_first_frame().await?;
@@ -4066,10 +4024,10 @@ mod tests {
         );
     }
 
-    /// Answers every RangeMany request with one fixed frame.
+    /// Answers each RangeMany request with an optional data frame and clean EOF.
     #[derive(Clone)]
     struct RangeManyFrameTransport {
-        frame: proto_query::RangeManyFrame,
+        frame: Option<proto_query::RangeManyFrame>,
     }
 
     impl connectrpc::client::ClientTransport for RangeManyFrameTransport {
@@ -4085,11 +4043,15 @@ mod tests {
             Result<http::Response<Self::ResponseBody>, Self::Error>,
         > {
             assert_eq!(request.uri().path(), "/store.query.v1.Service/RangeMany");
-            let payload = self.frame.encode_to_bytes();
+            let payload = self.frame.as_ref().map(|frame| frame.encode_to_bytes());
             Box::pin(async move {
-                let mut envelope = vec![0];
-                envelope.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
-                envelope.extend_from_slice(&payload);
+                let mut envelope = Vec::new();
+                if let Some(payload) = payload {
+                    envelope.push(0);
+                    envelope
+                        .extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+                    envelope.extend_from_slice(&payload);
+                }
                 envelope.extend_from_slice(&[2, 0, 0, 0, 2, b'{', b'}']);
                 let body = http_body_util::BodyExt::boxed_unsync(http_body_util::Full::new(
                     Bytes::from(envelope),
@@ -4103,9 +4065,9 @@ mod tests {
     }
 
     async fn range_many_with_frame(
-        frame: proto_query::RangeManyFrame,
+        frame: Option<proto_query::RangeManyFrame>,
         range_count: usize,
-    ) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
+    ) -> Result<RangeManyStream, ClientError> {
         let client = StoreClient::builder()
             .url("http://query.internal")
             .retry_config(RetryConfig::disabled())
@@ -4122,8 +4084,6 @@ mod tests {
         client
             .query()
             .range_many(&vec![range; range_count], 10)
-            .await?
-            .collect()
             .await
     }
 
@@ -4152,7 +4112,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let ranges = range_many_with_frame(frame, 2).await.unwrap();
+        let ranges = range_many_with_frame(Some(frame), 2)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
         assert!(ranges[0].is_empty());
         let keys = ranges[1]
             .iter()
@@ -4167,7 +4132,12 @@ mod tests {
             results: vec![range_many_result(0, &[]), range_many_result(1, &[])],
             ..Default::default()
         };
-        let error = range_many_with_frame(frame, 1).await.unwrap_err();
+        let error = range_many_with_frame(Some(frame), 1)
+            .await
+            .unwrap()
+            .next_chunk()
+            .await
+            .unwrap_err();
         assert!(matches!(error, ClientError::WireFormat(message) if message.contains("range 1")));
     }
 
@@ -4177,10 +4147,40 @@ mod tests {
             results: vec![range_many_result(0, &[b"p/a"])],
             ..Default::default()
         };
-        let error = range_many_with_frame(frame, 2).await.unwrap_err();
+        let mut stream = range_many_with_frame(Some(frame), 2).await.unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        let error = stream.next_chunk().await.unwrap_err();
         assert!(
             matches!(error, ClientError::WireFormat(message) if message.contains("without reporting range 1"))
         );
+    }
+
+    #[tokio::test]
+    async fn range_many_collect_after_next_chunk_keeps_coverage() {
+        let frame = proto_query::RangeManyFrame {
+            results: vec![range_many_result(0, &[])],
+            ..Default::default()
+        };
+        let mut stream = range_many_with_frame(Some(frame), 1).await.unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        assert_eq!(stream.collect().await.unwrap(), [Vec::new()]);
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_clean_empty_stream_once() {
+        let mut stream = range_many_with_frame(None, 1).await.unwrap();
+        assert!(
+            matches!(stream.next_chunk().await, Err(ClientError::WireFormat(message)) if message.contains("without reporting range 0"))
+        );
+        assert!(stream.next_chunk().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_too_many_ranges_before_opening_stream() {
+        assert!(matches!(
+            range_many_with_frame(None, limits::MAX_RANGE_MANY_RANGES + 1).await,
+            Err(ClientError::WireFormat(message)) if message.contains("65536")
+        ));
     }
 
     #[test]

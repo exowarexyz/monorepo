@@ -300,6 +300,7 @@ async function performPut(
     }
 }
 
+const MAX_RANGE_MANY_RANGES = 65_536;
 const MAX_U64 = (1n << 64n) - 1n;
 
 function normalizeMinSequenceNumber(value?: bigint): bigint | undefined {
@@ -669,6 +670,9 @@ async function performRangeMany(
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
 ): Promise<RangeManyResult> {
+    if (ranges.length === 0 || ranges.length > MAX_RANGE_MANY_RANGES) {
+        throw new RangeError(`rangeMany needs between 1 and ${MAX_RANGE_MANY_RANGES} ranges, got ${ranges.length}`);
+    }
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const req = create(RangeManyRequestSchema, {
         ranges: ranges.map((range) => {
@@ -690,9 +694,9 @@ async function performRangeMany(
         const stream = client.query.rangeMany(req, options);
         for await (const frame of stream) {
             for (const result of frame.results) {
-                if (result.range >= ranges.length) {
+                if (result.range >= results.length) {
                     throw new Error(
-                        `rangeMany result names range ${result.range}, but the request has ${ranges.length} ranges`,
+                        `rangeMany result names range ${result.range}, but the request has ${results.length} ranges`,
                     );
                 }
                 reported[result.range] = true;

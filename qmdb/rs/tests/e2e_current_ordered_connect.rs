@@ -395,6 +395,7 @@ impl Query for RoutedCurrentQuery {
             })
             .collect();
         Ok(RangeScanManyResult {
+            stats: None,
             scans,
             sequence_number,
         })

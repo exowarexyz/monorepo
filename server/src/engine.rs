@@ -15,7 +15,7 @@ use exoware_sdk::{
     prune_policy::PrunePolicyDocument,
     retention::RetentionPolicy,
 };
-use std::{collections::HashMap, future::Future};
+use std::{collections::HashMap, future::Future, sync::Arc};
 
 /// Backend-defined query metadata.
 ///
@@ -50,11 +50,20 @@ pub struct ScanRange {
     pub forward: bool,
 }
 
+/// Live counters shared by all cursors in one RangeMany request.
+pub trait RangeManyStats: std::fmt::Debug + Send + Sync {
+    /// Snapshot the request after the cursor pulls completed so far.
+    fn snapshot(&self) -> QueryExtra;
+}
+
 /// Range cursors opened at one sequence number.
 #[derive(Debug)]
 pub struct RangeScanManyResult<S> {
     /// One cursor per requested range, in request order.
     pub scans: Vec<S>,
+    /// Source of frame metadata, sampled again after every cursor reaches EOF.
+    /// Leave absent when the backend has no request-wide metadata.
+    pub stats: Option<Arc<dyn RangeManyStats>>,
     /// Store sequence at which every cursor is evaluated. It must remain fixed
     /// for the cursors' lifetime.
     pub sequence_number: u64,
@@ -80,6 +89,18 @@ pub trait RangeScan: Send {
         &mut self,
         max_items: usize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
+
+    /// Pull a RangeMany page within a row limit and a soft payload-byte target.
+    /// A nonempty cursor must make progress even when its first row exceeds the target.
+    /// Backends that know row sizes while scanning can pack small rows more efficiently.
+    fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        target_bytes: usize,
+    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send {
+        let max_row_bytes = exoware_sdk::limits::MAX_KEY_LEN + exoware_sdk::limits::MAX_VALUE_LEN;
+        self.next_batch(max_items.min((target_bytes / max_row_bytes).max(1)))
+    }
 }
 
 /// Local sequence frontier visible to this process.
@@ -153,9 +174,9 @@ pub trait Query: Sequence {
     ///
     /// The server keeps every cursor until it ends but pulls only a bounded
     /// number at once, so defer expensive per-cursor work to the first
-    /// `next_batch`. Each response frame carries the `extra` of the last batch
-    /// read before it, from whichever cursor, so a backend that reports
-    /// cumulative metadata should accumulate it across all cursors of one call.
+    /// pull. Backends that report metadata update the shared
+    /// [`RangeScanManyResult::stats`] as they read. Per-cursor batch metadata
+    /// serves single-range queries.
     fn range_scan_many(
         &self,
         ranges: Vec<ScanRange>,

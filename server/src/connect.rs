@@ -1712,6 +1712,7 @@ mod tests {
                 })
                 .collect();
             Ok(RangeScanManyResult {
+                stats: None,
                 scans,
                 sequence_number: state.query_sequence.unwrap_or(state.current_sequence),
             })
@@ -2138,6 +2139,7 @@ mod tests {
             ranges: Vec<ScanRange>,
         ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
             Ok(RangeScanManyResult {
+                stats: None,
                 scans: ranges
                     .iter()
                     .map(|_| range_scan_from_iter(std::iter::empty()))

@@ -256,6 +256,7 @@ impl Query for LoadBalancedQuery {
             })
             .collect();
         Ok(RangeScanManyResult {
+            stats: None,
             scans,
             sequence_number: snapshot.sequence,
         })

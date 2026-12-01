@@ -3,9 +3,9 @@
 //! The cursors of one [`Query::range_scan_many`](crate::Query::range_scan_many) call are pulled
 //! a bounded number at a time, and whatever rows are ready go into the next frame, tagged by
 //! range. A frame ends at `batch_size` rows or at a byte target. Every frame carries the fixed
-//! sequence number and the `extra` of the last batch read before it.
+//! sequence number and a snapshot of the request-wide statistics.
 
-use crate::{connect::query_detail, QueryExtra, RangeScan, RangeScanManyResult};
+use crate::{connect::query_detail, QueryExtra, RangeManyStats, RangeScan, RangeScanManyResult};
 use bytes::Bytes;
 use connectrpc::ConnectError;
 use exoware_sdk::{
@@ -16,11 +16,13 @@ use futures::{stream, Stream, StreamExt};
 use std::{
     collections::VecDeque,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
-/// Most cursors pulled at once. Each can hold one backend batch in memory.
-pub(crate) const RANGE_MANY_SCAN_CONCURRENCY: usize = 64;
+/// Each pull may overshoot its byte target by one maximum-size value (32 MiB).
+/// Four slots allow up to 128 MiB of value overshoot across the request.
+const RANGE_MANY_SCAN_CONCURRENCY: usize = 4;
 
 /// Bytes counted per row beyond its key and value, for tags and length prefixes. An empty
 /// range's report counts this much.
@@ -31,11 +33,9 @@ enum Item {
     Rows {
         range: u32,
         rows: VecDeque<(Bytes, Bytes)>,
-        extra: QueryExtra,
     },
     End {
         range: u32,
-        extra: QueryExtra,
         had_rows: bool,
     },
 }
@@ -43,26 +43,25 @@ enum Item {
 type Items = Pin<Box<dyn Stream<Item = Result<Item, String>> + Send>>;
 
 /// Pull one cursor to its end. The cursor drops when it reports EOF.
-fn scan_items<S: RangeScan + 'static>(range: u32, scan: S, batch_size: usize) -> Items {
+fn scan_items<S: RangeScan + 'static>(
+    range: u32,
+    scan: S,
+    pull_rows: usize,
+    pull_bytes: usize,
+) -> Items {
     Box::pin(stream::unfold(
         Some((scan, false)),
         move |state| async move {
             let (mut scan, had_rows) = state?;
-            match scan.next_batch(batch_size).await {
+            match scan.next_batch_bounded(pull_rows, pull_bytes).await {
                 Err(error) => Some((Err(error), None)),
-                Ok(batch) if batch.rows.is_empty() => Some((
-                    Ok(Item::End {
-                        range,
-                        extra: batch.extra,
-                        had_rows,
-                    }),
-                    None,
-                )),
+                Ok(batch) if batch.rows.is_empty() => {
+                    Some((Ok(Item::End { range, had_rows }), None))
+                }
                 Ok(batch) => Some((
                     Ok(Item::Rows {
                         range,
                         rows: batch.rows.into(),
-                        extra: batch.extra,
                     }),
                     Some((scan, true)),
                 )),
@@ -81,10 +80,8 @@ pub(crate) struct RangeManyFrames {
     carry: Option<Item>,
     /// A cursor error to send after the frame that was being built when it arrived.
     error: Option<ConnectError>,
-    /// `extra` of the last batch read.
-    extra: QueryExtra,
-    /// Whether a frame has carried `extra` since it last changed.
-    extra_sent: bool,
+    stats: Option<Arc<dyn RangeManyStats>>,
+    last_extra: QueryExtra,
     done: bool,
 }
 
@@ -94,21 +91,29 @@ pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     batch_size: usize,
     target_bytes: usize,
 ) -> RangeManyFrames {
+    let concurrency = result
+        .scans
+        .len()
+        .min(batch_size)
+        .clamp(1, RANGE_MANY_SCAN_CONCURRENCY);
+    // Share a frame's read budget across active cursors. Each may take its first row.
+    let pull_rows = (batch_size / concurrency).max(1);
+    let pull_bytes = (target_bytes / concurrency).max(1);
     // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit in a u32.
     let scans = result
         .scans
         .into_iter()
         .enumerate()
-        .map(move |(index, scan)| scan_items(index as u32, scan, batch_size));
+        .map(move |(index, scan)| scan_items(index as u32, scan, pull_rows, pull_bytes));
     RangeManyFrames {
-        items: Box::pin(stream::iter(scans).flatten_unordered(RANGE_MANY_SCAN_CONCURRENCY)),
+        items: Box::pin(stream::iter(scans).flatten_unordered(concurrency)),
         sequence_number: result.sequence_number,
         batch_size,
         target_bytes,
         carry: None,
         error: None,
-        extra: QueryExtra::default(),
-        extra_sent: false,
+        stats: result.stats,
+        last_extra: QueryExtra::default(),
         done: false,
     }
 }
@@ -144,43 +149,36 @@ impl Frame {
 }
 
 impl RangeManyFrames {
-    fn frame(&mut self, results: Vec<RangeManyResult>) -> RangeManyFrame {
-        self.extra_sent = true;
-        RangeManyFrame {
-            results,
-            detail: Some(query_detail(self.sequence_number, self.extra.clone())).into(),
-            ..Default::default()
+    fn frame(&mut self, results: Vec<RangeManyResult>) -> Option<RangeManyFrame> {
+        let extra = self
+            .stats
+            .as_ref()
+            .map(|stats| stats.snapshot())
+            .unwrap_or_default();
+        if results.is_empty() && extra == self.last_extra {
+            return None;
         }
+        self.last_extra.clone_from(&extra);
+        Some(RangeManyFrame {
+            results,
+            detail: Some(query_detail(self.sequence_number, extra)).into(),
+            ..Default::default()
+        })
     }
 
     /// Move what fits of `item` into `frame`. Returns what is left.
     fn fold(&mut self, frame: &mut Frame, item: Item) -> Option<Item> {
         match item {
-            Item::End {
-                range,
-                extra,
-                had_rows,
-            } => {
+            Item::End { range, had_rows } => {
                 if !had_rows {
                     if !frame.fits(ROW_OVERHEAD_BYTES, self.batch_size, self.target_bytes) {
-                        return Some(Item::End {
-                            range,
-                            extra,
-                            had_rows,
-                        });
+                        return Some(Item::End { range, had_rows });
                     }
                     frame.push(range, None, ROW_OVERHEAD_BYTES);
                 }
-                self.extra = extra;
-                self.extra_sent = false;
                 None
             }
-            Item::Rows {
-                range,
-                mut rows,
-                extra,
-            } => {
-                let mut moved = false;
+            Item::Rows { range, mut rows } => {
                 while let Some((key, value)) = rows.front() {
                     let bytes = key.len() + value.len() + ROW_OVERHEAD_BYTES;
                     if !frame.fits(bytes, self.batch_size, self.target_bytes) {
@@ -196,13 +194,8 @@ impl RangeManyFrames {
                         }),
                         bytes,
                     );
-                    moved = true;
                 }
-                if moved {
-                    self.extra.clone_from(&extra);
-                    self.extra_sent = false;
-                }
-                (!rows.is_empty()).then_some(Item::Rows { range, rows, extra })
+                (!rows.is_empty()).then_some(Item::Rows { range, rows })
             }
         }
     }
@@ -237,14 +230,7 @@ impl Stream for RangeManyFrames {
                     }
                     Poll::Ready(None) => {
                         this.done = true;
-                        if !frame.results.is_empty() {
-                            break;
-                        }
-                        // Batches read after the last frame may carry final metadata.
-                        if !this.extra_sent && !this.extra.is_empty() {
-                            return Poll::Ready(Some(Ok(this.frame(Vec::new()))));
-                        }
-                        return Poll::Ready(None);
+                        break;
                     }
                     Poll::Pending if frame.results.is_empty() => return Poll::Pending,
                     Poll::Pending => break,
@@ -255,7 +241,7 @@ impl Stream for RangeManyFrames {
                 break;
             }
         }
-        Poll::Ready(Some(Ok(this.frame(frame.results))))
+        Poll::Ready(this.frame(frame.results).map(Ok))
     }
 }
 
@@ -287,8 +273,18 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Default)]
+    struct Stats(std::sync::Mutex<QueryExtra>);
+
+    impl RangeManyStats for Stats {
+        fn snapshot(&self) -> QueryExtra {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
     /// Replays scripted batches, then EOF with `eof_extra`.
     struct Script {
+        stats: Arc<Stats>,
         batches: VecDeque<Result<RangeScanBatch, String>>,
         eof_extra: QueryExtra,
         /// Whether EOF waits one poll, so it arrives after the frame before it is sent.
@@ -298,15 +294,20 @@ mod tests {
     impl RangeScan for Script {
         async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
             assert!(max_items > 0, "a pull must ask for at least one row");
-            if self.batches.is_empty() && self.slow_eof {
-                YieldOnce(false).await;
-            }
-            self.batches.pop_front().unwrap_or_else(|| {
+            let eof = self.batches.is_empty();
+            let batch = self.batches.pop_front().unwrap_or_else(|| {
                 Ok(RangeScanBatch {
                     rows: Vec::new(),
                     extra: std::mem::take(&mut self.eof_extra),
                 })
-            })
+            })?;
+            if eof && self.slow_eof {
+                YieldOnce(false).await;
+            }
+            if !batch.extra.is_empty() {
+                self.stats.0.lock().unwrap().clone_from(&batch.extra);
+            }
+            Ok(batch)
         }
     }
 
@@ -326,6 +327,7 @@ mod tests {
 
     fn script(batches: Vec<Result<RangeScanBatch, String>>) -> Script {
         Script {
+            stats: Arc::default(),
             batches: batches.into(),
             eof_extra: QueryExtra::default(),
             slow_eof: false,
@@ -340,12 +342,17 @@ mod tests {
     }
 
     fn collect(
-        scans: Vec<Script>,
+        mut scans: Vec<Script>,
         batch_size: usize,
         target_bytes: usize,
     ) -> Vec<Result<RangeManyFrame, ConnectError>> {
+        let stats = Arc::new(Stats::default());
+        for scan in &mut scans {
+            scan.stats = stats.clone();
+        }
         let frames = range_many_frames(
             RangeScanManyResult {
+                stats: Some(stats),
                 scans,
                 sequence_number: 7,
             },
@@ -476,6 +483,46 @@ mod tests {
     }
 
     #[test]
+    fn metadata_survives_an_empty_eof() {
+        for slow_eof in [false, true] {
+            let mut scan = script(vec![Ok(RangeScanBatch {
+                rows: vec![row("a", 1)],
+                extra: extra("rows"),
+            })]);
+            scan.slow_eof = slow_eof;
+            let frames = collect(vec![scan], 10, usize::MAX);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(extra_keys(&frames[0]), ["rows"]);
+        }
+    }
+
+    #[test]
+    fn late_cursor_summary_cannot_overwrite_shared_stats() {
+        // The late cursor delivers its local EOF snapshot after the other cursor
+        // has already published the final request-wide counters.
+        let stats = Arc::new(Stats::default());
+        let mut late = script(Vec::new());
+        late.slow_eof = true;
+        late.eof_extra = extra("stale");
+        let mut current = script(vec![Ok(RangeScanBatch {
+            rows: vec![row("a", 1)],
+            extra: extra("final"),
+        })]);
+        current.stats = stats.clone();
+        let frames = range_many_frames(
+            RangeScanManyResult {
+                scans: vec![late, current],
+                sequence_number: 7,
+                stats: Some(stats),
+            },
+            2,
+            usize::MAX,
+        );
+        let frames = futures::executor::block_on(frames.collect::<Vec<_>>());
+        assert_eq!(extra_keys(frames.last().unwrap()), ["final"]);
+    }
+
+    #[test]
     fn cursor_error_ends_the_stream() {
         let frames = collect(
             vec![script(vec![
@@ -499,7 +546,17 @@ mod tests {
     }
 
     impl RangeScan for Gated {
-        async fn next_batch(&mut self, _max_items: usize) -> Result<RangeScanBatch, String> {
+        async fn next_batch(&mut self, _: usize) -> Result<RangeScanBatch, String> {
+            panic!("expected a bounded RangeMany pull")
+        }
+
+        async fn next_batch_bounded(
+            &mut self,
+            max_items: usize,
+            target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
+            assert_eq!(max_items, 4096 / RANGE_MANY_SCAN_CONCURRENCY);
+            assert_eq!(target_bytes, (16 << 20) / RANGE_MANY_SCAN_CONCURRENCY);
             if self.done {
                 return Ok(RangeScanBatch::default());
             }
@@ -528,11 +585,12 @@ mod tests {
             .collect();
         let frames = range_many_frames(
             RangeScanManyResult {
+                stats: None,
                 scans,
                 sequence_number: 1,
             },
-            usize::MAX,
-            usize::MAX,
+            4096,
+            16 << 20,
         );
         let collect = tokio::spawn(frames.collect::<Vec<_>>());
         while in_flight.load(Ordering::SeqCst) < RANGE_MANY_SCAN_CONCURRENCY {

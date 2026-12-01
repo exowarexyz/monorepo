@@ -549,13 +549,18 @@ impl RocksRangeScanState {
     /// Reads one page and stops at the range or item limit. The iterator moves only when another
     /// row is wanted, so a page that fills and a scan that reaches its limit make no step past
     /// their last row. Each row is copied once.
-    fn next_batch(&mut self, max_items: usize) -> Result<Vec<(Bytes, Bytes)>, String> {
+    fn next_batch(
+        &mut self,
+        max_items: usize,
+        target_bytes: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>, String> {
         if max_items == 0 || self.done {
             return Ok(Vec::new());
         }
 
         let mut batch = Vec::new();
-        while batch.len() < max_items && !self.done {
+        let mut bytes = 0;
+        while batch.len() < max_items && bytes < target_bytes.max(1) && !self.done {
             self.advance();
             let iter = &self.iterator.iter;
             let Some((key, value)) = iter.item() else {
@@ -568,6 +573,12 @@ impl RocksRangeScanState {
                 break;
             }
 
+            let row_bytes = key.len() + value.len();
+            if !batch.is_empty() && row_bytes > target_bytes.saturating_sub(bytes) {
+                self.unread = true;
+                break;
+            }
+            bytes += row_bytes;
             self.emitted += 1;
             if self.emitted >= self.limit {
                 self.done = true;
@@ -633,6 +644,14 @@ impl RocksRangeScanCursor {
 
 impl RangeScan for RocksRangeScanCursor {
     async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+        self.next_batch_bounded(max_items, usize::MAX).await
+    }
+
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        target_bytes: usize,
+    ) -> Result<RangeScanBatch, String> {
         // A finished scan answers without a trip to the blocking pool.
         let Some(state) = self
             .state
@@ -651,7 +670,7 @@ impl RangeScan for RocksRangeScanCursor {
                 } => RocksRangeScanState::new(snapshot, start, end, limit, forward),
                 CursorState::Open(scan) => scan,
             };
-            let result = scan.next_batch(max_items);
+            let result = scan.next_batch(max_items, target_bytes);
             (scan, result)
         })
         .await
@@ -2897,6 +2916,7 @@ impl Query for RocksStore {
             })
             .collect();
         Ok(RangeScanManyResult {
+            stats: None,
             scans,
             sequence_number,
         })
@@ -7598,7 +7618,7 @@ mod tests {
                 // Pages of two rows, until a page comes back short.
                 let mut keys = Vec::new();
                 loop {
-                    let page = scan.next_batch(2).expect("scan");
+                    let page = scan.next_batch(2, usize::MAX).expect("scan");
                     keys.extend(page.iter().map(|(key, _)| key.clone()));
                     if page.len() < 2 {
                         break;
@@ -7667,7 +7687,7 @@ mod tests {
                 );
                 let read: Vec<(Bytes, Bytes)> = pages
                     .iter()
-                    .flat_map(|page| scan.next_batch(*page).expect("scan"))
+                    .flat_map(|page| scan.next_batch(*page, usize::MAX).expect("scan"))
                     .collect();
                 drop(scan);
 
@@ -7901,7 +7921,7 @@ mod tests {
                 expected.reverse();
             }
             perf.reset();
-            assert_eq!(scan.next_batch(8).expect("scan"), expected);
+            assert_eq!(scan.next_batch(8, usize::MAX).expect("scan"), expected);
             let passed = perf.metric(rocksdb::perf::PerfMetric::InternalDeleteSkippedCount);
             assert_eq!(
                 passed, 0,

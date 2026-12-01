@@ -115,6 +115,40 @@ fn assert_pending<T>(poll: std::task::Poll<T>) {
 }
 
 #[tokio::test]
+async fn get_many_at_returns_an_earlier_operation_error_before_a_key_length_error() {
+    let (_server, url) = exoware_simulator::open_temp().await.unwrap();
+    let raw = StoreClient::new(&url);
+    let store = raw.prefixed(StoreKeyPrefix::new("p").unwrap());
+    let tip = Location::<mmr::Family>::new(5);
+    let mut batch = StoreWriteBatch::new();
+    crate::adapter::upload::stage_watermark(&store, tip, &mut batch).unwrap();
+    batch
+        .push(
+            &store,
+            &encode_update_key(b"a", tip).unwrap(),
+            b"".as_slice(),
+        )
+        .unwrap();
+    batch.commit(&raw).await.unwrap();
+    let client: Unordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Unordered::new(
+        store,
+        (
+            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_OPERATION_SIZE).into(), ()),
+        ),
+    );
+    // One key exceeds the namespace limit only; the other exceeds the QMDB layout limit.
+    for length in [243, 244] {
+        let keys = [b"a".to_vec(), vec![1; length]];
+        let err = client.get_many_at(tip, &keys, None).await.unwrap_err();
+        assert!(
+            matches!(err, QmdbError::CorruptData(message) if message.contains("missing operation row"))
+        );
+        assert!(client.get_many_at(tip, &keys[1..], None).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn publication_cache_distinguishes_absent_from_zero_and_keeps_smaller_publications() {
     let (_server, url) = exoware_simulator::open_temp().await.unwrap();
     let calls = Arc::new(AtomicUsize::new(0));

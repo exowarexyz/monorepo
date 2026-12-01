@@ -1636,7 +1636,7 @@ async fn test_unordered_current_proofs_store_calls() {
 }
 
 #[tokio::test]
-async fn test_unordered_get_many_at_reads_every_key_in_two_requests() {
+async fn test_unordered_get_many_at_batches_found_operations() {
     let (query, store_client, servers) = common::counting_store().await;
     let source = build_current_source_batch().await;
     commit_current_upload(&store_client, &source).await;
@@ -1674,7 +1674,34 @@ async fn test_unordered_get_many_at_reads_every_key_in_two_requests() {
         .collect::<Vec<_>>();
     assert_eq!(values, [Some(b"one".to_vec()), None, Some(b"two".to_vec())]);
 
-    // No keys means no requests
+    // Misses do not consume an operation slot. Cross the 256-hit boundary by one.
+    let mut keys = vec![missing; 1024];
+    for key in keys.iter_mut().step_by(4) {
+        *key = source.alpha;
+    }
+    keys.push(source.beta);
+    let calls = store_calls(&query, async {
+        let values = client.get_many_at(tip, &keys, None).await?;
+        assert_eq!(values.len(), keys.len());
+        for (key, value) in keys.iter().zip(values) {
+            assert_eq!(
+                value.as_ref().map(|value| value.key),
+                (*key != missing).then_some(*key)
+            );
+        }
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        calls,
+        common::StoreCalls {
+            range_many: 1,
+            get_many: 2,
+            ..Default::default()
+        }
+    );
+
+    // With a cached watermark, an empty lookup sends no requests.
     let calls = store_calls(&query, async {
         assert!(client.get_many_at(tip, &[], None).await?.is_empty());
         Ok(())

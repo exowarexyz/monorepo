@@ -85,6 +85,20 @@ test('rangeMany sends the session floor, observes the sequence and checks range 
     expect(floors).toEqual([5n, 11n, 11n]);
 });
 
+test('rangeMany validates against the submitted batch when the caller reuses the array', async () => {
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield create(RangeManyFrameSchema, { results: [{ range: 0, entries: [] }] });
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    const ranges = [{ start: key }];
+    const pending = session.rangeMany(ranges);
+    ranges.length = 0;
+    await expect(pending).resolves.toMatchObject({ results: [[]] });
+    await expect(session.rangeMany(new Array(65_537))).rejects.toThrow('65536');
+});
+
 test('fixed floors are handle-local while observations are shared across clones and clients', async () => {
     const requests: GetRequest[] = [];
     let sequence = 8n;

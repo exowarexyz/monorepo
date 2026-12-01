@@ -497,6 +497,7 @@ impl exoware_server::Query for CountingQuery {
             .collect::<Vec<_>>();
         let result = exoware_server::Query::range_scan_many(self.store.as_ref(), ranges).await?;
         Ok(exoware_server::RangeScanManyResult {
+            stats: result.stats,
             scans: result
                 .scans
                 .into_iter()

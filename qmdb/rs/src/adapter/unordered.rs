@@ -83,9 +83,9 @@ where
         &self,
         location: Location<F>,
         requested_key: &[u8],
-        op_bytes: Vec<u8>,
+        op_bytes: &[u8],
     ) -> Result<VersionedValue<K, V, F>, QmdbError> {
-        let operation = decode_operation::<F, K, E>(&self.op_cfg, location, &op_bytes)?;
+        let operation = decode_operation::<F, K, E>(&self.op_cfg, location, op_bytes)?;
         let (key, value) = match operation {
             unordered::Operation::Update(update) => (update.0, Some(update.1)),
             unordered::Operation::Delete(key) => (key, None),
@@ -174,8 +174,7 @@ where
         min_sequence_number: Option<u64>,
     ) -> Result<Vec<Option<VersionedValue<K, V, F>>>, QmdbError> {
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
-        let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
-        core::get_many_at(&session, keys, resolved.tip, self).await
+        core::get_many_at(&self.store, keys, resolved, self).await
     }
 
     /// Canonical root at `tip`, as the source database's `root()` returns
