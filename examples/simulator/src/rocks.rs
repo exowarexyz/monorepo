@@ -965,6 +965,8 @@ struct WriteLease {
 }
 
 struct WriteRequest {
+    /// The put's rows, until `prepare` moves them into the request's wave (see
+    /// `coalesce_queued_write`).
     kvs: Vec<(Bytes, Bytes)>,
     encoded_len: usize,
     response: oneshot::Sender<Result<u64, IngestError>>,
@@ -1529,7 +1531,8 @@ fn run_log_merge(
 }
 
 /// Coalesces one wave from requests already queued behind `first` without waiting for new
-/// arrivals. Each wave shares one sequence number and preserves arrival order.
+/// arrivals. Each wave shares one sequence number and preserves arrival order. The wave owns the
+/// rows of its requests, and a request keeps what its reply needs.
 ///
 /// ```text
 ///   wave 6   +---------+-------------------+
@@ -1580,7 +1583,10 @@ fn coalesce_queued_write(
             .map(|(k, v)| k.len() + v.len())
             .sum::<usize>();
         leases.push(request.lease.clone());
-        rows.extend(request.kvs.iter().cloned());
+
+        // The wave takes the rows. The stage worker that drops the wave then frees them, and
+        // `commit`, the one thread every group passes through, replies without freeing a row.
+        rows.extend(std::mem::take(&mut request.kvs));
         requests.push(request);
         if staged_bytes >= max_batch_bytes {
             break;
@@ -2773,7 +2779,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn published_receipt_can_precede_writer_admission_release() {
+    async fn writer_admission_is_held_until_the_rows_are_freed() {
         struct PausedOwner {
             started: Option<oneshot::Sender<()>>,
             release: mpsc::Receiver<()>,
@@ -2806,37 +2812,43 @@ mod tests {
         memory.reserve(&request, reserved_bytes).unwrap();
         drop(admission);
 
-        // Pausing the final payload drop makes the reply and cleanup ordering deterministic.
+        // The stage worker frees a group's rows before it hands the group to `commit`. Pausing
+        // the final payload drop holds the put there, staged and not yet committed.
         let (started, dropping) = oneshot::channel();
         let (release, resume) = mpsc::channel();
         let value = Bytes::from_owner(PausedOwner {
             started: Some(started),
             release: resume,
         });
-        let sequence = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            store.writer.submit(
-                vec![(Bytes::from_static(b"k"), value); 128],
-                encoded_len,
-                None,
-                memory,
-                request,
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let put = tokio::spawn({
+            let store = store.clone();
+            let kvs = vec![(Bytes::from_static(b"k"), value); 128];
+            async move {
+                store
+                    .writer
+                    .submit(kvs, encoded_len, None, memory, request)
+                    .await
+            }
+        });
         tokio::time::timeout(std::time::Duration::from_secs(5), dropping)
             .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.usage(), (1, reserved_bytes));
+        assert!(budget.try_admit(0).is_err());
+        assert_eq!(store.current_sequence(), 0);
+
+        // Once the rows are freed the put commits and replies, and only then gives up its
+        // admission.
+        release.send(()).unwrap();
+        let sequence = tokio::time::timeout(std::time::Duration::from_secs(5), put)
+            .await
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(sequence, 1);
         assert_eq!(store.current_sequence(), sequence);
         assert_eq!(store.db.get(b"k").unwrap().unwrap(), b"v");
-        assert_eq!(budget.usage(), (1, reserved_bytes));
-        assert!(budget.try_admit(0).is_err());
-
-        release.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while budget.usage() != (0, 0) {
                 tokio::task::yield_now().await;
@@ -3540,6 +3552,7 @@ mod tests {
             hub: exoware_server::StreamHub,
             db: Arc<Database>,
             frontiers: Arc<Frontiers>,
+            budget: Arc<IngestBudget>,
         }
 
         impl StreamNotifier for CheckedNotifier {
@@ -3554,6 +3567,9 @@ mod tests {
             fn advance(&self, sequence: u64) {
                 assert_eq!(self.frontiers.published.load(Ordering::Acquire), sequence);
                 assert_eq!(self.db.get(b"cancelled").unwrap().unwrap(), b"durable");
+
+                // The group is published and has no reply yet, and its admission is whole.
+                assert_eq!(self.budget.usage(), (1, writer_memory(1, 32, 1)));
                 self.hub.advance(sequence);
             }
         }
@@ -3597,6 +3613,7 @@ mod tests {
             hub: exoware_server::StreamHub::new(0),
             db: store.db.clone(),
             frontiers: store.frontiers.clone(),
+            budget: budget.clone(),
         });
         let notification = notifier.subscribe();
         let notified = notification.notify.notified();
@@ -3617,7 +3634,6 @@ mod tests {
         assert_eq!(budget.usage().0, 1);
         assert!(budget.try_admit(0).is_err());
         assert_eq!(notifier.current_sequence(), 0);
-        assert!(!dropped.load(Ordering::Acquire));
         drop(publish_guard);
         tokio::time::timeout(std::time::Duration::from_secs(5), &mut notified)
             .await
@@ -3911,7 +3927,9 @@ mod tests {
         let (wave, carried) = coalesce_queued_write(&receiver, first, 0, 1);
 
         assert_eq!(wave.requests.len(), 1);
-        assert_eq!(wave.requests[0].kvs[0].0.as_ref(), b"a");
+        assert_eq!(wave.rows.len(), 1);
+        assert_eq!(wave.rows[0].0.as_ref(), b"a");
+        assert!(wave.requests[0].kvs.is_empty());
         assert!(carried.is_none());
         assert_eq!(
             receiver
@@ -3995,13 +4013,20 @@ mod tests {
             assert_eq!(second.rows.len(), if second_len == 1 { 1 } else { 3 });
             assert_eq!(first.rows[0].0.as_ref(), b"a");
             assert_eq!(second.rows.last().expect("last row").0.as_ref(), b"c");
-            let request_keys: Vec<_> = first
-                .requests
-                .iter()
-                .chain(&second.requests)
-                .map(|request| request.kvs[0].0.as_ref())
-                .collect();
-            assert_eq!(request_keys, [b"a", b"b", b"c"]);
+            // The second put joins the first wave only when it fits whole, and its rows follow
+            // the first put's.
+            assert_eq!(
+                (first.requests.len(), second.requests.len()),
+                if second_len == 1 { (2, 1) } else { (1, 2) }
+            );
+            assert_eq!(
+                first.rows.last().expect("last row").0.as_ref(),
+                if second_len == 1 { b"b" } else { b"a" }
+            );
+            assert_eq!(
+                second.rows[0].0.as_ref(),
+                if second_len == 1 { b"c" } else { b"b" }
+            );
             assert!(prepared.recv().is_err());
         }
     }
