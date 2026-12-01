@@ -55,9 +55,9 @@
 //! # Log files
 //!
 //! Each log row is ingested as its own file, bracketed by sentinel keys with empty values so that
-//! ingestion can skip its payload block (see `stage_log_file`). RocksDB rebuilds a column family's
-//! file list on every ingestion into it, so commits slow down as the families gain files. A log
-//! file lands in the bottom level.
+//! ingestion, and `open` when the row needs no replay, can skip its payload block (see
+//! `stage_log_file`). RocksDB rebuilds a column family's file list on every ingestion into it, so
+//! commits slow down as the families gain files. A log file lands in the bottom level.
 //!
 //! ```text
 //!   log family, bottom level, without the merge
@@ -108,9 +108,9 @@
 //! place can go in a later step.
 //!
 //! `open` derives the frontier from the newest log row on disk and the state floor, a meta row.
-//! An eviction step raises the state floor to the published frontier before it drops a file, and
-//! `open` raises it to a row it re-applies. So the frontier never falls below a sequence the store
-//! issued, even after every log file is dropped.
+//! An eviction step that takes the newest row first raises the state floor to the published
+//! frontier, and `open` raises it to a row it re-applies. So the frontier never falls below a
+//! sequence the store issued, even after every log file is dropped.
 //!
 //! # Background jobs
 //!
@@ -230,9 +230,8 @@ use rocksdb::{
     compaction_filter::CompactionFilter,
     compaction_filter_factory::{CompactionFilterContext, CompactionFilterFactory},
     BlockBasedOptions, BottommostLevelCompaction, ColumnFamily, ColumnFamilyDescriptor,
-    CompactOptions, CompactionDecision, DBCompactionStyle, DBCompressionType, DBIterator,
-    Direction, IngestExternalFileOptions, IteratorMode, Options, Snapshot, SstFileWriter,
-    WriteOptions, DB,
+    CompactOptions, CompactionDecision, DBCompactionStyle, DBCompressionType, DBRawIterator,
+    IngestExternalFileOptions, Options, ReadOptions, Snapshot, SstFileWriter, WriteOptions, DB,
 };
 use std::{
     cell::Cell,
@@ -244,7 +243,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc, OnceLock,
+        mpsc, Arc,
     },
     thread,
 };
@@ -355,8 +354,6 @@ const DEFAULT_STAGE_WORKERS: usize = 4;
 /// [`writer_growth`]). The value is a round number.
 const WRITER_OVERHEAD: usize = 16 * 1024;
 
-type RocksIterItem = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
-
 /// A resource dropped strictly after the database has closed (see [`Database`]).
 type Closer = Box<dyn std::any::Any + Send + Sync>;
 
@@ -386,6 +383,8 @@ impl std::ops::Deref for Database {
 struct OwnedRocksSnapshot {
     snapshot: Snapshot<'static>,
     sequence_number: u64,
+    /// The database that `snapshot` reads. `_db` keeps it open.
+    db: &'static DB,
     _db: Arc<Database>,
 }
 
@@ -398,43 +397,70 @@ impl OwnedRocksSnapshot {
         Self {
             snapshot: db_ref.snapshot(),
             sequence_number: frontiers.published.load(Ordering::Acquire),
+            db: db_ref,
             _db: db,
         }
+    }
+
+    /// Reads `keys` from the state family as of the snapshot. The values are in the order of
+    /// `keys`.
+    fn multi_get(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, String> {
+        let mut options = ReadOptions::default();
+        options.set_snapshot(&self.snapshot);
+        let state_cf = self
+            .db
+            .cf_handle(STATE_CF)
+            .expect("state CF must exist (created on open)");
+
+        // RocksDB answers in the order of the request and pins each value where it holds it, so
+        // a value is copied once, into the reply. The keys are in the request's order and not
+        // the family's, so RocksDB is told that they are unsorted.
+        self.db
+            .batched_multi_get_cf_opt(state_cf, keys, false, &options)
+            .into_iter()
+            .map(|value| {
+                let value = value.map_err(|e| e.to_string())?;
+                Ok(value.map(|value| Bytes::copy_from_slice(&value)))
+            })
+            .collect()
     }
 }
 
 /// The iterator drops before its snapshot, which drops before the database.
 struct OwnedRocksIterator {
-    iter: DBIterator<'static>,
+    iter: DBRawIterator<'static>,
     _snapshot: OwnedRocksSnapshot,
 }
 
 impl OwnedRocksIterator {
-    fn new(snapshot: OwnedRocksSnapshot, mode: IteratorMode<'_>) -> Self {
-        let iter = snapshot.snapshot.iterator(mode);
+    fn new(snapshot: OwnedRocksSnapshot, mut options: ReadOptions) -> Self {
+        options.set_snapshot(&snapshot.snapshot);
+        let iter = snapshot.db.raw_iterator_opt(options);
         Self {
             iter,
             _snapshot: snapshot,
         }
-    }
-
-    fn next(&mut self) -> Option<RocksIterItem> {
-        self.iter.next()
     }
 }
 
 struct RocksRangeScanState {
     iterator: OwnedRocksIterator,
     start: Bytes,
-    end: Bytes,
     limit: usize,
     forward: bool,
+    /// Whether a reverse scan compares each key with `start`, because the iterator has no bound
+    /// that stands for it.
+    checks_start: bool,
+    /// Whether the iterator stands on a row that no page has returned. The seek leaves it so.
+    unread: bool,
     emitted: usize,
     done: bool,
 }
 
 impl RocksRangeScanState {
-    /// Creates an iterator positioned at the first row that may belong to the requested range.
+    /// Creates the scan of a range and seeks its iterator to the first row. The seek runs on the
+    /// caller's thread, as the lookup of a point read does. A scan with a limit of zero does not
+    /// seek.
     ///
     /// ```text
     ///   stored order         e      d      c      b      a
@@ -447,6 +473,21 @@ impl RocksRangeScanState {
     /// forward scan walks RocksDB's iterator backward, from the smallest key at or above `start`.
     /// A reverse scan walks it forward, from the largest key at or below `end`, or from the first
     /// stored key when `end` is empty.
+    ///
+    /// Where RocksDB can express the far end of the range, the iterator carries it as a bound.
+    /// A step past the last row of the range then stops at the bound, and passes no removed row
+    /// beyond it:
+    ///
+    /// ```text
+    ///   scan      far end   bound, in the iterator's order
+    ///   forward   `end`     lower bound `end`, which RocksDB includes as the range does
+    ///   reverse   `start`   upper bound, which RocksDB excludes. A `start` that ends in a zero
+    ///                       byte has the bound `start` without that byte, since no key lies
+    ///                       between the two. Any other `start` has no key right below it, and
+    ///                       the scan compares each key with it.
+    /// ```
+    ///
+    /// An empty `end` or `start` leaves that side of the range open, without a bound.
     fn new(
         snapshot: OwnedRocksSnapshot,
         start: Bytes,
@@ -454,25 +495,58 @@ impl RocksRangeScanState {
         limit: usize,
         forward: bool,
     ) -> Self {
-        let mode = if forward {
-            IteratorMode::From(start.as_ref(), Direction::Reverse)
-        } else if end.is_empty() {
-            IteratorMode::Start
+        let mut options = ReadOptions::default();
+        let mut checks_start = false;
+        if forward {
+            if !end.is_empty() {
+                options.set_iterate_lower_bound(end.as_ref());
+            }
         } else {
-            IteratorMode::From(end.as_ref(), Direction::Forward)
-        };
+            match start.split_last() {
+                None => {}
+                Some((0, below)) => options.set_iterate_upper_bound(below),
+                Some(_) => checks_start = true,
+            }
+        }
+        let mut iterator = OwnedRocksIterator::new(snapshot, options);
+        let done = limit == 0;
+        if !done {
+            if forward {
+                iterator.iter.seek_for_prev(&start);
+            } else if end.is_empty() {
+                iterator.iter.seek_to_first();
+            } else {
+                iterator.iter.seek(&end);
+            }
+        }
         Self {
-            iterator: OwnedRocksIterator::new(snapshot, mode),
+            iterator,
             start,
-            end,
             limit,
             forward,
+            checks_start,
+            unread: !done,
             emitted: 0,
-            done: limit == 0,
+            done,
         }
     }
 
-    /// Reads one page from the existing RocksDB iterator and stops at the range or item limit.
+    /// Moves the iterator onto the next row of the scan, unless it stands on a row that no page
+    /// has returned.
+    fn advance(&mut self) {
+        if std::mem::take(&mut self.unread) {
+            return;
+        }
+        if self.forward {
+            self.iterator.iter.prev();
+        } else {
+            self.iterator.iter.next();
+        }
+    }
+
+    /// Reads one page and stops at the range or item limit. The iterator moves only when another
+    /// row is wanted, so a page that fills and a scan that reaches its limit make no step past
+    /// their last row. Each row is copied once.
     fn next_batch(&mut self, max_items: usize) -> Result<Vec<(Bytes, Bytes)>, String> {
         if max_items == 0 || self.done {
             return Ok(Vec::new());
@@ -480,24 +554,14 @@ impl RocksRangeScanState {
 
         let mut batch = Vec::new();
         while batch.len() < max_items && !self.done {
-            let Some(item) = self.iterator.next() else {
+            self.advance();
+            let iter = &self.iterator.iter;
+            let Some((key, value)) = iter.item() else {
                 self.done = true;
+                iter.status().map_err(|e| e.to_string())?;
                 break;
             };
-            let (key, value) = match item {
-                Ok(row) => row,
-                Err(e) => {
-                    self.done = true;
-                    return Err(e.to_string());
-                }
-            };
-            let key_ref = key.as_ref();
-            if self.forward {
-                if !self.end.is_empty() && key_ref > self.end.as_ref() {
-                    self.done = true;
-                    break;
-                }
-            } else if key_ref < self.start.as_ref() {
+            if self.checks_start && key < self.start.as_ref() {
                 self.done = true;
                 break;
             }
@@ -506,10 +570,7 @@ impl RocksRangeScanState {
             if self.emitted >= self.limit {
                 self.done = true;
             }
-            batch.push((
-                Bytes::copy_from_slice(key_ref),
-                Bytes::copy_from_slice(value.as_ref()),
-            ));
+            batch.push((Bytes::copy_from_slice(key), Bytes::copy_from_slice(value)));
         }
         Ok(batch)
     }
@@ -1093,14 +1154,16 @@ impl Writer {
         // staging, and any idle worker takes the next wave.
         let (wave_sender, wave_receiver) = mpsc::sync_channel::<QueuedWave>(max_queued_waves);
         let wave_receiver = Arc::new(Mutex::new(wave_receiver));
+        let stage_options = Arc::new(StageOptions::new());
         let mut handles = Vec::with_capacity(stage_workers + 3);
         for worker in 0..stage_workers {
             let db = db.clone();
             let ingest_dir = ingest_dir.clone();
+            let stage_options = stage_options.clone();
             let staged_sender = staged_sender.clone();
             let wave_receiver = wave_receiver.clone();
             handles.push(spawn_writer_thread(&format!("stage-{worker}"), move || {
-                run_stage(db, ingest_dir, wave_receiver, staged_sender)
+                run_stage(db, ingest_dir, stage_options, wave_receiver, staged_sender)
             }));
         }
         drop(staged_sender);
@@ -1256,6 +1319,7 @@ fn run_prepare(
 fn run_stage(
     _db: Arc<Database>,
     ingest_dir: PathBuf,
+    options: Arc<StageOptions>,
     receiver: Arc<Mutex<mpsc::Receiver<QueuedWave>>>,
     sender: mpsc::SyncSender<PreparedWrite>,
 ) {
@@ -1263,7 +1327,7 @@ fn run_stage(
         let Ok(wave) = receiver.lock().recv() else {
             break;
         };
-        let group = stage_wave(&ingest_dir, wave);
+        let group = stage_wave(&ingest_dir, &options, wave);
         if sender.send(group).is_err() {
             panic!("rocks commit worker died");
         }
@@ -1439,7 +1503,7 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
 ///   log files    [    merged     ] [     merged      ] [  ] [  ]      [  ]
 ///                                         ^ cutoff 48                  ^ published 64
 ///
-///   step     --[ read cutoff 48, published 64 ]--[ sync state floor 64 ]--[ drop files ]-->
+///   step     --[ read cutoff 48, published 64 ]--[ drop files ]-->
 ///   range        |<------- key 0 to the tail of 47 ------->|
 ///   result         dropped whole     stays, with rows 41 to 47
 /// ```
@@ -1452,6 +1516,17 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
 /// The cutoff is at most one above the published frontier. So the range ends below the row of a
 /// group whose state is not applied yet, and `open` can replay that row.
 ///
+/// `open` takes the frontier from the newest log row and the state floor, so one of the two has
+/// to witness the published frontier whenever the store can stop:
+///
+/// ```text
+///   cutoff at or below the frontier   the range ends below the frontier's row. No step took
+///                                     that row, since no cutoff read before was higher. It
+///                                     stays as the witness, and the step writes nothing.
+///   cutoff one above the frontier     the range takes every published row. The step first
+///                                     syncs the frontier as the state floor.
+/// ```
+///
 /// The step never takes the publication lock, holds none of the store's locks across its sync or
 /// its drop, and writes no log floor. A batch it drops stays below the cutoff after any crash
 /// and any rule change:
@@ -1461,9 +1536,9 @@ fn merge_log_run(db: &DB, trigger: usize) -> Result<bool, String> {
 ///   more Puts       under one rule and one log floor it only rises with the frontier
 ///   a rule change   the setter stores the old rule's cutoff as the log floor, reads it at this
 ///                   step's frontier or above, and no setter lowers the log floor
-///   a reopen        a setter syncs its rows before its swap, so the rule and the log floor are
-///                   the ones this step read or a later setter's, and the state floor, synced
-///                   before a file goes, puts the frontier at this step's or above
+///   a reopen        a setter syncs its rows before its swap. So the rule and the log floor are
+///                   the ones this step read or later ones, and the witness puts the frontier at
+///                   this step's or above
 /// ```
 ///
 /// The state floor stands in for the log rows when none is left to derive the frontier from.
@@ -1478,15 +1553,18 @@ fn evict_log_files(db: &DB, frontiers: &Frontiers) -> Result<(), String> {
         return Ok(());
     }
 
-    // Store the state floor. Every group at or below `published` has its state applied.
-    let meta_cf = db
-        .cf_handle(META_CF)
-        .expect("meta CF must exist (created on open)");
-    let mut batch = rocksdb::WriteBatch::default();
-    batch.put_cf(meta_cf, SEQ_META_KEY, published.to_le_bytes());
-    write_synced_batch(db, batch)?;
+    // Store the state floor when the range takes the frontier's row. Every group at or below
+    // `published` has its state applied.
+    if cutoff > published {
+        let meta_cf = db
+            .cf_handle(META_CF)
+            .expect("meta CF must exist (created on open)");
+        let mut batch = rocksdb::WriteBatch::default();
+        batch.put_cf(meta_cf, SEQ_META_KEY, published.to_le_bytes());
+        write_synced_batch(db, batch)?;
+    }
 
-    // Drop the dead files, now that the state floor is durable. The cutoff is above 1, so the
+    // Drop the dead files, with the frontier's witness in place. The cutoff is above 1, so the
     // sequence below it exists.
     let log_cf = db
         .cf_handle(LOG_CF)
@@ -1648,9 +1726,28 @@ fn is_staged_file_name(name: &str) -> bool {
     })
 }
 
+/// Options of the SST files that a store stages, one set for each family that takes them. A store
+/// builds them once and its stage workers share them, so no staged file builds a table factory or
+/// a filter policy of its own. No two stores share them.
+struct StageOptions {
+    /// Options of a staged log file (see [`log_cf_options`]).
+    log: Options,
+    /// Options of a staged state file (see [`state_cf_options`]).
+    state: Options,
+}
+
+impl StageOptions {
+    fn new() -> Self {
+        Self {
+            log: log_cf_options(),
+            state: state_cf_options(),
+        }
+    }
+}
+
 /// Stages one wave's two SST files in parallel, the log SST on this thread and the sorted state
 /// SST on a scoped thread. A staging failure is fatal, and the next open removes leftover files.
-fn stage_wave(ingest_dir: &Path, wave: QueuedWave) -> PreparedWrite {
+fn stage_wave(ingest_dir: &Path, options: &StageOptions, wave: QueuedWave) -> PreparedWrite {
     let sequence = wave.sequence;
     let rows = &wave.rows;
     let log = ingest_dir.join(staged_file_name("log", sequence));
@@ -1658,9 +1755,9 @@ fn stage_wave(ingest_dir: &Path, wave: QueuedWave) -> PreparedWrite {
     let (log_result, state_result) = thread::scope(|scope| {
         let state_task = thread::Builder::new()
             .name(format!("{WRITER_THREAD_PREFIX}stage"))
-            .spawn_scoped(scope, || stage_state_file(&state, rows))
+            .spawn_scoped(scope, || stage_state_file(&options.state, &state, rows))
             .expect("failed to spawn SST staging thread");
-        let log_result = stage_log_file(&log, sequence, rows);
+        let log_result = stage_log_file(&options.log, &log, sequence, rows);
         (
             log_result,
             state_task.join().expect("state staging thread panicked"),
@@ -1701,10 +1798,14 @@ fn stage_wave(ingest_dir: &Path, wave: QueuedWave) -> PreparedWrite {
 ///
 /// A sentinel has an empty value, and every key has its own block, so the lookups for a file's
 /// first and last key land on blocks without a payload.
-fn stage_log_file(path: &Path, sequence: u64, rows: &[(Bytes, Bytes)]) -> Result<usize, String> {
+fn stage_log_file(
+    options: &Options,
+    path: &Path,
+    sequence: u64,
+    rows: &[(Bytes, Bytes)],
+) -> Result<usize, String> {
     let payload = encode_log_value(sequence, rows);
-    let options = log_cf_options();
-    let mut writer = SstFileWriter::create(&options);
+    let mut writer = SstFileWriter::create(options);
     writer.open(path).map_err(|e| e.to_string())?;
     writer
         .put(log_head_sentinel(sequence), b"")
@@ -1723,7 +1824,8 @@ fn stage_log_file(path: &Path, sequence: u64, rows: &[(Bytes, Bytes)]) -> Result
 
 /// The head sentinel is the previous sequence's key with a trailing `1`, so the files of
 /// consecutive sequences stay disjoint (see the figure on `stage_log_file`). Readers that iterate
-/// rows skip keys of this length.
+/// rows skip keys of this length, and `open` seeks to the head sentinel of the cutoff and reads it
+/// in place of the row.
 fn log_head_sentinel(sequence: u64) -> [u8; LOG_BATCH_KEY_LEN + 1] {
     // Sequences start at 1. A wrapped subtraction here would name a key above every row.
     assert!(sequence > 0, "log sequences must start at 1");
@@ -1745,7 +1847,11 @@ fn log_tail_sentinel(sequence: u64) -> [u8; LOG_BATCH_KEY_LEN + 1] {
 /// largest key first, with the last write per key winning (in arrival order across coalesced
 /// requests). Built with [`state_cf_options`], so it is uncompressed and carries the key filter
 /// that compaction writes.
-fn stage_state_file(path: &Path, rows: &[(Bytes, Bytes)]) -> Result<usize, String> {
+fn stage_state_file(
+    options: &Options,
+    path: &Path,
+    rows: &[(Bytes, Bytes)],
+) -> Result<usize, String> {
     let mut order: Vec<usize> = (0..rows.len()).collect();
 
     // Arrival indices preserve the newest duplicate without a sorting workspace.
@@ -1755,8 +1861,7 @@ fn stage_state_file(path: &Path, rows: &[(Bytes, Bytes)]) -> Result<usize, Strin
     // arrival order as the tiebreak places each key's newest write last in its run, so writing
     // only the final row of every run both collapses the duplicates and keeps the write that
     // wins.
-    let options = state_cf_options();
-    let mut writer = SstFileWriter::create(&options);
+    let mut writer = SstFileWriter::create(options);
     writer.open(path).map_err(|e| e.to_string())?;
     let mut bytes = 0;
     for (index, row) in order.iter().enumerate() {
@@ -1907,6 +2012,11 @@ fn sequence_from_log_key(key: &[u8]) -> Result<u64, String> {
     Ok(u64::from_be_bytes(raw))
 }
 
+/// The sequence that a log-CF key starts with, a row's own or the one a sentinel carries.
+fn sequence_of_log_key(key: &[u8]) -> Result<u64, String> {
+    sequence_from_log_key(key.get(..LOG_BATCH_KEY_LEN).unwrap_or(key))
+}
+
 /// Reads the floor row at `key`, the state floor or the log floor, defaulting to zero when the
 /// row was never written. A malformed row is corruption and fails the open. Reading the state
 /// floor as zero would let `open` derive a frontier below sequences the store has already issued,
@@ -1979,8 +2089,7 @@ const fn retention_floor(policy: &RetentionPolicy, frontier: u64) -> u64 {
 
 /// Re-applies the newest log row on disk, evicted or not, to the state column family when it is
 /// above `floor`, the state floor, and stores its sequence as the state floor in the same write.
-/// Returns its sequence (zero when the log is empty). `open` takes the larger of that and `floor`
-/// as the frontier.
+/// Returns the frontier, that sequence or else `floor`.
 ///
 /// ```text
 ///   sequence           5     6     7     8
@@ -1996,17 +2105,16 @@ const fn retention_floor(policy: &RetentionPolicy, frontier: u64) -> u64 {
 /// ```
 ///
 /// Rows are only ever ingested by sequential, atomic commits (a group's log row lands before
-/// its state, and the next group's row only after that state). The returned sequence is
-/// therefore a lower bound on the durable frontier, and at most the newest group can be missing
-/// its state. Re-applying is idempotent because the row's entries are the newest writes for
-/// their keys.
+/// its state, and the next group's row only after that state). The newest row is therefore a
+/// lower bound on the durable frontier, and at most the newest group can be missing its state.
+/// Re-applying is idempotent because the row's entries are the newest writes for their keys.
 ///
-/// A row at or below `floor` is not replayed. An eviction step takes the floor from the published
-/// frontier, and this function takes it from the row whose state it writes in the same batch. So
-/// the state of every group at or below the floor is already applied. A crash before that batch
-/// is durable leaves the floor below the row, and the next `open` repeats the repair. Ingestion
-/// is atomic, so no row is partial, and a re-applied row that fails to decode is corrupt and fails
-/// the open.
+/// A row at or below `floor` is not replayed, and its payload is not read. An eviction step
+/// takes the floor from the published frontier, and this function takes it from the row whose
+/// state it writes in the same batch. So the state of every group at or below the floor is
+/// already applied. A crash before that batch is durable leaves the floor below the row, and
+/// the next `open` repeats the repair. Ingestion is atomic, so no row is partial, and a
+/// re-applied row that fails to decode is corrupt and fails the open.
 ///
 /// Re-applying can bring back rows of the group that a compaction had removed (see
 /// `PruneFilter`). A policy that is still installed can remove them again when a compaction takes
@@ -2020,23 +2128,44 @@ fn replay_newest_log_row(db: &DB, floor: u64) -> Result<u64, String> {
         .cf_handle(META_CF)
         .expect("meta CF must exist (created on open)");
 
-    // Skip the sentinel rows that bracket each log row.
-    let mut newest = db.iterator_cf(log_cf, IteratorMode::End).filter(|item| {
-        item.as_ref()
-            .map_or(true, |(key, _)| key.len() == LOG_BATCH_KEY_LEN)
-    });
-    let Some(item) = newest.next() else {
-        return Ok(0);
+    // Look for a key above the floor's row. The first key of a row above the floor is its head
+    // sentinel, in a block of its own. Without such a key no row needs a replay, and the seek has
+    // read no payload.
+    //
+    //   keys     ..|  row 7  |  7+00  ||  7+01  |  row 8  |  8+00  |
+    //   floor 7                         ^ seek here
+    let Some(above) = floor.checked_add(1) else {
+        return Ok(floor);
     };
-    let (key, value) = item.map_err(|e| e.to_string())?;
-    let sequence = sequence_from_log_key(key.as_ref())?;
-    if sequence <= floor {
-        return Ok(sequence);
+    let mut newest = db.raw_iterator_cf(log_cf);
+    newest.seek(log_head_sentinel(above));
+    if !newest.valid() {
+        newest.status().map_err(|e| e.to_string())?;
+        return Ok(floor);
     }
+
+    // Walk back from the last key to the newest row, past the sentinels after it. Every key
+    // starts with a sequence, and no row before a key has a higher one. So a key whose sequence
+    // is at or below the floor ends the walk without a row to replay.
+    newest.seek_to_last();
+    let (sequence, value) = loop {
+        let Some((key, value)) = newest.item() else {
+            newest.status().map_err(|e| e.to_string())?;
+            return Ok(floor);
+        };
+        let sequence = sequence_of_log_key(key)?;
+        if sequence <= floor {
+            return Ok(floor);
+        }
+        if key.len() == LOG_BATCH_KEY_LEN {
+            break (sequence, value);
+        }
+        newest.prev();
+    };
     let response: StreamGetResponseView<'_> = DecodeOptions::new()
         .with_max_message_size(MAX_RESPONSE_MESSAGE_BYTES)
         .with_element_memory_limit(MAX_RESPONSE_ELEMENT_MEMORY_BYTES)
-        .decode_view(value.as_ref())
+        .decode_view(value)
         .map_err(|e| format!("corrupt log row for sequence {sequence}: {e}"))?;
     let mut batch = rocksdb::WriteBatch::default();
     for entry in response.entries.iter() {
@@ -2219,16 +2348,10 @@ fn db_options(mut base: Options, engine: &RocksEngineConfig) -> Result<Options, 
 /// part of the stored format, and RocksDB refuses to open a family under another one.
 fn state_cf_options() -> Options {
     // The comparator comes first, because the options that carry it are a copy that RocksDB
-    // makes of the defaults. Every other option is set on a copy of that one. RocksDB parses the
-    // string once for the process, since every staged state file takes these options.
-    static REVERSED: OnceLock<Options> = OnceLock::new();
-    let mut opts = REVERSED
-        .get_or_init(|| {
-            Options::default()
-                .get_options_from_string(format!("comparator={STATE_COMPARATOR}"))
-                .expect("RocksDB must know its reverse comparator")
-        })
-        .clone();
+    // makes of the defaults. Every other option is set on that copy.
+    let mut opts = Options::default()
+        .get_options_from_string(format!("comparator={STATE_COMPARATOR}"))
+        .expect("RocksDB must know its reverse comparator");
     opts.set_compression_type(DBCompressionType::None);
     opts.set_bottommost_compression_type(DBCompressionType::None);
     opts.set_compaction_style(DBCompactionStyle::Universal);
@@ -2270,9 +2393,10 @@ fn log_cf_options() -> Options {
     opts.set_target_file_size_base(LOG_MERGE_TARGET_BYTES);
 
     // Every key gets its own block. Ingestion reads a staged file's first and last data blocks
-    // to learn its key range. Those keys are sentinels with empty values, so neither read loads a
-    // payload. In return the index holds an entry per key, and RocksDB keeps a file's index in
-    // memory while the file is open.
+    // to learn its key range. `open` reads the block of the first key at the cutoff and of the
+    // first key above the state floor's row, in a merged file as in a staged one. Those keys are
+    // sentinels with empty values, so none of these reads loads a payload. In return the index
+    // holds an entry per key, and RocksDB keeps a file's index in memory while the file is open.
     let mut table = BlockBasedOptions::default();
     table.set_block_size(1);
     opts.set_block_based_table_factory(&table);
@@ -2301,9 +2425,10 @@ impl RocksStore {
     /// store's write path (see `db_options`, `state_cf_options` and `log_cf_options`).
     ///
     /// Re-derives the durable frontier from the log rows on disk and the state-floor meta row,
-    /// then re-applies the newest log row to the state column family so the current state is
-    /// complete below the durable sequence even after a crash mid-commit. Restores the retention
-    /// rule and the log floor, so every batch that the store evicted before stays evicted.
+    /// and re-applies the newest log row to the state column family when it is above that floor,
+    /// so the current state is complete below the durable sequence even after a crash
+    /// mid-commit. Restores the retention rule and the log floor, so every batch that the store
+    /// evicted before stays evicted.
     ///
     /// The caller keeps the directory at `path` alive until every handle to the store (clones,
     /// open cursors, in-flight operations) has dropped and the database has closed. If a put's
@@ -2367,9 +2492,8 @@ impl RocksStore {
 
         let ingest_dir = prepare_ingest_dir(path)?;
 
-        // Commits do not write the state-floor meta row; the log rows are the durable record.
-        let floor = read_floor(&db, SEQ_META_KEY)?;
-        let seq = floor.max(replay_newest_log_row(&db, floor)?);
+        // Commits do not write the state-floor meta row. The log rows are the durable record.
+        let seq = replay_newest_log_row(&db, read_floor(&db, SEQ_META_KEY)?)?;
 
         // Restore the rule and the log floor. Every read computes the cutoff from them and the
         // frontier, which is at or above the one before, so every batch that the store evicted
@@ -2684,19 +2808,9 @@ impl Query for RocksStore {
         keys: Vec<Bytes>,
     ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
         let snapshot = OwnedRocksSnapshot::capture(self.db.clone(), &self.frontiers);
-        let results = snapshot
-            .snapshot
-            .multi_get(keys.iter().map(|key| key.as_ref()));
-        let entries = keys
-            .into_iter()
-            .zip(results)
-            .map(|(k, r)| {
-                let value = r.map_err(|e| e.to_string())?;
-                Ok((k, value.map(Bytes::from)))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let values = snapshot.multi_get(&keys)?;
         Ok(QueryResult {
-            value: entries,
+            value: keys.into_iter().zip(values).collect(),
             sequence_number: snapshot.sequence_number,
             extra: QueryExtra::default(),
         })
@@ -2812,6 +2926,7 @@ mod tests {
         selector::Selector,
     };
     use exoware_server::{Ingest, Log, Sequence};
+    use rocksdb::{Direction, IteratorMode};
     use std::collections::BTreeSet;
     use tempfile::tempdir;
 
@@ -3832,7 +3947,7 @@ mod tests {
             from,
             DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES,
         );
-        stage_wave(&ingest_dir, wave)
+        stage_wave(&ingest_dir, &StageOptions::new(), wave)
     }
 
     #[test]
@@ -3898,15 +4013,12 @@ mod tests {
             ),
         );
         assert_eq!(snapshot.sequence_number, 1);
-        let read = |snapshot: &OwnedRocksSnapshot| -> Vec<Option<Vec<u8>>> {
+        let read = |snapshot: &OwnedRocksSnapshot| {
             snapshot
-                .snapshot
-                .multi_get([b"a", b"b"])
-                .into_iter()
-                .map(|value| value.expect("snapshot value"))
-                .collect()
+                .multi_get(&[Bytes::from_static(b"a"), Bytes::from_static(b"b")])
+                .expect("the snapshot must read its keys")
         };
-        let old = Some(b"old".to_vec());
+        let old = Some(Bytes::from_static(b"old"));
         assert_eq!(read(&snapshot), [old.clone(), old.clone()]);
 
         // A policy removes `b` and a compaction applies it. The snapshot keeps the value of
@@ -3916,7 +4028,7 @@ mod tests {
         assert_eq!(read(&snapshot), [old, None]);
         let latest = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
         assert_eq!(latest.sequence_number, 2);
-        assert_eq!(read(&latest), [Some(b"new".to_vec()), None]);
+        assert_eq!(read(&latest), [Some(Bytes::from_static(b"new")), None]);
     }
 
     #[test]
@@ -4007,7 +4119,7 @@ mod tests {
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
-        let group = stage_wave(dir.path(), wave);
+        let group = stage_wave(dir.path(), &StageOptions::new(), wave);
         assert_eq!(group.sequence, 1);
         assert_eq!(group.requests.len(), 3);
         assert!(group.log.exists());
@@ -5272,6 +5384,20 @@ mod tests {
         assert!(removed(&mut filter, &versions).is_empty());
     }
 
+    /// Live SST files of the state column family as (name, level), sorted by name.
+    fn state_file_names(store: &RocksStore) -> Vec<(String, i32)> {
+        let mut files: Vec<_> = store
+            .db
+            .live_files()
+            .expect("live files")
+            .into_iter()
+            .filter(|file| file.column_family_name == STATE_CF)
+            .map(|file| (file.name, file.level))
+            .collect();
+        files.sort();
+        files
+    }
+
     #[test]
     fn keep_latest_keeps_count_rows_while_many_files_compact() {
         const COUNT: usize = 3;
@@ -5540,6 +5666,23 @@ mod tests {
         assert_eq!(log_files(&store).len(), 4);
         assert_eq!(log_file_keys_present(&store, 12), [false; 3]);
         assert_eq!(log_file_keys_present(&store, 13), [true; 3]);
+
+        // A merge rewrites the file of the oldest retained batch with its neighbors, and every
+        // retained batch reads back from the merged file.
+        assert_eq!(merge_log_run(&store.db, 2), Ok(true));
+        assert_eq!(log_files(&store).len(), 1);
+        assert_eq!(
+            store.oldest_retained_sequence().await.expect("oldest"),
+            Some(13)
+        );
+        for sequence in 13..=16 {
+            let batch = store
+                .get_batch(sequence)
+                .await
+                .expect("get batch")
+                .unwrap_or_else(|| panic!("batch {sequence} must be retained"));
+            assert_eq!(batch_entries(batch), small_batch(sequence));
+        }
     }
 
     /// Opens a store that merges its log files every `log_merge_files` commit groups.
@@ -5946,78 +6089,6 @@ mod tests {
         );
     }
 
-    /// `open` re-applies a log row once. It stores the row's sequence as the state floor with
-    /// the rows, in one synced write, so the next `open` leaves the row alone and brings back
-    /// none of its rows that left the state since.
-    #[tokio::test]
-    async fn open_replays_a_log_row_once() {
-        let dir = tempdir().expect("tempdir");
-        let (key, value) = small_batch(3).remove(0);
-
-        // Opens the store and returns it with the number of WAL syncs of the open.
-        let open = || {
-            let mut config = RocksConfig::default();
-            config.base.enable_statistics();
-
-            // The clone shares the database's statistics.
-            let statistics = config.base.clone();
-            let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
-            let synced = statistics.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced);
-            (store, synced)
-        };
-        {
-            let (store, _) = open();
-            for sequence in 1..=2 {
-                store.put_batch(small_batch(sequence)).await.expect("put");
-            }
-
-            // Group 3 has its log row and not its state, as a crash between the two ingestions
-            // would leave it.
-            let group = prepared_write(&store, 2, small_batch(3));
-            ingest_staged_file(&store.db, LOG_CF, &group.log);
-        }
-        let replay = {
-            // The reopen re-applies row 3 and stores its sequence as the state floor.
-            let (store, synced) = open();
-            assert_eq!(store.current_sequence(), 3);
-            assert_eq!(
-                store.get_raw(&key).expect("get").as_deref(),
-                Some(&value[..])
-            );
-            assert_eq!(read_floor(&store.db, SEQ_META_KEY), Ok(3));
-
-            // The row leaves the state, as a compaction under a prune policy removes it.
-            store
-                .db
-                .delete(&key)
-                .expect("the state row must be deleted");
-            synced
-        };
-        {
-            // Row 3 is at the state floor, so the next reopen does not re-apply it. The reopen
-            // before it synced one write more, its replay.
-            let (store, synced) = open();
-            assert_eq!(store.current_sequence(), 3);
-            assert_eq!(
-                store.get_raw(&key).expect("get"),
-                None,
-                "a row at the state floor must not be re-applied"
-            );
-            assert_eq!(
-                replay,
-                synced + 1,
-                "the re-applied rows and the state floor must be synced"
-            );
-            store.put_batch(small_batch(4)).await.expect("put");
-        }
-
-        // Row 4 is above the state floor, so the reopen re-applies it and raises the floor.
-        let (store, _) = open();
-        assert_eq!(store.current_sequence(), 4);
-        assert_eq!(read_floor(&store.db, SEQ_META_KEY), Ok(4));
-        assert_eq!(store.get_raw(&key).expect("get"), None);
-    }
-
     #[tokio::test]
     async fn empty_batches_are_rejected() {
         let dir = tempdir().expect("tempdir");
@@ -6270,6 +6341,7 @@ mod tests {
         // Every file holds the same key, so RocksDB places each above the ones before it. Each of
         // the six levels below zero takes one file at most. The others stay in level zero, each
         // as a sorted run of its own. One ingestion takes them all.
+        let options = state_cf_options();
         let rows = [(Bytes::from_static(b"key"), Bytes::from_static(b"value"))];
         let paths: Vec<PathBuf> = (0..RUNS + 6)
             .map(|run| {
@@ -6277,7 +6349,7 @@ mod tests {
                     .path()
                     .join(LOG_INGEST_DIR)
                     .join(format!("run-{run}.sst"));
-                stage_state_file(&path, &rows).expect("the state file must be staged");
+                stage_state_file(&options, &path, &rows).expect("the state file must be staged");
                 path
             })
             .collect();
@@ -6759,26 +6831,6 @@ mod tests {
             .expect("memtable entry count")
     }
 
-    /// Opens a store whose merge worker has finished its first eviction step. That step runs
-    /// when the worker's thread starts, which can be at any time after `open` returns.
-    ///
-    /// The store is at frontier 1 with batch 1 evicted. A log floor row above batch 1 was written
-    /// directly, so the first step of the reopened store has a file to drop, and the dropped file
-    /// shows that the step is over. The worker runs no other step until `commit` wakes it.
-    async fn open_after_the_first_eviction_step(path: &Path, log_merge_files: usize) -> RocksStore {
-        {
-            let store = open_merging(path, log_merge_files);
-            store.put_batch(small_batch(1)).await.expect("put");
-            store
-                .db
-                .put_cf(store.meta_cf(), LOG_FLOOR_META_KEY, 2u64.to_le_bytes())
-                .expect("seed log floor row");
-        }
-        let store = open_merging(path, log_merge_files);
-        wait_for_log_files(&store, 0).await;
-        store
-    }
-
     /// A Put under a retention rule writes nothing for the rule. The cutoff is computed when a
     /// read needs it, so the log family's memtable gains no range tombstone and the meta family
     /// gains no floor row, however many groups commit.
@@ -6788,16 +6840,18 @@ mod tests {
         const GROUPS: u64 = 2_000;
         let dir = tempdir().expect("tempdir");
 
-        // The worker has run its first step, and a trigger above the group count never wakes
-        // it. So only the setter and the Put path can write from here on.
-        let store = open_after_the_first_eviction_step(dir.path(), usize::MAX).await;
+        // A trigger above the group count never wakes the worker, but its first step can run at
+        // any time. Before the first Put that step finds a cutoff of at most 1 and writes
+        // nothing. After it the cutoff is at or below the frontier, and the step writes no state
+        // floor. So only the setter and the Put path can write.
+        let store = open_merging(dir.path(), usize::MAX);
         store
             .set_retention(RetentionPolicy::KeepLatest { count: WINDOW })
             .expect("set retention");
         let meta_entries = memtable_entries(&store, store.meta_cf());
 
         // The window slides once per group from group 101 on.
-        for sequence in 2..=GROUPS {
+        for sequence in 1..=GROUPS {
             store.put_batch(small_batch(sequence)).await.expect("put");
         }
 
@@ -6993,49 +7047,6 @@ mod tests {
                 assert_exact(sequence, oldest).await;
             }
         }
-    }
-
-    /// An eviction step stores the published frontier as the state floor with a synced write.
-    /// It leaves the log floor row to the setters. The test shows that the write is synced when
-    /// the step returns. It cannot show that the sync comes before the files are dropped.
-    #[tokio::test]
-    async fn eviction_step_syncs_the_published_frontier_as_the_state_floor() {
-        let dir = tempdir().expect("tempdir");
-        let mut config = RocksConfig::default();
-        config.base.enable_statistics();
-
-        // The clone shares the database's statistics.
-        let statistics = config.base.clone();
-        let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
-        let synced = || statistics.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced);
-        for sequence in 1..=4 {
-            store.put_batch(small_batch(sequence)).await.expect("put");
-        }
-
-        // The setter replaces no rule, so the log floor row it stores holds 0.
-        assert_eq!(
-            store.set_retention(RetentionPolicy::KeepLatest { count: 2 }),
-            Ok(Some(3))
-        );
-        assert_eq!(read_floor(&store.db, LOG_FLOOR_META_KEY), Ok(0));
-
-        // A step writes only the state floor row, so a rise in the counter comes from that row.
-        let before = synced();
-        evict(&store, 2).await;
-        assert!(
-            synced() > before,
-            "the state floor must be synced when the step returns"
-        );
-        assert_eq!(
-            read_floor(&store.db, SEQ_META_KEY),
-            Ok(4),
-            "the state floor must be the published frontier"
-        );
-        assert_eq!(
-            read_floor(&store.db, LOG_FLOOR_META_KEY),
-            Ok(0),
-            "only a setter writes the log floor row"
-        );
     }
 
     /// A batch that a rule evicted stays evicted when a rule that would keep it replaces the
@@ -7270,6 +7281,47 @@ mod tests {
         );
     }
 
+    /// An eviction step whose cutoff is above the published frontier takes every log row, so it
+    /// first stores the frontier as the state floor with a synced write. It leaves the log floor
+    /// row to the setters. The test shows that the write is synced when the step returns. It
+    /// cannot show that the sync comes before the files are dropped.
+    #[tokio::test]
+    async fn eviction_step_above_the_frontier_syncs_the_state_floor() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = RocksConfig::default();
+        config.base.enable_statistics();
+
+        // The clone shares the database's statistics.
+        let statistics = config.base.clone();
+        let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+        let synced = || statistics.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced);
+        for sequence in 1..=4 {
+            store.put_batch(small_batch(sequence)).await.expect("put");
+        }
+
+        // The setter replaces no rule, so the log floor row it stores holds 0.
+        assert_eq!(store.set_retention(RetentionPolicy::DropAll), Ok(None));
+        assert_eq!(read_floor(&store.db, LOG_FLOOR_META_KEY), Ok(0));
+
+        // A step writes only the state floor row, so a rise in the counter comes from that row.
+        let before = synced();
+        evict(&store, 0).await;
+        assert!(
+            synced() > before,
+            "the state floor must be synced when the step returns"
+        );
+        assert_eq!(
+            read_floor(&store.db, SEQ_META_KEY),
+            Ok(4),
+            "the state floor must be the published frontier"
+        );
+        assert_eq!(
+            read_floor(&store.db, LOG_FLOOR_META_KEY),
+            Ok(0),
+            "only a setter writes the log floor row"
+        );
+    }
+
     /// The oldest retained batch is computed from the cutoff and the frontier. Neither the lookup
     /// nor a setter's reply seeks in the log, whatever the rule retains.
     #[tokio::test]
@@ -7301,5 +7353,404 @@ mod tests {
             before,
             "the oldest retained batch must be computed without a seek"
         );
+    }
+
+    /// A scan returns exactly the rows of its range, in pages, in either direction. The ranges
+    /// cover each way a scan learns its far end, a bound in the iterator, a comparison with
+    /// `start` and neither.
+    #[tokio::test]
+    async fn scan_returns_exactly_the_rows_of_its_range() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        const STORED: [&[u8]; 5] = [b"a", b"b", b"b\0", b"c", b"d"];
+        store
+            .put_batch(
+                STORED
+                    .iter()
+                    .map(|key| (Bytes::from_static(key), Bytes::from_static(b"row")))
+                    .collect(),
+            )
+            .await
+            .expect("put");
+
+        // Each range with the keys it holds, in ascending order.
+        type Range = (&'static [u8], &'static [u8], &'static [&'static [u8]]);
+        let ranges: [Range; 7] = [
+            (b"b", b"c", &[b"b", b"b\0", b"c"]),
+            (b"b\0", b"c", &[b"b\0", b"c"]),
+            (b"\0", b"b", &[b"a", b"b"]),
+            (b"", b"c", &[b"a", b"b", b"b\0", b"c"]),
+            (b"b", b"", &[b"b", b"b\0", b"c", b"d"]),
+            (b"", b"", &STORED),
+            (b"c", b"b", &[]),
+        ];
+        for (start, end, expected) in ranges {
+            for forward in [true, false] {
+                let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
+                let mut scan = RocksRangeScanState::new(
+                    snapshot,
+                    Bytes::from_static(start),
+                    Bytes::from_static(end),
+                    usize::MAX,
+                    forward,
+                );
+
+                // Pages of two rows, until a page comes back short.
+                let mut keys = Vec::new();
+                loop {
+                    let page = scan.next_batch(2).expect("scan");
+                    keys.extend(page.iter().map(|(key, _)| key.clone()));
+                    if page.len() < 2 {
+                        break;
+                    }
+                }
+                let mut expected: Vec<Bytes> =
+                    expected.iter().map(|key| Bytes::from_static(key)).collect();
+                if !forward {
+                    expected.reverse();
+                }
+                assert_eq!(
+                    keys, expected,
+                    "a scan of {start:?} to {end:?}, forward {forward}, must return the rows of \
+                     its range"
+                );
+            }
+        }
+    }
+
+    /// A scan moves its iterator only when another row is wanted. A scan that reaches its limit,
+    /// and a page that fills below it, make no step past their last row.
+    #[tokio::test]
+    async fn scan_steps_only_when_another_row_is_wanted() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = RocksConfig::default();
+        config.base.enable_statistics();
+
+        // The clone shares the database's statistics.
+        let statistics = config.base.clone();
+        let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+        let rows: Vec<(Bytes, Bytes)> = (b'a'..=b'e')
+            .map(|key| (Bytes::from(vec![key]), Bytes::from_static(b"row")))
+            .collect();
+        store.put_batch(rows.clone()).await.expect("put");
+
+        // Seeks and steps of every iterator of the database. RocksDB counts an iterator's steps
+        // when the iterator is dropped.
+        let moves = || {
+            use rocksdb::statistics::Ticker;
+            [
+                Ticker::NumberDbSeek,
+                Ticker::NumberDbNext,
+                Ticker::NumberDbPrev,
+            ]
+            .map(|ticker| statistics.get_ticker_count(ticker))
+        };
+
+        // Each case has the limit of a scan, the sizes of the pages read from it, and the steps
+        // it takes, one for each row it looks for after its first.
+        let cases: [(usize, &[usize], u64); 4] = [
+            (1, &[8], 0),
+            (usize::MAX, &[2], 1),
+            (3, &[2, 2], 2),
+            (usize::MAX, &[2, 2, 2], 5),
+        ];
+        for (limit, pages, steps) in cases {
+            for forward in [true, false] {
+                let before = moves();
+                let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
+                let mut scan = RocksRangeScanState::new(
+                    snapshot,
+                    Bytes::from_static(b"a"),
+                    Bytes::from_static(b"e"),
+                    limit,
+                    forward,
+                );
+                let read: Vec<(Bytes, Bytes)> = pages
+                    .iter()
+                    .flat_map(|page| scan.next_batch(*page).expect("scan"))
+                    .collect();
+                drop(scan);
+
+                // The scan returns the first rows of its direction.
+                let mut expected = rows.clone();
+                if !forward {
+                    expected.reverse();
+                }
+                expected.truncate(read.len());
+                assert_eq!(read.len() as u64, (steps + 1).min(rows.len() as u64));
+                assert_eq!(read, expected);
+
+                // A forward scan steps the iterator backward, and a reverse scan forward.
+                let [seeks, next, prev] = moves();
+                let stepped = if forward { [0, steps] } else { [steps, 0] };
+                assert_eq!(
+                    [seeks - before[0], next - before[1], prev - before[2]],
+                    [1, stepped[0], stepped[1]],
+                    "a scan with limit {limit} and pages {pages:?}, forward {forward}, must seek \
+                     once and step only for another row"
+                );
+            }
+        }
+    }
+
+    /// `open` re-applies a log row once. It stores the row's sequence as the state floor with
+    /// the rows, in one synced write, so the next `open` leaves the row alone and brings back
+    /// none of its rows that left the state since.
+    #[tokio::test]
+    async fn open_replays_a_log_row_once() {
+        let dir = tempdir().expect("tempdir");
+        let (key, value) = small_batch(3).remove(0);
+
+        // Opens the store and returns it with the number of WAL syncs of the open.
+        let open = || {
+            let mut config = RocksConfig::default();
+            config.base.enable_statistics();
+
+            // The clone shares the database's statistics.
+            let statistics = config.base.clone();
+            let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+            let synced = statistics.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced);
+            (store, synced)
+        };
+        {
+            let (store, _) = open();
+            for sequence in 1..=2 {
+                store.put_batch(small_batch(sequence)).await.expect("put");
+            }
+
+            // Group 3 has its log row and not its state, as a crash between the two ingestions
+            // would leave it.
+            let group = prepared_write(&store, 2, small_batch(3));
+            ingest_staged_file(&store.db, LOG_CF, &group.log);
+        }
+        let replay = {
+            // The reopen re-applies row 3 and stores its sequence as the state floor.
+            let (store, synced) = open();
+            assert_eq!(store.current_sequence(), 3);
+            assert_eq!(
+                store.get_raw(&key).expect("get").as_deref(),
+                Some(&value[..])
+            );
+            assert_eq!(read_floor(&store.db, SEQ_META_KEY), Ok(3));
+
+            // The row leaves the state, as a compaction under a prune policy removes it.
+            store
+                .db
+                .delete(&key)
+                .expect("the state row must be deleted");
+            synced
+        };
+        {
+            // Row 3 is at the state floor, so the next reopen does not re-apply it. The reopen
+            // before it synced one write more, its replay.
+            let (store, synced) = open();
+            assert_eq!(store.current_sequence(), 3);
+            assert_eq!(
+                store.get_raw(&key).expect("get"),
+                None,
+                "a row at the state floor must not be re-applied"
+            );
+            assert_eq!(
+                replay,
+                synced + 1,
+                "the re-applied rows and the state floor must be synced"
+            );
+            store.put_batch(small_batch(4)).await.expect("put");
+        }
+
+        // Row 4 is above the state floor, so the reopen re-applies it and raises the floor.
+        let (store, _) = open();
+        assert_eq!(store.current_sequence(), 4);
+        assert_eq!(read_floor(&store.db, SEQ_META_KEY), Ok(4));
+        assert_eq!(store.get_raw(&key).expect("get"), None);
+    }
+
+    /// `open` seeks to the first log key above the state floor's row. It is a sentinel in a block
+    /// of its own when a row is there, so an open whose newest row is at the state floor loads no
+    /// payload. The rows of this store are in one merged file, where each sentinel has a payload
+    /// on either side.
+    #[tokio::test]
+    async fn open_loads_no_payload_at_or_below_the_state_floor() {
+        let dir = tempdir().expect("tempdir");
+        {
+            // Four large groups merge into one file.
+            let store = open_merging(dir.path(), 4);
+            for tag in 1..=4u8 {
+                store.put_batch(large_batch(tag)).await.expect("put");
+            }
+            wait_for_log_files(&store, 1).await;
+        }
+
+        // The first reopen re-applies row 4 and stores its sequence as the state floor.
+        drop(open_merging(dir.path(), 4));
+
+        // The counter is the bytes RocksDB reads from its files on this thread, and one payload
+        // is four times the bound.
+        rocksdb::perf::set_perf_stats(rocksdb::perf::PerfStatsLevel::EnableCount);
+        let mut perf = rocksdb::perf::PerfContext::default();
+        perf.reset();
+        let store = open_merging(dir.path(), 4);
+        let read = perf.metric(rocksdb::perf::PerfMetric::BlockReadByte);
+        rocksdb::perf::set_perf_stats(rocksdb::perf::PerfStatsLevel::Disable);
+        assert!(
+            read < 1024 * 1024,
+            "open must load no payload when the newest row is at the state floor, but read \
+             {read} bytes"
+        );
+
+        // The retained payloads stay readable from the merged file.
+        assert_eq!(store.current_sequence(), 4);
+        assert_eq!(
+            store.oldest_retained_sequence().await.expect("oldest"),
+            Some(1)
+        );
+        for tag in 1..=4u8 {
+            let batch = store
+                .get_batch(u64::from(tag))
+                .await
+                .expect("get batch")
+                .expect("batch must be retained");
+            assert_eq!(batch_entries(batch), large_batch(tag));
+        }
+    }
+
+    /// An eviction step whose cutoff is at the published frontier leaves the newest log row on
+    /// disk and writes nothing. The reopened store takes its frontier from that row.
+    #[tokio::test]
+    async fn eviction_step_at_the_frontier_writes_no_state_floor() {
+        let dir = tempdir().expect("tempdir");
+        {
+            let mut config = RocksConfig::default();
+            config.base.enable_statistics();
+
+            // The clone shares the database's statistics.
+            let statistics = config.base.clone();
+            let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+            let synced = || statistics.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced);
+            for sequence in 1..=4 {
+                store.put_batch(small_batch(sequence)).await.expect("put");
+            }
+
+            // The rule retains the newest batch alone, so the cutoff is the frontier.
+            assert_eq!(
+                store.set_retention(RetentionPolicy::KeepLatest { count: 1 }),
+                Ok(Some(4))
+            );
+            assert_eq!(store.frontiers.retained(), (4, 4));
+
+            // The step drops the files of batches 1 to 3 without a write of its own.
+            let before = synced();
+            evict(&store, 1).await;
+            assert_eq!(
+                synced(),
+                before,
+                "a step that leaves the newest row must not sync a state floor"
+            );
+            assert_eq!(read_floor(&store.db, SEQ_META_KEY), Ok(0));
+            assert_eq!(log_file_keys_present(&store, 3), [false; 3]);
+            assert_eq!(log_file_keys_present(&store, 4), [true; 3]);
+        }
+
+        // The newest row puts the reopened store at the frontier it had.
+        let store = RocksStore::open(dir.path(), None).expect("reopen db");
+        assert_eq!(store.current_sequence(), 4);
+        assert_eq!(
+            store.oldest_retained_sequence().await.expect("oldest"),
+            Some(4)
+        );
+    }
+
+    /// A scan that runs out of rows stops at the far end of its range and passes no removed row
+    /// beyond it, where the iterator carries that end as a bound. That is a forward scan with an
+    /// end, and a reverse scan whose start ends in a zero byte.
+    #[tokio::test]
+    async fn scan_with_a_bound_passes_no_removed_row_beyond_its_range() {
+        const REMOVED: u8 = 10;
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        let row = |key: Vec<u8>| (Bytes::from(key), Bytes::from_static(b"row"));
+
+        // Two rows are in the range. Ten rows on each side of it are removed, as a compaction
+        // under a prune policy removes rows, and their tombstones are still in the memtable.
+        let outside = |prefix: u8| (0..REMOVED).map(move |row| vec![prefix, row]);
+        let kept = [row(b"m1".to_vec()), row(b"m2".to_vec())];
+        let rows: Vec<(Bytes, Bytes)> = outside(b'l')
+            .chain(outside(b'o'))
+            .map(row)
+            .chain(kept.clone())
+            .collect();
+        store.put_batch(rows).await.expect("put");
+        for key in outside(b'l').chain(outside(b'o')) {
+            store.db.delete(key).expect("the state row must be deleted");
+        }
+
+        // The counter is the tombstones that RocksDB steps over on this thread.
+        rocksdb::perf::set_perf_stats(rocksdb::perf::PerfStatsLevel::EnableCount);
+        let mut perf = rocksdb::perf::PerfContext::default();
+        for forward in [true, false] {
+            let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
+            let mut scan = RocksRangeScanState::new(
+                snapshot,
+                Bytes::from_static(b"m\0"),
+                Bytes::from_static(b"n"),
+                usize::MAX,
+                forward,
+            );
+            let mut expected = kept.to_vec();
+            if !forward {
+                expected.reverse();
+            }
+            perf.reset();
+            assert_eq!(scan.next_batch(8).expect("scan"), expected);
+            let passed = perf.metric(rocksdb::perf::PerfMetric::InternalDeleteSkippedCount);
+            assert_eq!(
+                passed, 0,
+                "a scan must stop at the bound of its range, but passed {passed} removed rows"
+            );
+        }
+        rocksdb::perf::set_perf_stats(rocksdb::perf::PerfStatsLevel::Disable);
+    }
+
+    /// A multi-key read answers each key of the request in the request's order, from one
+    /// snapshot. A key asked twice is answered twice, and a key without a row has no value. The
+    /// rows are in several files of one level, so RocksDB finds a file for each key.
+    #[tokio::test]
+    async fn get_many_answers_each_key_in_the_order_of_the_request() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+
+        // Each Put is one key. Their files overlap no other, so all five land in one level
+        // below zero.
+        for key in [b"a", b"b", b"c", b"d", b"e"] {
+            let row = (Bytes::from_static(key), Bytes::from(key.repeat(3)));
+            store.put_batch(vec![row]).await.expect("put");
+        }
+        let levels: BTreeSet<i32> = state_file_names(&store)
+            .into_iter()
+            .map(|(_, level)| level)
+            .collect();
+        assert_eq!(state_file_names(&store).len(), 5);
+        assert!(
+            levels.len() == 1 && !levels.contains(&0),
+            "the five files must share a level below zero, but are in {levels:?}"
+        );
+
+        // The keys are neither in ascending nor in descending order.
+        let keys: Vec<Bytes> = [&b"c"[..], b"missing", b"a", b"e", b"c", b"b", b"d"]
+            .map(Bytes::from_static)
+            .to_vec();
+        let read = store
+            .get_many(keys.clone())
+            .await
+            .expect("the multi-key read must succeed");
+        assert_eq!(read.sequence_number, 5);
+        let expected: Vec<(Bytes, Option<Bytes>)> = keys
+            .into_iter()
+            .map(|key| {
+                let value = (key.len() == 1).then(|| Bytes::from(key.repeat(3)));
+                (key, value)
+            })
+            .collect();
+        assert_eq!(read.value, expected);
     }
 }
