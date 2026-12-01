@@ -7,11 +7,15 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::Arc,
+    time::Duration,
 };
 use tower_http::cors::CorsLayer;
 use tracing::info;
 
 const TABLE_NAME: &str = "orders_kv";
+
+// Without a request timeout a Store call on a dead connection never returns.
+const STORE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Parser, Debug)]
 #[command(name = "sql", version, about = "SQL server over the Exoware store.")]
@@ -57,7 +61,11 @@ fn build_server(
     store_url: &str,
     store_prefix: String,
 ) -> Result<Arc<SqlServer>, Box<dyn std::error::Error + Send + Sync>> {
-    let store = StoreClient::new(store_url).prefixed(StoreKeyPrefix::new(store_prefix)?);
+    let store = StoreClient::builder()
+        .url(store_url)
+        .request_timeout(STORE_REQUEST_TIMEOUT)
+        .build()?
+        .prefixed(StoreKeyPrefix::new(store_prefix)?);
     let schema = KvSchema::new(store).table(
         TABLE_NAME,
         vec![

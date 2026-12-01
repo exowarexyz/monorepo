@@ -33,7 +33,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::task::JoinSet;
 
@@ -149,6 +149,7 @@ impl TryFrom<Args> for Config {
         if let Some(path) = args.manifest {
             return Self::try_from_manifest(
                 read_bench_manifest_json(&path)?,
+                args.client.request_timeout(),
                 args.output,
                 args.progress_interval_secs,
             );
@@ -192,8 +193,11 @@ impl TryFrom<Args> for Config {
 }
 
 impl Config {
+    // A manifest fixes the workload. The request timeout only decides when a stalled request
+    // counts as an error, so it stays a flag of the run.
     fn try_from_manifest(
         manifest: BenchManifest,
+        request_timeout: Duration,
         output: Option<PathBuf>,
         progress_interval_secs: u64,
     ) -> anyhow::Result<Self> {
@@ -233,7 +237,8 @@ impl Config {
 
         Ok(Self {
             client: ClientConfig::new(manifest.config.store_url, read_retry_attempts)?
-                .with_request_compression(request_compression),
+                .with_request_compression(request_compression)
+                .with_request_timeout(request_timeout)?,
             namespace: manifest.config.namespace,
             keyspace: Keyspace::from_u64_namespace(
                 manifest.config.namespace,
@@ -295,9 +300,10 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         read_retry_attempts: client_config.read_retry_attempts().get(),
         request_compression: Some(client_config.request_compression()),
     };
-    // Shared so the progress task can read it. Everything else a worker counts
+    // Shared so the progress task can read them. Everything else a worker counts
     // stays in its own `WorkerTally` until it finishes.
     let ops_done = Arc::new(AtomicU64::new(0));
+    let errors = Arc::new(AtomicU64::new(0));
 
     // Uniform and Zipfian reads sample the prepared fixture. Latest reads also
     // sample prior writes from the current worker's deterministic lane.
@@ -333,6 +339,7 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         let client = client.clone();
         let keyspace = keyspace.clone();
         let ops_done = ops_done.clone();
+        let errors = errors.clone();
         let zipf_sampler = zipf_sampler.clone();
         let worker_ops = worker_operation_count(total_ops, concurrency, worker)?;
         let worker_workload = workload;
@@ -361,7 +368,7 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
                             Ok(None) => tally.reads_miss += 1,
                             Err(e) => {
                                 tracing::debug!("Lookup error: {e}");
-                                tally.errors += 1;
+                                errors.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -378,7 +385,7 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
                             }
                             Err(e) => {
                                 tracing::debug!("Range error: {e}");
-                                tally.errors += 1;
+                                errors.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -410,7 +417,7 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
                             Ok(_) => tally.writes_ok += 1,
                             Err(e) => {
                                 tracing::debug!("Ingest error: {e}");
-                                tally.errors += 1;
+                                errors.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -427,15 +434,19 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         total_ops,
         progress_interval_secs,
         start,
-        move |progress| {
-            tracing::info!(
-                ops_done = progress.done,
-                total_ops,
-                elapsed_secs = %format!("{:.1}", progress.elapsed_secs),
-                current_ops_per_sec = progress.per_sec as u64,
-                percent_complete = %format!("{:.1}", progress.percent),
-                "Benchmark progress"
-            );
+        {
+            let errors = errors.clone();
+            move |progress| {
+                tracing::info!(
+                    ops_done = progress.done,
+                    total_ops,
+                    errors = errors.load(Ordering::Relaxed),
+                    elapsed_secs = %format!("{:.1}", progress.elapsed_secs),
+                    current_ops_per_sec = progress.per_sec as u64,
+                    percent_complete = %format!("{:.1}", progress.percent),
+                    "Benchmark progress"
+                );
+            }
         },
     );
 
@@ -458,7 +469,7 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         operations: total,
         reads: totals.reads_ok + totals.reads_miss,
         writes: totals.writes_ok,
-        errors: totals.errors,
+        errors: errors.load(Ordering::Relaxed),
         scans: totals.scans_ok,
         scan_rows: totals.scans_rows,
         read_misses: totals.reads_miss,
@@ -496,7 +507,6 @@ struct WorkerTally {
     writes_ok: u64,
     scans_ok: u64,
     scans_rows: u64,
-    errors: u64,
     latencies: LatencyHistogramsRecorder,
 }
 
@@ -507,7 +517,6 @@ impl WorkerTally {
         self.writes_ok += other.writes_ok;
         self.scans_ok += other.scans_ok;
         self.scans_rows += other.scans_rows;
-        self.errors += other.errors;
         self.latencies.merge(&other.latencies);
     }
 }
@@ -552,11 +561,13 @@ mod tests {
         },
         transport::set_tcp_nodelay,
     };
-    use futures::stream;
+    use futures::{stream, StreamExt};
     use std::{
         collections::HashSet,
         sync::{Arc, Mutex},
     };
+
+    const TEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
     #[derive(Parser)]
     struct BenchCli {
@@ -766,6 +777,90 @@ mod tests {
         }
     }
 
+    // Accepts every query and never completes one, as a store looks from behind a connection
+    // that died without a reset.
+    #[derive(Clone)]
+    struct StalledQueryHarness;
+
+    #[allow(refining_impl_trait)]
+    impl QueryService for StalledQueryHarness {
+        async fn get(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, GetRequest>,
+        ) -> connectrpc::ServiceResult<GetResponse> {
+            std::future::pending().await
+        }
+
+        async fn get_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, GetManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<GetManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        // The first frame arrives, so only the wait for the next one can time out.
+        async fn range(
+            &self,
+            _ctx: RequestContext,
+            request: ServiceRequest<'_, RangeRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeFrame>> {
+            let first = RangeFrame {
+                results: vec![Entry {
+                    key: request.start.to_vec().into(),
+                    value: vec![1].into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            Ok(connectrpc::Response::stream(
+                stream::iter([Ok(first)]).chain(stream::pending()),
+            ))
+        }
+
+        async fn reduce(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, ReduceRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn range_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, RangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, ReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+    }
+
+    async fn spawn_stalled_query_harness() -> String {
+        let connect = ConnectRpcService::new(QueryServiceServer::new(StalledQueryHarness));
+        let app = Router::new().fallback_service(connect);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener")
+            .tap_io(set_tcp_nodelay);
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve test app");
+        });
+        url
+    }
+
     async fn spawn_ingest_harness() -> (String, Arc<Mutex<Vec<usize>>>) {
         let batch_sizes = Arc::new(Mutex::new(Vec::new()));
         let harness = BenchIngestHarness {
@@ -873,6 +968,7 @@ mod tests {
                 store_url: "http://localhost:8080/".to_string(),
                 read_retry_attempts: NonZeroUsize::new(3).unwrap(),
                 request_compression: RequestCompression::default(),
+                request_timeout_ms: 30_000,
             },
             manifest: None,
             keys: NonZeroU64::new(10_000).unwrap(),
@@ -919,6 +1015,22 @@ mod tests {
         let parsed = BenchCli::try_parse_from(["validation", "--manifest", "report.json"])
             .expect("manifest without overrides should parse");
         assert_eq!(parsed.args.manifest, Some(PathBuf::from("report.json")));
+    }
+
+    #[test]
+    fn manifest_accepts_a_request_timeout() {
+        let parsed = BenchCli::try_parse_from([
+            "validation",
+            "--manifest",
+            "report.json",
+            "--request-timeout-ms",
+            "250",
+        ])
+        .expect("the request timeout is not part of a manifest");
+        assert_eq!(
+            parsed.args.client.request_timeout(),
+            Duration::from_millis(250)
+        );
     }
 
     #[test]
@@ -1191,6 +1303,35 @@ mod tests {
         assert_eq!(report.errors, 0);
     }
 
+    #[tokio::test]
+    async fn stalled_requests_fail_within_the_request_timeout() {
+        let url = spawn_stalled_query_harness().await;
+        let ops = 4;
+
+        for (read_ratio, scan_ratio) in [(1.0, 0.0), (0.0, 1.0)] {
+            let mut args = sample_args();
+            args.client.store_url = url.clone();
+            args.client.request_timeout_ms = 100;
+            args.keys = NonZeroU64::new(100).unwrap();
+            args.ops = NonZeroU64::new(ops).unwrap();
+            args.concurrency = NonZeroUsize::new(2).unwrap();
+            args.read_ratio = Some(read_ratio);
+            args.write_ratio = Some(0.0);
+            args.scan_ratio = Some(scan_ratio);
+            args.progress_interval_secs = 0;
+
+            let config = Config::try_from(args).expect("bench args should be valid");
+            let report = tokio::time::timeout(Duration::from_secs(10), run_workload(config))
+                .await
+                .expect("a stalled store must not hang the benchmark")
+                .expect("timed out requests are counted and are not fatal");
+
+            assert_eq!(report.operations, ops);
+            assert_eq!(report.errors, ops);
+            assert_eq!(report.reads + report.scans, 0);
+        }
+    }
+
     #[test]
     fn config_rejects_invalid_latest_probability() {
         let mut args = sample_args();
@@ -1208,8 +1349,10 @@ mod tests {
     #[test]
     fn config_from_manifest_uses_manifest_values() {
         let output = Some(PathBuf::from("report.json"));
-        let config = Config::try_from_manifest(sample_manifest(), output.clone(), 0)
-            .expect("manifest should parse");
+        let request_timeout = Duration::from_millis(250);
+        let config =
+            Config::try_from_manifest(sample_manifest(), request_timeout, output.clone(), 0)
+                .expect("manifest should parse");
 
         assert_eq!(config.client.store_url(), "http://localhost:8080");
         assert_eq!(config.namespace, 42);
@@ -1221,6 +1364,7 @@ mod tests {
             config.client.request_compression(),
             RequestCompression::None
         );
+        assert_eq!(config.client.request_timeout(), request_timeout);
         assert_eq!(config.scenario, Scenario::ScanHeavy);
         assert_eq!(config.workload.key_dist, KeyDistribution::Latest);
         assert_eq!(config.seed, 123);
@@ -1233,7 +1377,7 @@ mod tests {
         let mut manifest = sample_manifest();
         manifest.config.value_generator_version += 1;
 
-        let err = Config::try_from_manifest(manifest, None, 10)
+        let err = Config::try_from_manifest(manifest, TEST_REQUEST_TIMEOUT, None, 10)
             .expect_err("version mismatch should be rejected");
         assert!(err.to_string().contains("value_generator_version"));
     }
@@ -1243,7 +1387,7 @@ mod tests {
         let mut manifest = sample_manifest();
         manifest.config.workload_generator_version -= 1;
 
-        let err = Config::try_from_manifest(manifest, None, 10)
+        let err = Config::try_from_manifest(manifest, TEST_REQUEST_TIMEOUT, None, 10)
             .expect_err("workload generator version mismatch should be rejected");
         assert!(err.to_string().contains("workload_generator_version"));
     }
@@ -1259,7 +1403,9 @@ mod tests {
 
         let config = serde_json::from_value::<BenchManifest>(value)
             .map_err(anyhow::Error::from)
-            .and_then(|manifest| Config::try_from_manifest(manifest, None, 10));
+            .and_then(|manifest| {
+                Config::try_from_manifest(manifest, TEST_REQUEST_TIMEOUT, None, 10)
+            });
         let err = config.expect_err("current manifest should require request_compression");
 
         assert!(err.to_string().contains("request_compression"));
@@ -1270,7 +1416,7 @@ mod tests {
         let mut manifest = sample_manifest();
         manifest.config.total_ops = 0;
 
-        let err = Config::try_from_manifest(manifest, None, 10)
+        let err = Config::try_from_manifest(manifest, TEST_REQUEST_TIMEOUT, None, 10)
             .expect_err("zero total_ops should be rejected");
         assert!(err.to_string().contains("total_ops"));
     }

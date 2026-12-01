@@ -1225,6 +1225,7 @@ pub struct RangeStream {
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
+    frame_timeout: Option<Duration>,
 }
 
 impl RangeStream {
@@ -1236,6 +1237,7 @@ impl RangeStream {
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: Option<StoreKeyPrefix>,
         credential: Credential,
+        frame_timeout: Option<Duration>,
     ) -> Self {
         Self {
             stream,
@@ -1246,6 +1248,7 @@ impl RangeStream {
             observed_sequence,
             key_prefix,
             credential,
+            frame_timeout,
         }
     }
 
@@ -1287,9 +1290,7 @@ impl RangeStream {
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let Some(frame) = self
-                    .stream
-                    .message()
+                let Some(frame) = next_stream_frame(self.frame_timeout, self.stream.message())
                     .await
                     .map_err(|err| client_error_from_connect(err, self.credential))?
                 else {
@@ -1577,6 +1578,7 @@ pub struct GetManyStream {
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
+    frame_timeout: Option<Duration>,
 }
 
 impl GetManyStream {
@@ -1588,6 +1590,7 @@ impl GetManyStream {
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: Option<StoreKeyPrefix>,
         credential: Credential,
+        frame_timeout: Option<Duration>,
     ) -> Self {
         Self {
             stream,
@@ -1596,6 +1599,7 @@ impl GetManyStream {
             observed_sequence,
             key_prefix,
             credential,
+            frame_timeout,
         }
     }
 
@@ -1631,9 +1635,7 @@ impl GetManyStream {
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let Some(frame) = self
-                    .stream
-                    .message()
+                let Some(frame) = next_stream_frame(self.frame_timeout, self.stream.message())
                     .await
                     .map_err(|err| client_error_from_connect(err, self.credential))?
                 else {
@@ -1987,6 +1989,11 @@ impl std::fmt::Debug for StreamSubscription {
 
 impl StreamSubscription {
     /// Pull the next frame. `Ok(None)` = server closed the stream cleanly.
+    ///
+    /// The wait has no timeout, because a subscription with nothing to deliver is healthy.
+    /// Noticing a dead connection is left to the transport.
+    /// [`StoreClientBuilder::balanced_http2_transport`] sends HTTP/2 keepalive pings.
+    /// The default transport does not.
     pub async fn next(&mut self) -> Result<Option<StoreBatch>, ClientError> {
         loop {
             match self
@@ -2256,8 +2263,17 @@ impl StoreClientBuilder {
         self
     }
 
-    /// Bounds unary calls and the opening of streaming calls across RPC transports.
-    /// Overrides the timeout supplied by [`Self::balanced_http2_transport`].
+    /// Bounds how long an RPC may wait on the server, on every RPC transport.
+    ///
+    /// A unary call must finish within the timeout. A query stream must open and deliver its
+    /// first frame within it. After that each wait for the next frame is bounded by it, so a
+    /// stream that keeps delivering is never cut off. A subscription must return its response
+    /// headers within it and is unbounded afterwards, because a subscription with nothing to
+    /// deliver is healthy.
+    ///
+    /// The default and custom transports have no timeout unless this is called, so a call on a
+    /// dead connection can wait forever. Overrides the timeout supplied by
+    /// [`Self::balanced_http2_transport`].
     pub const fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
         self
@@ -2285,9 +2301,9 @@ impl StoreClientBuilder {
     /// Uses independent HTTP/2 connection pools for each distinct Store RPC origin.
     ///
     /// HTTP origins must accept prior-knowledge h2c. HTTPS origins require HTTP/2 through ALPN.
-    /// The configured request timeout bounds complete unary calls. It also bounds query streams
-    /// through their first frame and subscriptions through their response headers. It does not stop
-    /// a streaming response after the call returns.
+    /// The configured request timeout applies as described on [`Self::request_timeout`]. Each
+    /// connection also sends HTTP/2 keepalive pings, so an open subscription fails when its
+    /// connection dies.
     pub fn balanced_http2_transport(mut self, config: ProtoBalancedHttp2Config) -> Self {
         self.rpc_transport = Some(RpcTransportChoice::BalancedHttp2(config));
         self
@@ -2478,6 +2494,8 @@ impl StoreClient {
         StoreClientBuilder::default()
     }
 
+    /// Builds a client with the standard retry policy and no request timeout. Use
+    /// [`Self::builder`] to set one.
     pub fn new(url: &str) -> Self {
         Self::with_retry_config(url, RetryConfig::standard())
     }
@@ -2514,6 +2532,8 @@ impl StoreClient {
         store_connect_client_config(base_uri, self.connect_request_compression, self.rpc_timeout)
     }
 
+    // A connectrpc timeout is a deadline for the whole call, which would end a healthy stream
+    // that outlives it. Streams carry none and the client bounds each wait instead.
     fn streaming_client_config(&self, base_uri: http::Uri) -> ClientConfig {
         store_connect_client_config(base_uri, self.connect_request_compression, None)
     }
@@ -2598,8 +2618,9 @@ impl StoreClient {
             }
             unreachable!("retry configuration always permits one attempt")
         };
+        // A relative timeout saturates, where adding a very large one to an instant would panic.
         let result = match self.rpc_timeout {
-            Some(timeout) => tokio::time::timeout_at(started + timeout, operation)
+            Some(timeout) => tokio::time::timeout(timeout, operation)
                 .await
                 .unwrap_or_else(|_| {
                     Err(ConnectError::deadline_exceeded(
@@ -2666,6 +2687,7 @@ impl StoreClient {
                         observed_sequence.clone(),
                         None,
                         self.credential,
+                        self.rpc_timeout,
                     );
                     stream.prefetch_first_frame().await?;
                     Ok(stream)
@@ -2917,6 +2939,7 @@ impl StoreClient {
                         options.observed_sequence.clone(),
                         None,
                         self.credential,
+                        self.rpc_timeout,
                     );
                     stream.prefetch_first_frame().await?;
                     Ok(stream)
@@ -2986,6 +3009,7 @@ impl StoreClient {
             first.view().detail.as_option(),
         );
         let credential = self.credential;
+        let frame_timeout = self.rpc_timeout;
         Ok(
             futures::stream::try_unfold((stream, Some(first)), move |(mut stream, first)| {
                 let observed_sequence = observed_sequence.clone();
@@ -2993,8 +3017,7 @@ impl StoreClient {
                     let frame = if let Some(frame) = first {
                         frame
                     } else {
-                        match stream
-                            .message()
+                        match next_stream_frame(frame_timeout, stream.message())
                             .await
                             .map_err(|err| client_error_from_connect(err, credential))?
                         {
@@ -3837,6 +3860,22 @@ impl ReadSession {
     }
 }
 
+/// Waits for the next frame of an open query stream.
+///
+/// The timeout restarts for every frame, so it ends a stalled stream without limiting how long a
+/// delivering stream may run.
+async fn next_stream_frame<T>(
+    timeout: Option<Duration>,
+    frame: impl std::future::Future<Output = Result<T, ConnectError>>,
+) -> Result<T, ConnectError> {
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, frame).await.map_err(|_| {
+            ConnectError::deadline_exceeded("client-side stream idle timeout exceeded")
+        })?,
+        None => frame.await,
+    }
+}
+
 fn put_retry_delay_for_error(
     err: &ConnectError,
     attempt: usize,
@@ -4131,16 +4170,16 @@ mod tests {
         }
     }
 
-    type ReduceBodyReceiver = futures::channel::mpsc::UnboundedReceiver<
+    type PendingBodyReceiver = futures::channel::mpsc::UnboundedReceiver<
         Result<http_body::Frame<Bytes>, std::convert::Infallible>,
     >;
 
     #[derive(Clone)]
-    struct PendingReduceTransport {
-        receiver: Arc<std::sync::Mutex<Option<ReduceBodyReceiver>>>,
+    struct PendingBodyTransport {
+        receiver: Arc<std::sync::Mutex<Option<PendingBodyReceiver>>>,
     }
 
-    impl connectrpc::client::ClientTransport for PendingReduceTransport {
+    impl connectrpc::client::ClientTransport for PendingBodyTransport {
         type ResponseBody =
             http_body_util::combinators::UnsyncBoxBody<Bytes, std::convert::Infallible>;
         type Error = ConnectError;
@@ -4167,7 +4206,7 @@ mod tests {
     #[tokio::test]
     async fn reduce_delivers_a_frame_before_eof_and_drop_cancels_the_body() {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
-        let transport = PendingReduceTransport {
+        let transport = PendingBodyTransport {
             receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
         };
         let client = StoreClient::builder()
@@ -5811,6 +5850,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn largest_request_timeout_does_not_overflow_the_put_deadline() {
+        let transport = RecordingTransport::default();
+        let client = StoreClient::builder()
+            .url("http://ingest.internal")
+            .retry_config(RetryConfig::disabled())
+            .request_timeout(Duration::MAX)
+            .client_transport(transport.clone())
+            .build()
+            .unwrap();
+
+        let err = client.put_prepared_physical(&[]).await.unwrap_err();
+
+        assert_eq!(err.rpc_code(), Some(ErrorCode::Unavailable));
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[tokio::test]
     async fn generated_reduce_stream_prefers_zstd() {
         let transport = RecordingTransport::default();
         let client = StoreClient::builder()
@@ -5955,6 +6011,189 @@ mod tests {
             &count_request(),
         ))
         .await;
+    }
+
+    type PendingBodySender = futures::channel::mpsc::UnboundedSender<
+        Result<http_body::Frame<Bytes>, std::convert::Infallible>,
+    >;
+
+    fn stream_frame(message: &impl buffa::Message) -> http_body::Frame<Bytes> {
+        http_body::Frame::data(
+            connectrpc::envelope::Envelope::data(message.encode_to_bytes()).encode(),
+        )
+    }
+
+    // A frame with a detail and no rows still reaches the caller as a chunk.
+    fn range_frame() -> proto_query::RangeFrame {
+        proto_query::RangeFrame {
+            detail: Some(proto_query::Detail {
+                sequence_number: 1,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    fn get_many_frame() -> proto_query::GetManyFrame {
+        proto_query::GetManyFrame {
+            detail: Some(proto_query::Detail {
+                sequence_number: 1,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    // The response body delivers `first` and then stays open and silent, as a connection does
+    // when it dies without a reset. Dropping the sender ends the body.
+    fn client_stalled_after(
+        first: Option<http_body::Frame<Bytes>>,
+        timeout: Duration,
+    ) -> (PrefixedStoreClient, PendingBodySender) {
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        if let Some(first) = first {
+            sender.unbounded_send(Ok(first)).unwrap();
+        }
+        let client = StoreClient::builder()
+            .url("http://query.internal")
+            .retry_config(RetryConfig::disabled())
+            .request_timeout(timeout)
+            .client_transport(PendingBodyTransport {
+                receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
+            })
+            .build()
+            .unwrap()
+            .prefixed(StoreKeyPrefix::identity());
+        (client, sender)
+    }
+
+    #[boxed]
+    async fn assert_stalls_out<T>(
+        timeout: Duration,
+        next: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) {
+        let started = tokio::time::Instant::now();
+        let result = next.await;
+        assert_eq!(
+            result.err().and_then(|err| err.rpc_code()),
+            Some(ErrorCode::DeadlineExceeded)
+        );
+        assert_eq!(started.elapsed(), timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_streams_fail_when_a_later_frame_stalls() {
+        let timeout = Duration::from_millis(25);
+        let key = Key::from(b"key".to_vec());
+        let start = Key::from(b"a".to_vec());
+        let end = Key::from(b"z".to_vec());
+
+        let (client, _body) = client_stalled_after(Some(stream_frame(&range_frame())), timeout);
+        let mut stream = client
+            .query()
+            .range_stream(&start, &end, 10, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        assert_stalls_out(timeout, stream.next_chunk()).await;
+
+        let (client, _body) = client_stalled_after(Some(stream_frame(&range_frame())), timeout);
+        assert_stalls_out(timeout, client.query().range(&start, &end, 10)).await;
+
+        let (client, _body) = client_stalled_after(Some(stream_frame(&get_many_frame())), timeout);
+        let mut stream = client
+            .query()
+            .get_many(&[&key], NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        assert_stalls_out(timeout, stream.next_chunk()).await;
+
+        let (client, _body) = client_stalled_after(Some(stream_frame(&count_frame(None))), timeout);
+        let mut stream = client
+            .query()
+            .range_reduce_stream(&start, &end, &count_request())
+            .await
+            .unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        assert_stalls_out(timeout, async { stream.next().await.transpose() }).await;
+
+        let (client, _body) = client_stalled_after(Some(stream_frame(&count_frame(None))), timeout);
+        assert_stalls_out(
+            timeout,
+            client.query().range_reduce(&start, &end, &count_request()),
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_stream_outlives_the_timeout_while_frames_keep_arriving() {
+        let timeout = Duration::from_millis(25);
+        let gap = Duration::from_millis(20);
+        let frames = 8u32;
+        let (client, body) = client_stalled_after(Some(stream_frame(&range_frame())), timeout);
+        tokio::spawn(async move {
+            for _ in 1..frames {
+                tokio::time::sleep(gap).await;
+                body.unbounded_send(Ok(stream_frame(&range_frame())))
+                    .unwrap();
+            }
+            tokio::time::sleep(gap).await;
+            let end = connectrpc::envelope::Envelope::end_stream(Bytes::from_static(b"{}"));
+            body.unbounded_send(Ok(http_body::Frame::data(end.encode())))
+                .unwrap();
+        });
+
+        let started = tokio::time::Instant::now();
+        let mut stream = client
+            .query()
+            .range_stream(
+                &Key::from(b"a".to_vec()),
+                &Key::from(b"z".to_vec()),
+                10,
+                NonZeroUsize::MIN,
+            )
+            .await
+            .unwrap();
+        let mut chunks = 0;
+        while stream.next_chunk().await.unwrap().is_some() {
+            chunks += 1;
+        }
+
+        assert_eq!(chunks, frames);
+        assert_eq!(started.elapsed(), gap * frames);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_subscription_outlives_the_request_timeout() {
+        let timeout = Duration::from_millis(25);
+        let (client, body) = client_stalled_after(None, timeout);
+        let filter = crate::stream_filter::StreamFilter {
+            selectors: vec![crate::selector::Selector {
+                prefix: Bytes::new(),
+                payload_regex: ".*".into(),
+            }],
+            value_filters: Vec::new(),
+        };
+        let mut subscription = client.stream().subscribe(filter, None).await.unwrap();
+
+        let idle = tokio::time::timeout(timeout * 1_000, subscription.next()).await;
+        assert!(idle.is_err(), "an idle subscription must stay open");
+
+        let batch = exoware_proto::log::stream::v1::SubscribeResponse {
+            sequence_number: 7,
+            entries: vec![exoware_proto::common::Entry {
+                key: Bytes::from_static(b"key"),
+                value: Bytes::from_static(b"value"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        body.unbounded_send(Ok(stream_frame(&batch))).unwrap();
+        let delivered = subscription.next().await.unwrap().unwrap();
+        assert_eq!(delivered.sequence_number, 7);
     }
 
     #[tokio::test]

@@ -101,10 +101,10 @@ pub struct Args {
     max_visibility_wait_secs: u64,
     /// Time one range page may take before it counts as stalled and is retried.
     ///
-    /// Keep it over ~3s so a read's own retry cycle fits inside it — the SDK
-    /// allows three attempts backing off to 1s — and under 30s so it expires
-    /// before the SDK's HTTP timeout, which reports a transport error in place of
-    /// the scan's progress. `--max-visibility-wait-secs` must exceed this value,
+    /// Keep it over ~3s so a read's own retry cycle fits inside it. The SDK allows
+    /// three attempts backing off to 1s. Keep it under `--request-timeout-ms` so it
+    /// expires before the request timeout, which reports a deadline error in place
+    /// of the scan's progress. `--max-visibility-wait-secs` must exceed this value,
     /// and by a wide enough margin for the pages a scan needs: a phase issues a
     /// page only while it can still afford the whole bound, so a budget of one
     /// page issues none at all.
@@ -2147,6 +2147,7 @@ mod tests {
         MissingGet,
         PermanentError,
         Delayed { delay: Duration },
+        Stalled,
     }
 
     #[allow(refining_impl_trait)]
@@ -2158,6 +2159,7 @@ mod tests {
         ) -> connectrpc::ServiceResult<GetResponse> {
             match self {
                 Self::MissingGet => connectrpc::Response::ok(GetResponse::default()),
+                Self::Stalled => std::future::pending().await,
                 _ => Err(ConnectError::unimplemented("test harness")),
             }
         }
@@ -2209,7 +2211,9 @@ mod tests {
                 Self::Empty => Ok(connectrpc::Response::stream(stream::iter([Ok(
                     RangeFrame::default(),
                 )]))),
-                Self::MissingGet => Err(ConnectError::unimplemented("test harness")),
+                Self::MissingGet | Self::Stalled => {
+                    Err(ConnectError::unimplemented("test harness"))
+                }
                 Self::PermanentError => Err(ConnectError::invalid_argument("range rejected")),
                 Self::Delayed { delay } => {
                     tokio::time::sleep(*delay).await;
@@ -2259,6 +2263,12 @@ mod tests {
     }
 
     async fn spawn_range_harness(harness: RangeHarness) -> PrefixedStoreClient {
+        let url = serve_range_harness(harness).await;
+        build_client(&ClientConfig::new(url, NonZeroUsize::MIN).expect("client config"))
+            .expect("client")
+    }
+
+    async fn serve_range_harness(harness: RangeHarness) -> String {
         let connect = ConnectRpcService::new(QueryServiceServer::new(harness));
         let app = Router::new().fallback_service(connect);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2272,8 +2282,7 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve test app");
         });
-        build_client(&ClientConfig::new(url, NonZeroUsize::MIN).expect("client config"))
-            .expect("client")
+        url
     }
 
     #[tokio::test]
@@ -2381,6 +2390,45 @@ mod tests {
         assert!(
             !err.to_string().contains("visibility timeout"),
             "a permanent missing-key result was retried until timeout: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_point_read_ends_as_a_visibility_timeout() {
+        let namespace = 42;
+        let keyspace = Keyspace::validation_from_u64_namespace(namespace, DEFAULT_KEY_LEN).unwrap();
+        let record = Record {
+            key: keyspace.inserted_key(0),
+            value: value_for_index(namespace, 0, DEFAULT_VALUE_SIZE),
+        };
+        let url = serve_range_harness(RangeHarness::Stalled).await;
+        let config = ClientConfig::new(url, NonZeroUsize::MIN)
+            .and_then(|config| config.with_request_timeout(Duration::from_millis(50)))
+            .expect("client config");
+        let client = build_client(&config).expect("client");
+
+        let ctx = ValidationCtx::new(
+            &client,
+            "test",
+            1,
+            test_timings(Duration::from_millis(300), Duration::from_millis(100)),
+        );
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_point_samples(&ctx, &[record], &[0]),
+        )
+        .await
+        .expect("a stalled store must not hang validation")
+        .expect_err("a read that never completes must fail the phase");
+
+        let detail = format!("{err:#}");
+        assert!(
+            detail.contains("timeout on query"),
+            "a stalled read is lag and must end as the phase timeout: {detail}"
+        );
+        assert!(
+            detail.contains("point lookup transient failure"),
+            "a request timeout must be re-polled and not fail fast: {detail}"
         );
     }
 
