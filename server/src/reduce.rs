@@ -103,7 +103,7 @@ struct ExtractedReductionRow {
 }
 
 #[derive(Debug)]
-struct ReducePlan {
+pub(crate) struct ReducePlan {
     params: Arc<RangeReduceParams>,
     needs_value: bool,
     fields: Vec<KvFieldRef>,
@@ -289,6 +289,14 @@ impl ReducePlan {
         })
     }
 
+    pub(crate) fn group_count(&self) -> usize {
+        self.params.group_by.len()
+    }
+
+    pub(crate) fn result_kinds(&self) -> &[ResultKind] {
+        &self.result_kinds
+    }
+
     fn physical_plan(&self, source: Arc<dyn ExecutionPlan>) -> DfResult<AggregateExec> {
         AggregateExec::try_new(
             AggregateMode::Single,
@@ -381,34 +389,47 @@ fn match_function(op: RangeReduceOp) -> Arc<AggregateUDF> {
     }
 }
 
+/// `extra` of the last input batch read by any reduction of one request.
+#[derive(Default)]
+pub(crate) struct ExtraSlot(Mutex<QueryExtra>);
+
+impl ExtraSlot {
+    fn set(&self, extra: QueryExtra) {
+        *self.0.lock().unwrap() = extra;
+    }
+
+    pub(crate) fn get(&self) -> QueryExtra {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 pub(crate) struct ReduceExecution {
     pub(crate) batches: SendableRecordBatchStream,
-    pub(crate) extra: Arc<Mutex<QueryExtra>>,
+    pub(crate) extra: Arc<ExtraSlot>,
     pub(crate) sequence_number: u64,
     pub(crate) group_count: usize,
     pub(crate) result_kinds: Vec<ResultKind>,
 }
 
-pub(crate) async fn execute_reduce<Q: Query>(
-    query: Arc<Q>,
-    start: Key,
-    end: Key,
+/// Compile reduce params into a plan that can run over any number of cursors.
+pub(crate) fn plan_reduce(
     params: RangeReduceParams,
+    context: &TaskContext,
+) -> Result<Arc<ReducePlan>, RangeError> {
+    Ok(Arc::new(ReducePlan::new(Arc::new(params), context)?))
+}
+
+/// Run `plan` over `scan`. Each input batch read records its `extra` in `extra`.
+pub(crate) fn run_reduce<S: RangeScan + 'static>(
+    plan: &Arc<ReducePlan>,
+    scan: S,
+    extra: Arc<ExtraSlot>,
     context: Arc<TaskContext>,
-) -> Result<ReduceExecution, RangeError> {
-    let plan = Arc::new(ReducePlan::new(Arc::new(params), &context)?);
-    let RangeScanResult {
-        scan,
-        sequence_number,
-    } = query
-        .range_scan(start, end, usize::MAX, true)
-        .await
-        .map_err(RangeError::Backend)?;
-    let extra = Arc::new(Mutex::new(QueryExtra::new()));
+) -> Result<SendableRecordBatchStream, RangeError> {
     let partition = ReducePartition {
         scan: Mutex::new(Some(scan)),
         plan: plan.clone(),
-        extra: extra.clone(),
+        extra,
     };
     let source = StreamingTableExec::try_new(
         plan.schema.clone(),
@@ -418,12 +439,31 @@ pub(crate) async fn execute_reduce<Q: Query>(
         false,
         None,
     )?;
-    let batches = plan.execute(Arc::new(source), context)?;
+    Ok(plan.execute(Arc::new(source), context)?)
+}
+
+pub(crate) async fn execute_reduce<Q: Query>(
+    query: Arc<Q>,
+    start: Key,
+    end: Key,
+    params: RangeReduceParams,
+    context: Arc<TaskContext>,
+) -> Result<ReduceExecution, RangeError> {
+    let plan = plan_reduce(params, &context)?;
+    let RangeScanResult {
+        scan,
+        sequence_number,
+    } = query
+        .range_scan(start, end, usize::MAX, true)
+        .await
+        .map_err(RangeError::Backend)?;
+    let extra = Arc::new(ExtraSlot::default());
+    let batches = run_reduce(&plan, scan, extra.clone(), context)?;
     Ok(ReduceExecution {
         batches,
         extra,
         sequence_number,
-        group_count: plan.params.group_by.len(),
+        group_count: plan.group_count(),
         result_kinds: plan.result_kinds.clone(),
     })
 }
@@ -431,7 +471,7 @@ pub(crate) async fn execute_reduce<Q: Query>(
 struct ReducePartition<S> {
     scan: Mutex<Option<S>>,
     plan: Arc<ReducePlan>,
-    extra: Arc<Mutex<QueryExtra>>,
+    extra: Arc<ExtraSlot>,
 }
 
 impl<S> fmt::Debug for ReducePartition<S> {
@@ -442,7 +482,7 @@ impl<S> fmt::Debug for ReducePartition<S> {
 
 struct InputState<S> {
     plan: Arc<ReducePlan>,
-    extra: Arc<Mutex<QueryExtra>>,
+    extra: Arc<ExtraSlot>,
     scan: S,
     pending: VecDeque<(Key, Bytes)>,
     extracted: Option<ExtractedReductionRow>,
@@ -480,7 +520,7 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
                 if !batch.extra.is_empty() || !batch.rows.is_empty() {
-                    *state.extra.lock().unwrap() = batch.extra;
+                    state.extra.set(batch.extra);
                 }
                 if batch.rows.is_empty() {
                     return Ok(None);
@@ -1875,7 +1915,7 @@ mod tests {
                     REDUCE_BATCH_ROWS
                 ]))),
                 plan,
-                extra: Arc::new(Mutex::new(QueryExtra::new())),
+                extra: Arc::new(ExtraSlot::default()),
             };
             let mut stream = partition.execute(context.clone());
             let mut total_rows = 0;

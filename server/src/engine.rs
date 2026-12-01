@@ -62,8 +62,8 @@ pub struct RangeScanManyResult<S> {
     /// One cursor per requested range, in request order.
     pub scans: Vec<S>,
     /// Source of frame metadata, sampled again after every cursor reaches EOF.
-    /// RangeMany ignores each cursor's [`RangeScanBatch::extra`], so when this
-    /// is absent its frames carry no metadata.
+    /// RangeMany and ReduceMany ignore each cursor's [`RangeScanBatch::extra`],
+    /// so when this is absent their frames carry no metadata.
     pub stats: Option<Arc<dyn RangeManyStats>>,
     /// Store sequence at which every cursor is evaluated. It must remain fixed
     /// for the cursors' lifetime.
@@ -74,8 +74,8 @@ pub struct RangeScanManyResult<S> {
 pub struct RangeScanBatch {
     /// Rows read by this cursor pull.
     pub rows: Vec<(Bytes, Bytes)>,
-    /// Backend-specific query metadata after reading these rows. RangeMany
-    /// reports [`RangeScanManyResult::stats`] instead.
+    /// Backend-specific query metadata after reading these rows. RangeMany and
+    /// ReduceMany report [`RangeScanManyResult::stats`] instead.
     pub extra: QueryExtra,
 }
 
@@ -173,7 +173,8 @@ pub trait Query: Sequence {
     ) -> impl Future<Output = Result<RangeScanResult<Self::RangeScan>, String>> + Send;
 
     /// One cursor per range, all evaluated at one sequence number. Serves
-    /// `store.query.v1.RangeMany`.
+    /// `store.query.v1.RangeMany` and `store.query.v1.ReduceMany`. ReduceMany
+    /// asks for forward ranges with no limit and reads them with `next_batch`.
     ///
     /// The server keeps every cursor until it ends but pulls only a bounded
     /// number at once, so defer expensive per-cursor work to the first

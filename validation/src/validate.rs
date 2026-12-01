@@ -1820,8 +1820,9 @@ mod tests {
         common::kv::v1::Entry,
         query::{
             GetManyEntry, GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame,
-            RangeManyFrame, RangeManyRequest, RangeRequest, ReduceRequest, ReduceResponse,
-            Service as QueryService, ServiceServer as QueryServiceServer,
+            RangeManyFrame, RangeManyRequest, RangeRequest, ReduceManyFrame, ReduceManyRequest,
+            ReduceRequest, ReduceResponse, Service as QueryService,
+            ServiceServer as QueryServiceServer,
         },
         transport::set_tcp_nodelay,
     };
@@ -1921,6 +1922,14 @@ mod tests {
             _ctx: RequestContext,
             _request: ServiceRequest<'_, RangeManyRequest>,
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, ReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
             Err(ConnectError::unimplemented("test harness"))
         }
     }

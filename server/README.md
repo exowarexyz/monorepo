@@ -79,7 +79,8 @@ Custom GetMany handlers should call
 check its sequence against `min_sequence_number`. Use
 `consistency_not_ready_error(required, current)` when the snapshot is behind
 to return the standard details and retry hint. Custom RangeMany handlers should
-likewise call `validate_range_many_request(request.view())` first.
+likewise call `validate_range_many_request(request.view())` first, and custom
+ReduceMany handlers `validate_reduce_many_request(request.view())`.
 
 ## Configure limits and resources
 
@@ -123,6 +124,14 @@ memory, and unordered aggregation consumes its input before returning results.
 To bound that state, use [QueryState::with_runtime_env](src/connect.rs) to supply
 a `RuntimeEnv` with a bounded memory pool and spill storage. The pool excludes
 backend, transient input, transport, and client buffers.
+
+One ReduceMany request runs up to 16 reductions at once, each with its own input
+batch (up to 16 MiB) and group state, so it can use that many times the memory
+and CPU of one Reduce request. A limit on concurrent requests does not bound
+this by itself. Change the number with
+[QueryState::with_reduce_many_concurrency](src/connect.rs). On a multi-thread
+tokio runtime each reduction runs in its own task. Elsewhere they run one after
+another on the request's task.
 
 ## Status
 

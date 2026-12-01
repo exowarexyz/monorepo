@@ -36,8 +36,8 @@ use exoware_sdk::{
     },
     query::{
         Detail, GetManyEntry, GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame,
-        RangeManyFrame, RangeManyRequest, RangeManyResult, RangeRequest, ReduceRequest,
-        ReduceResponse, Service, ServiceServer, TraversalMode,
+        RangeManyFrame, RangeManyRequest, RangeManyResult, RangeRequest, ReduceManyFrame,
+        ReduceManyRequest, ReduceRequest, ReduceResponse, Service, ServiceServer, TraversalMode,
     },
     PrefixedStoreClient, RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
@@ -339,6 +339,14 @@ impl Service for Store {
                 ..Default::default()
             },
         )])))
+    }
+
+    async fn reduce_many(
+        &self,
+        _: RequestContext,
+        _request: ServiceRequest<'_, ReduceManyRequest>,
+    ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
+        Err(ConnectError::unimplemented("qmdb never sends ReduceMany"))
     }
 }
 

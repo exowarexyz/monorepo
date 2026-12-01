@@ -353,6 +353,11 @@ service Service {
   rpc Reduce(ReduceRequest) returns (stream ReduceResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // Several aggregations, each over its own key range, read at one sequence
+  // number and streamed back in request order.
+  rpc ReduceMany(ReduceManyRequest) returns (stream ReduceManyFrame) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
 }
 
 // Point lookup request for a single key.
@@ -473,6 +478,50 @@ message ReduceRequest {
   bytes end = 2 [(buf.validate.field).bytes.max_len = 254];
   ReduceParams params = 3 [(buf.validate.field).required = true];
   optional uint64 min_sequence_number = 4;
+}
+
+// One range of a ReduceMany request. `start` and `end` mean what they mean in
+// `ReduceRequest`.
+message ReduceManyRange {
+  bytes start = 1 [(buf.validate.field).bytes.max_len = 254];
+  // Empty means unbounded above.
+  bytes end = 2 [(buf.validate.field).bytes.max_len = 254];
+  // Index of the params in `ReduceManyRequest.params` to reduce this range with.
+  uint32 params = 3;
+}
+
+// ReduceMany runs one reduction per range, all at one sequence number. Several
+// ranges can share one params entry, so the params are sent once.
+//
+// Results stream back in request order: every result of range 0, then of
+// range 1, and so on. A range with scalar params reports exactly one result.
+// A range with grouped params may spread its groups over several results and
+// frames, and reports one result with no groups when it has none. A range is
+// complete when a later range reports or the stream ends.
+message ReduceManyRequest {
+  repeated ReduceParams params = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
+  repeated ReduceManyRange ranges = 2 [(buf.validate.field).repeated = {min_items: 1, max_items: 65536}];
+  optional uint64 min_sequence_number = 3;
+}
+
+// Reduction results for one range of a ReduceMany request.
+message ReduceManyResult {
+  // Index of the range in `ReduceManyRequest.ranges`.
+  uint32 range = 1;
+  // Scalar reducer results, one per reducer of the range's params. Set only
+  // when the params have no `group_by`.
+  repeated RangeReduceResult results = 2;
+  // Groups, set only when the params have a `group_by`.
+  repeated RangeReduceGroup groups = 3;
+}
+
+// A batch of ReduceMany results.
+message ReduceManyFrame {
+  repeated ReduceManyResult results = 1;
+  // The sequence number is the same in every frame. The metadata reflects the
+  // query after this frame's results were computed. For a successful stream,
+  // the last detail observed by the client contains the final metadata summary.
+  Detail detail = 2;
 }
 
 // A frame from a Reduce RPC. Scalar reductions return exactly one frame.

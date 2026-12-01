@@ -29,6 +29,7 @@ import {
     GetRequestSchema as QueryGetRequestSchema,
     RangeManyRequestSchema,
     RangeRequestSchema,
+    ReduceManyRequestSchema,
     ReduceRequestSchema,
     TraversalMode as RangeMode,
 } from './gen/ts/store/v1/query_pb.js';
@@ -38,6 +39,7 @@ import type {
     KvFieldRef,
     KvPredicate,
     RangeReducerSpec,
+    ReduceManyFrame,
     ReduceParams,
     ReduceResponse,
 } from './gen/ts/store/v1/query_pb.js';
@@ -51,7 +53,7 @@ type DetailObserver = (detail: Detail) => void;
 // Range traversal direction: the generated `store.query.v1.TraversalMode` enum.
 export { RangeMode };
 
-export type { ReduceParams, ReduceResponse };
+export type { ReduceManyFrame, ReduceParams, ReduceResponse };
 
 export interface GetResult {
     value: Uint8Array;
@@ -81,6 +83,16 @@ export interface RangeSpec {
     end?: Uint8Array;
     limit?: number;
     mode?: RangeMode;
+}
+
+/**
+ * One range of a `rangeReduceMany` read. `params` indexes the params sent with the ranges. An
+ * absent or empty `end` is unbounded above.
+ */
+export interface ReduceRangeSpec {
+    start?: Uint8Array;
+    end?: Uint8Array;
+    params: number;
 }
 
 export interface RangeManyResult {
@@ -763,6 +775,91 @@ async function* performReduce(
     }
 }
 
+/**
+ * Streams ReduceMany frames, checking that results follow request order and each range's params:
+ * a scalar range reports once with one result per reducer, and a grouped range reports groups only.
+ */
+async function* performReduceMany(
+    client: StoreClient,
+    params: ReduceParams[],
+    ranges: ReduceRangeSpec[],
+    minSequenceNumber?: bigint,
+    detailObserver?: DetailObserver,
+    prefix?: StoreKeyPrefix,
+    options?: CallOptions,
+): AsyncIterable<ReduceManyFrame> {
+    if (params.length === 0 || ranges.length === 0) {
+        throw new Error('rangeReduceMany needs at least one params entry and one range');
+    }
+    // Reducers per scalar range, or undefined for a grouped one.
+    const shapes = ranges.map((range) => {
+        const entry = params[range.params];
+        if (entry === undefined) {
+            throw new Error(`range names params ${range.params}, but only ${params.length} were given`);
+        }
+        return entry.groupBy.length === 0 ? entry.reducers.length : undefined;
+    });
+    const effective = normalizeMinSequenceNumber(minSequenceNumber);
+    const req = create(ReduceManyRequestSchema, {
+        params: params.map((entry) => prefixReduceParams(entry, prefix)),
+        ranges: ranges.map((range) => {
+            const physicalRange = encodeStoreRange(prefix, range.start, range.end);
+            return { start: physicalRange.start, end: physicalRange.end, params: range.params };
+        }),
+        ...(effective !== undefined ? { minSequenceNumber: effective } : {}),
+    });
+
+    // The local controller ends the RPC when the consumer stops iterating, and a
+    // caller-supplied signal aborts it as well.
+    const controller = new AbortController();
+    const callerSignal = options?.signal;
+    const abortFromCaller = () => controller.abort(callerSignal?.reason);
+    if (callerSignal?.aborted) {
+        abortFromCaller();
+    } else {
+        callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
+    }
+    let last = -1;
+    try {
+        for await (const frame of client.query.reduceMany(req, { ...options, signal: controller.signal })) {
+            if (frame.detail) {
+                detailObserver?.(frame.detail);
+            }
+            for (const result of frame.results) {
+                const range = result.range;
+                if (range >= ranges.length) {
+                    throw new Error(
+                        `rangeReduceMany result names range ${range}, but the request has ${ranges.length} ranges`,
+                    );
+                }
+                const repeat = range === last;
+                if (!repeat && range !== last + 1) {
+                    throw new Error(`rangeReduceMany result for range ${range} arrived out of order`);
+                }
+                const reducers = shapes[range];
+                if (reducers !== undefined) {
+                    if (repeat) throw new Error(`scalar range ${range} reported more than once`);
+                    if (result.results.length !== reducers || result.groups.length !== 0) {
+                        throw new Error(`scalar range ${range} returned an invalid result shape`);
+                    }
+                } else if (result.results.length !== 0) {
+                    throw new Error(`grouped range ${range} returned scalar results`);
+                }
+                last = range;
+            }
+            yield frame;
+        }
+    } catch (e) {
+        mapConnectToHttpError(e, client.credential);
+    } finally {
+        callerSignal?.removeEventListener('abort', abortFromCaller);
+        controller.abort();
+    }
+    if (last !== ranges.length - 1) {
+        throw new Error(`rangeReduceMany stream ended after ${last + 1} of ${ranges.length} ranges`);
+    }
+}
+
 async function performGetBatch(
     client: StoreClient,
     sequenceNumber: bigint,
@@ -1049,6 +1146,26 @@ export class ReadSession {
         );
     }
 
+    /**
+     * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
+     * range names its entry of `params`, and results arrive in request order.
+     */
+    async *rangeReduceMany(
+        params: ReduceParams[],
+        ranges: ReduceRangeSpec[],
+        options?: CallOptions,
+    ): AsyncIterable<ReduceManyFrame> {
+        yield* performReduceMany(
+            this.client,
+            params,
+            ranges,
+            this.minSequenceNumber(),
+            (detail) => this.observe(detail),
+            this.keyPrefix,
+            options,
+        );
+    }
+
     /** Read a historical batch. */
     async getBatch(sequenceNumber: bigint, options?: CallOptions): Promise<StoreBatch | null> {
         const batch = await performGetBatch(this.client, sequenceNumber, this.keyPrefix, options);
@@ -1219,6 +1336,27 @@ export class PrefixedStoreClient {
             start,
             end,
             params,
+            minSequenceNumber,
+            undefined,
+            this.keyPrefix,
+            options,
+        );
+    }
+
+    /**
+     * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
+     * range names its entry of `params`, and results arrive in request order.
+     */
+    rangeReduceMany(
+        params: ReduceParams[],
+        ranges: ReduceRangeSpec[],
+        minSequenceNumber?: bigint,
+        options?: CallOptions,
+    ): AsyncIterable<ReduceManyFrame> {
+        return performReduceMany(
+            this.client,
+            params,
+            ranges,
             minSequenceNumber,
             undefined,
             this.keyPrefix,

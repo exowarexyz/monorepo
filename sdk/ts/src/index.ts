@@ -13,6 +13,8 @@ export {
     type RangeResult,
     type RangeResultItem,
     type RangeSpec,
+    type ReduceManyFrame,
+    type ReduceRangeSpec,
     type ReduceParams,
     type ReduceResponse,
     type StoreBatch,

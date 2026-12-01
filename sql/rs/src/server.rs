@@ -1767,68 +1767,77 @@ mod tests {
             > {
                 let transport = self.clone();
                 Box::pin(async move {
-                    assert_eq!(request.uri().path(), "/store.query.v1.Service/Reduce");
+                    assert_eq!(request.uri().path(), "/store.query.v1.Service/ReduceMany");
                     let body = axum::body::to_bytes(
                         axum::body::Body::new(request.into_body()),
                         usize::MAX,
                     )
                     .await
                     .unwrap();
-                    let request = crate::tests::decode_reduce_request(&body);
-                    let first = {
-                        let mut requests = transport.requests.lock().unwrap();
-                        let first = requests.is_empty();
-                        requests.push(request.clone());
-                        first
-                    };
-                    let average = request.params.reducers.iter().any(|reducer| {
-                        reducer.op.as_known() == Some(exoware_sdk::query::RangeReduceOp::SumField)
-                    });
-                    let count = if first {
-                        if average {
-                            u64::MAX
-                        } else {
-                            i64::MAX as u64
-                        }
-                    } else {
-                        1
-                    };
-                    let results = request
-                        .params
-                        .reducers
+                    // One recorded Reduce per range, each with its range's params.
+                    let ranges = crate::tests::decode_reduce_many_request(&body);
+                    transport
+                        .requests
+                        .lock()
+                        .unwrap()
+                        .extend(ranges.iter().cloned());
+                    let results = ranges
                         .iter()
-                        .map(|reducer| {
-                            let value = match reducer.op.as_known().unwrap() {
-                                exoware_sdk::query::RangeReduceOp::CountAll
-                                | exoware_sdk::query::RangeReduceOp::CountField => {
-                                    KvReducedValue::UInt64(count)
-                                }
-                                exoware_sdk::query::RangeReduceOp::SumField => {
-                                    KvReducedValue::Float64(1.0)
-                                }
-                                other => panic!("unexpected reducer {other:?}"),
+                        .enumerate()
+                        .map(|(range, request)| {
+                            let average = request.params.reducers.iter().any(|reducer| {
+                                reducer.op.as_known()
+                                    == Some(exoware_sdk::query::RangeReduceOp::SumField)
+                            });
+                            // The first range's count overflows once the second is merged.
+                            let count = match (range, average) {
+                                (0, true) => u64::MAX,
+                                (0, false) => i64::MAX as u64,
+                                _ => 1,
                             };
-                            RangeReduceResult { value: Some(value) }
+                            let results = request
+                                .params
+                                .reducers
+                                .iter()
+                                .map(|reducer| {
+                                    let value = match reducer.op.as_known().unwrap() {
+                                        exoware_sdk::query::RangeReduceOp::CountAll
+                                        | exoware_sdk::query::RangeReduceOp::CountField => {
+                                            KvReducedValue::UInt64(count)
+                                        }
+                                        exoware_sdk::query::RangeReduceOp::SumField => {
+                                            KvReducedValue::Float64(1.0)
+                                        }
+                                        other => panic!("unexpected reducer {other:?}"),
+                                    };
+                                    RangeReduceResult { value: Some(value) }
+                                })
+                                .collect();
+                            let response = if request.params.group_by.is_empty() {
+                                RangeReduceResponse {
+                                    results,
+                                    groups: vec![],
+                                }
+                            } else {
+                                RangeReduceResponse {
+                                    results: vec![],
+                                    groups: vec![RangeReduceGroup {
+                                        group_values: vec![Some(KvReducedValue::Int64(7))],
+                                        results,
+                                    }],
+                                }
+                            };
+                            let (results, groups) = exoware_sdk::to_proto_reduce_response(response);
+                            exoware_sdk::query::ReduceManyResult {
+                                range: range as u32,
+                                results,
+                                groups,
+                                ..Default::default()
+                            }
                         })
                         .collect();
-                    let response = if request.params.group_by.is_empty() {
-                        RangeReduceResponse {
-                            results,
-                            groups: vec![],
-                        }
-                    } else {
-                        RangeReduceResponse {
-                            results: vec![],
-                            groups: vec![RangeReduceGroup {
-                                group_values: vec![Some(KvReducedValue::Int64(7))],
-                                results,
-                            }],
-                        }
-                    };
-                    let (results, groups) = exoware_sdk::to_proto_reduce_response(response);
-                    let response = exoware_sdk::query::ReduceResponse {
+                    let response = exoware_sdk::query::ReduceManyFrame {
                         results,
-                        groups,
                         detail: Some(exoware_sdk::query::Detail {
                             sequence_number: 7,
                             ..Default::default()
@@ -1944,8 +1953,9 @@ mod tests {
                         "disjoint ranges: {sql}"
                     );
                     assert_eq!(requests[0].params, requests[1].params, "{sql}");
+                    // Both ranges travel in one ReduceMany request with no floor.
                     assert_eq!(requests[0].min_sequence_number, None);
-                    assert_eq!(requests[1].min_sequence_number, Some(7));
+                    assert_eq!(requests[1].min_sequence_number, None);
                     assert_eq!(requests[0].params.group_by.len(), usize::from(grouped));
                 }
                 let response = client

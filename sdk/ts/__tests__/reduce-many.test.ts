@@ -1,0 +1,139 @@
+import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
+import { encodeEnvelope } from '@connectrpc/connect/protocol';
+import { StoreClient } from '../src/client';
+import {
+    RangeReduceOp,
+    ReduceManyFrameSchema,
+    ReduceManyRequestSchema,
+    ReduceManyResultSchema,
+    ReduceParamsSchema,
+    type ReduceManyFrame,
+    type ReduceManyRequest,
+} from '../src/gen/ts/store/v1/query_pb';
+import { PrefixedStoreClient, ReadSession, StoreKeyPrefix, type ReduceRangeSpec } from '../src/store';
+
+const count = create(ReduceParamsSchema, { reducers: [{ op: RangeReduceOp.COUNT_ALL }] });
+const countByKey = create(ReduceParamsSchema, {
+    reducers: [{ op: RangeReduceOp.COUNT_ALL }],
+    groupBy: [{ expr: { case: 'field', value: { field: { case: 'key', value: { byteOffset: 1 } } } } }],
+});
+const ranges: ReduceRangeSpec[] = [
+    { start: new Uint8Array([1]), end: new Uint8Array([2]), params: 0 },
+    { start: new Uint8Array([3]), params: 1 },
+];
+
+type ResultInit = MessageInitShape<typeof ReduceManyResultSchema>;
+
+function scalar(range: number): ResultInit {
+    return { range, results: [{ value: { value: { case: 'uint64Value' as const, value: 3n } } }] };
+}
+
+function grouped(range: number): ResultInit {
+    return { range, groups: [{ groupValuesPresent: [false], results: [{}] }] };
+}
+
+function frame(results: ResultInit[], sequenceNumber = 9n): ReduceManyFrame {
+    return create(ReduceManyFrameSchema, { results, detail: { sequenceNumber } });
+}
+
+function clientWithReduceMany(reduceMany: StoreClient['query']['reduceMany']): StoreClient {
+    return { query: { reduceMany }, credential: 'absent' } as unknown as StoreClient;
+}
+
+async function drain(stream: AsyncIterable<ReduceManyFrame>): Promise<ReduceManyFrame[]> {
+    const frames = [];
+    for await (const frame of stream) frames.push(frame);
+    return frames;
+}
+
+test('rangeReduceMany prefixes each params once, sends the session floor and observes the sequence', async () => {
+    let received: ReduceManyRequest | undefined;
+    const client = clientWithReduceMany(async function* (request) {
+        received = fromBinary(ReduceManyRequestSchema, toBinary(ReduceManyRequestSchema, request as ReduceManyRequest));
+        yield frame([scalar(0), grouped(1)]);
+        yield frame([grouped(1)], 9n);
+    });
+    const session = ReadSession.monotonic(
+        new PrefixedStoreClient(client, new StoreKeyPrefix(new Uint8Array([7, 7]))),
+        5n,
+    );
+    const frames = await drain(session.rangeReduceMany([count, countByKey], ranges));
+    expect(frames).toHaveLength(2);
+    expect(session.evaluatedSequence()).toBe(9n);
+    expect(received!.minSequenceNumber).toBe(5n);
+    expect(received!.params).toHaveLength(2);
+    expect(received!.params[1].groupBy[0].expr).toMatchObject({
+        case: 'field',
+        value: { field: { case: 'key', value: { byteOffset: 3 } } },
+    });
+    const [first, second] = received!.ranges;
+    expect([Array.from(first.start), Array.from(first.end), first.params]).toEqual([[7, 7, 1], [7, 7, 2], 0]);
+    expect([Array.from(second.start), second.params]).toEqual([[7, 7, 3], 1]);
+    // An absent end becomes the prefix's largest key, so it stays inside the prefix.
+    expect(Array.from(second.end.subarray(0, 2))).toEqual([7, 7]);
+    expect(second.end.subarray(2).every((byte) => byte === 0xff)).toBe(true);
+});
+
+test.each([
+    ['out of order', [grouped(1), scalar(0)], 'out of order'],
+    ['a repeated scalar range', [scalar(0), scalar(0)], 'more than once'],
+    ['a range outside the request', [scalar(0), grouped(2)], 'names range 2'],
+    ['groups on a scalar range', [grouped(0)], 'invalid result shape'],
+    ['scalar results on a grouped range', [scalar(0), scalar(1)], 'returned scalar results'],
+    ['a missing range', [scalar(0)], 'after 1 of 2 ranges'],
+])('rangeReduceMany rejects %s', async (_name, results, message) => {
+    const client = clientWithReduceMany(async function* () {
+        yield frame(results);
+    });
+    await expect(drain(new PrefixedStoreClient(client).rangeReduceMany([count, countByKey], ranges))).rejects.toThrow(
+        message,
+    );
+});
+
+test('rangeReduceMany rejects a range naming missing params before sending', async () => {
+    const reduceMany = jest.fn();
+    const client = clientWithReduceMany(reduceMany);
+    await expect(
+        drain(new PrefixedStoreClient(client).rangeReduceMany([count], [{ params: 1 }])),
+    ).rejects.toThrow('names params 1');
+    expect(reduceMany).not.toHaveBeenCalled();
+});
+
+function response(frames: ReduceManyFrame[], code?: string): Response {
+    return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+            for (const frame of frames) {
+                controller.enqueue(encodeEnvelope(0, toBinary(ReduceManyFrameSchema, frame)));
+            }
+            const terminal = code ? { error: { code, message: 'retryable failure' } } : {};
+            controller.enqueue(encodeEnvelope(2, new TextEncoder().encode(JSON.stringify(terminal))));
+            controller.close();
+        },
+    }), { headers: { 'content-type': 'application/connect+proto' } });
+}
+
+test('rangeReduceMany retries before its first frame and never after it', async () => {
+    const requests: Array<BodyInit | null | undefined> = [];
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        requests.push(init?.body);
+        return requests.length === 1 ? response([], 'unavailable') : response([frame([scalar(0)])], 'unavailable');
+    });
+    try {
+        const client = new StoreClient('http://reduce-many.test', {
+            token: '',
+            useBinaryFormat: true,
+            retry: { maxAttempts: 3, initialBackoffMs: 0, maxBackoffMs: 0 },
+        });
+        const received: ReduceManyFrame[] = [];
+        await expect((async () => {
+            for await (const result of new PrefixedStoreClient(client).rangeReduceMany([count, countByKey], ranges)) {
+                received.push(result);
+            }
+        })()).rejects.toThrow();
+        expect(received).toEqual([frame([scalar(0)])]);
+        expect(requests).toHaveLength(2);
+        expect(requests[1]).toEqual(requests[0]);
+    } finally {
+        fetch.mockRestore();
+    }
+});

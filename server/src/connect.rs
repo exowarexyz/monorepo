@@ -5,7 +5,10 @@
 
 use crate::{
     range_many::range_many_frames,
-    reduce::{decode_group, execute_reduce, RangeError, ReduceExecution, REDUCE_BATCH_ROWS},
+    reduce::{
+        decode_group, execute_reduce, plan_reduce, RangeError, ReduceExecution, REDUCE_BATCH_ROWS,
+    },
+    reduce_many::{reduce_many_frames, Reduction},
     stream::{StreamHub, StreamNotifier},
     validate::{self, IngestLimits},
     FilteredBatch, Ingest, IngestError, Log, LogBatch, Prune, Query, QueryExtra, RangeScan,
@@ -40,7 +43,7 @@ use exoware_proto::{
     prune::{PruneResponse, Service as PruneApi, ServiceServer as PruneServiceServer},
     query::{
         Detail, GetManyEntry, GetManyFrame, GetResponse, RangeFrame, RangeManyFrame,
-        ReduceResponse, Service as QueryApi, ServiceServer as QueryServiceServer,
+        ReduceManyFrame, ReduceResponse, Service as QueryApi, ServiceServer as QueryServiceServer,
     },
     stream_filter::{Filter, StreamFilter},
     to_domain_reduce_params_from_view, with_error_info_detail, with_query_detail,
@@ -58,6 +61,7 @@ use futures::{stream as stream_util, Stream, StreamExt};
 use std::sync::atomic::Ordering;
 use std::{
     collections::HashMap,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{atomic::AtomicBool, Arc},
 };
@@ -77,6 +81,9 @@ const REDUCE_FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 // bound times the subscriber count. Engines stay responsible for protecting
 // their own read path (for example via caching or request collapsing).
 const SUBSCRIBE_GET_BATCH_LOOKAHEAD: usize = 8;
+/// Default for [`QueryState::with_reduce_many_concurrency`]. Each running reduction can hold a
+/// 16 MiB input batch plus its group state.
+const REDUCE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 pub(crate) fn query_detail(sequence_number: u64, extra: QueryExtra) -> Detail {
     Detail {
@@ -301,6 +308,7 @@ pub struct QueryState<Q> {
     /// Backend used for point and range reads.
     pub query: Arc<Q>,
     context: Arc<TaskContext>,
+    reduce_many_concurrency: NonZeroUsize,
 }
 
 impl<Q> Clone for QueryState<Q> {
@@ -308,6 +316,7 @@ impl<Q> Clone for QueryState<Q> {
         Self {
             query: self.query.clone(),
             context: self.context.clone(),
+            reduce_many_concurrency: self.reduce_many_concurrency,
         }
     }
 }
@@ -322,7 +331,16 @@ impl<Q> QueryState<Q> {
         Self {
             query,
             context: Arc::default(),
+            reduce_many_concurrency: REDUCE_MANY_CONCURRENCY,
         }
+    }
+
+    /// Sets how many reductions of one ReduceMany request run at once (default 16). Each
+    /// holds its own input batch and group state, so one request can use this many times
+    /// the memory and CPU of one Reduce request.
+    pub const fn with_reduce_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
+        self.reduce_many_concurrency = concurrency;
+        self
     }
 
     /// Supplies the worker's shared native memory pool and spill configuration.
@@ -334,10 +352,7 @@ impl<Q> QueryState<Q> {
 
 impl<E> From<AppState<E>> for QueryState<E> {
     fn from(state: AppState<E>) -> Self {
-        Self {
-            query: state.engine,
-            context: Arc::default(),
-        }
+        Self::new(state.engine)
     }
 }
 
@@ -686,9 +701,79 @@ where
         ensure_min_sequence_number(request.min_sequence_number, execution.sequence_number)?;
         Ok(connectrpc::Response::stream(reduce_frames(execution)))
     }
+
+    async fn reduce_many(
+        &self,
+        _ctx: Context,
+        request: ServiceRequest<'_, exoware_proto::store::query::v1::ReduceManyRequest>,
+    ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
+        validate::validate_reduce_many_request(request.view())?;
+        ensure_min_sequence_number(
+            request.min_sequence_number,
+            self.state.query.current_sequence(),
+        )?;
+        // Plan every params before opening a snapshot, so bad params fail first.
+        let plans = request
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, params)| {
+                let domain = to_domain_reduce_params_from_view(params)
+                    .map_err(|error| validate::reduce_many_params_error(index, error))?;
+                plan_reduce(domain, &self.state.context).map_err(|error| match error {
+                    RangeError::Reduce(message) => {
+                        validate::reduce_many_params_error(index, message)
+                    }
+                    error => reduce_error(error),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let wire = request.bytes();
+        let ranges = request
+            .ranges
+            .iter()
+            .map(|range| ScanRange {
+                start: wire.slice_ref(range.start),
+                end: wire.slice_ref(range.end),
+                limit: usize::MAX,
+                forward: true,
+            })
+            .collect::<Vec<_>>();
+        let count = ranges.len();
+        let result = self
+            .state
+            .query
+            .range_scan_many(ranges)
+            .await
+            .map_err(ConnectError::internal)?;
+        if result.scans.len() != count {
+            return Err(ConnectError::internal(format!(
+                "backend opened {} range scans for {count} ranges",
+                result.scans.len()
+            )));
+        }
+        ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
+        let reductions = result
+            .scans
+            .into_iter()
+            .zip(request.ranges.iter())
+            .map(|(scan, range)| Reduction {
+                plan: plans[range.params as usize].clone(),
+                scan,
+            })
+            .collect();
+        Ok(connectrpc::Response::stream(reduce_many_frames(
+            reductions,
+            result.sequence_number,
+            result.stats,
+            self.state.context.clone(),
+            self.state.reduce_many_concurrency.get(),
+            REDUCE_FRAME_TARGET_BYTES,
+        )))
+    }
 }
 
-fn reduce_error(error: RangeError) -> ConnectError {
+pub(crate) fn reduce_error(error: RangeError) -> ConnectError {
     match error {
         RangeError::Resources(message) => ConnectError::resource_exhausted(message),
         RangeError::Backend(message) => ConnectError::internal(message),
@@ -771,11 +856,8 @@ fn reduce_frames(
             if response.results.is_empty() && response.groups.is_empty() && state.emitted && done {
                 return None;
             }
-            response.detail = Some(query_detail(
-                sequence_number,
-                state.execution.extra.lock().unwrap().clone(),
-            ))
-            .into();
+            response.detail =
+                Some(query_detail(sequence_number, state.execution.extra.get())).into();
             state.emitted = true;
             Some((Ok(response), if done { None } else { Some(state) }))
         },
@@ -2609,10 +2691,45 @@ mod tests {
         Ok(frames.collect().await)
     }
 
+    fn count_all_params() -> exoware_proto::query::ReduceParams {
+        exoware_proto::query::ReduceParams {
+            reducers: vec![exoware_proto::query::RangeReducerSpec {
+                op: exoware_proto::query::RangeReduceOp::RANGE_REDUCE_OP_COUNT_ALL.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn reduce_many_request_bytes(min_sequence_number: Option<u64>) -> Vec<u8> {
+        exoware_proto::query::ReduceManyRequest {
+            params: vec![count_all_params()],
+            ranges: vec![Default::default()],
+            min_sequence_number,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    async fn send_reduce_many<Q: Query>(
+        connect: &QueryConnect<Q>,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<Result<ReduceManyFrame, ConnectError>>, ConnectError> {
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::ReduceManyRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode reduce_many request");
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let frames = QueryApi::reduce_many(connect, Context::default(), request)
+            .await?
+            .body;
+        Ok(frames.collect().await)
+    }
+
     async fn query_rpc_sequences(
         connect: &QueryConnect<FakeEngine>,
         min_sequence_number: Option<u64>,
-    ) -> [u64; 5] {
+    ) -> [u64; 6] {
         let bytes = exoware_proto::query::GetRequest {
             key: b"k".to_vec(),
             min_sequence_number,
@@ -2731,7 +2848,17 @@ mod tests {
                 .unwrap()
                 .sequence_number;
 
-        [get, get_many, range, reduce, range_many]
+        let reduce_many = send_reduce_many(connect, reduce_many_request_bytes(min_sequence_number))
+            .await
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .detail
+            .as_option()
+            .unwrap()
+            .sequence_number;
+
+        [get, get_many, range, reduce, range_many, reduce_many]
     }
 
     #[tokio::test]
@@ -2740,16 +2867,16 @@ mod tests {
         engine.set_current_sequence(100);
         engine.set_query_sequence(7);
         let connect = QueryConnect::new(AppState::new(engine.clone()));
-        assert_eq!(query_rpc_sequences(&connect, None).await, [7; 5]);
+        assert_eq!(query_rpc_sequences(&connect, None).await, [7; 6]);
 
-        assert_eq!(query_rpc_sequences(&connect, Some(5)).await, [7; 5]);
-        assert_eq!(query_rpc_sequences(&connect, Some(7)).await, [7; 5]);
+        assert_eq!(query_rpc_sequences(&connect, Some(5)).await, [7; 6]);
+        assert_eq!(query_rpc_sequences(&connect, Some(7)).await, [7; 6]);
     }
 
     async fn query_rpc_errors(
         connect: &QueryConnect<FakeEngine>,
         empty: bool,
-    ) -> [ConnectError; 5] {
+    ) -> [ConnectError; 6] {
         let bytes = exoware_proto::query::GetRequest {
             key: b"k".to_vec(),
             min_sequence_number: Some(8),
@@ -2827,7 +2954,10 @@ mod tests {
         )
         .await
         .expect_err("reject before returning the stream");
-        [get, get_many, range, reduce, range_many]
+        let reduce_many = send_reduce_many(connect, reduce_many_request_bytes(Some(8)))
+            .await
+            .expect_err("reject before returning the stream");
+        [get, get_many, range, reduce, range_many, reduce_many]
     }
 
     fn assert_consistency_not_ready(error: ConnectError) {
@@ -2866,7 +2996,7 @@ mod tests {
             for error in query_rpc_errors(&connect, empty).await {
                 assert_consistency_not_ready(error);
             }
-            assert_eq!(engine.state.lock().unwrap().query_calls, [1, 1, 2, 1]);
+            assert_eq!(engine.state.lock().unwrap().query_calls, [1, 1, 2, 2]);
             assert_eq!(engine.range_next_count(), 0);
         }
     }
@@ -3671,6 +3801,93 @@ mod tests {
         assert!(rows[2].is_empty());
         assert_eq!(reports[2], 1, "an empty range reports exactly once");
         assert_eq!(rows[3], [b"c", b"d"]);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_reduces_every_range_at_one_sequence() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(9);
+        engine.set_range_rows(
+            [b"a", b"b", b"c", b"d"]
+                .into_iter()
+                .map(|key| (Bytes::from_static(key), Bytes::from_static(b"v")))
+                .collect(),
+        );
+        let connect = QueryConnect::new(QueryState::new(engine.clone()));
+        let range = |start: &[u8], end: &[u8]| exoware_proto::query::ReduceManyRange {
+            start: start.to_vec(),
+            end: end.to_vec(),
+            ..Default::default()
+        };
+        let bytes = exoware_proto::query::ReduceManyRequest {
+            params: vec![count_all_params()],
+            // The first range repeats, as SQL sends a job's ranges once per job.
+            ranges: vec![
+                range(b"a", b"c"),
+                range(b"x", b"z"),
+                range(b"c", b""),
+                range(b"a", b"c"),
+            ],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let frames = send_reduce_many(&connect, bytes)
+            .await
+            .expect("reduce_many");
+
+        let mut counts = Vec::new();
+        for frame in &frames {
+            let frame = frame.as_ref().expect("frame");
+            assert_eq!(frame.detail.as_option().unwrap().sequence_number, 9);
+            for result in &frame.results {
+                let response = to_domain_reduce_response(
+                    connectrpc::StreamMessage::from_message(&ReduceResponse {
+                        results: result.results.clone(),
+                        ..Default::default()
+                    })
+                    .view(),
+                )
+                .unwrap();
+                counts.push((result.range, response.results[0].value.clone()));
+            }
+        }
+        let count = |n| Some(KvReducedValue::UInt64(n));
+        assert_eq!(
+            counts,
+            [(0, count(3)), (1, count(0)), (2, count(2)), (3, count(3))]
+        );
+        assert_eq!(engine.state.lock().unwrap().query_calls[3], 1);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_rejects_bad_params_before_opening_a_snapshot() {
+        let engine = Arc::new(FakeEngine::default());
+        let connect = QueryConnect::new(QueryState::new(engine.clone()));
+        // SUM needs an expression.
+        let sum_without_expr = exoware_proto::query::ReduceParams {
+            reducers: vec![exoware_proto::query::RangeReducerSpec {
+                op: exoware_proto::query::RangeReduceOp::RANGE_REDUCE_OP_SUM_FIELD.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = exoware_proto::query::ReduceManyRequest {
+            params: vec![count_all_params(), sum_without_expr],
+            ranges: vec![Default::default()],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let error = send_reduce_many(&connect, bytes)
+            .await
+            .expect_err("bad params");
+        assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
+        let details = decode_connect_error(&error).unwrap();
+        assert_eq!(details.error_info.unwrap().reason, "INVALID_REDUCE_PARAMS");
+        assert_eq!(
+            details.bad_request.unwrap().field_violations[0].field,
+            "params[1]"
+        );
+        assert_eq!(engine.state.lock().unwrap().query_calls[3], 0);
     }
 
     #[tokio::test]
