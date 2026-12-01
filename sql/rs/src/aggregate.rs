@@ -10,7 +10,7 @@ use datafusion::{
     catalog::Session,
     common::{
         format::DEFAULT_CAST_OPTIONS,
-        tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+        tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter},
         DFSchemaRef, DataFusionError, Result as DataFusionResult, ScalarValue,
     },
     datasource::source_as_provider,
@@ -35,13 +35,14 @@ use datafusion::{
     physical_plan::{
         aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy},
         execution_plan::{Boundedness, EmissionType},
+        metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time},
         stream::RecordBatchStreamAdapter,
         DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     },
     physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner},
 };
 use exoware_proto::{
-    query, to_domain_reduced_value_from_view, RangeReduceOp, RangeReduceRequest, RangeReducerSpec,
+    query, to_domain_reduced_value_from_view, RangeReduceOp, RangeReduceParams, RangeReducerSpec,
 };
 use exoware_sdk as exoware_proto;
 use exoware_sdk::{
@@ -118,7 +119,11 @@ pub(crate) enum AggregatePushdownFunction {
 ///
 /// The tree is independent of the access path. It becomes a `KvExpr` only once a job has
 /// chosen where each referenced column is decoded from.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Two expressions are equal when they are the same tree with the same literals. A `Float64`
+/// literal equals only a literal with the same bits. Zeros of opposite sign are different
+/// divisors, and a NaN is the same value wherever it is written.
+#[derive(Debug, Clone)]
 pub(crate) enum PushdownValueExpr {
     /// Column at this index in the table model's columns.
     Column(usize),
@@ -138,6 +143,29 @@ pub(crate) enum PushdownValueExpr {
     Lower(Box<Self>),
     /// `date_trunc('day', ...)` of a date or timezone-free timestamp operand.
     DateTruncDay(Box<Self>),
+}
+
+impl PartialEq for PushdownValueExpr {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Column(left), Self::Column(right)) => left == right,
+            (
+                Self::Literal(KvReducedValue::Float64(left)),
+                Self::Literal(KvReducedValue::Float64(right)),
+            ) => left.to_bits() == right.to_bits(),
+            (Self::Literal(left), Self::Literal(right)) => left == right,
+            (Self::Add(left, right), Self::Add(other_left, other_right))
+            | (Self::Sub(left, right), Self::Sub(other_left, other_right))
+            | (Self::Mul(left, right), Self::Mul(other_left, other_right))
+            | (Self::Div(left, right), Self::Div(other_left, other_right)) => {
+                left == other_left && right == other_right
+            }
+            (Self::CastFloat64(inner), Self::CastFloat64(other_inner))
+            | (Self::Lower(inner), Self::Lower(other_inner))
+            | (Self::DateTruncDay(inner), Self::DateTruncDay(other_inner)) => inner == other_inner,
+            _ => false,
+        }
+    }
 }
 
 impl PushdownValueExpr {
@@ -176,8 +204,9 @@ pub(crate) struct NormalizedAggregateExpr {
     pub(crate) func: AggregatePushdownFunction,
     /// Value reduced from each selected row.
     pub(crate) argument: AggregatePushdownArgument,
-    /// Aggregate-local `FILTER (WHERE ...)`, evaluated by the reducer. Scalar plans fold it
-    /// into `guard`.
+    /// Aggregate-local `FILTER (WHERE ...)`, evaluated by the reducer. Scalar plans fold it into
+    /// `guard`. A guard moves here when its aggregate joins the seed job or the job of an unguarded
+    /// aggregate.
     pub(crate) filter: Option<Expr>,
     /// Condition applied to the job's input, so it can narrow key ranges. Combines the
     /// disjunction of `CASE WHEN` conditions with `filter` for scalar aggregates.
@@ -190,11 +219,30 @@ pub(crate) struct AggregateReduceJob {
     /// Reducers, group keys, and row filter, all compiled against the job's access path.
     /// Each range returns partial results per group, or one scalar result when `group_by` is
     /// empty.
-    pub(crate) request: RangeReduceRequest,
+    pub(crate) request: RangeReduceParams,
     /// Primary key or secondary index key ranges to reduce, each sent as its own request.
     /// The ranges may cover more rows than the filters accept, and `request.filter` enforces
-    /// the rest. Empty when the predicate yields no range, so the job reduces nothing.
+    /// the rest. Ranges that hold exactly the accepted rows need no filter.
+    /// Empty when the predicate yields no range, so the job reduces nothing.
     pub(crate) ranges: Vec<KeyRange>,
+}
+
+impl AggregateReduceJob {
+    /// Whether one request per range can carry the reducers of both jobs. The jobs must read
+    /// the same ranges and send the Store the same group keys and row filter, compared in
+    /// their wire form so that float literals and bounds match bit for bit.
+    fn shares_request(&self, other: &Self) -> bool {
+        let group_keys_and_filter = |job: &Self| {
+            buffa::Message::encode_to_bytes(&exoware_proto::to_proto_reduce_params(
+                RangeReduceParams {
+                    reducers: Vec::new(),
+                    group_by: job.request.group_by.clone(),
+                    filter: job.request.filter.clone(),
+                },
+            ))
+        };
+        self.ranges == other.ranges && group_keys_and_filter(self) == group_keys_and_filter(other)
+    }
 }
 
 /// Store job and output mapping compiled for one aggregate expression before jobs are merged.
@@ -218,18 +266,32 @@ pub(crate) struct CombinedAggregateJob {
 
 /// Compiled Store reductions that produce partial aggregate states for one SQL aggregate.
 ///
+/// Expressions whose jobs read the same ranges with the same group keys and row filter share one
+/// job, and a job sends one Reduce request per range:
+///
+/// ```text
+///   expressions   jobs                Reduce requests
+///
+///   expr 0 --+                   +--> range A --+
+///            +--> job 0 ---------+              |
+///   expr 1 --+                   +--> range B --+--> partial state rows
+///                                               |
+///   expr 2 -----> job 1 ------------> range C --+
+/// ```
+///
 /// Each job runs independently with its own access path and ranges. The same group can
 /// therefore appear in several rows, and DataFusion merges those rows in its final aggregate.
+/// `seed_job`, when present, sends its requests the same way.
 #[derive(Debug, Clone)]
 pub(crate) struct AggregatePushdownSpec {
     /// Store client for the table's key prefix.
-    pub(crate) client: PrefixedStoreClient,
+    pub(crate) store: PrefixedStoreClient,
     /// Number of `GROUP BY` expressions. They are the leading fields of `schema` and of the
     /// state schema. Zero for a scalar aggregate.
     pub(crate) group_count: usize,
-    /// Reducer-free job that enumerates groups under the scan filters when all aggregates
-    /// are guarded, including grouping without aggregates. Preserves groups that none of
-    /// the aggregate jobs emit.
+    /// Reducer-free job that enumerates groups under the scan filters when every aggregate keeps
+    /// its guard as its own job's row filter, including grouping without aggregates. Preserves
+    /// groups that none of the aggregate jobs emit.
     pub(crate) seed_job: Option<AggregateReduceJob>,
     /// Jobs that compute the aggregate expressions. Each expression belongs to exactly one job.
     pub(crate) aggregate_jobs: Vec<CombinedAggregateJob>,
@@ -256,29 +318,16 @@ pub(crate) struct KvAggregateExec {
     /// State values for fields a job does not compute, excluding group fields.
     /// Nullable fields start null, and non-nullable fields start at zero.
     empty_states: Vec<ScalarValue>,
+    /// Runtime metrics shown by `EXPLAIN ANALYZE`. `output_rows` counts partial-state rows,
+    /// `elapsed_compute` is the time spent decoding responses, and `store_requests` counts
+    /// the Reduce requests the node starts. A retry that the SDK makes inside one request is
+    /// not counted.
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl KvAggregatePushdownRule {
     pub(crate) const fn new() -> Self {
         Self
-    }
-
-    fn rewrite_with_limit(
-        &self,
-        plan: LogicalPlan,
-        limited: bool,
-    ) -> DataFusionResult<Transformed<LogicalPlan>> {
-        // DataFusion only stops distinct aggregation early when the limit sits directly above it.
-        let input_limited = matches!(plan, LogicalPlan::Limit(_)) && plan.fetch()?.is_some();
-        plan.map_children(|input| self.rewrite_with_limit(input, input_limited))?
-            .transform_data(|node| {
-                if limited
-                    && matches!(&node, LogicalPlan::Aggregate(aggregate) if aggregate.aggr_expr.is_empty())
-                {
-                    return Ok(Transformed::no(node));
-                }
-                self.try_rewrite_plan(node)
-            })
     }
 
     pub(crate) fn try_rewrite_plan(
@@ -330,6 +379,55 @@ impl KvAggregatePushdownRule {
     }
 }
 
+/// Applies [`KvAggregatePushdownRule::try_rewrite_plan`] to every node of a plan, inputs
+/// first, except to a group-only aggregate that a limit reaches.
+///
+/// DataFusion's traversal drives the rewriter, so the rule adds no recursion of its own and
+/// a deep plan grows the stack the way it does in DataFusion's own rules.
+struct AggregatePushdownRewriter<'a> {
+    /// Rule whose rewrite each node receives.
+    rule: &'a KvAggregatePushdownRule,
+    /// Whether a limit reaches the inputs of each node between the root and the node being
+    /// visited, innermost last.
+    input_limited: Vec<bool>,
+}
+
+impl AggregatePushdownRewriter<'_> {
+    /// Whether a limit reaches the node being visited. The root has no limit above it.
+    fn limited(&self) -> bool {
+        self.input_limited.last().copied().unwrap_or(false)
+    }
+}
+
+impl TreeNodeRewriter for AggregatePushdownRewriter<'_> {
+    type Node = LogicalPlan;
+
+    fn f_down(&mut self, plan: LogicalPlan) -> DataFusionResult<Transformed<LogicalPlan>> {
+        // DataFusion only stops distinct aggregation early when the limit sits directly above
+        // it. Its limit pushdown moves a limit below a projection or a subquery alias, so a
+        // limit above either of them reaches their input. A plan embedded in an expression,
+        // such as a scalar subquery, is a query of its own with no limit above it. The
+        // traversal enters it through a `Subquery` node, which no limit passes.
+        let input_limited = match &plan {
+            LogicalPlan::Limit(_) => plan.fetch()?.is_some(),
+            LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) => self.limited(),
+            _ => false,
+        };
+        self.input_limited.push(input_limited);
+        Ok(Transformed::no(plan))
+    }
+
+    fn f_up(&mut self, plan: LogicalPlan) -> DataFusionResult<Transformed<LogicalPlan>> {
+        self.input_limited.pop();
+        if self.limited()
+            && matches!(&plan, LogicalPlan::Aggregate(aggregate) if aggregate.aggr_expr.is_empty())
+        {
+            return Ok(Transformed::no(plan));
+        }
+        self.rule.try_rewrite_plan(plan)
+    }
+}
+
 fn aggregate_scan_input(
     mut input: &LogicalPlan,
     mut expressions: Vec<Expr>,
@@ -363,8 +461,9 @@ fn aggregate_scan_input(
             _ => return Ok(None),
         };
 
-        // Input projections execute before scalar FILTER and CASE. Inlining their
-        // arguments behind those guards would suppress prior evaluation.
+        // Input projections execute before scalar FILTER and CASE. Inlining an expression
+        // behind those guards would suppress an error it raises on a row the guard
+        // excludes, so only expressions that cannot raise are followed.
         for expr in &expressions {
             let Expr::AggregateFunction(aggregate) = strip_alias_expr(expr) else {
                 continue;
@@ -377,10 +476,9 @@ fn aggregate_scan_input(
                         let Expr::Column(column) = expr else {
                             return Ok(false);
                         };
-                        Ok(!matches!(
-                            strip_alias_expr(&replacements[schema.index_of_column(column)?]),
-                            Expr::Column(_) | Expr::Literal(..)
-                        ))
+                        Ok(!cannot_raise(
+                            &replacements[schema.index_of_column(column)?],
+                        )?)
                     })?
                 {
                     return Ok(None);
@@ -404,6 +502,38 @@ fn aggregate_scan_input(
     }
 }
 
+/// Whether evaluating `expr` cannot fail on any row, so it gives the same values and no
+/// error whether it runs before a guard or behind it.
+///
+/// Every node must be a column, a literal, a comparison, `IS [NOT] NULL`, `IN`, `AND`, `OR`, or
+/// `NOT`. After type coercion their operands have matching types, and Arrow's kernels for them fail
+/// only on mismatched types or lengths. Casts, arithmetic, function calls, and `CASE` are excluded.
+/// So are `IS TRUE` and `IS FALSE` tests, because DataFusion fails to plan them in a projection
+/// beneath an aggregate when their operand is nullable.
+fn cannot_raise(expr: &Expr) -> DataFusionResult<bool> {
+    let listed = |node: &Expr| match node {
+        Expr::Column(_)
+        | Expr::Literal(..)
+        | Expr::Not(_)
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::InList(_) => true,
+        Expr::BinaryExpr(binary) => matches!(
+            binary.op,
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::And
+                | Operator::Or
+        ),
+        _ => false,
+    };
+    Ok(!expr.exists(|node| Ok(!listed(node)))?)
+}
+
 impl OptimizerRule for KvAggregatePushdownRule {
     fn name(&self) -> &str {
         "kv_aggregate_pushdown"
@@ -414,7 +544,10 @@ impl OptimizerRule for KvAggregatePushdownRule {
         plan: LogicalPlan,
         _config: &dyn datafusion::optimizer::optimizer::OptimizerConfig,
     ) -> DataFusionResult<Transformed<LogicalPlan>> {
-        self.rewrite_with_limit(plan, false)
+        plan.rewrite_with_subqueries(&mut AggregatePushdownRewriter {
+            rule: self,
+            input_limited: Vec::new(),
+        })
     }
 }
 
@@ -560,6 +693,7 @@ impl ExtensionPlanner for KvAggregateExtensionPlanner {
             )),
             state_offsets,
             empty_states,
+            metrics: ExecutionPlanMetricsSet::new(),
         });
         Ok(Some(Arc::new(AggregateExec::try_new(
             AggregateMode::Final,
@@ -590,7 +724,53 @@ impl QueryPlanner for KvQueryPlanner {
 }
 
 impl DisplayAs for KvAggregateExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The tree renderer shows each line as one `key=value` fact and keeps one value per key.
+        // Each access-path fact therefore lists its value for every job, in the order of the `jobs`
+        // line, with `none` for a job that lacks the fact. Each value is escaped to stay on its
+        // line.
+        if t == DisplayFormatType::TreeRender {
+            let diagnostics = &self.spec.diagnostics;
+            let labels = diagnostics
+                .seed_job
+                .iter()
+                .map(|_| "seed_job".to_string())
+                .chain((0..diagnostics.aggregate_jobs.len()).map(|idx| format!("job{idx}")))
+                .collect::<Vec<_>>();
+            let jobs = diagnostics
+                .seed_job
+                .iter()
+                .chain(&diagnostics.aggregate_jobs)
+                .map(access_path_fields)
+                .collect::<Vec<_>>();
+            let mut names = Vec::new();
+            for (name, _) in jobs.iter().flatten() {
+                if !names.contains(name) {
+                    names.push(*name);
+                }
+            }
+
+            writeln!(f, "grouped={}", diagnostics.grouped)?;
+            writeln!(f, "jobs={}", labels.join("; "))?;
+            for name in names {
+                let values = jobs
+                    .iter()
+                    .map(|fields| {
+                        fields.iter().find(|(field, _)| *field == name).map_or_else(
+                            || "none".to_string(),
+                            |(_, value)| escape_tree_value(value),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                writeln!(f, "{name}={values}")?;
+            }
+            return write!(
+                f,
+                "query_stats={}",
+                format_query_stats_explain(QueryStatsExplainSurface::RangeReduceDetail)
+            );
+        }
         write!(
             f,
             "KvAggregateExec: grouped={}, seed_job={}, aggregate_jobs=[{}], query_stats={}",
@@ -657,10 +837,16 @@ impl ExecutionPlan for KvAggregateExec {
             )));
         }
 
-        let session = read_session(context.session_config(), &self.spec.client)?;
+        let session = read_session(context.session_config(), &self.spec.store)?;
         let source = Arc::new(self.clone());
         let concurrency = context.session_config().target_partitions().max(1);
-        let jobs = self
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let decode_time = baseline.elapsed_compute().clone();
+        let store_requests = MetricBuilder::new(&self.metrics).counter("store_requests", partition);
+
+        // The ranges of every job share one concurrency bound. Responses are consumed in job
+        // order and then range order, so the final merge order stays stable.
+        let requests = self
             .spec
             .seed_job
             .clone()
@@ -669,16 +855,33 @@ impl ExecutionPlan for KvAggregateExec {
                 job,
                 expr_plans: Vec::new(),
             })
-            .chain(self.spec.aggregate_jobs.clone());
-        let batches = futures::stream::iter(jobs)
-            .map(move |job| {
-                execute_reduce_job(session.clone(), Arc::new(job), source.clone(), concurrency)
+            .chain(self.spec.aggregate_jobs.clone())
+            .flat_map(|job| {
+                let ranges = job.job.ranges.clone();
+                let job = Arc::new(job);
+                ranges.into_iter().map(move |range| (job.clone(), range))
+            });
+        let mut batches = futures::stream::iter(requests)
+            .map(move |(job, range)| {
+                store_requests.add(1);
+                execute_reduce_range(
+                    session.clone(),
+                    job,
+                    source.clone(),
+                    range,
+                    decode_time.clone(),
+                )
             })
-            .flatten();
+            .buffered(concurrency)
+            .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
-            batches,
+            futures::stream::poll_fn(move |cx| baseline.record_poll(batches.poll_next_unpin(cx))),
         )))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 }
 
@@ -732,23 +935,12 @@ pub(crate) fn cast_scalar_value(
     value.cast_to(data_type)
 }
 
-fn execute_reduce_job(
-    session: ReadSession,
-    job: Arc<CombinedAggregateJob>,
-    source: Arc<KvAggregateExec>,
-    concurrency: usize,
-) -> impl futures::Stream<Item = DataFusionResult<RecordBatch>> {
-    futures::stream::iter(job.job.ranges.clone())
-        .map(move |range| execute_reduce_range(session.clone(), job.clone(), source.clone(), range))
-        .buffered(concurrency)
-        .try_flatten()
-}
-
 async fn execute_reduce_range(
     session: ReadSession,
     job: Arc<CombinedAggregateJob>,
     source: Arc<KvAggregateExec>,
     range: KeyRange,
+    decode_time: Time,
 ) -> DataFusionResult<BoxStream<'static, DataFusionResult<RecordBatch>>> {
     let responses = session
         .range_reduce_stream(&range.start, &range.end, &job.job.request)
@@ -758,12 +950,14 @@ async fn execute_reduce_range(
         let response = exoware_sdk::scalar_reduce_response(responses, &job.job.request)
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let _timer = decode_time.timer();
         let batch = source.decode_reduce_batch(&job, response.view())?;
         return Ok(futures::stream::once(futures::future::ready(Ok(batch))).boxed());
     }
     Ok(responses
         .map(move |response| {
             let response = response.map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let _timer = decode_time.timer();
             source.decode_reduce_batch(&job, response.view())
         })
         .boxed())
@@ -947,11 +1141,10 @@ pub(crate) const fn rebase_output_plan(
 pub(crate) fn combine_aggregate_jobs(exprs: Vec<AggregateExprPlan>) -> Vec<CombinedAggregateJob> {
     let mut combined: Vec<CombinedAggregateJob> = Vec::new();
     for (output_idx, expr) in exprs.into_iter().enumerate() {
-        if let Some(existing) = combined.iter_mut().find(|candidate| {
-            candidate.job.ranges == expr.job.ranges
-                && candidate.job.request.group_by == expr.job.request.group_by
-                && candidate.job.request.filter == expr.job.request.filter
-        }) {
+        if let Some(existing) = combined
+            .iter_mut()
+            .find(|candidate| candidate.job.shares_request(&expr.job))
+        {
             let offset = existing.job.request.reducers.len();
             let rebased_output = rebase_output_plan(expr.output, offset);
             existing
@@ -988,7 +1181,8 @@ pub(crate) fn try_build_aggregate_pushdown_spec(
 
     let mut aggregate_exprs = Vec::new();
     let mut aggregate_diagnostics = Vec::new();
-    let mut has_unguarded_aggregate = false;
+    let mut unguarded = Vec::new();
+    let mut maskable = Vec::new();
     for (expr_idx, expr) in aggr_exprs.iter().enumerate() {
         let data_type = schema
             .field(group_exprs.len() + expr_idx)
@@ -998,6 +1192,7 @@ pub(crate) fn try_build_aggregate_pushdown_spec(
             Ok(normalized) => normalized,
             Err(_) => return Ok(None),
         };
+        let case_guarded = normalized.guard.is_some();
 
         // Native scalar aggregates filter rows before evaluating arguments, allowing
         // the same predicate to narrow the Store access path.
@@ -1006,7 +1201,6 @@ pub(crate) fn try_build_aggregate_pushdown_spec(
                 conjunction(normalized.guard.into_iter().chain(normalized.filter.take()));
         }
 
-        has_unguarded_aggregate |= normalized.guard.is_none();
         let mut filters = scan.filters.clone();
         if let Some(filter) = &normalized.guard {
             filters.push(filter.clone());
@@ -1015,7 +1209,7 @@ pub(crate) fn try_build_aggregate_pushdown_spec(
             table,
             &filters,
             &compiled_group_exprs,
-            Some((&normalized, data_type)),
+            Some((&normalized, data_type.clone())),
         )?
         else {
             return Ok(None);
@@ -1025,13 +1219,33 @@ pub(crate) fn try_build_aggregate_pushdown_spec(
         };
         aggregate_exprs.push(AggregateExprPlan { job, output });
         aggregate_diagnostics.push(diagnostics);
+
+        // A reducer filter is the worker's native aggregate FILTER. A scalar FILTER is that
+        // same construct and is applied before its argument is evaluated, here and in the
+        // worker. A CASE guard is a different construct. A grouped aggregate evaluates its
+        // argument on every row before its filter, so a CASE guard may become a reducer
+        // filter only when its argument cannot raise on the rows it excludes. Only a
+        // column, a literal, or a row count qualifies.
+        if normalized.guard.is_none() {
+            unguarded.push(expr_idx);
+        } else if (compiled_group_exprs.is_empty() && !case_guarded)
+            || matches!(
+                normalized.argument,
+                AggregatePushdownArgument::CountAll
+                    | AggregatePushdownArgument::Expr(
+                        PushdownValueExpr::Column(_) | PushdownValueExpr::Literal(_)
+                    )
+            )
+        {
+            maskable.push((expr_idx, normalized, data_type));
+        }
     }
 
     if aggregate_exprs.is_empty() && compiled_group_exprs.is_empty() {
         return Ok(None);
     }
 
-    let seed_job = if !compiled_group_exprs.is_empty() && !has_unguarded_aggregate {
+    let mut seed_job = if !compiled_group_exprs.is_empty() && unguarded.is_empty() {
         let Some((job, diagnostics, _)) =
             build_aggregate_reduce_job(table, &scan.filters, &compiled_group_exprs, None)?
         else {
@@ -1042,13 +1256,52 @@ pub(crate) fn try_build_aggregate_pushdown_spec(
         None
     };
 
+    // The seed job and the jobs of unguarded aggregates run whatever the guards select. An
+    // aggregate whose guard may be a reducer filter joins one of them when its job would
+    // then read the same ranges with the same grouping and row filter, so its own job is
+    // never sent. The job it joins returns every group, so the seed job is not needed.
+    let mut masked = Vec::new();
+    for (expr_idx, mut normalized, data_type) in maskable {
+        normalized.filter = conjunction(
+            normalized
+                .filter
+                .take()
+                .into_iter()
+                .chain(normalized.guard.take()),
+        );
+        let Some((job, diagnostics, Some(output))) = build_aggregate_reduce_job(
+            table,
+            &scan.filters,
+            &compiled_group_exprs,
+            Some((&normalized, data_type)),
+        )?
+        else {
+            continue;
+        };
+        if seed_job
+            .iter()
+            .map(|(seed, _)| seed)
+            .chain(unguarded.iter().map(|&idx| &aggregate_exprs[idx].job))
+            .any(|runs_anyway| runs_anyway.shares_request(&job))
+        {
+            masked.push((expr_idx, AggregateExprPlan { job, output }, diagnostics));
+        }
+    }
+    if !masked.is_empty() {
+        seed_job = None;
+    }
+    for (expr_idx, plan, diagnostics) in masked {
+        aggregate_exprs[expr_idx] = plan;
+        aggregate_diagnostics[expr_idx] = diagnostics;
+    }
+
     let aggregate_jobs = combine_aggregate_jobs(aggregate_exprs);
     let aggregate_diagnostics = aggregate_jobs
         .iter()
         .map(|job| aggregate_diagnostics[job.expr_plans[0].0].clone())
         .collect();
     Ok(Some(AggregatePushdownSpec {
-        client: table.client.clone(),
+        store: table.store.clone(),
         group_count: compiled_group_exprs.len(),
         seed_job: seed_job.as_ref().map(|(job, _)| job.clone()),
         aggregate_jobs,
@@ -1127,11 +1380,36 @@ pub(crate) fn build_aggregate_reduce_job(
         },
         None => (Vec::new(), None),
     };
-    let filter = if filters.is_empty() {
+
+    // Every filter is a supported constraint, so the job's key ranges are complete, and every
+    // row or index entry they hold passes the constraints they enforce. The worker checks the
+    // remaining constraints alone, so it never needs a key column that the ranges enforce and a
+    // worker filter cannot read. When the ranges enforce every constraint, the worker needs no
+    // filter.
+    let mut unenforced = predicate.clone();
+    match &access_path {
+        AggregateAccessPath::PrimaryKey => {
+            let enforced = access_plan.primary_key_positions_enforced_by_ranges(&table.model);
+            unenforced.constraints.retain(|col_idx, _| {
+                table
+                    .model
+                    .pk_position(*col_idx)
+                    .is_none_or(|pk_pos| !enforced[pk_pos])
+            });
+        }
+        AggregateAccessPath::SecondaryIndex { spec_idx } => {
+            let enforced = access_plan
+                .columns_enforced_by_index_ranges(&table.model, &table.index_specs[*spec_idx]);
+            unenforced
+                .constraints
+                .retain(|col_idx, _| !enforced[*col_idx]);
+        }
+    }
+    let filter = if unenforced.constraints.is_empty() {
         None
     } else {
         let Some(filter) =
-            compile_reduce_filter(&predicate, &table.model, &table.index_specs, &access_path)
+            compile_reduce_filter(&unenforced, &table.model, &table.index_specs, &access_path)
         else {
             return Ok(None);
         };
@@ -1148,7 +1426,7 @@ pub(crate) fn build_aggregate_reduce_job(
     );
     Ok(Some((
         AggregateReduceJob {
-            request: RangeReduceRequest {
+            request: RangeReduceParams {
                 reducers,
                 group_by,
                 filter,
@@ -1167,9 +1445,13 @@ pub(crate) fn choose_aggregate_access_path(
 ) -> DataFusionResult<ChosenAggregateAccessPath> {
     // A reduction over an index must find every required value there because
     // it cannot fetch missing values from base rows.
-    if let Some(index_plan) =
-        predicate.choose_index_plan(&table.model, &table.index_specs, access_plan)
-    {
+    let max_logical_key_len = table.store.key_prefix().max_logical_key_len();
+    if let Some(index_plan) = predicate.choose_index_plan(
+        &table.model,
+        &table.index_specs,
+        access_plan,
+        max_logical_key_len,
+    ) {
         if !index_plan.ranges.is_empty()
             && access_plan.index_covers_required_non_pk(&table.index_specs[index_plan.spec_idx])
         {
@@ -1186,10 +1468,7 @@ pub(crate) fn choose_aggregate_access_path(
     // Reading the primary-key family supplies all required values when no
     // covering index is selected.
     Ok((
-        predicate.primary_key_ranges(
-            &table.model,
-            table.client.key_prefix().max_logical_key_len(),
-        )?,
+        predicate.primary_key_ranges(&table.model, max_logical_key_len)?,
         AggregateAccessPath::PrimaryKey,
         None,
     ))
@@ -1326,7 +1605,7 @@ pub(crate) fn compile_kv_predicate_constraint(
     match constraint {
         PredicateConstraint::StringEq(value) => KvPredicateConstraint::StringEq(value.clone()),
         PredicateConstraint::BoolEq(value) => KvPredicateConstraint::BoolEq(*value),
-        PredicateConstraint::FixedBinaryEq(value) => {
+        PredicateConstraint::FixedSizeBinaryEq(value) => {
             KvPredicateConstraint::FixedSizeBinaryEq(value.clone().into())
         }
         PredicateConstraint::IntRange { min, max } => KvPredicateConstraint::IntRange {
@@ -1352,7 +1631,7 @@ pub(crate) fn compile_kv_predicate_constraint(
         PredicateConstraint::StringIn(values) => KvPredicateConstraint::StringIn(values.clone()),
         PredicateConstraint::IntIn(values) => KvPredicateConstraint::IntIn(values.clone()),
         PredicateConstraint::UInt64In(values) => KvPredicateConstraint::UInt64In(values.clone()),
-        PredicateConstraint::FixedBinaryIn(values) => KvPredicateConstraint::FixedSizeBinaryIn(
+        PredicateConstraint::FixedSizeBinaryIn(values) => KvPredicateConstraint::FixedSizeBinaryIn(
             values.iter().cloned().map(Into::into).collect(),
         ),
         PredicateConstraint::Decimal256Range { min, max } => {
@@ -1430,6 +1709,27 @@ pub(crate) fn compile_pushdown_value_expr(
                 _ => unreachable!(),
             };
             Ok((expr, kind))
+        }
+        Expr::Negative(operand) => {
+            let (operand, kind) = compile_pushdown_value_expr(operand, model)?;
+
+            // Native negation wraps an Int64 array exactly like subtracting it from zero.
+            // It reports overflow for a constant operand and flips the sign of a Float64
+            // zero, so neither is pushed.
+            let mut columns = Vec::new();
+            operand.collect_columns(&mut columns);
+            if kind != KvFieldKind::Int64 || columns.is_empty() {
+                return Err(DataFusionError::Execution(
+                    "negation pushdown requires an Int64 operand that reads a column".to_string(),
+                ));
+            }
+            Ok((
+                PushdownValueExpr::Sub(
+                    Box::new(PushdownValueExpr::Literal(KvReducedValue::Int64(0))),
+                    Box::new(operand),
+                ),
+                KvFieldKind::Int64,
+            ))
         }
         Expr::Cast(cast) => compile_pushdown_cast(&cast.expr, cast.field.data_type(), model),
         Expr::TryCast(cast) => compile_pushdown_cast(&cast.expr, cast.field.data_type(), model),
@@ -1981,6 +2281,7 @@ mod tests {
             StringArray, UInt64Array,
         },
         datasource::MemTable,
+        physical_plan::metrics::MetricValue,
         prelude::SessionContext as DataFusionSessionContext,
     };
     use exoware_sdk::{
@@ -2091,9 +2392,9 @@ mod tests {
     type FloatRangeRow = (i64, i64, Option<i64>, i64, Option<f64>);
 
     struct Fixture {
-        store: crate::SqlContext,
+        context: crate::SqlContext,
         native: DataFusionSessionContext,
-        client: PrefixedStoreClient,
+        store: PrefixedStoreClient,
         rows: Arc<Rows>,
         server: tokio::task::JoinHandle<()>,
     }
@@ -2146,9 +2447,9 @@ mod tests {
                 .tap_io(set_tcp_nodelay);
             let url = format!("http://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let client = PrefixedStoreClient::empty(StoreClient::new(&url));
-            let store = crate::SqlContext::new(client.clone());
-            let schema = crate::KvSchema::new(client.clone())
+            let store = StoreClient::new(&url).unprefixed();
+            let context = crate::SqlContext::new(store.clone());
+            let schema = crate::KvSchema::new(store.clone())
                 .table(
                     "orders",
                     vec![
@@ -2161,8 +2462,8 @@ mod tests {
                     vec![],
                 )
                 .unwrap();
-            store.register_schema(schema).unwrap();
-            let provider = store.table_provider("orders").await.unwrap();
+            context.register_schema(schema).unwrap();
+            let provider = context.table_provider("orders").await.unwrap();
             let model = &provider.downcast_ref::<KvTable>().unwrap().model;
             let regions = [Some("east"), Some("east"), Some("west"), None];
             let statuses = ["open", "closed", "closed", "open"];
@@ -2201,9 +2502,9 @@ mod tests {
                 )
                 .unwrap();
             Self {
-                store,
+                context,
                 native,
-                client,
+                store,
                 rows,
                 server,
             }
@@ -2218,9 +2519,9 @@ mod tests {
             rows: Vec<KvRow>,
             arrays: Vec<ArrayRef>,
         ) {
-            let provider = self.store.table_provider("orders").await.unwrap();
-            let client = provider.downcast_ref::<KvTable>().unwrap().client.clone();
-            let schema = crate::KvSchema::new(client)
+            let provider = self.context.table_provider("orders").await.unwrap();
+            let store = provider.downcast_ref::<KvTable>().unwrap().store.clone();
+            let schema = crate::KvSchema::new(store)
                 .table(
                     name,
                     columns,
@@ -2228,8 +2529,8 @@ mod tests {
                     indexes,
                 )
                 .unwrap();
-            self.store.register_schema(schema).unwrap();
-            let provider = self.store.table_provider(name).await.unwrap();
+            self.context.register_schema(schema).unwrap();
+            let provider = self.context.table_provider(name).await.unwrap();
             let table = provider.downcast_ref::<KvTable>().unwrap();
             let mut stored = self.rows.values.lock().unwrap();
             stored.clear();
@@ -2263,9 +2564,9 @@ mod tests {
             values: Vec<CellValue>,
             array: ArrayRef,
         ) {
-            let provider = self.store.table_provider("orders").await.unwrap();
-            let client = provider.downcast_ref::<KvTable>().unwrap().client.clone();
-            let schema = crate::KvSchema::new(client)
+            let provider = self.context.table_provider("orders").await.unwrap();
+            let store = provider.downcast_ref::<KvTable>().unwrap().store.clone();
+            let schema = crate::KvSchema::new(store)
                 .table(
                     "numbers",
                     vec![
@@ -2276,8 +2577,8 @@ mod tests {
                     vec![],
                 )
                 .unwrap();
-            self.store.register_schema(schema).unwrap();
-            let provider = self.store.table_provider("numbers").await.unwrap();
+            self.context.register_schema(schema).unwrap();
+            let provider = self.context.table_provider("numbers").await.unwrap();
             let model = &provider.downcast_ref::<KvTable>().unwrap().model;
             let mut stored = self.rows.values.lock().unwrap();
             stored.clear();
@@ -2369,6 +2670,20 @@ mod tests {
             );
         }
 
+        /// Checks that the Store reduces the query without a row scan and matches native
+        /// DataFusion. The number of Reduce requests is left open.
+        async fn check_reduced(&self, sql: &str) {
+            let expected = values(&self.native, sql).await.unwrap();
+            self.rows.paths.lock().unwrap().clear();
+            let actual = values(self.context.datafusion(), sql).await.unwrap();
+            assert_eq!(actual, expected, "{sql}");
+            let paths = self.rows.paths.lock().unwrap();
+            assert!(
+                !paths.is_empty() && paths.iter().all(|path| path.ends_with("/Reduce")),
+                "the Store must reduce the query without scanning rows: {sql}: {paths:?}"
+            );
+        }
+
         async fn check(&self, sql: &str, reductions: usize) {
             let expected = values(&self.native, sql).await.unwrap();
             self.check_expected(sql, reductions, &expected).await;
@@ -2383,9 +2698,9 @@ mod tests {
             self.rows.paths.lock().unwrap().clear();
             self.rows.reductions.lock().unwrap().clear();
             self.rows.scanned_rows.store(0, AtomicOrdering::Relaxed);
-            let session = self.store.read_session();
+            let session = self.context.read_session();
             let initial_floor = session.min_sequence_number();
-            let actual = values(self.store.datafusion(), sql).await.unwrap();
+            let actual = values(self.context.datafusion(), sql).await.unwrap();
             assert_eq!(actual.as_slice(), expected, "{sql}");
             let requests = self.rows.reductions.lock().unwrap();
             let observed_floor = initial_floor.max(Some(7));
@@ -2454,7 +2769,7 @@ mod tests {
         use datafusion::physical_plan::aggregates::AggregateExec;
 
         let fixture = Fixture::new().await;
-        for ctx in [&fixture.native, fixture.store.datafusion()] {
+        for ctx in [&fixture.native, fixture.context.datafusion()] {
             values(ctx, "SET datafusion.execution.target_partitions = 1")
                 .await
                 .unwrap();
@@ -2462,6 +2777,10 @@ mod tests {
         for (sql, unordered_input) in [
             ("SELECT DISTINCT id FROM orders LIMIT 1", false),
             ("SELECT DISTINCT status FROM orders LIMIT 1", true),
+            (
+                "SELECT x FROM (SELECT DISTINCT status AS x, region FROM orders) d LIMIT 1",
+                true,
+            ),
         ] {
             let native_plan = fixture
                 .native
@@ -2477,13 +2796,13 @@ mod tests {
                     .and_then(AggregateExec::limit_options)
                     .is_some_and(|options| options.limit() == 1)))
                 .unwrap());
-            let frame = fixture.store.sql(sql).await.unwrap();
+            let frame = fixture.context.sql(sql).await.unwrap();
             let logical = frame.clone().into_optimized_plan().unwrap();
             let physical = frame.create_physical_plan().await.unwrap();
             let expected = values(&fixture.native, sql).await.unwrap();
             fixture.rows.paths.lock().unwrap().clear();
             fixture.rows.reductions.lock().unwrap().clear();
-            let actual = values(fixture.store.datafusion(), sql).await.unwrap();
+            let actual = values(fixture.context.datafusion(), sql).await.unwrap();
             let paths = fixture.rows.paths.lock().unwrap().clone();
             assert_eq!(
                 paths
@@ -2525,6 +2844,23 @@ mod tests {
             .await;
     }
 
+    #[test]
+    fn pushdown_rule_rewrites_plans_deeper_than_its_thread_stack() {
+        use datafusion::{logical_expr::LogicalPlanBuilder, optimizer::OptimizerContext};
+
+        // A frame of the rule's own for every plan level would overflow the 2 MiB stack of a
+        // test thread long before this depth.
+        let mut plan = LogicalPlanBuilder::empty(true);
+        for level in 0..512 {
+            plan = plan.alias(format!("t{level}")).unwrap();
+        }
+        let plan = plan.build().unwrap();
+        let rewritten = KvAggregatePushdownRule::new()
+            .rewrite(plan, &OptimizerContext::new())
+            .unwrap();
+        assert!(!rewritten.transformed);
+    }
+
     #[tokio::test]
     async fn limit_outside_the_aggregate_keeps_group_only_pushdown() {
         let fixture = Fixture::new().await;
@@ -2533,9 +2869,71 @@ mod tests {
         for sql in [
             "SELECT region FROM orders GROUP BY region ORDER BY region LIMIT 10",
             "SELECT region FROM orders GROUP BY region ORDER BY region DESC LIMIT 1",
+            "SELECT DISTINCT region FROM orders ORDER BY region LIMIT 1",
+            "SELECT x FROM (SELECT DISTINCT region AS x, status FROM orders ORDER BY x, status \
+             LIMIT 3) d LIMIT 1 OFFSET 1",
         ] {
             fixture.check(sql, 1).await;
         }
+    }
+
+    #[tokio::test]
+    async fn limit_outside_a_subquery_keeps_its_group_only_pushdown() {
+        use datafusion::{
+            logical_expr::{col, scalar_subquery, LogicalPlanBuilder},
+            optimizer::OptimizerContext,
+        };
+
+        let fixture = Fixture::new().await;
+        let orders = fixture
+            .context
+            .table("orders")
+            .await
+            .unwrap()
+            .into_unoptimized_plan();
+        let statuses = LogicalPlanBuilder::from(orders.clone())
+            .aggregate(vec![col("status")], Vec::<Expr>::new())
+            .unwrap();
+        let store_aggregates = |plan: LogicalPlan| {
+            let rewritten = KvAggregatePushdownRule::new()
+                .rewrite(plan, &OptimizerContext::new())
+                .unwrap();
+            let mut count = 0;
+            rewritten
+                .data
+                .apply_with_subqueries(|node| {
+                    if let LogicalPlan::Extension(extension) = node {
+                        count += usize::from(extension.node.name() == "KvAggregate");
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            count
+        };
+
+        // A limit above a projection reaches a group-only aggregate beneath it, which then
+        // stays in DataFusion.
+        let limited = statuses
+            .clone()
+            .project(vec![col("status")])
+            .unwrap()
+            .limit(0, Some(1))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(store_aggregates(limited), 0);
+
+        // The same aggregate in a subquery of that projection is a query of its own that the
+        // limit does not reach, so the Store computes it.
+        let subquery = scalar_subquery(Arc::new(statuses.build().unwrap()));
+        let limited = LogicalPlanBuilder::from(orders)
+            .project(vec![subquery])
+            .unwrap()
+            .limit(0, Some(1))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(store_aggregates(limited), 1);
     }
 
     #[tokio::test]
@@ -2545,7 +2943,7 @@ mod tests {
                CROSS JOIN (SELECT id FROM orders LIMIT 1) l ORDER BY r.region";
         let expected = values(&fixture.native, sql).await.unwrap();
         fixture.rows.paths.lock().unwrap().clear();
-        let actual = values(fixture.store.datafusion(), sql).await.unwrap();
+        let actual = values(fixture.context.datafusion(), sql).await.unwrap();
         assert_eq!(actual, expected, "{sql}");
         let paths = fixture.rows.paths.lock().unwrap().clone();
         assert_eq!(
@@ -2561,9 +2959,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subquery_expression_aggregates_use_reduce() {
+        let fixture = Fixture::new().await;
+
+        // Decorrelation turns the first subquery into a join input. The others stay in
+        // expressions, where DataFusion plans each as a query of its own.
+        for (sql, scans) in [
+            (
+                "SELECT id FROM orders o WHERE amount = \
+                 (SELECT MAX(amount) FROM orders i WHERE i.status = o.status) ORDER BY id",
+                1,
+            ),
+            (
+                "SELECT id FROM orders WHERE amount > (SELECT AVG(amount) FROM orders)",
+                1,
+            ),
+            ("SELECT (SELECT COUNT(*) FROM orders)", 0),
+        ] {
+            let expected = values(&fixture.native, sql).await.unwrap();
+            let physical = fixture
+                .context
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            fixture.rows.paths.lock().unwrap().clear();
+            let actual = values(fixture.context.datafusion(), sql).await.unwrap();
+            assert_eq!(actual, expected, "{sql}");
+            let paths = fixture.rows.paths.lock().unwrap().clone();
+            assert_eq!(
+                paths.iter().filter(|p| p.ends_with("/Reduce")).count(),
+                1,
+                "{sql}: {paths:?}\n{}",
+                datafusion::physical_plan::displayable(physical.as_ref()).indent(true),
+            );
+            assert_eq!(
+                paths.iter().filter(|p| p.ends_with("/Range")).count(),
+                scans,
+                "{sql}: {paths:?}"
+            );
+            assert!(physical
+                .exists(|node| Ok(node.downcast_ref::<KvAggregateExec>().is_some()))
+                .unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn interleaved_jobs_preserve_output_positions() {
         let fixture = Fixture::new().await;
-        fixture.check("SELECT SUM(amount), COUNT(*) FILTER (WHERE status = 'open'), AVG(amount), MIN(amount), MAX(amount) FROM orders", 2).await;
+        fixture.check("SELECT SUM(amount), COUNT(*) FILTER (WHERE status = 'open'), AVG(amount), MIN(amount), MAX(amount) FROM orders", 1).await;
+        fixture.check("SELECT SUM(amount), SUM(CASE WHEN status = 'open' THEN amount + 1 END), AVG(amount), MIN(amount), MAX(amount) FROM orders", 2).await;
         fixture.check("SELECT region, SUM(amount), COUNT(*) FILTER (WHERE status = 'open'), AVG(amount), MIN(amount), MAX(amount) FROM orders GROUP BY region ORDER BY region", 1).await;
     }
 
@@ -2583,7 +3030,231 @@ mod tests {
                 .all(|reducer| reducer.filter.as_option().is_some()));
         }
         assert_eq!(fixture.rows.scanned_rows.load(AtomicOrdering::Relaxed), 4);
-        fixture.check("SELECT region, SUM(CASE WHEN id > 1 THEN amount END) FILTER (WHERE status = 'open'), COUNT(*) FILTER (WHERE status = 'closed') FROM orders GROUP BY region ORDER BY region", 2).await;
+        fixture.check("SELECT region, SUM(CASE WHEN id > 1 THEN amount END) FILTER (WHERE status = 'open'), COUNT(*) FILTER (WHERE status = 'closed') FROM orders GROUP BY region ORDER BY region", 1).await;
+    }
+
+    #[tokio::test]
+    async fn guards_share_the_request_that_reads_the_unguarded_range() {
+        let fixture = Fixture::new().await;
+
+        // Each guarded aggregate joins the one request per range that its query needs
+        // anyway, as a reducer with its own filter. Groups that no guard selects remain.
+        for (sql, requests) in [
+            (
+                "SELECT region, SUM(CASE WHEN status = 'open' THEN amount END), \
+                 COUNT(CASE WHEN status = 'closed' THEN 1 END) \
+                 FROM orders GROUP BY region ORDER BY region",
+                1,
+            ),
+            // Both guards share one condition. DataFusion computes it in a projection.
+            (
+                "SELECT region, SUM(CASE WHEN status = 'open' THEN amount END), \
+                 COUNT(CASE WHEN status = 'open' THEN 1 END) \
+                 FROM orders GROUP BY region ORDER BY region",
+                1,
+            ),
+            (
+                "SELECT region, SUM(CASE WHEN status = 'open' THEN amount END), \
+                 COUNT(CASE WHEN status = 'open' THEN 1 END) \
+                 FROM orders WHERE id IN (1, 2, 4) GROUP BY region ORDER BY region",
+                3,
+            ),
+            (
+                "SELECT region, SUM(CASE WHEN status = 'missing' THEN amount END), \
+                 COUNT(CASE WHEN id = 99 THEN 1 END), \
+                 MIN(CASE WHEN id = 4 THEN amount END), \
+                 MAX(CASE WHEN status = 'open' THEN amount END) \
+                 FROM orders GROUP BY region ORDER BY region",
+                1,
+            ),
+            (
+                "SELECT COUNT(*), SUM(amount) FILTER (WHERE amount > 15), \
+                 SUM(amount) FILTER (WHERE status = 'open') FROM orders",
+                1,
+            ),
+            (
+                "SELECT COUNT(*), SUM(CASE WHEN id > 1 THEN amount END), \
+                 COUNT(CASE WHEN id = 4 THEN 1 END), \
+                 SUM(CASE WHEN status = 'open' THEN 1 END) FILTER (WHERE id < 4) FROM orders",
+                1,
+            ),
+            (
+                "SELECT region, COUNT(CASE WHEN status = 'open' THEN id END) \
+                 FROM orders WHERE id IN (1, 2, 4) GROUP BY region ORDER BY region",
+                3,
+            ),
+            // A scalar aggregate applies its FILTER before evaluating its argument, in
+            // DataFusion and in the worker, so the division never sees the first row.
+            (
+                "SELECT COUNT(*), SUM(id / (id - 1)) FILTER (WHERE id > 1) FROM orders",
+                1,
+            ),
+        ] {
+            fixture.check(sql, requests).await;
+            for request in fixture.rows.reductions.lock().unwrap().iter() {
+                assert!(
+                    request
+                        .params
+                        .reducers
+                        .iter()
+                        .any(|reducer| reducer.filter.as_option().is_some()),
+                    "a guard that shares a request must be a reducer filter: {sql}"
+                );
+            }
+        }
+
+        // A CASE value other than a column, a literal, or a row count keeps its guard as the row
+        // filter of its own job. As a reducer filter, the guard would come after the grouped
+        // division, and the division would fail on the first row. With no unguarded aggregate, the
+        // seed job still lists the groups.
+        for (sql, requests) in [
+            (
+                "SELECT COUNT(*), SUM(CASE WHEN id > 1 THEN id / (id - 1) END) FROM orders",
+                2,
+            ),
+            (
+                "SELECT region, COUNT(*), SUM(CASE WHEN id > 1 THEN id / (id - 1) END) \
+                 FROM orders GROUP BY region ORDER BY region",
+                2,
+            ),
+            (
+                "SELECT region, COUNT(*), AVG(CASE WHEN id > 1 THEN amount END) \
+                 FROM orders GROUP BY region ORDER BY region",
+                2,
+            ),
+            (
+                "SELECT region, SUM(CASE WHEN id > 1 THEN id / (id - 1) END), \
+                 MAX(CASE WHEN status = 'open' THEN amount + 1 END) \
+                 FROM orders GROUP BY region ORDER BY region",
+                3,
+            ),
+        ] {
+            fixture.check(sql, requests).await;
+        }
+
+        // Nothing reads the whole table here, so each guard keeps the range it narrows.
+        fixture
+            .check(
+                "SELECT SUM(amount) FILTER (WHERE id = 1), SUM(amount) FILTER (WHERE id = 4) \
+                 FROM orders",
+                2,
+            )
+            .await;
+        assert_eq!(fixture.rows.scanned_rows.load(AtomicOrdering::Relaxed), 2);
+
+        // An average shares its count and sum validity, so a group without a selected row
+        // must stay null.
+        fixture
+            .install_float_ranges(&[
+                (0, 0, Some(1), 1, Some(0.5)),
+                (0, 1, Some(1), 0, Some(1.5)),
+                (0, 2, Some(2), 0, Some(2.0)),
+                (1, 0, None, 1, None),
+            ])
+            .await;
+        fixture
+            .check(
+                "SELECT category, AVG(CASE WHEN flag = 1 THEN value END), \
+                 MIN(CASE WHEN flag = 0 THEN value END) \
+                 FROM float_ranges GROUP BY category ORDER BY category",
+                1,
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn guards_keep_ranges_that_no_other_job_reads() {
+        // The seed job reads the index range of one category. A guard on id reads one base
+        // row. It shares the seed's request only when the index also holds its argument.
+        for (cover_flag, requests, scanned_rows) in [(false, 2, 3), (true, 1, 2)] {
+            let fixture = Fixture::new().await;
+            let mut cover = vec!["amount".to_string()];
+            if cover_flag {
+                cover.push("flag".to_string());
+            }
+            let ids = [0, 1, 2, 3];
+            fixture
+                .install_indexed_table(
+                    "indexed",
+                    vec![
+                        TableColumnConfig::new("id", DataType::Int64, false),
+                        TableColumnConfig::new("category", DataType::Int64, false),
+                        TableColumnConfig::new("amount", DataType::Int64, false),
+                        TableColumnConfig::new("flag", DataType::Int64, false),
+                    ],
+                    &["id"],
+                    vec![IndexSpec::new("category_idx", vec!["category".to_string()])
+                        .unwrap()
+                        .with_cover_columns(cover)],
+                    ids.iter()
+                        .map(|&id| KvRow {
+                            values: vec![
+                                CellValue::Int64(id),
+                                CellValue::Int64(id / 2),
+                                CellValue::Int64(id * 10),
+                                CellValue::Int64(id % 2),
+                            ],
+                        })
+                        .collect(),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(ids)),
+                        Arc::new(Int64Array::from_iter_values(ids.iter().map(|id| id / 2))),
+                        Arc::new(Int64Array::from_iter_values(ids.iter().map(|id| id * 10))),
+                        Arc::new(Int64Array::from_iter_values(ids.iter().map(|id| id % 2))),
+                    ],
+                )
+                .await;
+            fixture
+                .check(
+                    "SELECT category, SUM(CASE WHEN id = 3 THEN flag END) FROM indexed \
+                     WHERE category = 1 GROUP BY category",
+                    requests,
+                )
+                .await;
+            assert_eq!(
+                fixture.rows.scanned_rows.load(AtomicOrdering::Relaxed),
+                scanned_rows,
+                "cover_flag={cover_flag}"
+            );
+        }
+
+        // The worker cannot read a text key column, so this FILTER cannot run as a reducer
+        // filter. Its own request reads the one entity that the key ranges select.
+        let fixture = Fixture::new().await;
+        let rows = [("1234567", 1, 10), ("1234567", 2, 20), ("other", 1, 30)];
+        fixture
+            .install_indexed_table(
+                "tight",
+                vec![
+                    TableColumnConfig::new("entity", DataType::Utf8, false),
+                    TableColumnConfig::new("version", DataType::UInt64, false),
+                    TableColumnConfig::new("v", DataType::Int64, false),
+                ],
+                &["entity", "version"],
+                vec![],
+                rows.iter()
+                    .map(|&(entity, version, v)| KvRow {
+                        values: vec![
+                            CellValue::Utf8(entity.to_string()),
+                            CellValue::UInt64(version),
+                            CellValue::Int64(v),
+                        ],
+                    })
+                    .collect(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.0))),
+                    Arc::new(UInt64Array::from_iter_values(rows.iter().map(|row| row.1))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.2))),
+                ],
+            )
+            .await;
+        fixture
+            .check(
+                "SELECT COUNT(*), SUM(v) FILTER (WHERE entity = '1234567') FROM tight",
+                2,
+            )
+            .await;
+        assert_eq!(fixture.rows.scanned_rows.load(AtomicOrdering::Relaxed), 5);
     }
 
     #[tokio::test]
@@ -2598,6 +3269,336 @@ mod tests {
              GROUP BY region ORDER BY region",
         ] {
             fixture.check(sql, 1).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn guards_follow_precomputed_conditions_that_cannot_raise() {
+        use datafusion::arrow::array::BooleanArray;
+
+        // West has no open order, and one status and one flag are unknown.
+        let fixture = Fixture::new().await;
+        type Row = (
+            i64,
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<i64>,
+            i64,
+            Option<bool>,
+        );
+        let rows: Vec<Row> = vec![
+            (1, Some("east"), Some("open"), Some(10), 2, Some(true)),
+            (2, Some("east"), Some("closed"), Some(30), 0, Some(false)),
+            (3, Some("west"), Some("closed"), None, 1, None),
+            (4, Some("west"), None, Some(20), 4, Some(true)),
+            (5, None, Some("open"), Some(40), 5, Some(false)),
+            (6, Some("north"), Some("closed"), Some(50), 1, Some(false)),
+        ];
+        let text =
+            |value: Option<&str>| value.map_or(CellValue::Null, |v| CellValue::Utf8(v.into()));
+        fixture
+            .install_indexed_table(
+                "pivot",
+                vec![
+                    TableColumnConfig::new("id", DataType::Int64, false),
+                    TableColumnConfig::new("region", DataType::Utf8, true),
+                    TableColumnConfig::new("status", DataType::Utf8, true),
+                    TableColumnConfig::new("amount", DataType::Int64, true),
+                    TableColumnConfig::new("qty", DataType::Int64, false),
+                    TableColumnConfig::new("urgent", DataType::Boolean, true),
+                ],
+                &["id"],
+                vec![],
+                rows.iter()
+                    .map(|&(id, region, status, amount, qty, urgent)| KvRow {
+                        values: vec![
+                            CellValue::Int64(id),
+                            text(region),
+                            text(status),
+                            amount.map_or(CellValue::Null, CellValue::Int64),
+                            CellValue::Int64(qty),
+                            urgent.map_or(CellValue::Null, CellValue::Boolean),
+                        ],
+                    })
+                    .collect(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+                    Arc::new(StringArray::from_iter(rows.iter().map(|row| row.1))),
+                    Arc::new(StringArray::from_iter(rows.iter().map(|row| row.2))),
+                    Arc::new(Int64Array::from_iter(rows.iter().map(|row| row.3))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.4))),
+                    Arc::new(BooleanArray::from_iter(rows.iter().map(|row| row.5))),
+                ],
+            )
+            .await;
+
+        // DataFusion computes a condition that two CASE expressions share once, in a
+        // projection beneath the aggregate. None of these conditions can raise there.
+        let pivot = |condition: &str| {
+            let aggregates = format!(
+                "SUM(CASE WHEN {condition} THEN amount END), COUNT(CASE WHEN {condition} THEN 1 END)"
+            );
+            [
+                format!("SELECT region, {aggregates} FROM pivot GROUP BY region ORDER BY region"),
+                format!("SELECT {aggregates} FROM pivot"),
+            ]
+        };
+        for condition in [
+            "status = 'open'",
+            "amount >= 20",
+            "status = 'closed' AND id > 2",
+            "status = 'open' OR status = 'closed'",
+            "id IN (1, 4, 5, 6)",
+            "status IN ('open', 'closed', 'held', 'void')",
+            "status IS NULL",
+            "amount IS NOT NULL",
+            "NOT urgent",
+        ] {
+            for sql in pivot(condition) {
+                fixture.check_reduced(&sql).await;
+            }
+        }
+        fixture
+            .check_reduced(
+                "SELECT region, SUM(CASE WHEN is_open THEN amount END), COUNT(*) FROM \
+                 (SELECT region, amount, status = 'open' AS is_open FROM pivot) q \
+                 GROUP BY region ORDER BY region",
+            )
+            .await;
+
+        // A projection evaluates these expressions on every row before any guard, so the division
+        // fails on the row whose quantity is zero and the cast on a status. Casts, function calls,
+        // and arithmetic stay where DataFusion evaluates them. So does IS TRUE on a nullable
+        // operand. DataFusion 55.2 fails to plan it when two aggregates share it, natively as
+        // well as here (apache/datafusion#27404). Each case names the error both plans must
+        // raise, if they must. The IS TRUE case names none, so it holds with and without the
+        // upstream fix.
+        let mut refused = Vec::new();
+        for (condition, raises) in [
+            ("amount / qty > 1", Some("Divide by zero")),
+            ("CAST(status AS BIGINT) = 1", Some("Cannot cast")),
+            ("CAST(amount AS DOUBLE) > 15.5", None),
+            ("lower(status) = 'open'", None),
+            ("urgent IS TRUE", None),
+        ] {
+            refused.extend(pivot(condition).map(|sql| (sql, raises)));
+        }
+        for sql in [
+            "SELECT SUM(amount + 1) FILTER (WHERE status = 'open'), \
+             MAX(amount + 1) FILTER (WHERE status = 'closed') FROM pivot",
+            "SELECT region, SUM(CASE WHEN status = 'open' THEN v END), COUNT(*) FROM \
+             (SELECT region, status, amount + 1 AS v FROM pivot) q \
+             GROUP BY region ORDER BY region",
+        ] {
+            refused.push((sql.to_string(), None));
+        }
+        for (sql, raises) in refused {
+            fixture.rows.paths.lock().unwrap().clear();
+            let native = values(&fixture.native, &sql).await;
+            let store = values(fixture.context.datafusion(), &sql).await;
+            match (native, store) {
+                (Ok(native), Ok(store)) => {
+                    assert!(raises.is_none(), "{sql} must raise {raises:?}");
+                    assert_eq!(store, native, "{sql}");
+                }
+                (Err(native), Err(store)) => {
+                    for error in [native.to_string(), store.to_string()] {
+                        assert!(error.contains(raises.unwrap_or_default()), "{sql}: {error}");
+                    }
+                }
+                (native, store) => {
+                    panic!("both plans must raise or neither: {sql}: {native:?} / {store:?}")
+                }
+            }
+            let paths = fixture.rows.paths.lock().unwrap();
+            assert!(
+                !paths.iter().any(|path| path.ends_with("/Reduce")),
+                "an expression that is not known to be safe must stay ahead of its guard: {sql}"
+            );
+        }
+    }
+
+    /// CASE arms become one reducer argument only when their values are the same expression.
+    /// Float literals are the same only bit for bit, because dividing by zeros of opposite sign
+    /// gives infinities of opposite sign.
+    #[tokio::test]
+    async fn case_arms_share_an_argument_only_when_their_values_are_identical() {
+        // The key ranges enforce both guards on the fixed-width key, so no worker filter is
+        // involved. The first query takes its arms from different rows and must match native
+        // DataFusion without a reduction.
+        let fixture = Fixture::new().await;
+        let sql =
+            "SELECT MIN(CASE WHEN id = 1 THEN amount / 0.0 WHEN id = 2 THEN amount / -0.0 END) \
+                   FROM orders";
+        let native = values(&fixture.native, sql).await.unwrap();
+        assert_eq!(native, [[ScalarValue::Float64(Some(f64::NEG_INFINITY))]]);
+        assert_eq!(
+            values(fixture.context.datafusion(), sql).await.unwrap(),
+            native,
+            "{sql}"
+        );
+        assert!(
+            fixture.rows.reductions.lock().unwrap().is_empty(),
+            "arms with different values must not share one reducer argument: {sql}"
+        );
+        fixture
+            .check(
+                "SELECT MIN(CASE WHEN id = 1 THEN amount / -0.0 WHEN id = 2 THEN amount / -0.0 END) \
+                 FROM orders",
+                2,
+            )
+            .await;
+
+        let zero = |value: f64| PushdownValueExpr::Literal(KvReducedValue::Float64(value));
+        assert_ne!(zero(0.0), zero(-0.0));
+        assert_eq!(zero(f64::NAN), zero(f64::NAN));
+        assert_ne!(zero(f64::NAN), zero(-f64::NAN));
+        assert_eq!(
+            PushdownValueExpr::Div(Box::new(PushdownValueExpr::Column(3)), Box::new(zero(-0.0))),
+            PushdownValueExpr::Div(Box::new(PushdownValueExpr::Column(3)), Box::new(zero(-0.0)))
+        );
+
+        // An integer literal equals only the same value, and an operation equals only one with
+        // equal operands on both sides.
+        let int = |value: i64| PushdownValueExpr::Literal(KvReducedValue::Int64(value));
+        let plus_one = |col_idx: usize| {
+            PushdownValueExpr::Add(
+                Box::new(PushdownValueExpr::Column(col_idx)),
+                Box::new(int(1)),
+            )
+        };
+        assert_ne!(int(1), int(2));
+        assert_ne!(plus_one(3), plus_one(0));
+        assert_ne!(
+            plus_one(3),
+            PushdownValueExpr::Add(Box::new(PushdownValueExpr::Column(3)), Box::new(int(2)))
+        );
+
+        // Arms that differ in an integer literal or a left operand must not share an argument.
+        for (sql, expected) in [
+            (
+                "SELECT SUM(CASE WHEN status = 'open' THEN 1 WHEN status = 'closed' THEN 2 END) \
+                 FROM orders",
+                6,
+            ),
+            (
+                "SELECT SUM(CASE WHEN id = 1 THEN amount + 1 WHEN id = 2 THEN id + 1 END) \
+                 FROM orders",
+                14,
+            ),
+        ] {
+            fixture.rows.reductions.lock().unwrap().clear();
+            let native = values(&fixture.native, sql).await.unwrap();
+            assert_eq!(native, [[ScalarValue::Int64(Some(expected))]], "{sql}");
+            assert_eq!(
+                values(fixture.context.datafusion(), sql).await.unwrap(),
+                native,
+                "{sql}"
+            );
+            assert!(
+                fixture.rows.reductions.lock().unwrap().is_empty(),
+                "arms with different values must not share one reducer argument: {sql}"
+            );
+        }
+    }
+
+    /// Jobs share a request only when the Store would receive the same group keys and row
+    /// filter. Zeros of opposite sign are different literals and different bounds, and a NaN
+    /// is the same literal wherever it is written.
+    #[test]
+    fn jobs_share_a_request_only_when_its_group_keys_and_filter_are_identical() {
+        let job = |group: f64, bound: f64| AggregateReduceJob {
+            request: RangeReduceParams {
+                reducers: Vec::new(),
+                group_by: vec![KvExpr::Literal(KvReducedValue::Float64(group))],
+                filter: Some(KvPredicate {
+                    checks: vec![KvPredicateCheck {
+                        field: KvFieldRef::Value {
+                            index: 1,
+                            kind: KvFieldKind::Float64,
+                            nullable: true,
+                        },
+                        constraint: KvPredicateConstraint::FloatRange {
+                            min: Some((bound, true)),
+                            max: None,
+                        },
+                    }],
+                    contradiction: false,
+                }),
+            },
+            ranges: Vec::new(),
+        };
+        assert!(job(1.0, 0.0).shares_request(&job(1.0, 0.0)));
+        assert!(job(f64::NAN, 1.0).shares_request(&job(f64::NAN, 1.0)));
+        assert!(!job(1.0, 0.0).shares_request(&job(1.0, -0.0)));
+        assert!(!job(0.0, 1.0).shares_request(&job(-0.0, 1.0)));
+        assert!(!job(1.0, 0.0).shares_request(&job(1.0, 2.0)));
+    }
+
+    #[test]
+    fn expressions_that_cannot_raise_form_a_closed_list() {
+        use datafusion::{
+            functions::string::expr_fn::lower,
+            logical_expr::{binary_expr, cast, not, try_cast, when},
+            prelude::{col, lit},
+        };
+
+        let (a, b, one) = (|| col("a"), || col("b"), || lit(1_i64));
+        let equal = || a().eq(one());
+
+        // Columns, literals, comparisons, null tests, IN lists, and AND, OR, and NOT over them
+        // cannot raise.
+        for expr in [
+            a(),
+            one(),
+            equal(),
+            a().not_eq(one()),
+            a().lt(b()),
+            a().lt_eq(one()),
+            a().gt(one()),
+            a().gt_eq(one()),
+            equal().and(b().is_null()),
+            equal().or(b().is_not_null()),
+            not(equal()),
+            b().is_null(),
+            b().is_not_null(),
+            a().in_list(vec![one(), b()], false),
+            a().in_list(vec![one()], true),
+        ] {
+            assert!(
+                cannot_raise(&expr).unwrap(),
+                "cannot_raise must accept {expr}"
+            );
+        }
+
+        // Casts, arithmetic, functions, CASE, boolean tests, LIKE, BETWEEN, IS DISTINCT FROM, and
+        // any accepted form with one of them inside are refused.
+        for expr in [
+            cast(a(), DataType::Float64),
+            try_cast(a(), DataType::Float64),
+            a() + one(),
+            a() / b(),
+            Expr::Negative(Box::new(a())),
+            lower(a()),
+            when(equal(), b()).end().unwrap(),
+            a().is_true(),
+            a().is_not_true(),
+            a().is_false(),
+            a().is_not_false(),
+            a().is_unknown(),
+            a().is_not_unknown(),
+            a().like(lit("x")),
+            a().between(one(), b()),
+            binary_expr(a(), Operator::IsDistinctFrom, one()),
+            equal().and((a() / b()).gt(one())),
+            not(cast(a(), DataType::Boolean)),
+            a().in_list(vec![b() + one()], false),
+            (a() + one()).is_null(),
+        ] {
+            assert!(
+                !cannot_raise(&expr).unwrap(),
+                "cannot_raise must refuse {expr}"
+            );
         }
     }
 
@@ -2660,12 +3661,56 @@ mod tests {
         let fixture = Fixture::new().await;
         let sql = "SELECT COUNT(*), SUM(amount + 9223372036854775807) FROM orders";
         fixture.check(sql, 1).await;
-        for ctx in [&fixture.native, fixture.store.datafusion()] {
+        for ctx in [&fixture.native, fixture.context.datafusion()] {
             values(ctx, "SET datafusion.execution.enable_ansi_mode = true")
                 .await
                 .unwrap();
         }
         fixture.check(sql, 1).await;
+    }
+
+    #[tokio::test]
+    async fn integer_negation_wraps_in_reduce_and_float_negation_stays_native() {
+        let fixture = Fixture::with_amounts([Some(i64::MIN), Some(30), None, Some(-20)]).await;
+        for sql in [
+            "SELECT SUM(-amount), MIN(-id), MIN(-amount), MAX(-amount), COUNT(-amount) FROM orders",
+            "SELECT region, SUM(-amount), AVG(-(amount + id)) FROM orders \
+             GROUP BY region ORDER BY region",
+            "SELECT -id, MIN(-amount) FROM orders GROUP BY -id ORDER BY 1",
+            "SELECT SUM(CASE WHEN status = 'open' THEN -amount END) FROM orders",
+        ] {
+            fixture.check(sql, 1).await;
+        }
+
+        // Native negation of a constant reports overflow, while a worker would wrap it.
+        let sql = "SELECT SUM(amount + -(-9223372036854775808)) FROM orders";
+        fixture.rows.reductions.lock().unwrap().clear();
+        for context in [&fixture.native, fixture.context.datafusion()] {
+            let error = values(context, sql).await.unwrap_err();
+            assert!(error.to_string().contains("Overflow"), "{sql}: {error}");
+        }
+        assert!(fixture.rows.reductions.lock().unwrap().is_empty(), "{sql}");
+
+        // Negating a positive zero yields a negative zero, and zero minus it does not.
+        fixture
+            .replace_value_column(
+                DataType::Float64,
+                vec![CellValue::Float64(0.0), CellValue::Null],
+                Arc::new(Float64Array::from(vec![Some(0.0), None])),
+            )
+            .await;
+        let sql = "SELECT MIN(-value), MAX(-value), SUM(-value) FROM numbers";
+        let expected = values(&fixture.native, sql).await.unwrap();
+        assert_eq!(
+            expected[0][1],
+            ScalarValue::Float64(Some(-0.0)),
+            "native negation must flip the sign of zero"
+        );
+        assert_eq!(
+            values(fixture.context.datafusion(), sql).await.unwrap(),
+            expected
+        );
+        assert!(fixture.rows.reductions.lock().unwrap().is_empty(), "{sql}");
     }
 
     #[tokio::test]
@@ -2765,7 +3810,7 @@ mod tests {
                 ] {
                     fixture.check(&sql, requests).await;
                     for request in fixture.rows.reductions.lock().unwrap().iter() {
-                        let request = exoware_sdk::to_domain_reduce_request(&request.params).unwrap();
+                        let request = exoware_sdk::to_domain_reduce_params(&request.params).unwrap();
                         if grouped {
                             assert!(matches!(request.group_by[0], KvExpr::CastFloat64(_)), "{sql}: {request:?}");
                         }
@@ -2777,7 +3822,7 @@ mod tests {
                 .check("SELECT SUM(value * 2.0) FROM numbers", 1)
                 .await;
             let requests = fixture.rows.reductions.lock().unwrap();
-            let request = exoware_sdk::to_domain_reduce_request(&requests[0].params).unwrap();
+            let request = exoware_sdk::to_domain_reduce_params(&requests[0].params).unwrap();
             assert!(
                 matches!(request.reducers[0].expr, Some(KvExpr::Mul(_, _))),
                 "{request:?}"
@@ -2851,7 +3896,7 @@ mod tests {
             );
             fixture.rows.paths.lock().unwrap().clear();
             fixture.rows.reductions.lock().unwrap().clear();
-            let store_error = values(fixture.store.datafusion(), sql).await.unwrap_err();
+            let store_error = values(fixture.context.datafusion(), sql).await.unwrap_err();
             assert!(
                 store_error
                     .to_string()
@@ -2872,7 +3917,7 @@ mod tests {
             "SELECT COUNT(*), SUM(id / (id - 1)) FILTER (WHERE id > 1) FROM orders",
             "SELECT COUNT(*), SUM(v / (v - 1)) FILTER (WHERE v > 1) FROM (SELECT id AS v FROM orders) q",
         ] {
-            fixture.check(sql, 2).await;
+            fixture.check(sql, 1).await;
         }
         fixture.rows.reductions.lock().unwrap().clear();
         for sql in [
@@ -2880,7 +3925,7 @@ mod tests {
             "SELECT SUM(v) FILTER (WHERE id > 1) FROM (SELECT id, id / (id - 1) AS v FROM orders) q",
             "SELECT SUM(CASE WHEN id > 1 THEN v END) FROM (SELECT id, id / (id - 1) AS v FROM orders) q",
         ] {
-            for context in [&fixture.native, fixture.store.datafusion()] {
+            for context in [&fixture.native, fixture.context.datafusion()] {
                 let error = values(context, sql).await.unwrap_err();
                 assert!(
                     error.to_string().contains("Divide by zero"),
@@ -3010,7 +4055,7 @@ mod tests {
                 let sql =
                     format!("SELECT {expr}, COUNT(*) FROM numbers GROUP BY {expr} ORDER BY 1");
                 let expected = values(&fixture.native, &sql).await.unwrap();
-                let actual = values(fixture.store.datafusion(), &sql).await.unwrap();
+                let actual = values(fixture.context.datafusion(), &sql).await.unwrap();
                 assert_eq!(actual, expected, "{sql}");
                 assert!(fixture.rows.reductions.lock().unwrap().is_empty(), "{sql}");
             }
@@ -3028,12 +4073,12 @@ mod tests {
             "SELECT SUM(amount) FROM (SELECT amount FROM orders LIMIT 2) q",
         ] {
             let expected = values(&fixture.native, sql).await.unwrap();
-            let actual = values(fixture.store.datafusion(), sql).await.unwrap();
+            let actual = values(fixture.context.datafusion(), sql).await.unwrap();
             assert_eq!(actual, expected, "{sql}");
         }
         let sql = "SELECT SUM(CAST(amount AS TINYINT)) FROM orders";
         assert!(values(&fixture.native, sql).await.is_err());
-        assert!(values(fixture.store.datafusion(), sql).await.is_err());
+        assert!(values(fixture.context.datafusion(), sql).await.is_err());
     }
 
     #[tokio::test]
@@ -3439,7 +4484,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fixed_binary_value_widths_preserve_aggregate_results() {
+    async fn fixed_size_binary_value_widths_preserve_aggregate_results() {
         let mut failures = Vec::new();
         for width in [0, 255, 256, 300] {
             let fixture = Fixture::new().await;
@@ -3449,7 +4494,7 @@ mod tests {
                 if let Some(byte) = byte {
                     let value = vec![byte; width as usize];
                     array.append_value(&value).unwrap();
-                    cells.push(CellValue::FixedBinary(value));
+                    cells.push(CellValue::FixedSizeBinary(value));
                 } else {
                     array.append_null();
                     cells.push(CellValue::Null);
@@ -3473,7 +4518,7 @@ mod tests {
                 }
                 let expected = values(&fixture.native, sql).await.unwrap();
                 fixture.rows.paths.lock().unwrap().clear();
-                match values(fixture.store.datafusion(), sql).await {
+                match values(fixture.context.datafusion(), sql).await {
                     Ok(actual) => {
                         assert_eq!(actual, expected, "width {width}: {sql}");
                         let paths = fixture.rows.paths.lock().unwrap();
@@ -3502,7 +4547,7 @@ mod tests {
     async fn count_output_rejects_out_of_range_values() {
         let fixture = Fixture::new().await;
         let plan = fixture
-            .store
+            .context
             .sql("SELECT region, COUNT(*) FROM orders GROUP BY region")
             .await
             .unwrap()
@@ -3654,7 +4699,7 @@ mod tests {
             "SELECT SUM(CAST(value AS DECIMAL(10, 1))) FROM numbers",
         ] {
             assert_eq!(
-                values(fixture.store.datafusion(), sql).await.unwrap(),
+                values(fixture.context.datafusion(), sql).await.unwrap(),
                 values(&fixture.native, sql).await.unwrap(),
                 "{sql}"
             );
@@ -3665,15 +4710,15 @@ mod tests {
     async fn sum_case_one_preserves_null_when_no_rows_contribute() {
         let fixture = Fixture::new().await;
         fixture.check("SELECT SUM(CASE WHEN status = 'missing' THEN 1 END), COUNT(CASE WHEN status = 'missing' THEN 1 END) FROM orders", 1).await;
-        fixture.check("SELECT region, SUM(CASE WHEN status = 'open' THEN 1 END), COUNT(*) FROM orders GROUP BY region ORDER BY region", 2).await;
+        fixture.check("SELECT region, SUM(CASE WHEN status = 'open' THEN 1 END), COUNT(*) FROM orders GROUP BY region ORDER BY region", 1).await;
     }
 
     #[tokio::test]
     async fn variable_text_keys_support_stored_fields_and_row_decoding() {
         let fixture = Fixture::new().await;
-        let provider = fixture.store.table_provider("orders").await.unwrap();
-        let client = provider.downcast_ref::<KvTable>().unwrap().client.clone();
-        let schema = crate::KvSchema::new(client)
+        let provider = fixture.context.table_provider("orders").await.unwrap();
+        let store = provider.downcast_ref::<KvTable>().unwrap().store.clone();
+        let schema = crate::KvSchema::new(store)
             .table(
                 "texts",
                 vec![
@@ -3688,8 +4733,8 @@ mod tests {
                     .with_cover_columns(vec!["measure".to_string()])],
             )
             .unwrap();
-        fixture.store.register_schema(schema).unwrap();
-        let provider = fixture.store.table_provider("texts").await.unwrap();
+        fixture.context.register_schema(schema).unwrap();
+        let provider = fixture.context.table_provider("texts").await.unwrap();
         let table = provider.downcast_ref::<KvTable>().unwrap();
         let ids = [
             "short",
@@ -3749,7 +4794,7 @@ mod tests {
             "SELECT SUM(suffix) FROM texts",
         ] {
             assert_eq!(
-                values(fixture.store.datafusion(), sql).await.unwrap(),
+                values(fixture.context.datafusion(), sql).await.unwrap(),
                 values(&fixture.native, sql).await.unwrap(),
                 "{sql}"
             );
@@ -3775,6 +4820,308 @@ mod tests {
             )
             .await;
         assert_eq!(fixture.rows.scanned_rows.load(AtomicOrdering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn explain_analyze_reports_partial_state_rows_and_reduce_requests() {
+        let fixture = Fixture::new().await;
+        for (sql, output_rows, store_requests) in [
+            (
+                "SELECT region, SUM(amount) FROM orders GROUP BY region",
+                3,
+                1,
+            ),
+            // Each of the two ranges returns one state row for the single result row.
+            (
+                "SELECT SUM(amount), MIN(amount) FROM orders WHERE id IN (1, 4)",
+                2,
+                2,
+            ),
+            (
+                "SELECT region, COUNT(*) FROM orders WHERE status = 'missing' GROUP BY region",
+                0,
+                1,
+            ),
+        ] {
+            let explained = values(
+                fixture.context.datafusion(),
+                &format!("EXPLAIN ANALYZE {sql}"),
+            )
+            .await
+            .unwrap();
+            let plan = explained[0][1].to_string();
+            let node = plan
+                .lines()
+                .find(|line| line.contains("KvAggregateExec"))
+                .unwrap_or_else(|| panic!("the aggregate must be pushed: {sql}\n{plan}"));
+            for metric in [
+                format!("output_rows={output_rows}"),
+                format!("store_requests={store_requests}"),
+            ] {
+                assert!(
+                    node.contains(&metric),
+                    "the node must report {metric}: {sql}\n{node}"
+                );
+            }
+
+            // A recorded time is never zero, while the rendered value cannot tell an
+            // unrecorded time from a short one.
+            let plan = fixture
+                .context
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            datafusion::physical_plan::collect(
+                plan.clone(),
+                fixture.context.datafusion().task_ctx(),
+            )
+            .await
+            .unwrap();
+            let mut decode_nanos = None;
+            plan.apply(|node| {
+                if node.downcast_ref::<KvAggregateExec>().is_some() {
+                    decode_nanos = node.metrics().and_then(|metrics| {
+                        metrics.iter().find_map(|metric| match metric.value() {
+                            MetricValue::ElapsedCompute(time) => Some(time.value()),
+                            _ => None,
+                        })
+                    });
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            assert!(
+                decode_nanos.is_some_and(|nanos| nanos > 0),
+                "decoding responses must count as compute time: {sql}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tree_explain_renders_one_fact_per_line() {
+        let fixture = Fixture::new().await;
+        let ids = [0, 1, 2, 3];
+        fixture
+            .install_indexed_table(
+                "indexed",
+                vec![
+                    TableColumnConfig::new("id", DataType::Int64, false),
+                    TableColumnConfig::new("category", DataType::Int64, false),
+                    TableColumnConfig::new("amount", DataType::Int64, false),
+                ],
+                &["id"],
+                vec![IndexSpec::new("category_idx", vec!["category".to_string()])
+                    .unwrap()
+                    .with_cover_columns(vec!["amount".to_string()])],
+                ids.iter()
+                    .map(|&id| KvRow {
+                        values: vec![
+                            CellValue::Int64(id),
+                            CellValue::Int64(id / 2),
+                            CellValue::Int64(id * 10),
+                        ],
+                    })
+                    .collect(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(ids)),
+                    Arc::new(Int64Array::from_iter_values(ids.iter().map(|id| id / 2))),
+                    Arc::new(Int64Array::from_iter_values(ids.iter().map(|id| id * 10))),
+                ],
+            )
+            .await;
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let query_stats = vec![
+            "query_stats:",
+            "range_reduce(detail.extra:",
+            "server-defined metadata)",
+        ];
+
+        // The lines inside the KvAggregateExec box, below its title and separator.
+        let node_lines = |plan: &str| {
+            let lines = plan
+                .lines()
+                .map(|line| line.trim_matches(|c: char| c == '│' || c.is_whitespace()))
+                .collect::<Vec<_>>();
+            let title = lines
+                .iter()
+                .position(|line| *line == "KvAggregateExec")
+                .unwrap_or_else(|| panic!("the aggregate must be pushed:\n{plan}"));
+            lines[title + 2..]
+                .iter()
+                .take_while(|line| !line.starts_with('└'))
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // A fact that fits the box is one `key: value` line. A longer one is its key on a
+        // line followed by the wrapped value.
+        for (sql, facts) in [
+            (
+                "SELECT category, SUM(amount) FROM indexed GROUP BY category",
+                vec![
+                    vec!["grouped: true"],
+                    vec!["jobs: job0"],
+                    vec!["mode: primary_key"],
+                    vec!["predicate: <none>"],
+                    vec!["exact: true"],
+                    vec!["row_recheck: false"],
+                    vec!["ranges: 1"],
+                    vec!["full_scan_like: true"],
+                    query_stats.clone(),
+                ],
+            ),
+            (
+                "SELECT DISTINCT category FROM indexed WHERE id >= 2",
+                vec![
+                    vec!["grouped: true"],
+                    vec!["jobs: seed_job"],
+                    vec!["mode: primary_key"],
+                    vec!["predicate: id >= 2"],
+                    vec!["exact: true"],
+                    vec!["row_recheck: false"],
+                    vec!["ranges: 1"],
+                    vec!["full_scan_like: false"],
+                    query_stats.clone(),
+                ],
+            ),
+            // One job reads the index and the other the primary key, so only the first
+            // has a constrained prefix. The ranges of both enforce their guards.
+            (
+                "SELECT SUM(amount) FILTER (WHERE category = 1), \
+                 SUM(amount) FILTER (WHERE id = 2) FROM indexed",
+                vec![
+                    vec!["grouped: false"],
+                    vec!["jobs: job0; job1"],
+                    vec![
+                        "mode:",
+                        "secondary_index",
+                        "(category_idx,",
+                        "lexicographic);",
+                        "primary_key",
+                    ],
+                    vec!["predicate:", "category = 1; id = 2"],
+                    vec!["exact: true; true"],
+                    vec!["row_recheck:", "false; false"],
+                    vec!["ranges: 1; 1"],
+                    vec!["full_scan_like:", "false; false"],
+                    vec!["constrained_prefix:", "1; none"],
+                    query_stats.clone(),
+                ],
+            ),
+        ] {
+            let explained = values(
+                fixture.context.datafusion(),
+                &format!("EXPLAIN FORMAT TREE {sql}"),
+            )
+            .await
+            .unwrap();
+            let plan = explained[0][1].to_string();
+            let node = node_lines(&plan);
+            assert_eq!(
+                node.iter().filter(|line| !line.is_empty()).count(),
+                facts.iter().map(Vec::len).sum::<usize>(),
+                "the node must show these facts and no others: {sql}\n{plan}"
+            );
+            for fact in facts {
+                assert!(
+                    node.windows(fact.len()).any(|window| window == fact),
+                    "the node must give {fact:?} lines of its own: {sql}\n{plan}"
+                );
+                for pair in fact.windows(2).skip(1) {
+                    assert!(
+                        !(pair[0].ends_with(word) && pair[1].starts_with(word)),
+                        "a line must not break inside a word: {pair:?}"
+                    );
+                }
+            }
+        }
+
+        // DataFusion's renderer cuts a node off after 30 lines, so twelve jobs lose their
+        // last fields in the tree. The indented format still lists every job.
+        let filters = (0..12)
+            .map(|id| format!("SUM(amount) FILTER (WHERE id = {id})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {filters} FROM indexed");
+        let tree = values(
+            fixture.context.datafusion(),
+            &format!("EXPLAIN FORMAT TREE {sql}"),
+        )
+        .await
+        .unwrap();
+        let node = node_lines(&tree[0][1].to_string());
+        assert_eq!(
+            node.last().map(String::as_str),
+            Some("..."),
+            "the renderer must mark where it cut the node: {node:?}"
+        );
+        assert!(
+            !node.iter().any(|line| line == "query_stats:"),
+            "twelve jobs must not fit the box: {node:?}"
+        );
+        let indented = values(fixture.context.datafusion(), &format!("EXPLAIN {sql}"))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row[1].to_string())
+            .collect::<String>();
+        for job in 0..12 {
+            assert!(
+                indented.contains(&format!("job{job}{{")),
+                "the indented plan must list job{job}:\n{indented}"
+            );
+        }
+    }
+
+    /// A line break inside a value stays inside that value, so a predicate literal can neither
+    /// add nor replace a fact of the tree display.
+    #[tokio::test]
+    async fn tree_explain_keeps_a_multi_line_value_in_its_field() {
+        let fixture = Fixture::new().await;
+
+        // The two literals differ only where the first has a line break before `mode=`.
+        let mut boxes = Vec::new();
+        for literal in ["a\nmode=spoof", "a_nmode=spoof"] {
+            let sql = format!(
+                "EXPLAIN FORMAT TREE SELECT COUNT(*) FROM orders WHERE status = '{literal}'"
+            );
+            let explained = values(fixture.context.datafusion(), &sql).await.unwrap();
+            let plan = explained[0][1].to_string();
+            assert!(
+                plan.contains("KvAggregateExec"),
+                "the aggregate must be pushed:\n{plan}"
+            );
+            boxes.push(
+                plan.lines()
+                    .map(|line| {
+                        line.trim_matches(|c: char| c == '│' || c.is_whitespace())
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+
+        // Only the predicate value may differ, and it must show the break as an escape.
+        let differing = boxes[0]
+            .iter()
+            .zip(&boxes[1])
+            .filter(|(spoofed, plain)| spoofed != plain)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            (boxes[0].len(), differing),
+            (
+                boxes[1].len(),
+                vec![(
+                    &r"status = 'a\nmode=spoof'".to_string(),
+                    &"status = 'a_nmode=spoof'".to_string()
+                )]
+            ),
+            "the literal must stay one escaped predicate value, got {:#?}",
+            boxes[0]
+        );
     }
 
     fn final_reduce_plan(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
@@ -3820,18 +5167,19 @@ mod tests {
             .build_arc()
             .unwrap();
         let config = fixture
-            .store
+            .context
             .datafusion()
             .copied_config()
             .with_create_default_catalog_and_schema(false)
             .with_batch_size(128)
             .with_target_partitions(target_partitions);
-        let context = crate::SqlContext::builder(fixture.client.clone())
-            .with_read_session(fixture.store.read_session().as_ref().clone())
+        let context = crate::SqlContext::builder(fixture.store.clone())
+            .with_read_session(fixture.context.read_session().as_ref().clone())
             .with_config(config)
             .with_runtime_env(runtime)
             .configure_datafusion(|builder| {
-                builder.with_catalog_list(fixture.store.datafusion().state().catalog_list().clone())
+                builder
+                    .with_catalog_list(fixture.context.datafusion().state().catalog_list().clone())
             })
             .build();
         (context, pool)
@@ -3939,55 +5287,63 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn unseeded_reduce_ranges_start_concurrently_and_cancel_cleanly() {
-        use datafusion::execution::memory_pool::MemoryPool;
+    type ReduceBody = Result<Bytes, std::convert::Infallible>;
 
-        type BodyReceiver =
-            futures::channel::mpsc::UnboundedReceiver<Result<Bytes, std::convert::Infallible>>;
+    /// Store transport that records each Reduce request and streams its response body from the
+    /// sender registered for the range start. The body stays open until the test drops that
+    /// sender, so the test controls when each range responds and finishes.
+    #[derive(Clone)]
+    struct ControlledReduceTransport {
+        bodies:
+            Arc<Mutex<BTreeMap<Vec<u8>, futures::channel::mpsc::UnboundedReceiver<ReduceBody>>>>,
+        requests: Arc<Mutex<Vec<exoware_sdk::query::ReduceRequest>>>,
+    }
 
-        #[derive(Clone)]
-        struct ControlledReduceTransport {
-            bodies: Arc<Mutex<BTreeMap<Vec<u8>, BodyReceiver>>>,
-            requests: Arc<Mutex<Vec<exoware_sdk::query::ReduceRequest>>>,
+    impl connectrpc::client::ClientTransport for ControlledReduceTransport {
+        type ResponseBody = axum::body::Body;
+        type Error = connectrpc::ConnectError;
+
+        fn send(
+            &self,
+            request: axum::http::Request<connectrpc::client::ClientBody>,
+        ) -> connectrpc::client::BoxFuture<
+            'static,
+            Result<axum::http::Response<Self::ResponseBody>, Self::Error>,
+        > {
+            let transport = self.clone();
+            Box::pin(async move {
+                assert_eq!(request.uri().path(), "/store.query.v1.Service/Reduce");
+                let bytes =
+                    axum::body::to_bytes(axum::body::Body::new(request.into_body()), usize::MAX)
+                        .await
+                        .unwrap();
+                let request = crate::tests::decode_reduce_request(&bytes);
+                let receiver = transport
+                    .bodies
+                    .lock()
+                    .unwrap()
+                    .remove(&request.start)
+                    .expect("unexpected range or retry");
+                transport.requests.lock().unwrap().push(request);
+                Ok(axum::http::Response::builder()
+                    .header("content-type", "application/connect+proto")
+                    .body(axum::body::Body::from_stream(receiver))
+                    .unwrap())
+            })
         }
+    }
 
-        impl connectrpc::client::ClientTransport for ControlledReduceTransport {
-            type ResponseBody = axum::body::Body;
-            type Error = connectrpc::ConnectError;
-
-            fn send(
-                &self,
-                request: axum::http::Request<connectrpc::client::ClientBody>,
-            ) -> connectrpc::client::BoxFuture<
-                'static,
-                Result<axum::http::Response<Self::ResponseBody>, Self::Error>,
-            > {
-                let transport = self.clone();
-                Box::pin(async move {
-                    assert_eq!(request.uri().path(), "/store.query.v1.Service/Reduce");
-                    let bytes = axum::body::to_bytes(
-                        axum::body::Body::new(request.into_body()),
-                        usize::MAX,
-                    )
-                    .await
-                    .unwrap();
-                    let request = crate::tests::decode_reduce_request(&bytes);
-                    let receiver = transport
-                        .bodies
-                        .lock()
-                        .unwrap()
-                        .remove(&request.start)
-                        .expect("unexpected range or retry");
-                    transport.requests.lock().unwrap().push(request);
-                    Ok(axum::http::Response::builder()
-                        .header("content-type", "application/connect+proto")
-                        .body(axum::body::Body::from_stream(receiver))
-                        .unwrap())
-                })
-            }
-        }
-
+    /// Registers `pending_ranges`, keyed by `(bucket, id)`, on a Store whose Reduce responses
+    /// the test controls. Returns the transport with the range start and the response body
+    /// sender of each bucket.
+    async fn pending_ranges(
+        fixture: &Fixture,
+        buckets: &[i64],
+    ) -> (
+        ControlledReduceTransport,
+        Vec<Vec<u8>>,
+        Vec<futures::channel::mpsc::UnboundedSender<ReduceBody>>,
+    ) {
         let transport = ControlledReduceTransport {
             bodies: Arc::new(Mutex::new(BTreeMap::new())),
             requests: Arc::new(Mutex::new(Vec::new())),
@@ -3998,8 +5354,7 @@ mod tests {
             .client_transport(transport.clone())
             .build()
             .unwrap();
-        let fixture = Fixture::new().await;
-        let schema = crate::KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = crate::KvSchema::new(client.unprefixed())
             .table(
                 "pending_ranges",
                 vec![
@@ -4011,16 +5366,16 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        fixture.store.register_schema(schema).unwrap();
+        fixture.context.register_schema(schema).unwrap();
         let provider = fixture
-            .store
+            .context
             .table_provider("pending_ranges")
             .await
             .unwrap();
         let model = &provider.downcast_ref::<KvTable>().unwrap().model;
         let mut starts = Vec::new();
         let mut senders = Vec::new();
-        for bucket in [1, 3, 5, 7] {
+        for &bucket in buckets {
             let start = crate::codec::encode_primary_key_bound(
                 model.table_prefix,
                 &[&CellValue::Int64(bucket)],
@@ -4037,6 +5392,17 @@ mod tests {
             starts.push(start.to_vec());
             senders.push(sender);
         }
+        (transport, starts, senders)
+    }
+
+    #[tokio::test]
+    async fn unseeded_reduce_ranges_start_concurrently_and_cancel_cleanly() {
+        use datafusion::execution::memory_pool::MemoryPool;
+
+        let fixture = Fixture::new().await;
+        let (transport, starts, senders) = pending_ranges(&fixture, &[1, 3, 5, 7]).await;
+
+        // A Reduce response body with one counted group per key, tagged with a Store sequence.
         let frame = |keys: std::ops::Range<i64>, sequence_number| {
             let (results, groups) = exoware_sdk::to_proto_reduce_response(RangeReduceResponse {
                 results: vec![],
@@ -4061,6 +5427,8 @@ mod tests {
             };
             connectrpc::envelope::Envelope::data(response.encode_to_bytes()).encode()
         };
+
+        // Five buckets give five ranges, and two target partitions allow two requests in flight.
         let sql = "SELECT category, COUNT(*) FROM pending_ranges WHERE bucket IN (1, 3, 5, 7, 9) GROUP BY category";
         let (context, pool) = aggregate_session_with_pool(&fixture, 4 * 1024 * 1024, 2);
         let session = context.read_session();
@@ -4074,6 +5442,7 @@ mod tests {
         final_reduce_plan(plan.clone());
         let mut output = plan.execute(0, context.datafusion().task_ctx()).unwrap();
 
+        // Two ranges open before any response arrives, and neither sends a minimum sequence.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 assert!(futures::poll!(output.next()).is_pending());
@@ -4096,6 +5465,7 @@ mod tests {
                 .all(|request| starts[..2].contains(&request.start)));
         }
 
+        // The second range finishes first and records sequence 11 in the session.
         senders[1].unbounded_send(Ok(frame(1..2, 11))).unwrap();
         senders[1]
             .unbounded_send(Ok(connectrpc::envelope::Envelope::end_stream(
@@ -4115,6 +5485,7 @@ mod tests {
         .await
         .unwrap();
 
+        // The first range finishes at the older sequence 7, and the next two open at minimum 11.
         senders[0].unbounded_send(Ok(frame(0..1, 7))).unwrap();
         senders[0]
             .unbounded_send(Ok(connectrpc::envelope::Envelope::end_stream(
@@ -4145,6 +5516,7 @@ mod tests {
             }
         }
 
+        // The third range streams 1,024 groups at sequence 13 and reserves pool memory.
         senders[2].unbounded_send(Ok(frame(2..1026, 13))).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -4157,6 +5529,9 @@ mod tests {
         })
         .await
         .unwrap();
+
+        // The current and prefetched bodies stay open until the output drops. Dropping it closes
+        // both, frees the pool, and opens no fifth range.
         assert!(!senders[2].is_closed());
         assert!(!senders[3].is_closed());
         drop(output);
@@ -4168,6 +5543,54 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
         let requests = transport.requests.lock().unwrap();
         assert_eq!(requests.len(), 4, "the fifth range must not open");
+    }
+
+    #[tokio::test]
+    async fn reduce_jobs_start_concurrently_and_cancel_cleanly() {
+        let fixture = Fixture::new().await;
+        let (transport, starts, senders) = pending_ranges(&fixture, &[1, 3, 5]).await;
+
+        // Each filter selects another bucket, so each aggregate is a job with its own range.
+        let sql = "SELECT COUNT(*) FILTER (WHERE bucket = 1), \
+                   COUNT(*) FILTER (WHERE bucket = 3), \
+                   COUNT(*) FILTER (WHERE bucket = 5) FROM pending_ranges";
+        let (context, _) = aggregate_session_with_pool(&fixture, 4 * 1024 * 1024, 2);
+        let plan = context
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        final_reduce_plan(plan.clone());
+        let mut output = plan.execute(0, context.datafusion().task_ctx()).unwrap();
+
+        // Two target partitions let the first two jobs open their ranges before any response.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                assert!(futures::poll!(output.next()).is_pending());
+                if transport.requests.lock().unwrap().len() == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("two jobs must have a request in flight before any response arrives");
+        assert!(transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| starts[..2].contains(&request.start)));
+        assert!(senders.iter().all(|sender| !sender.is_closed()));
+
+        // Dropping the output closes both open bodies and never opens the third job.
+        drop(output);
+        assert!(senders[0].is_closed(), "first job body must be dropped");
+        assert!(senders[1].is_closed(), "second job body must be dropped");
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "the third job must not open");
     }
 
     #[tokio::test]
@@ -4233,15 +5656,15 @@ mod tests {
     #[tokio::test]
     async fn deterministic_reduce_errors_are_not_retried_by_the_sdk() {
         let fixture = Fixture::new().await;
-        let provider = fixture.store.table_provider("orders").await.unwrap();
+        let provider = fixture.context.table_provider("orders").await.unwrap();
         let session = provider
             .downcast_ref::<KvTable>()
             .unwrap()
-            .client
+            .store
             .create_session();
         let start = Bytes::from_static(&[0]);
         let end = Bytes::from_static(&[1]);
-        let invalid = RangeReduceRequest {
+        let invalid = RangeReduceParams {
             reducers: vec![RangeReducerSpec {
                 op: RangeReduceOp::CountAll,
                 expr: Some(KvExpr::Literal(KvReducedValue::Int64(1))),
@@ -4269,7 +5692,7 @@ mod tests {
             .first_entry()
             .unwrap()
             .get_mut() = Bytes::from_static(b"invalid row");
-        let request = RangeReduceRequest {
+        let request = RangeReduceParams {
             reducers: vec![RangeReducerSpec {
                 op: RangeReduceOp::SumField,
                 expr: Some(KvExpr::Field(KvFieldRef::Value {
@@ -4296,9 +5719,9 @@ mod tests {
     #[tokio::test]
     async fn overlapping_secondary_ranges_do_not_double_count_rows() {
         let fixture = Fixture::new().await;
-        let provider = fixture.store.table_provider("orders").await.unwrap();
-        let client = provider.downcast_ref::<KvTable>().unwrap().client.clone();
-        let schema = crate::KvSchema::new(client)
+        let provider = fixture.context.table_provider("orders").await.unwrap();
+        let store = provider.downcast_ref::<KvTable>().unwrap().store.clone();
+        let schema = crate::KvSchema::new(store)
             .table(
                 "points",
                 vec![
@@ -4313,8 +5736,8 @@ mod tests {
                     .with_cover_columns(vec!["measure".to_string()])],
             )
             .unwrap();
-        fixture.store.register_schema(schema).unwrap();
-        let provider = fixture.store.table_provider("points").await.unwrap();
+        fixture.context.register_schema(schema).unwrap();
+        let provider = fixture.context.table_provider("points").await.unwrap();
         let table = provider.downcast_ref::<KvTable>().unwrap();
         {
             let mut stored = fixture.rows.values.lock().unwrap();
@@ -4394,7 +5817,7 @@ mod tests {
                     } else {
                         let expected = values(&fixture.native, &sql).await.unwrap();
                         fixture.rows.reductions.lock().unwrap().clear();
-                        let actual = values(fixture.store.datafusion(), &sql).await.unwrap();
+                        let actual = values(fixture.context.datafusion(), &sql).await.unwrap();
                         assert_eq!(actual, expected, "{sql}");
                         assert!(fixture.rows.reductions.lock().unwrap().is_empty(), "{sql}");
                     }
@@ -4429,7 +5852,7 @@ mod tests {
             };
             let mut results = Vec::new();
             fixture.rows.reductions.lock().unwrap().clear();
-            for ctx in [&fixture.native, fixture.store.datafusion()] {
+            for ctx in [&fixture.native, fixture.context.datafusion()] {
                 results.push(
                     ctx.table("numbers")
                         .await
@@ -4482,7 +5905,7 @@ mod tests {
                     native_error.to_string().contains("out of range"),
                     "{native_error}"
                 );
-                let store_error = values(fixture.store.datafusion(), sql).await.unwrap_err();
+                let store_error = values(fixture.context.datafusion(), sql).await.unwrap_err();
                 assert!(
                     store_error.to_string().contains("out of range"),
                     "{store_error}"
@@ -4563,9 +5986,682 @@ mod tests {
             .await;
         let sql = "SELECT COUNT(*) FROM tenants WHERE status = 'open' AND id = 2";
         assert_eq!(
-            values(fixture.store.datafusion(), sql).await.unwrap(),
+            values(fixture.context.datafusion(), sql).await.unwrap(),
             values(&fixture.native, sql).await.unwrap()
         );
         assert!(fixture.rows.reductions.lock().unwrap().is_empty());
+    }
+
+    /// A row of the table `c`: `region`, `seq`, `v`, `w`, and `x`.
+    type RegionRow = (&'static str, u64, Option<i64>, Option<i64>, Option<f64>);
+
+    /// Installs the table `c` with primary key `(region, seq)`. A worker filter can read neither
+    /// key column, because `region` has a variable width and `seq` follows it. The rows put
+    /// regions that share a prefix with `eu` on both sides of it, and give the `eu` rows a null
+    /// and a boundary value in every other column.
+    async fn install_regions(fixture: &Fixture) {
+        let nan = f64::NAN;
+        let rows: Vec<RegionRow> = vec![
+            ("", 1, Some(1), Some(-1), Some(2.0)),
+            ("e", 1, Some(2), Some(-2), Some(2.0)),
+            ("e", 2, Some(3), None, Some(nan)),
+            ("eu", 0, Some(23), Some(7), Some(-0.0)),
+            ("eu", 1, None, Some(9), Some(nan)),
+            ("eu", 2, Some(25), None, None),
+            ("eu", 3, Some(26), Some(8), Some(1.5)),
+            ("eu", u64::MAX, Some(27), Some(-5), Some(0.0)),
+            ("eu\0x", 1, Some(100), Some(100), Some(-1.0)),
+            (
+                "eu-central-longer-than-fifteen-bytes",
+                1,
+                Some(200),
+                Some(200),
+                Some(2.0),
+            ),
+            ("eu2", 1, Some(300), Some(300), None),
+            ("us", 1, Some(400), Some(400), Some(f64::INFINITY)),
+            ("us", 2, Some(500), Some(500), Some(-2.0)),
+        ];
+        fixture
+            .install_indexed_table(
+                "c",
+                vec![
+                    TableColumnConfig::new("region", DataType::Utf8, false),
+                    TableColumnConfig::new("seq", DataType::UInt64, false),
+                    TableColumnConfig::new("v", DataType::Int64, true),
+                    TableColumnConfig::new("w", DataType::Int64, true),
+                    TableColumnConfig::new("x", DataType::Float64, true),
+                ],
+                &["region", "seq"],
+                vec![],
+                rows.iter()
+                    .map(|&(region, seq, v, w, x)| KvRow {
+                        values: vec![
+                            CellValue::Utf8(region.to_string()),
+                            CellValue::UInt64(seq),
+                            v.map_or(CellValue::Null, CellValue::Int64),
+                            w.map_or(CellValue::Null, CellValue::Int64),
+                            x.map_or(CellValue::Null, CellValue::Float64),
+                        ],
+                    })
+                    .collect(),
+                vec![
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.0))),
+                    Arc::new(UInt64Array::from_iter_values(rows.iter().map(|row| row.1))),
+                    Arc::new(Int64Array::from_iter(rows.iter().map(|row| row.2))),
+                    Arc::new(Int64Array::from_iter(rows.iter().map(|row| row.3))),
+                    Arc::new(Float64Array::from_iter(rows.iter().map(|row| row.4))),
+                ],
+            )
+            .await;
+    }
+
+    /// Returns a region one byte too long for any key and the longest region a key can hold
+    /// only without `seq`. Neither has a range to read.
+    fn unstorable_regions() -> [String; 2] {
+        [
+            "x".repeat(exoware_sdk::keys::MAX_KEY_LEN - 1),
+            "x".repeat(exoware_sdk::keys::MAX_KEY_LEN),
+        ]
+    }
+
+    #[tokio::test]
+    async fn key_ranges_that_enforce_the_predicate_need_no_worker_filter() {
+        let fixture = Fixture::new().await;
+        install_regions(&fixture).await;
+
+        // Each case lists its Reduce requests and the rows its ranges hold. The last two
+        // regions are too long for any key, so they have no range to read.
+        let unstorable_regions = unstorable_regions();
+        for (predicate, requests, scanned_rows) in [
+            ("region = 'eu'", 1, 5),
+            ("region = 'eu' AND seq <= 2", 1, 3),
+            ("region = 'eu' AND seq = 18446744073709551615", 1, 1),
+            ("region = ''", 1, 1),
+            ("region = 'e'", 1, 2),
+            ("region = 'eu\0x'", 1, 1),
+            ("region = 'eu-central-longer-than-fifteen-bytes'", 1, 1),
+            ("region IN ('eu', 'us')", 2, 7),
+            ("region = 'missing'", 1, 0),
+            (
+                format!("region = '{}'", unstorable_regions[0]).as_str(),
+                0,
+                0,
+            ),
+            (
+                format!("region = '{}'", unstorable_regions[1]).as_str(),
+                0,
+                0,
+            ),
+        ] {
+            for projection in ["COUNT(*), SUM(v)", "MAX(w)"] {
+                let sql = format!("SELECT {projection} FROM c WHERE {predicate}");
+                fixture.check(&sql, requests).await;
+                assert_eq!(
+                    fixture.rows.scanned_rows.load(AtomicOrdering::Relaxed),
+                    scanned_rows,
+                    "the ranges must hold exactly the rows the predicate accepts: {sql}"
+                );
+                assert!(
+                    fixture
+                        .rows
+                        .reductions
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|request| request.params.filter.as_option().is_none()),
+                    "ranges that enforce the predicate must replace the worker filter: {sql}"
+                );
+            }
+        }
+        fixture
+            .check(
+                "SELECT v, COUNT(*), MAX(w) FROM c WHERE region = 'eu' GROUP BY v ORDER BY v",
+                1,
+            )
+            .await;
+        let explain = values(
+            fixture.context.datafusion(),
+            "EXPLAIN SELECT COUNT(*), SUM(v) FROM c WHERE region = 'eu'",
+        )
+        .await
+        .unwrap();
+        assert!(
+            explain.iter().any(|row| {
+                let plan = row[1].to_string();
+                plan.contains("KvAggregateExec") && plan.contains("exact=true, row_recheck=false")
+            }),
+            "the pushed aggregate must report that its ranges enforce the predicate: {explain:?}"
+        );
+    }
+
+    /// Checks each case against native DataFusion. A case lists its predicate, its Reduce
+    /// requests, the rows its ranges hold, and the checks in its worker filter.
+    async fn check_worker_filters(
+        fixture: &Fixture,
+        table: &str,
+        projections: &[&str],
+        cases: &[(&str, usize, usize, Option<usize>)],
+    ) {
+        for &(predicate, requests, scanned_rows, checks) in cases {
+            for projection in projections {
+                let sql = format!("SELECT {projection} FROM {table} WHERE {predicate}");
+                fixture.check(&sql, requests).await;
+                assert_eq!(
+                    fixture.rows.scanned_rows.load(AtomicOrdering::Relaxed),
+                    scanned_rows,
+                    "the ranges must hold the rows their constraints accept: {sql}"
+                );
+                for request in fixture.rows.reductions.lock().unwrap().iter() {
+                    assert_eq!(
+                        request
+                            .params
+                            .filter
+                            .as_option()
+                            .map(|filter| filter.checks.len()),
+                        checks,
+                        "the worker must check exactly the constraints the ranges leave open: {sql}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_filters_check_only_the_constraints_key_ranges_leave_open() {
+        let fixture = Fixture::new().await;
+        install_regions(&fixture).await;
+
+        // The ranges enforce region, and seq where it follows one region, so the worker never
+        // needs those key columns. It checks the constraints on v, w, and x alone.
+        let unstorable = format!("region = '{}' AND v >= 0", unstorable_regions()[0]);
+        check_worker_filters(
+            &fixture,
+            "c",
+            &["COUNT(*), SUM(v)", "MAX(w), COUNT(x)"],
+            &[
+                ("region = 'eu' AND v >= 25", 1, 5, Some(1)),
+                ("region = 'eu' AND v >= 25 AND w IS NOT NULL", 1, 5, Some(2)),
+                ("region = 'eu' AND v IN (23, 26, 99)", 1, 5, Some(1)),
+                ("region = 'eu' AND seq <= 2 AND v IS NULL", 1, 3, Some(1)),
+                (
+                    "region = 'eu' AND seq > 0 AND seq < 3 AND w > 0",
+                    1,
+                    2,
+                    Some(1),
+                ),
+                ("region = 'eu' AND seq = 3 AND w = 8", 1, 1, Some(1)),
+                (
+                    "region = 'eu' AND seq IN (1, 3, 9) AND v >= 0",
+                    3,
+                    2,
+                    Some(1),
+                ),
+                ("region IN ('eu', 'us') AND v < 400", 2, 7, Some(1)),
+                ("region = 'eu' AND x >= 0.0", 1, 5, Some(1)),
+                ("region = 'eu' AND x > 0.0", 1, 5, Some(1)),
+                ("region = 'eu' AND x < 1.5 AND w IS NOT NULL", 1, 5, Some(2)),
+                ("region = 'eu' AND x IS NULL", 1, 5, Some(1)),
+                ("region = '' AND v = 1", 1, 1, Some(1)),
+                ("region = 'eu\0x' AND w <= 100", 1, 1, Some(1)),
+                ("region = 'missing' AND v >= 0", 1, 0, Some(1)),
+                (unstorable.as_str(), 0, 0, None),
+                ("v >= 25", 1, 13, Some(1)),
+                ("x >= 0.0 AND w IS NOT NULL", 1, 13, Some(2)),
+            ],
+        )
+        .await;
+        fixture
+            .check(
+                "SELECT w, COUNT(*), SUM(v) FROM c WHERE region = 'eu' AND v >= 25 \
+                 GROUP BY w ORDER BY w",
+                1,
+            )
+            .await;
+
+        // No key holds the unstorable region, so its job has no range to read. It keeps the
+        // check on v and sends it nowhere, so no row is checked.
+        let explain = values(
+            fixture.context.datafusion(),
+            &format!("EXPLAIN SELECT COUNT(*), SUM(v) FROM c WHERE {unstorable}"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            explain.iter().any(|row| {
+                let plan = row[1].to_string();
+                plan.contains("KvAggregateExec")
+                    && plan.contains("exact=false, row_recheck=false, ranges=0, ")
+            }),
+            "a job that reads nothing must report no row check: {explain:?}"
+        );
+
+        // CASE arms that divide by the same zero share one argument, so the aggregate is
+        // reduced with a check on v alone.
+        fixture
+            .check(
+                "SELECT MIN(CASE WHEN v = 25 THEN x / -0.0 WHEN v = 26 THEN x / -0.0 END) \
+                 FROM c WHERE region = 'eu'",
+                1,
+            )
+            .await;
+
+        // Arms that divide by zeros of opposite sign give infinities of opposite sign, so they
+        // are different arguments and the aggregate stays in DataFusion.
+        let sql = "SELECT MIN(CASE WHEN v = 25 THEN x / 0.0 WHEN v = 26 THEN x / -0.0 END) \
+                   FROM c WHERE region = 'eu'";
+        fixture.rows.reductions.lock().unwrap().clear();
+        let native = values(&fixture.native, sql).await.unwrap();
+        assert_eq!(native, [[ScalarValue::Float64(Some(f64::NEG_INFINITY))]]);
+        assert_eq!(
+            values(fixture.context.datafusion(), sql).await.unwrap(),
+            native,
+            "{sql}"
+        );
+        assert!(
+            fixture.rows.reductions.lock().unwrap().is_empty(),
+            "arms with different values must not share one reducer argument: {sql}"
+        );
+
+        // The ranges of these predicates admit rows that fail a constraint on seq, and the
+        // worker cannot read seq from the key, so aggregation stays in DataFusion.
+        for sql in [
+            "SELECT COUNT(*), SUM(v) FROM c WHERE region IN ('eu', 'us') AND seq <= 2",
+            "SELECT COUNT(*), SUM(v) FROM c WHERE seq <= 2",
+            "SELECT COUNT(*), SUM(v) FROM c WHERE seq = 1 AND v >= 1",
+        ] {
+            fixture.rows.reductions.lock().unwrap().clear();
+            assert_eq!(
+                values(fixture.context.datafusion(), sql).await.unwrap(),
+                values(&fixture.native, sql).await.unwrap(),
+                "{sql}"
+            );
+            assert!(
+                fixture.rows.reductions.lock().unwrap().is_empty(),
+                "a constraint the ranges leave open must not lose its check: {sql}"
+            );
+        }
+
+        // Every key column of this table has a fixed width, so the worker can read the ones
+        // the ranges leave open: a column after a range or an IN list, and a column after an
+        // unconstrained one.
+        let grid: Vec<(i64, i64, i64)> = (0..3)
+            .flat_map(|a| (1..4).flat_map(move |b| (2..5).map(move |c| (a, b, c))))
+            .collect();
+        let floats = [
+            Some(f64::NAN),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.5),
+            None,
+            Some(-1.0),
+            Some(f64::INFINITY),
+        ];
+        let value = |&(a, b, c): &(i64, i64, i64)| a * 100 + b * 10 + c;
+        let float = |idx: usize| floats[idx % floats.len()];
+        fixture
+            .install_indexed_table(
+                "grid",
+                vec![
+                    TableColumnConfig::new("a", DataType::Int64, false),
+                    TableColumnConfig::new("b", DataType::Int64, false),
+                    TableColumnConfig::new("c", DataType::Int64, false),
+                    TableColumnConfig::new("v", DataType::Int64, false),
+                    TableColumnConfig::new("x", DataType::Float64, true),
+                ],
+                &["a", "b", "c"],
+                vec![],
+                grid.iter()
+                    .enumerate()
+                    .map(|(idx, key)| KvRow {
+                        values: vec![
+                            CellValue::Int64(key.0),
+                            CellValue::Int64(key.1),
+                            CellValue::Int64(key.2),
+                            CellValue::Int64(value(key)),
+                            float(idx).map_or(CellValue::Null, CellValue::Float64),
+                        ],
+                    })
+                    .collect(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(grid.iter().map(|key| key.0))),
+                    Arc::new(Int64Array::from_iter_values(grid.iter().map(|key| key.1))),
+                    Arc::new(Int64Array::from_iter_values(grid.iter().map(|key| key.2))),
+                    Arc::new(Int64Array::from_iter_values(grid.iter().map(value))),
+                    Arc::new(Float64Array::from_iter((0..grid.len()).map(float))),
+                ],
+            )
+            .await;
+        check_worker_filters(
+            &fixture,
+            "grid",
+            &["COUNT(*), SUM(v)", "MIN(v), COUNT(x)"],
+            &[
+                ("a = 1 AND b = 2 AND c = 3", 1, 1, None),
+                ("a = 1 AND b = 2 AND c >= 3", 1, 2, None),
+                ("a = 1 AND v >= 123", 1, 9, Some(1)),
+                ("a = 1 AND b >= 2 AND c = 3", 1, 6, Some(1)),
+                ("a = 1 AND b IN (1, 3) AND c >= 3", 2, 6, Some(1)),
+                ("a IN (1, 2) AND b = 2", 2, 18, Some(1)),
+                ("a >= 1 AND b = 2 AND c = 3", 1, 18, Some(2)),
+                ("a = 1 AND c = 3", 1, 9, Some(1)),
+                ("b = 2", 1, 27, Some(1)),
+                ("a > 0 AND a < 2 AND b >= 2 AND v < 1000", 1, 6, Some(1)),
+                ("a = 1 AND b = 2 AND c >= 3 AND x >= 0.0", 1, 2, Some(1)),
+                (
+                    "a = 1 AND b = 2 AND c IN (2, 4) AND x IS NULL",
+                    2,
+                    2,
+                    Some(1),
+                ),
+                ("a = 2 AND b <= 2 AND x > 0.0 AND v >= 212", 1, 6, Some(2)),
+            ],
+        )
+        .await;
+    }
+
+    /// Installs the table `events` with primary key `(tenant, id)`, `rows` rows, an index on the
+    /// text column `status` that covers `amount`, and an index on `kind` that covers nothing
+    /// more. A worker reads no key column behind `status`, and every key column behind `kind`.
+    async fn install_events(fixture: &Fixture, rows: i64) {
+        let statuses = ["open", "held", "closed"];
+        let scores = [
+            Some(f64::NAN),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.5),
+            None,
+            Some(-1.0),
+        ];
+        let tenant = |row: i64| row / (rows / 3);
+        let status = |row: i64| statuses[row as usize % 3];
+        let amount = |row: i64| (row % 5 != 0).then_some(row * 10);
+        let score = |row: i64| scores[row as usize % 6];
+        fixture
+            .install_indexed_table(
+                "events",
+                vec![
+                    TableColumnConfig::new("tenant", DataType::Int64, false),
+                    TableColumnConfig::new("id", DataType::Int64, false),
+                    TableColumnConfig::new("status", DataType::Utf8, false),
+                    TableColumnConfig::new("kind", DataType::Int64, false),
+                    TableColumnConfig::new("amount", DataType::Int64, true),
+                    TableColumnConfig::new("score", DataType::Float64, true),
+                ],
+                &["tenant", "id"],
+                vec![
+                    IndexSpec::new("status_idx", vec!["status".to_string()])
+                        .unwrap()
+                        .with_cover_columns(vec!["amount".to_string()]),
+                    IndexSpec::new("kind_idx", vec!["kind".to_string()]).unwrap(),
+                ],
+                (0..rows)
+                    .map(|row| KvRow {
+                        values: vec![
+                            CellValue::Int64(tenant(row)),
+                            CellValue::Int64(row),
+                            CellValue::Utf8(status(row).to_string()),
+                            CellValue::Int64(row % 4),
+                            amount(row).map_or(CellValue::Null, CellValue::Int64),
+                            score(row).map_or(CellValue::Null, CellValue::Float64),
+                        ],
+                    })
+                    .collect(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values((0..rows).map(tenant))),
+                    Arc::new(Int64Array::from_iter_values(0..rows)),
+                    Arc::new(StringArray::from_iter_values((0..rows).map(status))),
+                    Arc::new(Int64Array::from_iter_values((0..rows).map(|row| row % 4))),
+                    Arc::new(Int64Array::from_iter((0..rows).map(amount))),
+                    Arc::new(Float64Array::from_iter((0..rows).map(score))),
+                ],
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn index_jobs_check_only_the_constraints_index_ranges_leave_open() {
+        let fixture = Fixture::new().await;
+        install_events(&fixture, 12).await;
+
+        // The bounds of a status range fix status, then bound tenant, and bound id once tenant
+        // is fixed. The worker cannot read tenant or id behind the text key, and does not have
+        // to. It checks the covered amount alone.
+        check_worker_filters(
+            &fixture,
+            "events",
+            &["COUNT(*), SUM(amount)", "MIN(amount)"],
+            &[
+                ("status = 'open'", 1, 4, None),
+                ("status = 'open' AND tenant = 1", 1, 1, None),
+                ("status = 'held' AND tenant = 1 AND id >= 5", 1, 1, None),
+                ("status IN ('open', 'held') AND tenant >= 1", 2, 5, None),
+                ("status = 'open' AND amount >= 20", 1, 4, Some(1)),
+                (
+                    "status = 'held' AND tenant = 1 AND amount IS NOT NULL",
+                    1,
+                    2,
+                    Some(1),
+                ),
+            ],
+        )
+        .await;
+        fixture
+            .check(
+                "SELECT amount, COUNT(*) FROM events WHERE status = 'held' AND tenant = 1 \
+                 GROUP BY amount ORDER BY amount",
+                1,
+            )
+            .await;
+
+        // Every key column behind the fixed-width kind key is readable, so the worker checks
+        // the ones the bounds leave open: id behind a free tenant, and tenant behind a kind
+        // range.
+        check_worker_filters(
+            &fixture,
+            "events",
+            &["COUNT(*), MAX(id)", "MIN(tenant)"],
+            &[
+                ("kind = 3 AND tenant = 1", 1, 1, None),
+                ("kind = 3 AND tenant >= 1", 1, 2, None),
+                ("kind = 3 AND id >= 5", 1, 3, Some(1)),
+                ("kind >= 2 AND tenant = 1", 1, 5, Some(1)),
+            ],
+        )
+        .await;
+
+        // The status index does not cover score, so this job reads the primary key. Its ranges
+        // enforce tenant, and the worker checks status in the row.
+        check_worker_filters(
+            &fixture,
+            "events",
+            &["MAX(score)"],
+            &[("status = 'open' AND tenant = 1", 1, 4, Some(1))],
+        )
+        .await;
+
+        // The bounds leave these constraints on id and tenant open, and the worker cannot read
+        // either behind the text key, so aggregation stays in DataFusion.
+        for sql in [
+            "SELECT COUNT(*), SUM(amount) FROM events WHERE status = 'open' AND id >= 5",
+            "SELECT COUNT(*), SUM(amount) FROM events WHERE status = 'open' AND tenant IN (0, 2)",
+        ] {
+            fixture.rows.reductions.lock().unwrap().clear();
+            assert_eq!(
+                values(fixture.context.datafusion(), sql).await.unwrap(),
+                values(&fixture.native, sql).await.unwrap(),
+                "{sql}"
+            );
+            assert!(
+                fixture.rows.reductions.lock().unwrap().is_empty(),
+                "a constraint the ranges leave open must not lose its check: {sql}"
+            );
+        }
+
+        // EXPLAIN reports a job as exact when its ranges enforce the whole predicate, and a row
+        // check when the job sends a worker filter.
+        for (predicate, reported) in [
+            (
+                "status = 'open' AND tenant = 1",
+                "exact=true, row_recheck=false, ranges=1, ",
+            ),
+            (
+                "status = 'open' AND amount >= 20",
+                "exact=false, row_recheck=true, ranges=1, ",
+            ),
+        ] {
+            let explain = values(
+                fixture.context.datafusion(),
+                &format!("EXPLAIN SELECT COUNT(*), SUM(amount) FROM events WHERE {predicate}"),
+            )
+            .await
+            .unwrap();
+            assert!(
+                explain.iter().any(|row| {
+                    let plan = row[1].to_string();
+                    plan.contains("mode=secondary_index(status_idx, lexicographic)")
+                        && plan.contains(reported)
+                }),
+                "{predicate} must report {reported}: {explain:?}"
+            );
+        }
+
+        // A z-order key interleaves its columns, so its ranges enforce neither bound and the
+        // worker checks both.
+        let points: Vec<(i64, i64)> = (0..5).flat_map(|x| (0..5).map(move |y| (x, y))).collect();
+        fixture
+            .install_indexed_table(
+                "points",
+                vec![
+                    TableColumnConfig::new("id", DataType::Int64, false),
+                    TableColumnConfig::new("x", DataType::Int64, false),
+                    TableColumnConfig::new("y", DataType::Int64, false),
+                ],
+                &["id"],
+                vec![IndexSpec::z_order("xy", vec!["x".to_string(), "y".to_string()]).unwrap()],
+                points
+                    .iter()
+                    .map(|&(x, y)| KvRow {
+                        values: vec![
+                            CellValue::Int64(x * 5 + y),
+                            CellValue::Int64(x),
+                            CellValue::Int64(y),
+                        ],
+                    })
+                    .collect(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        points.iter().map(|&(x, y)| x * 5 + y),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(
+                        points.iter().map(|point| point.0),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(
+                        points.iter().map(|point| point.1),
+                    )),
+                ],
+            )
+            .await;
+        fixture.rows.reductions.lock().unwrap().clear();
+        fixture
+            .check_reduced(
+                "SELECT COUNT(*), SUM(id) FROM points WHERE x >= 1 AND x <= 2 AND y >= 1 AND y <= 2",
+            )
+            .await;
+        let requests = fixture.rows.reductions.lock().unwrap();
+        assert!(
+            !requests.is_empty()
+                && requests.iter().all(|request| {
+                    request
+                        .params
+                        .filter
+                        .as_option()
+                        .is_some_and(|filter| filter.checks.len() == 2)
+                }),
+            "a z-order job must keep the whole worker filter: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_filters_keep_the_checks_key_ranges_do_not_enforce() {
+        let fixture = Fixture::new().await;
+        for (sql, checks) in [
+            (
+                "SELECT COUNT(*), SUM(amount) FROM orders WHERE id >= 2",
+                None,
+            ),
+            (
+                "SELECT COUNT(*), SUM(amount) FROM orders WHERE id >= 2 AND status = 'open'",
+                Some(1),
+            ),
+            (
+                "SELECT COUNT(*), SUM(amount) FROM orders WHERE status = 'open'",
+                Some(1),
+            ),
+        ] {
+            fixture.check(sql, 1).await;
+            let requests = fixture.rows.reductions.lock().unwrap();
+            assert_eq!(
+                requests[0]
+                    .params
+                    .filter
+                    .as_option()
+                    .map(|filter| filter.checks.len()),
+                checks,
+                "the worker must check every constraint the ranges leave open: {sql}"
+            );
+        }
+
+        // The primary key alone would enforce this predicate. The planner reads the index on b,
+        // and its ranges enforce the bound on b only, so they also hold rows of other a values
+        // and the worker checks a.
+        let pairs = [(1, 1), (1, 2), (1, 3), (2, 2), (2, 3)];
+        fixture
+            .install_indexed_table(
+                "pairs",
+                vec![
+                    TableColumnConfig::new("a", DataType::Int64, false),
+                    TableColumnConfig::new("b", DataType::Int64, false),
+                    TableColumnConfig::new("v", DataType::Int64, false),
+                ],
+                &["a", "b"],
+                vec![IndexSpec::new("b_idx", vec!["b".to_string()])
+                    .unwrap()
+                    .with_cover_columns(vec!["v".to_string()])],
+                pairs
+                    .iter()
+                    .map(|&(a, b)| KvRow {
+                        values: vec![
+                            CellValue::Int64(a),
+                            CellValue::Int64(b),
+                            CellValue::Int64(a * 10 + b),
+                        ],
+                    })
+                    .collect(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        pairs.iter().map(|pair| pair.0),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(
+                        pairs.iter().map(|pair| pair.1),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(
+                        pairs.iter().map(|&(a, b)| a * 10 + b),
+                    )),
+                ],
+            )
+            .await;
+        let sql = "SELECT COUNT(*), SUM(v) FROM pairs WHERE a = 1 AND b >= 2";
+        fixture.check(sql, 1).await;
+        assert_eq!(fixture.rows.scanned_rows.load(AtomicOrdering::Relaxed), 4);
+        assert_eq!(
+            fixture.rows.reductions.lock().unwrap()[0]
+                .params
+                .filter
+                .as_option()
+                .map(|filter| filter.checks.len()),
+            Some(1),
+            "the worker must check the constraint the index ranges leave open: {sql}"
+        );
     }
 }
