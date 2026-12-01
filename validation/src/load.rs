@@ -1,7 +1,7 @@
 //! Exoware load generator.
 //!
 //! Usage:
-//!   validation load --url http://localhost:8080 --keys 10000
+//!   validation load --store-url http://localhost:8080 --keys 10000
 
 use crate::{
     client::{build_client, ClientArgs, ClientConfig},
@@ -309,7 +309,7 @@ mod tests {
     fn sample_args() -> Args {
         Args {
             client: ClientArgs {
-                url: "http://localhost:8080/".to_string(),
+                store_url: "http://localhost:8080/".to_string(),
                 read_retry_attempts: NonZeroUsize::new(3).unwrap(),
                 request_compression: RequestCompression::default(),
             },
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn config_normalizes_url() {
         let config = Config::try_from(sample_args()).expect("load args should be valid");
-        assert_eq!(config.client.endpoint(), "http://localhost:8080");
+        assert_eq!(config.client.store_url(), "http://localhost:8080");
     }
 
     #[test]
@@ -359,7 +359,7 @@ mod tests {
     async fn load_reports_incomplete_without_retrying_permanent_ingest_errors() {
         let (url, puts) = spawn_ingest_harness(IngestFault::AlwaysInvalidArgument).await;
         let mut args = sample_args();
-        args.client.url = url;
+        args.client.store_url = url;
         args.keys = NonZeroU64::new(4).unwrap();
         args.batch_size = NonZeroUsize::new(2).unwrap();
         args.concurrency = NonZeroUsize::new(2).unwrap();
@@ -382,7 +382,7 @@ mod tests {
     async fn load_limits_large_batches_to_each_workers_remaining_keys() {
         let (url, puts) = spawn_ingest_harness(IngestFault::UnavailableFirst(0)).await;
         let mut args = sample_args();
-        args.client.url = url;
+        args.client.store_url = url;
         args.keys = NonZeroU64::new(2).unwrap();
         args.concurrency = NonZeroUsize::new(2).unwrap();
         args.batch_size = NonZeroUsize::MAX;
@@ -395,7 +395,7 @@ mod tests {
     async fn load_recovers_after_transient_ingest_failures() {
         let (url, puts) = spawn_ingest_harness(IngestFault::UnavailableFirst(3)).await;
         let mut args = sample_args();
-        args.client.url = url;
+        args.client.store_url = url;
         args.keys = NonZeroU64::new(4).unwrap();
         args.batch_size = NonZeroUsize::new(2).unwrap();
         args.concurrency = NonZeroUsize::new(1).unwrap();
@@ -412,7 +412,7 @@ mod tests {
     async fn load_stops_after_an_exhausted_batch() {
         let (url, puts) = spawn_ingest_harness(IngestFault::AlwaysUnavailable).await;
         let mut args = sample_args();
-        args.client.url = url;
+        args.client.store_url = url;
         args.keys = NonZeroU64::new(4).unwrap();
         args.batch_size = NonZeroUsize::new(2).unwrap();
         args.concurrency = NonZeroUsize::new(1).unwrap();

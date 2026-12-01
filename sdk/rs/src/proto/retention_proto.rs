@@ -1,7 +1,7 @@
 //! Parse protobuf retention messages into `retention` domain types.
 //!
-//! Parsing is authoritative: `buf.validate` annotations on the proto are
-//! documentation.
+//! Conversion is authoritative: it rejects a zero `keep_latest` count. The
+//! `buf.validate` annotations on the proto are documentation.
 
 use crate::{
     log::retention::v1::{
@@ -13,9 +13,7 @@ use crate::{
 use buffa::MessageView;
 use std::num::NonZeroU64;
 
-pub fn parse_retention_policy_from_proto(
-    p: &ProtoRetentionPolicy,
-) -> Result<RetentionPolicy, String> {
+pub fn to_domain_retention_policy(p: &ProtoRetentionPolicy) -> Result<RetentionPolicy, String> {
     let Some(kind) = p.kind.as_ref() else {
         return Err("retention policy kind is required".to_string());
     };
@@ -34,7 +32,7 @@ pub fn parse_retention_policy_from_proto(
     Ok(policy)
 }
 
-pub fn retention_policy_to_proto(policy: &RetentionPolicy) -> ProtoRetentionPolicy {
+pub fn to_proto_retention_policy(policy: &RetentionPolicy) -> ProtoRetentionPolicy {
     let kind = match policy {
         RetentionPolicy::KeepLatest { count } => {
             retention_policy::Kind::KeepLatest(Box::new(RetentionKeepLatest {
@@ -62,8 +60,8 @@ pub fn retention_policy_to_proto(policy: &RetentionPolicy) -> ProtoRetentionPoli
     }
 }
 
-/// Parses a `SetRetention` RPC request. An absent `policy` clears the rule and
-/// maps to `Ok(None)`.
+/// Parses a `SetRetention` RPC request and validates a present policy. An absent
+/// `policy` clears the rule and maps to `Ok(None)`.
 pub fn parse_set_retention_request_view(
     req: &SetRetentionRequestView<'_>,
 ) -> Result<Option<RetentionPolicy>, String> {
@@ -73,7 +71,7 @@ pub fn parse_set_retention_request_view(
     let policy = policy_view
         .to_owned_message()
         .map_err(|error| error.to_string())?;
-    Ok(Some(parse_retention_policy_from_proto(&policy)?))
+    Ok(Some(to_domain_retention_policy(&policy)?))
 }
 
 #[cfg(test)]
@@ -91,8 +89,8 @@ mod tests {
             RetentionPolicy::GreaterThanOrEqual { threshold: 4 },
             RetentionPolicy::DropAll,
         ] {
-            let proto = retention_policy_to_proto(&expected);
-            let actual = parse_retention_policy_from_proto(&proto).expect("from proto");
+            let proto = to_proto_retention_policy(&expected);
+            let actual = to_domain_retention_policy(&proto).expect("from proto");
             assert_eq!(actual, expected);
         }
     }
@@ -100,7 +98,7 @@ mod tests {
     #[test]
     fn set_retention_view_with_policy_parses() {
         let request = crate::log::retention::v1::SetRetentionRequest {
-            policy: Some(retention_policy_to_proto(&RetentionPolicy::KeepLatest {
+            policy: Some(to_proto_retention_policy(&RetentionPolicy::KeepLatest {
                 count: NonZeroU64::new(2).unwrap(),
             }))
             .into(),
@@ -129,8 +127,32 @@ mod tests {
             ))),
             ..Default::default()
         };
-        let err = parse_retention_policy_from_proto(&proto).expect_err("count 0 rejected");
+        let err = to_domain_retention_policy(&proto).expect_err("count 0 rejected");
         assert!(err.contains("keep_latest count must be > 0"), "{err}");
+    }
+
+    /// A policy with a zero `keep_latest` count fails to parse.
+    #[test]
+    fn set_retention_view_rejects_invalid_policy() {
+        let request = crate::log::retention::v1::SetRetentionRequest {
+            policy: Some(ProtoRetentionPolicy {
+                kind: Some(retention_policy::Kind::KeepLatest(Box::new(
+                    RetentionKeepLatest {
+                        count: 0,
+                        ..Default::default()
+                    },
+                ))),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        let bytes = request.encode_to_vec();
+        let view = SetRetentionRequestView::decode_view(&bytes).expect("decode view");
+
+        let err = parse_set_retention_request_view(&view).expect_err("invalid policy");
+
+        assert!(err.contains("keep_latest count must be > 0"));
     }
 
     #[test]

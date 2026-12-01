@@ -144,7 +144,7 @@ export type KvFieldRef_ZOrderKeyField = Message<"store.query.v1.KvFieldRef.ZOrde
   fieldPosition: number;
 
   /**
-   * Bit widths of each dimension in the Z-order curve, in order.
+   * Byte widths of each dimension in the Z-order curve, in order.
    *
    * @generated from field: repeated uint32 field_widths = 3;
    */
@@ -487,7 +487,7 @@ export type KvPredicateConstraint = Message<"store.query.v1.KvPredicateConstrain
     case: "decimal128Range";
   } | {
     /**
-     * True if the field must be NULL.
+     * The field must be NULL. The value is ignored.
      *
      * @generated from field: bool is_null = 8;
      */
@@ -495,7 +495,7 @@ export type KvPredicateConstraint = Message<"store.query.v1.KvPredicateConstrain
     case: "isNull";
   } | {
     /**
-     * True if the field must be non-NULL.
+     * The field must be non-NULL. The value is ignored.
      *
      * @generated from field: bool is_not_null = 9;
      */
@@ -650,7 +650,7 @@ export const KvPredicateConstraint_FloatRangeSchema: GenMessage<KvPredicateConst
   messageDesc(file_store_v1_query, 4, 3);
 
 /**
- * Inclusive Decimal128 range (16-byte little-endian).
+ * Inclusive Decimal128 range (16-byte big-endian).
  *
  * @generated from message store.query.v1.KvPredicateConstraint.Decimal128Range
  */

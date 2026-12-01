@@ -34,8 +34,9 @@ impl From<RequestCompression> for ConnectRequestCompression {
 /// Shared SDK client CLI flags for validation commands.
 #[derive(clap::Args, Clone, Debug)]
 pub struct ClientArgs {
+    /// Store base URL.
     #[arg(long, default_value = "http://localhost:8080")]
-    pub url: String,
+    pub store_url: String,
     /// Max client read retry attempts for lookup/range calls.
     #[arg(long, default_value = "3")]
     pub read_retry_attempts: NonZeroUsize,
@@ -46,7 +47,7 @@ pub struct ClientArgs {
 
 impl ClientArgs {
     pub fn into_config(self) -> anyhow::Result<ClientConfig> {
-        Ok(ClientConfig::new(self.url, self.read_retry_attempts)?
+        Ok(ClientConfig::new(self.store_url, self.read_retry_attempts)?
             .with_request_compression(self.request_compression))
     }
 }
@@ -54,21 +55,21 @@ impl ClientArgs {
 /// Normalized SDK client settings shared by validation commands.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
-    endpoint: String,
+    store_url: String,
     read_retry_attempts: NonZeroUsize,
     request_compression: RequestCompression,
 }
 
 impl ClientConfig {
-    /// Builds a client config from CLI-style endpoint and retry inputs.
+    /// Builds a client config from CLI-style Store URL and retry inputs.
     pub fn new(
-        endpoint: impl Into<String>,
+        store_url: impl Into<String>,
         read_retry_attempts: NonZeroUsize,
     ) -> anyhow::Result<Self> {
-        let endpoint = normalize_endpoint(&endpoint.into());
-        validate_endpoint(&endpoint)?;
+        let store_url = normalize_store_url(&store_url.into());
+        validate_store_url(&store_url)?;
         Ok(Self {
-            endpoint,
+            store_url,
             read_retry_attempts,
             request_compression: RequestCompression::default(),
         })
@@ -80,9 +81,9 @@ impl ClientConfig {
         self
     }
 
-    /// Returns the normalized endpoint passed to the SDK client.
-    pub fn endpoint(&self) -> &str {
-        &self.endpoint
+    /// Returns the normalized Store URL passed to the SDK client.
+    pub fn store_url(&self) -> &str {
+        &self.store_url
     }
 
     /// Returns the maximum number of attempts for SDK reads.
@@ -99,7 +100,7 @@ impl ClientConfig {
 /// Constructs the SDK client used by load, bench, and validate commands.
 pub fn build_client(config: &ClientConfig) -> anyhow::Result<PrefixedStoreClient> {
     let client = StoreClient::builder()
-        .url(config.endpoint())
+        .url(config.store_url())
         .connect_request_compression(config.request_compression.into())
         .retry_config(
             RetryConfig::standard()
@@ -112,7 +113,7 @@ pub fn build_client(config: &ClientConfig) -> anyhow::Result<PrefixedStoreClient
     // Workload keys already embed a run namespace after a leading entropy byte so they remain
     // spread across physical shards. The identity prefix exposes the public logical API without
     // adding a fixed prefix that would defeat that distribution.
-    Ok(PrefixedStoreClient::empty(client))
+    Ok(client.unprefixed())
 }
 
 /// Ingest error codes that can self-resolve, so retrying the same batch is worthwhile.
@@ -152,20 +153,20 @@ pub(crate) fn is_transient_query_error(err: &ClientError) -> bool {
     }
 }
 
-fn validate_endpoint(endpoint: &str) -> anyhow::Result<()> {
-    let uri = endpoint
+fn validate_store_url(store_url: &str) -> anyhow::Result<()> {
+    let uri = store_url
         .parse::<http::Uri>()
-        .with_context(|| format!("invalid endpoint URL `{endpoint}`"))?;
+        .with_context(|| format!("invalid Store URL `{store_url}`"))?;
     ensure!(
         matches!(uri.scheme_str(), Some("http" | "https")),
-        "endpoint must use http:// or https://"
+        "Store URL must use http:// or https://"
     );
-    ensure!(uri.authority().is_some(), "endpoint must include a host");
+    ensure!(uri.authority().is_some(), "Store URL must include a host");
     Ok(())
 }
 
-fn normalize_endpoint(endpoint: &str) -> String {
-    endpoint.trim_end_matches('/').to_string()
+fn normalize_store_url(store_url: &str) -> String {
+    store_url.trim_end_matches('/').to_string()
 }
 
 #[cfg(test)]
@@ -195,34 +196,34 @@ mod tests {
     }
 
     #[test]
-    fn config_normalizes_endpoint() {
+    fn config_normalizes_store_url() {
         let config = ClientConfig::new("http://localhost:8080/", NonZeroUsize::new(3).unwrap())
             .expect("client config should parse");
-        assert_eq!(config.endpoint(), "http://localhost:8080");
+        assert_eq!(config.store_url(), "http://localhost:8080");
     }
 
     #[test]
-    fn config_preserves_endpoint_without_trailing_slash() {
+    fn config_preserves_store_url_without_trailing_slash() {
         let config = ClientConfig::new("http://localhost:8080", NonZeroUsize::new(3).unwrap())
             .expect("client config should parse");
-        assert_eq!(config.endpoint(), "http://localhost:8080");
+        assert_eq!(config.store_url(), "http://localhost:8080");
     }
 
     #[test]
-    fn config_rejects_relative_endpoint() {
+    fn config_rejects_relative_store_url() {
         let err = ClientConfig::new("not-a-url", NonZeroUsize::new(3).unwrap())
             .expect_err("relative URL should be rejected");
         assert!(err.to_string().contains("http:// or https://"));
     }
 
     #[test]
-    fn build_client_rejects_malformed_endpoint_without_panicking() {
+    fn build_client_rejects_malformed_store_url_without_panicking() {
         let config = ClientConfig {
-            endpoint: "http://[::1".to_string(),
+            store_url: "http://[::1".to_string(),
             read_retry_attempts: NonZeroUsize::new(3).unwrap(),
             request_compression: RequestCompression::default(),
         };
-        build_client(&config).expect_err("malformed endpoint should be rejected");
+        build_client(&config).expect_err("malformed Store URL should be rejected");
     }
 
     #[test]
