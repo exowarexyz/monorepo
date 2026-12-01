@@ -8,8 +8,8 @@ use commonware_runtime::{tokio as cw_tokio, Runner as _};
 use commonware_storage::{
     journal::contiguous::fixed::Config as FixedJournalConfig,
     merkle::{mmr, Location, Proof},
-    qmdb::any::{
-        unordered::{
+    qmdb::{
+        any::unordered::{
             fixed::{Db as LocalFixedUnorderedDb, Operation as FixedUnorderedOperation},
             variable::{Db as LocalUnorderedDb, Operation as UnorderedQmdbOperation},
         },
@@ -19,7 +19,6 @@ use commonware_storage::{
 };
 use commonware_utils::{NZUsize, NZU16, NZU64};
 use exoware_qmdb::MAX_OPERATION_SIZE;
-use exoware_sdk::PrefixedStoreClient;
 use std::num::NonZeroU64;
 
 type Digest = commonware_cryptography::sha256::Digest;
@@ -96,14 +95,7 @@ async fn build_variable_source() -> VariableSource {
                     .new_batch()
                     .write(b"alpha".to_vec(), Some(b"one".to_vec()))
                     .write(b"beta".to_vec(), Some(b"two".to_vec()));
-                batch
-                    .merkleize(
-                        &db,
-                        None::<Vec<u8>>,
-                        &mut commonware_storage::qmdb::floor::Proportional,
-                    )
-                    .await
-                    .expect("merkleize")
+                batch.merkleize(&db).await.expect("merkleize")
             };
             db = db.apply_batch(finalized).await.expect("apply");
 
@@ -144,11 +136,8 @@ async fn build_fixed_source() -> FixedSource {
             use commonware_runtime::{buffer::paged::CacheRef, Supervisor as _};
             let page_cache = CacheRef::new(NZU16!(64), NZUsize!(8));
             let cfg = commonware_storage::qmdb::any::Config {
-                merkle_config: common::merkle_config(
-                    "any_unordered_fixed_mmr_source",
-                    page_cache.clone(),
-                ),
-                journal_config: FixedJournalConfig {
+                merkle: common::merkle_config("any_unordered_fixed_mmr_source"),
+                log: FixedJournalConfig {
                     partition: "any_unordered_fixed_mmr_source-log".to_string(),
                     items_per_blob: NZU64!(8),
                     page_cache,
@@ -158,7 +147,7 @@ async fn build_fixed_source() -> FixedSource {
                 translator: TwoCap,
                 init_cache: None,
                 init_buffer: NZUsize!(1 << 21),
-                init_concurrency: (),
+                init_concurrency: NZUsize!(1),
             };
             let mut db: FixedDb =
                 FixedDb::init(context.child("any_unordered_fixed_mmr_source"), cfg, None)
@@ -174,14 +163,7 @@ async fn build_fixed_source() -> FixedSource {
                     .new_batch()
                     .write(alpha, Some(one))
                     .write(beta, Some(two));
-                batch
-                    .merkleize(
-                        &db,
-                        None::<Digest>,
-                        &mut commonware_storage::qmdb::floor::Proportional,
-                    )
-                    .await
-                    .expect("merkleize fixed")
+                batch.merkleize(&db).await.expect("merkleize fixed")
             };
             db = db.apply_batch(finalized).await.expect("apply fixed");
 
@@ -221,13 +203,12 @@ async fn test_unordered_round_trip() {
     let store_client = common::local_store_client().await;
     let source = build_variable_source().await;
 
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_operations::<mmr::Family, _>(&upload_client, &source.operations, &op_cfg())
         .await
         .expect("commit upload");
 
-    let qmdb_client =
-        VariableClient::new(PrefixedStoreClient::empty(store_client.clone()), op_cfg());
+    let qmdb_client = VariableClient::new(store_client.unprefixed(), op_cfg());
     let watermark = qmdb_client
         .latest_published_watermark()
         .await
@@ -235,12 +216,13 @@ async fn test_unordered_round_trip() {
     assert_eq!(watermark, Some(source.latest_location));
 
     let queried = qmdb_client
-        .query_many_at(
-            &[b"alpha".as_slice(), b"beta".as_slice()],
+        .get_many_at(
             source.latest_location,
+            &[b"alpha".to_vec(), b"beta".to_vec()],
+            None,
         )
         .await
-        .expect("query_many_at");
+        .expect("get_many_at");
     assert_eq!(
         queried[0].as_ref().and_then(|v| v.value.clone()),
         source.values[b"alpha".as_slice()]
@@ -267,27 +249,34 @@ async fn test_unordered_fixed_round_trip() {
     let store_client = common::local_store_client().await;
     let source = build_fixed_source().await;
 
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_operations::<mmr::Family, _>(&upload_client, &source.operations, &())
         .await
         .expect("commit fixed upload");
 
-    let qmdb_client = FixedClient::new(PrefixedStoreClient::empty(store_client.clone()), ());
+    let qmdb_client = FixedClient::new(store_client.unprefixed(), ());
     let watermark = qmdb_client
         .latest_published_watermark()
         .await
         .expect("watermark");
     assert_eq!(watermark, Some(source.latest_location));
 
-    let keys: Vec<Vec<u8>> = source.values.keys().cloned().collect();
+    let keys = source
+        .values
+        .keys()
+        .map(|key| {
+            commonware_codec::DecodeExt::decode(commonware_codec::Copying(key.as_slice()))
+                .expect("digest key")
+        })
+        .collect::<Vec<commonware_cryptography::sha256::Digest>>();
     let queried = qmdb_client
-        .query_many_at(&keys, source.latest_location)
+        .get_many_at(source.latest_location, &keys, None)
         .await
-        .expect("query_many_at fixed");
+        .expect("get_many_at fixed");
     for (key, value) in keys.iter().zip(queried.iter()) {
         assert_eq!(
             value.as_ref().and_then(|value| value.value),
-            source.values[key.as_slice()]
+            source.values[key.as_ref()]
         );
     }
 

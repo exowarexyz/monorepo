@@ -12,21 +12,18 @@ use commonware_runtime::{
 use commonware_storage::{
     merkle::{mmb, mmr, Graftable, Location, Proof},
     qmdb::{
-        any::{
-            ordered,
-            value::{FixedEncoding, ValueEncoding, VariableEncoding},
-        },
+        any::ordered,
         current::ordered::proof::constant::ExclusionProof,
         operation::Key as QmdbKey,
+        value::{FixedEncoding, ValueEncoding, VariableEncoding},
+        verify::ProofExt as _,
     },
 };
-use commonware_utils::{
-    bitmap::Readable as _, iter::zip_eq, sequence::FixedBytes, NZUsize, NZU16, NZU64,
-};
+use commonware_utils::{bitmap::Readable as _, iter::zip_eq, sequence::FixedBytes, NZUsize, NZU16};
 use exoware_qmdb::{
     adapter::upload::{
-        prepare_authenticated_range, recover_boundary_state, stage_authenticated_range,
-        stage_watermark, AuthenticatedOperationRange, UploadOperation,
+        prepare_authenticated_range, prepare_publication, stage_authenticated_range,
+        stage_watermark, AuthenticatedOperationRange, Publication, UploadOperation,
     },
     proof::VerifiedKeyLookup,
     service::{
@@ -36,9 +33,9 @@ use exoware_qmdb::{
             GetRangeRequest, GetRequest, SubscribeRequest,
         },
     },
-    CurrentBoundaryState, MAX_OPERATION_SIZE,
+    MAX_OPERATION_SIZE,
 };
-use exoware_sdk::{proto::PreferZstdHttpClient, PrefixedStoreClient, StoreWriteBatch};
+use exoware_sdk::{proto::PreferZstdHttpClient, StoreWriteBatch};
 use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 
 const N: usize = 32;
@@ -183,12 +180,15 @@ struct SourcePacket<F: Graftable> {
     encoded_operations: Vec<Vec<u8>>,
 }
 
-struct Snapshot<F: Graftable, Op, K, V> {
+/// The source database after a batch. A database without current state uploads the operation
+/// range in `packet`. A current database uploads `publications`. The publications cover the new
+/// operations, and in the first snapshot they start with the initial commit's publication.
+struct Snapshot<F: Graftable, K: QmdbKey, V, E: ValueEncoding> {
     root: Digest,
     ops_root: Digest,
-    operations: Vec<Op>,
-    packet: SourcePacket<F>,
-    boundary: Option<CurrentBoundaryState<Digest, N, F>>,
+    operations: Vec<Operation<F, K, E>>,
+    packet: Option<SourcePacket<F>>,
+    publications: Option<Vec<Publication<F, Digest, ordered::Update<K, E>, N>>>,
     activity: Option<Vec<bool>>,
     values: BTreeMap<K, V>,
 }
@@ -218,7 +218,7 @@ where
 
 async fn verify_snapshots<F, K, V, E>(
     case_name: &str,
-    snapshots: Vec<Snapshot<F, Operation<F, K, E>, K, V>>,
+    snapshots: Vec<Snapshot<F, K, V, E>>,
     all_keys: Vec<K>,
     op_cfg: <Operation<F, K, E> as Read>::Cfg,
     update_cfg: <ordered::Update<K, E> as Read>::Cfg,
@@ -235,12 +235,12 @@ async fn verify_snapshots<F, K, V, E>(
         Encode + Read<Cfg = (usize, <ordered::Update<K, E> as Read>::Cfg, V::Cfg)>,
 {
     assert_eq!(snapshots.len(), 2);
-    let is_current = snapshots[0].boundary.is_some();
+    let is_current = snapshots[0].publications.is_some();
     assert!(snapshots
         .iter()
-        .all(|snapshot| snapshot.boundary.is_some() == is_current));
+        .all(|snapshot| snapshot.publications.is_some() == is_current));
     let store = common::local_store_client().await;
-    let prefixed = PrefixedStoreClient::empty(store);
+    let prefixed = store.unprefixed();
     let native = Arc::new(
         exoware_qmdb::adapter::Ordered::<F, Sha256, K, V, N, E>::new(
             prefixed.clone(),
@@ -302,72 +302,114 @@ async fn verify_snapshots<F, K, V, E>(
         assert!(count > previous_count);
         let tip = Location::<F>::new(count as u64 - 1);
         let delta = snapshot.operations[previous_count..].to_vec();
-        let packet = &snapshot.packet;
-        assert_eq!(*packet.start_location, previous_count as u64);
-        assert_eq!(
-            packet.encoded_operations,
-            delta
-                .iter()
-                .map(|operation| operation.encode().to_vec())
-                .collect::<Vec<_>>()
-        );
-        let range = AuthenticatedOperationRange {
-            start_location: packet.start_location,
-            end_location: packet.proof.leaves,
-            inactive_peaks: packet.proof.inactive_peaks,
-            pinned_nodes: &packet.pinned_nodes,
-            encoded_operations: &packet.encoded_operations,
-        };
-        assert!(
-            prepare_authenticated_range::<F, Sha256, Operation<F, K, E>, Sequential>(
-                &range,
-                &wrong_root,
-                &op_cfg,
-                &Sequential,
-            )
-            .is_err()
-        );
-        let mut prepared =
-            prepare_authenticated_range::<F, Sha256, Operation<F, K, E>, Sequential>(
-                &range,
-                &snapshot.ops_root,
-                &op_cfg,
-                &Sequential,
-            )
-            .expect("prepare authenticated source range");
-        if let Some(boundary) = &snapshot.boundary {
-            prepared = prepared
-                .with_current_boundary::<Sha256, N>(boundary)
-                .expect("attach authenticated current boundary");
-        }
+        let encoded_delta = delta
+            .iter()
+            .map(|operation| operation.encode().to_vec())
+            .collect::<Vec<_>>();
         let mut data = StoreWriteBatch::new();
-        stage_authenticated_range(&prefixed, prepared, &mut data)
-            .expect("stage authenticated source range");
+        match &snapshot.publications {
+            // Current batches travel as encoded publications that tile the new operations and
+            // are verified after decoding against their own trusted roots.
+            Some(publications) => {
+                let mut next = Location::new(previous_count as u64);
+                for publication in publications {
+                    let decoded = common::round_trip_publication(publication, op_cfg.clone());
+                    assert_eq!(decoded.start_location, next);
+                    let end = *decoded.start_location as usize + decoded.operations.len();
+                    assert_eq!(
+                        decoded.operations.as_slice(),
+                        &snapshot.operations[*decoded.start_location as usize..end]
+                    );
+                    next = Location::new(end as u64);
+                    assert!(prepare_publication::<F, Sha256, _, _, N>(
+                        &decoded,
+                        &wrong_root,
+                        &Sequential
+                    )
+                    .is_err());
+                    let prepared = prepare_publication::<F, Sha256, _, _, N>(
+                        &decoded,
+                        &publication.root,
+                        &Sequential,
+                    )
+                    .expect("publication must prepare");
+                    stage_authenticated_range(&prefixed, prepared, &mut data)
+                        .expect("source publication must stage");
+                }
+                assert_eq!(*next as usize, count);
+                assert_eq!(
+                    publications
+                        .last()
+                        .expect("snapshot must carry a publication")
+                        .root,
+                    snapshot.root
+                );
+            }
+
+            // Without current state, the packet's operations and pins are authenticated against the
+            // source's operation-log root.
+            None => {
+                let packet = snapshot
+                    .packet
+                    .as_ref()
+                    .expect("operation-log snapshot must carry a packet");
+                assert_eq!(*packet.start_location, previous_count as u64);
+                assert_eq!(packet.encoded_operations, encoded_delta);
+                let range = AuthenticatedOperationRange {
+                    start_location: packet.start_location,
+                    end_location: packet.proof.leaves,
+                    inactive_peaks: packet.proof.inactive_peaks,
+                    pinned_nodes: &packet.pinned_nodes,
+                    encoded_operations: &packet.encoded_operations,
+                };
+                assert!(
+                    prepare_authenticated_range::<F, Sha256, Operation<F, K, E>, Sequential>(
+                        &range,
+                        &wrong_root,
+                        &op_cfg,
+                        &Sequential
+                    )
+                    .is_err()
+                );
+                let prepared = prepare_authenticated_range::<
+                    F,
+                    Sha256,
+                    Operation<F, K, E>,
+                    Sequential,
+                >(&range, &snapshot.ops_root, &op_cfg, &Sequential)
+                .expect("prepare authenticated source range");
+                stage_authenticated_range(&prefixed, prepared, &mut data)
+                    .expect("stage authenticated source range");
+            }
+        }
         let data_sequence = data
             .commit(prefixed.client())
             .await
             .expect("persist source proof rows");
-        let mut publication = StoreWriteBatch::new();
-        stage_watermark::<F>(&prefixed, tip, &mut publication)
+        let mut watermark = StoreWriteBatch::new();
+        stage_watermark::<F>(&prefixed, tip, &mut watermark)
             .expect("stage published source boundary");
-        publication
+        watermark
             .commit(prefixed.client())
             .await
             .expect("publish source boundary");
         assert_eq!(
-            native.ops_root_at(tip).await.expect("native ops root"),
+            native
+                .ops_root_at(tip, None)
+                .await
+                .expect("native ops root"),
             snapshot.ops_root
         );
         assert_eq!(
-            native.root_at(tip).await.expect("native root"),
+            native.root_at(tip, None).await.expect("native root"),
             snapshot.root
         );
 
         if count == snapshots.last().unwrap().operations.len() {
             let request = GetOperationRangeRequest {
                 tip: *tip,
-                start_location: *packet.start_location,
-                max_locations: packet.encoded_operations.len() as u32,
+                start_location: previous_count as u64,
+                max_locations: encoded_delta.len() as u32,
                 ..Default::default()
             };
             let response = common::operation_log_rpc_client(&url)
@@ -381,7 +423,7 @@ async fn verify_snapshots<F, K, V, E>(
                 &snapshot.root,
                 &request,
                 &response,
-                &packet.encoded_operations,
+                &encoded_delta,
             );
 
             if case_name.starts_with("test_current_ordered_variable_variable_keys_variable_values_")
@@ -548,7 +590,7 @@ async fn verify_snapshots<F, K, V, E>(
         }
         assert_ne!(snapshot.root, wrong_root);
         let queried = native
-            .query_many_at(&all_keys, tip)
+            .get_many_at(tip, &all_keys, None)
             .await
             .expect("native ordered lookup rows");
         for (key, row) in zip_eq(&all_keys, queried) {
@@ -601,25 +643,25 @@ async fn verify_snapshots<F, K, V, E>(
                 ..Default::default()
             };
             let proof = historical
-                .get_operation_range(request.clone(), &snapshot.root)
+                .operation_range(request.clone(), &snapshot.root)
                 .await
                 .expect("Connect historical range");
             assert_eq!(proof.root, snapshot.root);
             assert_eq!(proof.start_location, Location::new(start));
             assert_eq!(proof.operations, snapshot.operations[start as usize..]);
             assert!(historical
-                .get_operation_range(request, &wrong_root)
+                .operation_range(request, &wrong_root)
                 .await
                 .is_err());
-            let checkpoint = native
-                .operation_range_checkpoint(tip, Location::new(start), count as u32, None)
+            let native_proof = native
+                .operation_range_proof(tip, Location::new(start), count as u32, None)
                 .await
-                .expect("native checkpoint");
-            assert_eq!(checkpoint.ops_root, snapshot.ops_root);
-            assert_eq!(checkpoint.ops_root_witness.is_some(), is_current);
-            assert!(checkpoint.verify::<Sha256>());
+                .expect("native native_proof");
+            assert_eq!(native_proof.ops_root, snapshot.ops_root);
+            assert_eq!(native_proof.ops_root_witness.is_some(), is_current);
+            assert!(native_proof.verify::<Sha256>());
             assert_eq!(
-                checkpoint.encoded_operations,
+                native_proof.encoded_operations,
                 snapshot.operations[start as usize..]
                     .iter()
                     .map(|operation| operation.encode().to_vec())
@@ -629,7 +671,10 @@ async fn verify_snapshots<F, K, V, E>(
 
         if is_current {
             assert_eq!(
-                native.root_at(tip).await.expect("native current root"),
+                native
+                    .root_at(tip, None)
+                    .await
+                    .expect("native current root"),
                 snapshot.root
             );
             let request = GetCurrentOperationRangeRequest {
@@ -639,13 +684,13 @@ async fn verify_snapshots<F, K, V, E>(
                 ..Default::default()
             };
             let current = current_operations
-                .get_current_operation_range(request.clone(), &snapshot.root)
+                .current_operation_range(request.clone(), &snapshot.root)
                 .await
                 .expect("Connect current range");
             assert_eq!(current.operations, snapshot.operations);
             assert_eq!(current.root, snapshot.root);
             assert!(current_operations
-                .get_current_operation_range(request, &wrong_root)
+                .current_operation_range(request, &wrong_root)
                 .await
                 .is_err());
             let native_current = native
@@ -689,7 +734,8 @@ async fn verify_snapshots<F, K, V, E>(
                         assert_update(&one.operation, key, value);
                         assert!(lookup.get(tip, key, None, &wrong_root).await.is_err());
                     }
-                    (None, VerifiedKeyLookup::Miss { key: missed }) => {
+                    (None, VerifiedKeyLookup::Miss { root, key: missed }) => {
+                        assert_eq!(root, snapshot.root);
                         assert_eq!(&missed, key);
                     }
                     _ => panic!("lookup disagrees with source state"),
@@ -709,6 +755,7 @@ async fn verify_snapshots<F, K, V, E>(
                     .get_range(tip, cursor.clone(), None, 2, None, &wrong_root)
                     .await
                     .is_err());
+                assert_eq!(page.root, snapshot.root);
                 assert!(page.entries.len() <= 2);
                 for entry in page.entries {
                     let Operation::Update(update) = entry.operation else {
@@ -774,9 +821,18 @@ async fn verify_snapshots<F, K, V, E>(
                         assert_same_key_value(typed, direct)
                     }
                     (
-                        VerifiedKeyLookup::Miss { key: typed },
-                        VerifiedKeyLookup::Miss { key: direct },
-                    ) => assert_eq!(typed, direct),
+                        VerifiedKeyLookup::Miss {
+                            root: typed_root,
+                            key: typed,
+                        },
+                        VerifiedKeyLookup::Miss {
+                            root: direct_root,
+                            key: direct,
+                        },
+                    ) => {
+                        assert_eq!(typed_root, direct_root);
+                        assert_eq!(typed, direct);
+                    }
                     _ => panic!("typed and native lookups disagree"),
                 }
             }
@@ -810,6 +866,7 @@ async fn verify_snapshots<F, K, V, E>(
                 )
                 .await
                 .expect("native get_range");
+            assert_eq!(typed.root, direct.root);
             assert_eq!(typed.next_start_key, direct.next_start_key);
             assert_eq!(typed.entries.len(), direct.entries.len());
             for (typed, direct) in typed.entries.iter().zip(&direct.entries) {
@@ -838,9 +895,12 @@ async fn verify_snapshots<F, K, V, E>(
             assert_eq!(typed_ops.operations, native_ops.operations);
         } else {
             // Without current state the canonical root is the operations-log root
-            assert_eq!(native.root_at(tip).await.expect("root"), snapshot.ops_root);
+            assert_eq!(
+                native.root_at(tip, None).await.expect("root"),
+                snapshot.ops_root
+            );
             assert!(current_operations
-                .get_current_operation_range(
+                .current_operation_range(
                     GetCurrentOperationRangeRequest {
                         tip: *tip,
                         start_location: 0,
@@ -861,22 +921,19 @@ async fn verify_snapshots<F, K, V, E>(
 }
 
 macro_rules! capture_source_batch {
-    (any, $family:ty, $db:ident, $batch:ident) => {{
+    (any, $family:ty, $db:ident, $previous:ident, $batch:ident) => {{
         let (start_location, operations) = $batch.operations();
         let root = $batch.root();
         let proof = $batch.proof(&$db).expect("source batch proof before apply");
         let pinned_nodes = $batch
             .pinned_nodes(&$db)
             .expect("source batch pins before apply");
-        assert!(
-            commonware_storage::qmdb::verify::verify_proof_and_pinned_nodes::<Sha256, _, _>(
-                &proof,
-                start_location,
-                operations.as_slice(),
-                &pinned_nodes,
-                &root,
-            )
-        );
+        assert!(proof.verify_with_pinned_nodes::<Sha256, _>(
+            start_location,
+            operations.as_slice(),
+            &pinned_nodes,
+            &root,
+        ));
         Some(SourcePacket::<$family> {
             start_location,
             proof,
@@ -887,9 +944,18 @@ macro_rules! capture_source_batch {
                 .collect(),
         })
     }};
-    (current, $family:ty, $db:ident, $batch:ident) => {
-        None::<SourcePacket<$family>>
-    };
+    (current, $family:ty, $db:ident, $previous:ident, $batch:ident) => {{
+        // A new database's initial commit precedes its first batch.
+        let mut publications = Vec::new();
+        if $previous.is_empty() {
+            publications
+                .push(Publication::initial(&$db).expect("initial publication must be readable"));
+        }
+        publications.push(
+            Publication::from_batch(&$batch, &$db).expect("batch publication must be readable"),
+        );
+        publications
+    }};
 }
 
 macro_rules! source_snapshot {
@@ -904,14 +970,7 @@ macro_rules! source_snapshot {
             )
             .await
             .expect("source historical proof");
-        assert!(
-            commonware_storage::qmdb::verify::verify_proof::<Sha256, _, _>(
-                &proof,
-                Location::new(0),
-                &operations,
-                &root,
-            )
-        );
+        assert!(proof.verify::<Sha256, _>(Location::new(0), &operations, &root));
         let captured = $captured.expect("captured any batch proof");
         assert_eq!(
             captured.encoded_operations,
@@ -935,7 +994,7 @@ macro_rules! source_snapshot {
             assert_eq!(*captured.start_location, $previous.len() as u64);
             captured
         };
-        (root, root, operations, packet, None, None)
+        (root, root, operations, Some(packet), None, None)
     }};
     (current, $family:ty, $db:ident, $previous:ident, $captured:ident) => {{
         let root = $db.root();
@@ -949,69 +1008,16 @@ macro_rules! source_snapshot {
             )
             .await
             .expect("source historical proof");
-        assert!(
-            commonware_storage::qmdb::verify::verify_proof::<Sha256, _, _>(
-                &proof,
-                Location::new(0),
-                &operations,
-                &ops_root,
-            )
-        );
+        assert!(proof.verify::<Sha256, _>(Location::new(0), &operations, &ops_root));
         let activity = (0..*end)
             .map(|location| $db.bitmap().get_bit(location))
             .collect();
-        assert!($captured.is_none());
-        let boundary = recover_boundary_state::<$family, Sha256, _, N, _, _>(
-            if $previous.is_empty() {
-                None
-            } else {
-                Some($previous.as_slice())
-            },
-            &operations,
-            root,
-            0,
-            $db.ops_root_witness().await.expect("source root witness"),
-            |location| common::current_proof_chunk($db.range_proof(location, NZU64!(1))),
-        )
-        .await
-        .expect("recover source current boundary");
-        let start = Location::new($previous.len() as u64);
-        let (proof, packet_ops) = $db
-            .ops_historical_proof(
-                end,
-                start,
-                std::num::NonZeroU64::new(*end - *start).unwrap(),
-            )
-            .await
-            .expect("source current batch ops proof");
-        let pinned_nodes = $db
-            .pinned_nodes_at(start)
-            .await
-            .expect("source current batch pins");
-        assert!(
-            commonware_storage::qmdb::verify::verify_proof_and_pinned_nodes::<Sha256, _, _>(
-                &proof,
-                start,
-                &packet_ops,
-                &pinned_nodes,
-                &ops_root,
-            )
-        );
-        let packet = SourcePacket {
-            start_location: start,
-            proof,
-            pinned_nodes,
-            encoded_operations: packet_ops
-                .iter()
-                .map(|operation| operation.encode().to_vec())
-                .collect(),
-        };
         (
             root,
             ops_root,
             operations,
-            packet,
-            Some(boundary),
+            None,
+            Some($captured),
             Some(activity),
         )
     }};
@@ -1071,15 +1077,9 @@ macro_rules! variant_case {
                                 values.remove(&key);
                             }
                         }
-                        let finalized = batch
-                            .merkleize(
-                                &db,
-                                None::<$fixture::Value>,
-                                &mut commonware_storage::qmdb::floor::Proportional,
-                            )
-                            .await
-                            .expect("source merkleize");
-                        let captured = capture_source_batch!($state, $family, db, finalized);
+                        let finalized = batch.merkleize(&db).await.expect("source merkleize");
+                        let captured =
+                            capture_source_batch!($state, $family, db, previous, finalized);
                         let batch_root = finalized.root();
                         db = db.apply_batch(finalized).await.expect("source apply");
                         assert_eq!(db.root(), batch_root);
@@ -1090,7 +1090,7 @@ macro_rules! variant_case {
                                 values.get(&key).cloned()
                             );
                         }
-                        let (root, ops_root, operations, packet, boundary, activity) =
+                        let (root, ops_root, operations, packet, publications, activity) =
                             source_snapshot!($state, $family, db, previous, captured);
                         assert!(operations.starts_with(&previous));
                         previous = operations.clone();
@@ -1099,7 +1099,7 @@ macro_rules! variant_case {
                             ops_root,
                             operations,
                             packet,
-                            boundary,
+                            publications,
                             activity,
                             values: values.clone(),
                         });

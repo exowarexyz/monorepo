@@ -10,21 +10,18 @@ use crate::{
     service::proto::qmdb::v1::{GetRangeRequest, GetRangeResponse, OrderedKeyRangeServiceClient},
     QmdbError,
 };
-use bytes::Bytes;
-use commonware_codec::{Copying, Decode, DecodeExt, Encode, Read};
+use commonware_codec::{Copying, Encode, Read};
 use commonware_cryptography::Hasher;
 use commonware_storage::{
     merkle::Graftable,
     qmdb::{
-        any::{
-            ordered,
-            value::{ValueEncoding, VariableEncoding},
-        },
-        current::ordered::proof::constant::ExclusionProof,
+        any::ordered,
         operation::Key as QmdbKey,
+        value::{ValueEncoding, VariableEncoding},
     },
 };
 use connectrpc::client::{ClientConfig, ClientTransport};
+use exoware_sdk::proto::PreferZstdHttpClient;
 use http_body::Body;
 use std::{fmt::Display, marker::PhantomData, sync::Arc};
 
@@ -32,9 +29,9 @@ use std::{fmt::Display, marker::PhantomData, sync::Arc};
 pub struct KeyRangeClient<
     T,
     F: Graftable,
-    H: Hasher,
-    K: QmdbKey + commonware_codec::Codec,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    H,
+    K: QmdbKey,
+    V: Read,
     const N: usize,
     E: ValueEncoding<Value = V> = VariableEncoding<V>,
 > where
@@ -53,9 +50,8 @@ impl<T, F, H, K, V, const N: usize, E> Clone for KeyRangeClient<T, F, H, K, V, N
 where
     T: Clone,
     F: Graftable,
-    H: Hasher,
-    K: QmdbKey + commonware_codec::Codec,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    K: QmdbKey,
+    V: Read,
     E: ValueEncoding<Value = V>,
     ordered::Operation<F, K, E>: Read,
     ordered::Update<K, E>: Read,
@@ -72,21 +68,50 @@ where
     }
 }
 
+impl<F, H, K, V, const N: usize, E> KeyRangeClient<PreferZstdHttpClient, F, H, K, V, N, E>
+where
+    F: Graftable,
+    H: Hasher,
+    K: QmdbKey,
+    V: commonware_codec::Codec + Clone,
+    E: ValueEncoding<Value = V>,
+    ordered::Operation<F, K, E>: Encode + Read,
+    ordered::Update<K, E>: Read,
+{
+    /// Client for the endpoint at `base` over plaintext HTTP.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `base` is not a valid URI.
+    pub fn plaintext(
+        base: &str,
+        op_cfg: <ordered::Operation<F, K, E> as Read>::Cfg,
+        update_cfg: <ordered::Update<K, E> as Read>::Cfg,
+        key_cfg: K::Cfg,
+        value_cfg: V::Cfg,
+    ) -> Self {
+        Self::new(
+            PreferZstdHttpClient::plaintext(),
+            ClientConfig::new(base.parse().expect("qmdb uri")),
+            op_cfg,
+            update_cfg,
+            key_cfg,
+            value_cfg,
+        )
+    }
+}
+
 impl<T, F, H, K, V, const N: usize, E> KeyRangeClient<T, F, H, K, V, N, E>
 where
     T: ClientTransport,
-    T::ResponseBody: Body<Data = Bytes> + Unpin,
     <T::ResponseBody as Body>::Error: Display,
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    K: QmdbKey + commonware_codec::Codec,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    K: QmdbKey,
+    V: commonware_codec::Codec + Clone,
     E: ValueEncoding<Value = V>,
-    ordered::Operation<F, K, E>: Decode + Encode + Read,
+    ordered::Operation<F, K, E>: Encode + Read,
     ordered::Update<K, E>: Read,
-    ExclusionProof<F, K, E, H::Digest, N>:
-        Read<Cfg = (usize, <ordered::Update<K, E> as Read>::Cfg, V::Cfg)>,
 {
     pub fn new(
         transport: T,
@@ -166,14 +191,11 @@ fn verify_get_range_from_proto<F, H, K, V, const N: usize, E>(
 where
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    K: QmdbKey + commonware_codec::Codec,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    K: QmdbKey,
+    V: commonware_codec::Codec + Clone,
     E: ValueEncoding<Value = V>,
-    ordered::Operation<F, K, E>: Decode + Encode + Read,
+    ordered::Operation<F, K, E>: Encode + Read,
     ordered::Update<K, E>: Read,
-    ExclusionProof<F, K, E, H::Digest, N>:
-        Read<Cfg = (usize, <ordered::Update<K, E> as Read>::Cfg, V::Cfg)>,
 {
     let encoded_start_key = start_key;
     let encoded_end_key = end_key;
@@ -230,6 +252,7 @@ where
     .cloned();
 
     Ok(VerifiedKeyRange {
+        root: *root,
         entries,
         next_start_key,
     })

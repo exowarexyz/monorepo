@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Client, type StoreClient } from '@exowarexyz/sdk';
+import { StoreClient, type PrefixedStoreClient } from '@exowarexyz/sdk';
 import { Buffer } from 'buffer';
 import './App.css';
-import { QMDB_URL, SIMPLEX_URL, SIMPLEX_STORE_PREFIX, SQL_URL } from './env';
+import { QMDB_URL, SIMPLEX_STORE_URL, SIMPLEX_STORE_PREFIX, SQL_URL } from './env';
 import { LogPanel } from './LogPanel';
 import { QmdbPanel } from './QmdbPanel';
 import { SimplexPanel } from './SimplexPanel';
@@ -18,7 +18,7 @@ declare global {
 window.Buffer = Buffer;
 
 // Load environment variables from .env file
-const SIMULATOR_URL = import.meta.env.VITE_SIMULATOR_URL;
+const STORE_URL = import.meta.env.VITE_STORE_URL;
 const TOKEN = import.meta.env.VITE_TOKEN;
 
 interface Notification {
@@ -29,14 +29,13 @@ interface Notification {
 }
 
 function App() {
-  const [storeClient, setStoreClient] = useState<StoreClient | null>(null);
+  const [store, setStore] = useState<PrefixedStoreClient | null>(null);
   const [isConnected, setIsConnected] = useState(false);
   const [notifications, setNotifications] = useState<Notification[]>([]);
 
   useEffect(() => {
-    const client = new Client(SIMULATOR_URL, TOKEN);
-    const store = client.store();
-    setStoreClient(store);
+    const client = new StoreClient(STORE_URL, TOKEN);
+    setStore(client.unprefixed());
 
     testConnection(client).then((connected) => {
       if (!connected) {
@@ -46,7 +45,7 @@ function App() {
             id: Math.random().toString(36).slice(2, 11),
             type: 'error',
             title: 'Connection Failed',
-            message: 'Unable to connect to the simulator backend'
+            message: 'Unable to connect to the Store'
           }
         ]);
       }
@@ -75,9 +74,9 @@ function App() {
     setNotifications((prev) => prev.filter((n) => n.id !== id));
   };
 
-  const testConnection = async (client: Client) => {
+  const testConnection = async (client: StoreClient) => {
     try {
-      await client.store().query(undefined, undefined, 1);
+      await client.unprefixed().range(undefined, undefined, 1);
       setIsConnected(true);
       return true;
     } catch (e) {
@@ -114,12 +113,12 @@ function App() {
 
       <div className="primary-panels">
         <StorePanel
-          client={storeClient}
+          store={store}
           showNotification={showNotification}
           onConnectionLost={() => setIsConnected(false)}
         />
         <LogPanel
-          client={storeClient}
+          store={store}
           showNotification={showNotification}
           onConnectionLost={() => setIsConnected(false)}
           onConnectionRestored={() => setIsConnected(true)}
@@ -127,9 +126,9 @@ function App() {
       </div>
 
       {QMDB_URL && <QmdbPanel qmdbUrl={QMDB_URL} showNotification={showNotification} />}
-      {SIMPLEX_URL && (
+      {SIMPLEX_STORE_URL && (
         <SimplexPanel
-          simplexUrl={SIMPLEX_URL}
+          simplexStoreUrl={SIMPLEX_STORE_URL}
           storePrefix={SIMPLEX_STORE_PREFIX}
           showNotification={showNotification}
         />
