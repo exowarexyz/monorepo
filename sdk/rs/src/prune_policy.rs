@@ -135,7 +135,7 @@ impl Read for RetainPolicy {
         match u8::read(buf)? {
             0 => Ok(Self::KeepLatest {
                 count: NonZeroUsize::try_from(NonZeroU64::read(buf)?).map_err(|_| {
-                    CodecError::Invalid("RetainPolicy", "keep_latest count exceeds usize")
+                    CodecError::Invalid("RetainPolicy", "keep_latest count does not fit in usize")
                 })?,
             }),
             1 => Ok(Self::GreaterThan {

@@ -137,7 +137,11 @@ pub trait Query: Sequence {
 
 /// Prune mutation capability.
 pub trait Prune: Send + Sync + 'static {
-    /// Apply a validated prune policy document sequentially.
+    /// Store a validated prune policy document in place of the one stored before. A stored
+    /// policy also applies to keys written after this call. `Ok` means the backend has stored
+    /// the document. Pruning is best effort. Keys a policy selects can stay readable for a while,
+    /// and keys can still be removed for a while after a document replaces the policy that
+    /// selected them.
     fn apply_prune_policies(
         &self,
         document: PrunePolicyDocument,
@@ -300,16 +304,18 @@ pub trait Log: Sequence {
 
 /// Sequence-log retention capability (`log.retention.v1` SetRetention).
 ///
-/// Both methods return the oldest retained sequence after one synchronous
-/// enforcement (`None` when the log is empty / no floor).
+/// Both methods return the lowest sequence retained under the rule (`None`
+/// when the log is empty / no floor).
 pub trait Retention: Send + Sync + 'static {
-    /// Persist and apply `policy` as the retention rule, replacing any existing rule.
+    /// Store `policy` as the retention rule, replacing any existing rule. The batches below the
+    /// rule's floor are evicted. They can stay readable for a while after the call.
     fn set_retention(
         &self,
         policy: RetentionPolicy,
     ) -> impl Future<Output = Result<Option<u64>, String>> + Send;
 
-    /// Remove the persisted retention rule so later commits retain every batch.
+    /// Remove the persisted retention rule so later commits retain every batch. Clearing a rule
+    /// does not bring evicted batches back.
     fn clear_retention(&self) -> impl Future<Output = Result<Option<u64>, String>> + Send;
 }
 

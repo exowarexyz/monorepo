@@ -332,10 +332,10 @@ impl ScanProgress {
 /// A phase with less budget left than one page is allowed to take cannot see
 /// another request through, so the scan stops here.
 ///
-/// The wording opens with `range scan deadline exceeded`: `e2e-common.sh` in
-/// kv-mk1 greps for that phrase to classify a load-active witness failure as
-/// liveness lag rather than a safety violation. Every path that ends a scan for
-/// want of budget must produce it.
+/// The wording opens with `range scan deadline exceeded`. The hosted Store's
+/// end-to-end scripts grep for that phrase to classify a load-active witness
+/// failure as liveness lag rather than a safety violation. Every path that ends
+/// a scan for want of budget must produce it.
 fn budget_spent_detail(
     ctx: &ValidationCtx<'_>,
     remaining: Duration,
@@ -2047,8 +2047,8 @@ mod tests {
 
     /// A stall landing within one poll interval of the deadline ends the phase
     /// without any retry re-entering the scan, so the stall itself has to report
-    /// the spent budget. kv-mk1's `witness_failure_is_pure_visibility_lag` greps
-    /// for that phrase; without it a hung witness reads as a safety violation.
+    /// the spent budget. The hosted Store's end-to-end scripts grep for that
+    /// phrase. Without it a hung witness reads as a safety violation.
     #[tokio::test]
     async fn a_stall_that_spends_the_budget_reports_the_deadline_phrase() {
         let namespace = 42;
@@ -2142,7 +2142,7 @@ mod tests {
             RangeScanError::Permanent(err) => err.to_string(),
             other => panic!("an unaffordable budget is a permanent failure: {other:?}"),
         };
-        // kv-mk1's e2e log classifier greps for this phrase; see
+        // The hosted Store's end-to-end scripts grep for this phrase. See
         // `range_scan_deadline_error`.
         assert!(detail.contains("range scan deadline exceeded"));
         assert!(detail.contains("under the 10s one page is allowed"));
@@ -2415,16 +2415,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_config_accepts_value_size_at_explicit_kv_mk1_limit() {
-        let mut config = sample_config(crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE);
-        config.max_value_size = crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE;
+    fn validate_config_accepts_value_size_at_explicit_compat_limit() {
+        let mut config = sample_config(crate::value::COMPAT_MAX_VALUE_SIZE);
+        config.max_value_size = crate::value::COMPAT_MAX_VALUE_SIZE;
         assert!(validate_config(&config).is_ok());
     }
 
     #[test]
     fn validate_config_rejects_value_size_above_explicit_limit() {
-        let mut config = sample_config(crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE + 1);
-        config.max_value_size = crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE;
+        let mut config = sample_config(crate::value::COMPAT_MAX_VALUE_SIZE + 1);
+        config.max_value_size = crate::value::COMPAT_MAX_VALUE_SIZE;
         assert!(validate_config(&config).is_err());
     }
 

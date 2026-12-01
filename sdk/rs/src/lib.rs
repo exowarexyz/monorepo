@@ -2199,9 +2199,8 @@ impl StoreClient {
     }
 
     /// Install (`Some`) or clear (`None`) the sequence-log retention rule via
-    /// `log.retention.v1.SetRetention`. Returns the lowest retained sequence
-    /// after one synchronous enforcement of the new rule (`None` when the log is
-    /// empty / no floor exists yet).
+    /// `log.retention.v1.SetRetention`. Returns the lowest sequence retained
+    /// under the rule (`None` when the log is empty / no floor exists yet).
     async fn set_retention(
         &self,
         policy: Option<crate::retention::RetentionPolicy>,
@@ -2801,7 +2800,12 @@ impl<'a> Query<'a> {
 }
 
 impl<'a> Prune<'a> {
-    /// `store.prune.v1.Service.Prune` — apply each policy in turn.
+    /// Calls `store.prune.v1.Service.Prune` with `policies` under this client's key prefix. The
+    /// request replaces every policy the store holds, including policies sent under other key
+    /// prefixes, so send every policy that should hold in one request. A stored policy also
+    /// applies to keys written after the request. Pruning is best effort. Keys a policy selects
+    /// can stay readable for a while, and keys can still be removed for a while after a request
+    /// replaces the policy that selected them.
     pub async fn prune(
         &self,
         policies: &[crate::prune_policy::PrunePolicy],
@@ -2811,9 +2815,9 @@ impl<'a> Prune<'a> {
 }
 
 impl<'a> Stream<'a> {
-    /// `log.stream.v1.Service.Subscribe` — see `StreamSubscription::next`
+    /// Calls `log.stream.v1.Service.Subscribe`. See `StreamSubscription::next`
     /// for consuming delivered frames. `since_sequence_number = None` starts
-    /// live from the next Put; `Some(N)` replays retained batches before
+    /// live from the next Put. `Some(N)` replays retained batches before
     /// transitioning to live, and never delivers a batch below `N`, even when
     /// `N` is past the latest published batch. An evicted `since` returns a
     /// `ConnectError::out_of_range` carrying `ErrorInfo.reason = "BATCH_EVICTED"`.
@@ -2825,7 +2829,7 @@ impl<'a> Stream<'a> {
         self.c.subscribe(filter, since_sequence_number).await
     }
 
-    /// `log.stream.v1.Service.Get` — `Ok(None)` collapses the server's
+    /// Calls `log.stream.v1.Service.Get`. `Ok(None)` collapses the server's
     /// `BATCH_EVICTED` / `BATCH_NOT_FOUND` error details.
     pub async fn get_batch(&self, sequence_number: u64) -> Result<Option<StoreBatch>, ClientError> {
         self.c.get_batch(sequence_number).await
@@ -2834,11 +2838,11 @@ impl<'a> Stream<'a> {
 
 impl<'a> Retention<'a> {
     /// Install the sequence-log retention rule through
-    /// `log.retention.v1.Service.SetRetention`. The rule is persistent and
-    /// continuously enforced as the log grows, and eviction surfaces to
-    /// `log.stream.v1` subscribers as `BATCH_EVICTED`. Returns the lowest
-    /// retained sequence after one synchronous enforcement (`None` when the
-    /// log is empty / no floor exists yet).
+    /// `log.retention.v1.Service.SetRetention`. The rule is stored. Batches
+    /// below its floor are evicted, and they can stay readable for a while
+    /// after the call. Eviction surfaces to `log.stream.v1` subscribers as
+    /// `BATCH_EVICTED`. Returns the lowest sequence retained under the rule
+    /// (`None` when the log is empty / no floor exists yet).
     pub async fn set_retention(
         &self,
         policy: crate::retention::RetentionPolicy,
@@ -2847,8 +2851,9 @@ impl<'a> Retention<'a> {
     }
 
     /// Remove the sequence-log retention rule by sending
-    /// `log.retention.v1.Service.SetRetention` with no policy. Returns the
-    /// lowest retained sequence (`None` when the log is empty).
+    /// `log.retention.v1.Service.SetRetention` with no policy. Clearing a rule
+    /// does not bring evicted batches back. Returns the lowest retained
+    /// sequence (`None` when the log is empty).
     pub async fn clear_retention(&self) -> Result<Option<u64>, ClientError> {
         self.c.set_retention(None).await
     }
@@ -5147,7 +5152,8 @@ mod tests {
         let merged = prefix.prefix_selector(&logical).unwrap();
         assert_eq!(merged.prefix.as_ref(), &[0x05, 0x06, 0x07]);
 
-        // Reconstruct the codec EXACTLY as apply_key_prune_policy does.
+        // Rebuild the codec from the merged prefix, as the simulator does when it compiles a
+        // prune policy.
         let codec = Prefix::new(merged.prefix).unwrap();
 
         // Round-trip a real key through the reconstructed codec.

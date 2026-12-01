@@ -6,6 +6,11 @@ import "buf/validate/validate.proto";
 import "common/v1/kv.proto";
 
 service Service {
+  // Stores the request's policies in place of every policy stored before, so
+  // one request must carry every policy that should hold. A stored policy also
+  // applies to keys written after the request. Pruning is best effort. Keys a
+  // policy selects can stay readable for a while, and keys can still be removed
+  // for a while after a request replaces the policy that selected them.
   rpc Prune(PruneRequest) returns (PruneResponse);
 }
 
@@ -23,8 +28,8 @@ message PruneResponse {}
 message PolicyGroupBy {
   // Named capture groups from `common.kv.v1.Selector.payload_regex` whose
   // matched bytes are concatenated (length-prefixed) to form each group's
-  // identity. Must not contain duplicates. When empty, all matched keys
-  // belong to a single group.
+  // identity. Must not contain duplicates. When empty, each matched key is
+  // its own group.
   repeated string capture_groups = 1;
 }
 

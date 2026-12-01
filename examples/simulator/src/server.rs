@@ -1,6 +1,6 @@
 //! HTTP server entrypoints.
 
-use crate::{RocksConfig, RocksStore};
+use crate::{RocksConfig, RocksEngineConfig, RocksStore};
 use axum::{
     routing::get,
     serve::{Listener, ListenerExt},
@@ -8,7 +8,7 @@ use axum::{
 };
 use exoware_sdk::{transport::set_tcp_nodelay, PreferZstdLayer};
 use exoware_server::{connect_stack, AppState};
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{net::SocketAddr, num::NonZeroU32, path::Path, sync::Arc, time::Duration};
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
@@ -20,24 +20,30 @@ async fn health() -> &'static str {
 }
 
 /// Default for `--max-open-files`.
-pub const DEFAULT_MAX_OPEN_FILES: i32 = 16_384;
+pub const DEFAULT_MAX_OPEN_FILES: NonZeroU32 = NonZeroU32::new(16_384).unwrap();
 
-/// Store options for the served simulator. Every commit group adds a log and a state SST and
-/// log files are never merged, so RocksDB's open tables are capped at `max_open_files`. Under
-/// pressure the table cache closes the log files, which nothing reads, and keeps the state
-/// files every point read probes. The process open-file limit must cover the cap.
-fn store_config(max_open_files: i32) -> RocksConfig {
+/// Store options for the served simulator. Every commit group adds a log SST and a state SST. The
+/// log merge and state compaction reduce their number in the background, and RocksDB's cache of
+/// open tables is sized from `max_open_files` in case either falls behind. Under pressure the
+/// table cache closes the rarely read log files and keeps the state files every point read probes.
+/// The process open-file limit must cover `max_open_files`, and a table that is being read stays
+/// open beyond the cache.
+fn store_config(max_open_files: NonZeroU32) -> RocksConfig {
     if let Ok(limit) = rlimit::Resource::NOFILE.get_soft() {
-        if limit <= max_open_files as u64 {
+        if limit <= u64::from(max_open_files.get()) {
             warn!(
                 limit,
                 max_open_files, "open-file limit is below the open-table cap, raise ulimit -n"
             );
         }
     }
-    let mut config = RocksConfig::default();
-    config.db_options.set_max_open_files(max_open_files);
-    config
+    RocksConfig {
+        engine: RocksEngineConfig {
+            max_open_files: Some(max_open_files),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 /// The simulator's routes, shared by [`run`] and [`open_temp`] so tests serve the same stack.
@@ -53,7 +59,7 @@ fn app(engine: RocksStore) -> Router {
 pub async fn run(
     directory: &Path,
     port: u16,
-    max_open_files: i32,
+    max_open_files: NonZeroU32,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let app = app(RocksStore::open(
         directory,
@@ -75,11 +81,19 @@ pub async fn run(
 /// ([`RocksStore::open_owned`]), deleted only after the database has fully closed.
 pub async fn open_temp(
 ) -> Result<(tokio::task::JoinHandle<()>, String), Box<dyn std::error::Error + Send + Sync>> {
+    let (handle, url, _store) = open_temp_with_store().await?;
+    Ok((handle, url))
+}
+
+/// Like [`open_temp`], and also returns the server's store, so a test can reach what the API
+/// does not expose.
+pub async fn open_temp_with_store() -> Result<
+    (tokio::task::JoinHandle<()>, String, RocksStore),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let data_dir = tempfile::tempdir()?;
-    let app = app(RocksStore::open_owned(
-        data_dir,
-        Some(store_config(DEFAULT_MAX_OPEN_FILES)),
-    )?);
+    let store = RocksStore::open_owned(data_dir, Some(store_config(DEFAULT_MAX_OPEN_FILES)))?;
+    let app = app(store.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await?
         .tap_io(set_tcp_nodelay);
@@ -90,7 +104,7 @@ pub async fn open_temp(
             exoware_server::ingest::transport::serve(listener, app, std::future::pending()).await;
     });
     wait_for_health(&url).await?;
-    Ok((handle, url))
+    Ok((handle, url, store))
 }
 
 /// Poll until `GET {base}/health` succeeds (same contract as production query workers).

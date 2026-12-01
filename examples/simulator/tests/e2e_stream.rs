@@ -289,8 +289,8 @@ async fn replay_miss_after_retention_returns_batch_evicted() {
             .await
             .expect("put");
     }
-    // Install a keep-last-10 retention rule via the retention service; one synchronous
-    // enforcement reports 11 as the oldest retained sequence.
+    // Install a keep-last-10 retention rule via the retention service. The call reports 11 as
+    // the oldest retained sequence.
     let oldest = client
         .retention()
         .set_retention(RetentionPolicy::KeepLatest {
