@@ -19,7 +19,6 @@ use commonware_storage::{
 };
 use commonware_utils::{NZUsize, NZU16, NZU64};
 use exoware_qmdb::MAX_OPERATION_SIZE;
-use exoware_sdk::PrefixedStoreClient;
 use std::num::NonZeroU64;
 
 type Digest = commonware_cryptography::sha256::Digest;
@@ -204,13 +203,12 @@ async fn test_unordered_round_trip() {
     let store_client = common::local_store_client().await;
     let source = build_variable_source().await;
 
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_operations::<mmr::Family, _>(&upload_client, &source.operations, &op_cfg())
         .await
         .expect("commit upload");
 
-    let qmdb_client =
-        VariableClient::new(PrefixedStoreClient::empty(store_client.clone()), op_cfg());
+    let qmdb_client = VariableClient::new(store_client.unprefixed(), op_cfg());
     let watermark = qmdb_client
         .latest_published_watermark()
         .await
@@ -218,12 +216,13 @@ async fn test_unordered_round_trip() {
     assert_eq!(watermark, Some(source.latest_location));
 
     let queried = qmdb_client
-        .query_many_at(
-            &[b"alpha".as_slice(), b"beta".as_slice()],
+        .get_many_at(
             source.latest_location,
+            &[b"alpha".to_vec(), b"beta".to_vec()],
+            None,
         )
         .await
-        .expect("query_many_at");
+        .expect("get_many_at");
     assert_eq!(
         queried[0].as_ref().and_then(|v| v.value.clone()),
         source.values[b"alpha".as_slice()]
@@ -250,27 +249,34 @@ async fn test_unordered_fixed_round_trip() {
     let store_client = common::local_store_client().await;
     let source = build_fixed_source().await;
 
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_operations::<mmr::Family, _>(&upload_client, &source.operations, &())
         .await
         .expect("commit fixed upload");
 
-    let qmdb_client = FixedClient::new(PrefixedStoreClient::empty(store_client.clone()), ());
+    let qmdb_client = FixedClient::new(store_client.unprefixed(), ());
     let watermark = qmdb_client
         .latest_published_watermark()
         .await
         .expect("watermark");
     assert_eq!(watermark, Some(source.latest_location));
 
-    let keys: Vec<Vec<u8>> = source.values.keys().cloned().collect();
+    let keys = source
+        .values
+        .keys()
+        .map(|key| {
+            commonware_codec::DecodeExt::decode(commonware_codec::Copying(key.as_slice()))
+                .expect("digest key")
+        })
+        .collect::<Vec<commonware_cryptography::sha256::Digest>>();
     let queried = qmdb_client
-        .query_many_at(&keys, source.latest_location)
+        .get_many_at(source.latest_location, &keys, None)
         .await
-        .expect("query_many_at fixed");
+        .expect("get_many_at fixed");
     for (key, value) in keys.iter().zip(queried.iter()) {
         assert_eq!(
             value.as_ref().and_then(|value| value.value),
-            source.values[key.as_slice()]
+            source.values[key.as_ref()]
         );
     }
 
