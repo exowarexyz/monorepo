@@ -245,7 +245,7 @@ fn keys_threshold_retains_greater_than_or_equal_versions() {
     assert_eq!(get_value(&store, &v5).as_deref(), Some(b"v5".as_slice()));
 }
 
-/// A rule reads only the captures it uses, as kv-mk1 decides. `DropAll` removes a key whose
+/// A rule reads only the captures it uses. `DropAll` removes a key whose
 /// payload the regex matches whole, and a threshold reads the order value alone.
 #[test]
 fn retention_rules_ignore_unused_captures() {

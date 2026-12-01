@@ -9,8 +9,8 @@ use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt, Write};
 
 /// A sequence-log retention rule, interpreted directly over sequence numbers.
-/// A rule stays in force until it is replaced or cleared. Batches below its
-/// floor are evicted, and they can stay readable for a while.
+/// Batches below its floor are evicted, and they can stay readable for a
+/// while.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RetentionPolicy {
     /// Keep the newest `count` batches, sliding the retained window forward as

@@ -411,7 +411,8 @@ pub const __PRUNE_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::bu
 pub struct PolicyGroupBy {
     /// Named capture groups from `common.kv.v1.Selector.payload_regex` whose
     /// matched bytes are concatenated (length-prefixed) to form each group's
-    /// identity. Must not contain duplicates.
+    /// identity. Must not contain duplicates. When empty, each matched key is
+    /// its own group.
     ///
     /// Field 1: `capture_groups`
     #[serde(
@@ -2547,7 +2548,8 @@ pub mod __buffa {
         pub struct PolicyGroupByView<'a> {
             /// Named capture groups from `common.kv.v1.Selector.payload_regex` whose
             /// matched bytes are concatenated (length-prefixed) to form each group's
-            /// identity. Must not contain duplicates.
+            /// identity. Must not contain duplicates. When empty, each matched key is
+            /// its own group.
             ///
             /// Field 1: `capture_groups`
             pub capture_groups: ::buffa::RepeatedView<'a, &'a str>,
@@ -2782,7 +2784,8 @@ pub mod __buffa {
             }
             /// Named capture groups from `common.kv.v1.Selector.payload_regex` whose
             /// matched bytes are concatenated (length-prefixed) to form each group's
-            /// identity. Must not contain duplicates.
+            /// identity. Must not contain duplicates. When empty, each matched key is
+            /// its own group.
             ///
             /// Field 1: `capture_groups`
             #[must_use]

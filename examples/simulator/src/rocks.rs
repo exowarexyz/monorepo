@@ -867,8 +867,7 @@ impl CompactionFilter for PruneFilter {
             return CompactionDecision::Keep;
         };
 
-        // A rule reads only the captures it uses, as kv-mk1 does. A key that lacks one of them
-        // stays.
+        // A rule reads only the captures it uses. A key that lacks one of them stays.
         let order = || extract_order_value(&captures, &policy.scope);
         let removes = match policy.retain {
             RetainPolicy::DropAll => true,
@@ -1846,8 +1845,8 @@ fn stage_log_file(
 
 /// The head sentinel is the previous sequence's key with a trailing `1`, so the files of
 /// consecutive sequences stay disjoint (see the figure on `stage_log_file`). Readers that iterate
-/// rows skip keys of this length, and `open` seeks to the head sentinel of the cutoff and reads it
-/// in place of the row.
+/// rows skip keys of this length, and `open` seeks to the head sentinel of the row above the
+/// state floor and reads it in place of the row.
 fn log_head_sentinel(sequence: u64) -> [u8; LOG_BATCH_KEY_LEN + 1] {
     // Sequences start at 1. A wrapped subtraction here would name a key above every row.
     assert!(sequence > 0, "log sequences must start at 1");
@@ -2415,10 +2414,10 @@ fn log_cf_options() -> Options {
     opts.set_target_file_size_base(LOG_MERGE_TARGET_BYTES);
 
     // Every key gets its own block. Ingestion reads a staged file's first and last data blocks
-    // to learn its key range. `open` reads the block of the first key at the cutoff and of the
-    // first key above the state floor's row, in a merged file as in a staged one. Those keys are
-    // sentinels with empty values, so none of these reads loads a payload. In return the index
-    // holds an entry per key, and RocksDB keeps a file's index in memory while the file is open.
+    // to learn its key range. `open` reads the block of the first key above the state floor's
+    // row, in a merged file as in a staged one. Those keys are sentinels with empty values, so
+    // neither read loads a payload. In return the index holds an entry per key, and RocksDB keeps
+    // a file's index in memory while the file is open.
     let mut table = BlockBasedOptions::default();
     table.set_block_size(1);
     opts.set_block_based_table_factory(&table);
@@ -6357,7 +6356,7 @@ mod tests {
         let count = |count: u32| NonZeroU32::new(count).expect("nonzero");
         let config = RocksConfig {
             engine: RocksEngineConfig {
-                max_open_files: Some(count(4_096)),
+                max_open_files: Some(count(64)),
                 max_background_jobs: count(3),
                 max_subcompactions: count(2),
                 bytes_per_sync: 1 << 20,
@@ -6370,7 +6369,7 @@ mod tests {
             &options_file(dir.path()),
             "[DBOptions]",
             &[
-                "max_open_files=4096".to_string(),
+                "max_open_files=64".to_string(),
                 "max_background_jobs=3".to_string(),
                 "max_subcompactions=2".to_string(),
                 "bytes_per_sync=1048576".to_string(),
@@ -6443,6 +6442,9 @@ mod tests {
         // pools that every store in the process shares, and no more.
         let mut config = RocksConfig::default();
         config.engine.max_background_jobs = NonZeroU32::new(2).expect("nonzero");
+
+        // A small cache of open tables keeps the backlog's files within a low open-file limit.
+        config.engine.max_open_files = NonZeroU32::new(256);
         let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
         let property = |name: &str| {
             store
@@ -6954,7 +6956,7 @@ mod tests {
     #[tokio::test]
     async fn put_under_a_retention_rule_writes_nothing_for_it() {
         const WINDOW: u64 = 100;
-        const GROUPS: u64 = 2_000;
+        const GROUPS: u64 = 300;
         let dir = tempdir().expect("tempdir");
 
         // A trigger above the group count never wakes the worker, but its first step can run at

@@ -2855,12 +2855,11 @@ impl<'a> Stream<'a> {
 
 impl<'a> Retention<'a> {
     /// Install the sequence-log retention rule through
-    /// `log.retention.v1.Service.SetRetention`. The rule is stored and stays
-    /// in force until it is replaced or cleared. Batches below its floor are
-    /// evicted, and they can stay readable for a while after the call.
-    /// Eviction surfaces to `log.stream.v1` subscribers as `BATCH_EVICTED`.
-    /// Returns the lowest sequence retained under the rule (`None` when the
-    /// log is empty / no floor exists yet).
+    /// `log.retention.v1.Service.SetRetention`. The rule is stored. Batches
+    /// below its floor are evicted, and they can stay readable for a while
+    /// after the call. Eviction surfaces to `log.stream.v1` subscribers as
+    /// `BATCH_EVICTED`. Returns the lowest sequence retained under the rule
+    /// (`None` when the log is empty / no floor exists yet).
     pub async fn set_retention(
         &self,
         policy: crate::retention::RetentionPolicy,
