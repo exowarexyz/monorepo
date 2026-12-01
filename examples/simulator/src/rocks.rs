@@ -5247,36 +5247,30 @@ mod tests {
         };
         assert!(error.contains("corrupt prune policy meta row"), "{error}");
 
-        // A row whose `keep_latest` count is zero. Such a count cannot be built, so the document
-        // is encoded with a marker count whose bytes are then zeroed.
+        // A row that decodes but cannot order the versions it is asked to keep.
         let dir = tempdir().expect("tempdir");
         {
             let store = RocksStore::open(dir.path(), None).expect("open db");
-            const MARKER: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+            let mut policy = versioned_policy(
+                &[1],
+                RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::MIN,
+                },
+            );
+            policy.scope.order_by = None;
             let document = PrunePolicyDocument {
                 version: PRUNE_POLICY_DOCUMENT_VERSION,
-                policies: vec![versioned_policy(
-                    &[1],
-                    RetainPolicy::KeepLatest {
-                        count: NonZeroUsize::new(MARKER as usize).unwrap(),
-                    },
-                )],
+                policies: vec![policy],
             };
-            let mut row = document.encode().to_vec();
-            let at = row
-                .windows(8)
-                .position(|bytes| bytes == MARKER.to_be_bytes())
-                .expect("marker count");
-            row[at..at + 8].fill(0);
             store
                 .db
-                .put_cf(store.meta_cf(), PRUNE_META_KEY, row)
+                .put_cf(store.meta_cf(), PRUNE_META_KEY, document.encode())
                 .expect("write row");
         }
         let Err(error) = RocksStore::open(dir.path(), None) else {
-            panic!("a zero count must fail open");
+            panic!("a keep_latest policy without order_by must fail open");
         };
-        assert!(error.contains("corrupt prune policy meta row"), "{error}");
+        assert!(error.contains("keep_latest requires order_by"), "{error}");
     }
 
     #[test]
