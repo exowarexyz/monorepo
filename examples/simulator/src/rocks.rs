@@ -867,8 +867,7 @@ impl CompactionFilter for PruneFilter {
             return CompactionDecision::Keep;
         };
 
-        // A rule reads only the captures it uses, as kv-mk1 does. A key that lacks one of them
-        // stays.
+        // A rule reads only the captures it uses. A key that lacks one of them stays.
         let order = || extract_order_value(&captures, &policy.scope);
         let removes = match policy.retain {
             RetainPolicy::DropAll => true,
