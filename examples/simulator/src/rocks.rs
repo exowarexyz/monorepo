@@ -1846,8 +1846,8 @@ fn stage_log_file(
 
 /// The head sentinel is the previous sequence's key with a trailing `1`, so the files of
 /// consecutive sequences stay disjoint (see the figure on `stage_log_file`). Readers that iterate
-/// rows skip keys of this length, and `open` seeks to the head sentinel of the cutoff and reads it
-/// in place of the row.
+/// rows skip keys of this length, and `open` seeks to the head sentinel of the row above the
+/// state floor and reads it in place of the row.
 fn log_head_sentinel(sequence: u64) -> [u8; LOG_BATCH_KEY_LEN + 1] {
     // Sequences start at 1. A wrapped subtraction here would name a key above every row.
     assert!(sequence > 0, "log sequences must start at 1");
@@ -2415,10 +2415,10 @@ fn log_cf_options() -> Options {
     opts.set_target_file_size_base(LOG_MERGE_TARGET_BYTES);
 
     // Every key gets its own block. Ingestion reads a staged file's first and last data blocks
-    // to learn its key range. `open` reads the block of the first key at the cutoff and of the
-    // first key above the state floor's row, in a merged file as in a staged one. Those keys are
-    // sentinels with empty values, so none of these reads loads a payload. In return the index
-    // holds an entry per key, and RocksDB keeps a file's index in memory while the file is open.
+    // to learn its key range. `open` reads the block of the first key above the state floor's
+    // row, in a merged file as in a staged one. Those keys are sentinels with empty values, so
+    // neither read loads a payload. In return the index holds an entry per key, and RocksDB keeps
+    // a file's index in memory while the file is open.
     let mut table = BlockBasedOptions::default();
     table.set_block_size(1);
     opts.set_block_based_table_factory(&table);
