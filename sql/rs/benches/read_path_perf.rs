@@ -594,6 +594,10 @@ fn read_path_perf(c: &mut Criterion) {
         ("aggregate_filtered_index", "SELECT SUM(amount_cents) FILTER (WHERE status = 'open' AND amount_cents >= 59960) FROM covered_orders".to_string(), 1),
         ("aggregate_filtered_index_grouped", "SELECT id, SUM(amount_cents) FILTER (WHERE status = 'open' AND amount_cents >= 59960) FROM covered_orders GROUP BY id".to_string(), 6000),
         ("aggregate_grouped_ranges", "SELECT status, SUM(amount_cents), AVG(amount_cents) FROM orders WHERE id IN (0, 100, 200, 300, 400, 500, 600, 700) GROUP BY status".to_string(), 1),
+        // Several Reduce jobs over the same rows, and one job over 257 point ranges.
+        ("aggregate_filtered_jobs", "SELECT SUM(amount_cents) FILTER (WHERE id < 2000), SUM(amount_cents) FILTER (WHERE id >= 2000 AND id < 4000), SUM(amount_cents) FILTER (WHERE id >= 4000) FROM orders".to_string(), 1),
+        ("aggregate_seeded_jobs", "SELECT status, SUM(CASE WHEN id < 3000 THEN amount_cents * 2 END), SUM(CASE WHEN id >= 3000 THEN amount_cents * 2 END) FROM orders GROUP BY status".to_string(), 2),
+        ("aggregate_points_257", format!("SELECT SUM(amount_cents) FROM orders WHERE id IN ({points})"), 1),
         ("aggregate_sparse", format!("SELECT id, {} FROM orders GROUP BY id", (0..8).map(|i| format!("SUM(amount_cents) FILTER (WHERE amount_cents >= {})", i * 1000)).collect::<Vec<_>>().join(", ")), 6000),
     ];
     // Profiles include client and in-process server allocations on one runtime thread
