@@ -13,10 +13,9 @@
 //! - `range_26_58` and `get_many_26_58` hold 4096 rows with 26 B keys (an 8-byte
 //!   big-endian counter plus a random tail) and 58 B values (two-thirds random,
 //!   the rest zero). Range keys are consecutive and GetMany keys are random.
-//! - `capture_*` bodies use rows from a port of kv-mk1's
-//!   `crates/ct-flusher/benches/support/synthetic.rs` (`CAPTURE_SHAPED_SYNTHETIC`,
-//!   as of kv-mk1 1b84f89b). That fixture reproduces the row families, key
-//!   layouts and value sizes of a captured Constantinople indexer sequence. Each
+//! - `capture_*` bodies use rows from a fixture that reproduces the row
+//!   families, key layouts and value sizes of a captured Constantinople indexer
+//!   sequence. Each
 //!   `capture_range_*` body is a window of 4096 consecutive rows at a point in the
 //!   sorted keyspace, so different windows hold different row families. The
 //!   `capture_range_55pct` window holds 10 B keys and 2 B values, the most
@@ -119,11 +118,11 @@ fn simple_get_many_frame(state: &mut u64) -> Vec<u8> {
     .encode_to_vec()
 }
 
-// Port of kv-mk1's `CAPTURE_SHAPED_SYNTHETIC` fixture. Each transaction adds
+// The capture-shaped fixture is a port. Each transaction adds
 // four SQL primary rows and one account-state QMDB update row, then each of six
 // QMDB operation or Merkle-node families adds one row per transaction. Three
 // tail rows add one overwrite and two sparse key families. The generated
-// sequence and its byte counts match the original.
+// sequence and its byte counts match the fixture it was ported from.
 
 const CAPTURE_TRANSACTIONS: usize = 140_000;
 const CAPTURE_SEED: u64 = 13;

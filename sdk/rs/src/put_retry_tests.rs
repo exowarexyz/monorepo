@@ -141,21 +141,24 @@ fn batch() -> Vec<proto::common::Entry> {
     .collect()
 }
 
+/// An admission rejection whose details are named by `Any` type URLs.
 fn admission_error(delay: ProtoDuration) -> ConnectError {
-    proto::with_retry_info_detail(
-        proto::with_error_info_detail(
-            ConnectError::resource_exhausted("admission exhausted"),
-            proto::google::rpc::ErrorInfo {
+    ConnectError::resource_exhausted("admission exhausted")
+        .with_detail(ErrorDetail::from_message(
+            proto::google::rpc::ErrorInfo::TYPE_URL,
+            &proto::google::rpc::ErrorInfo {
                 domain: INGEST_ERROR_DOMAIN.to_string(),
                 reason: INGEST_ADMISSION_EXHAUSTED_REASON.to_string(),
                 ..Default::default()
             },
-        ),
-        proto::google::rpc::RetryInfo {
-            retry_delay: Some(delay).into(),
-            ..Default::default()
-        },
-    )
+        ))
+        .with_detail(ErrorDetail::from_message(
+            proto::google::rpc::RetryInfo::TYPE_URL,
+            &proto::google::rpc::RetryInfo {
+                retry_delay: Some(delay).into(),
+                ..Default::default()
+            },
+        ))
 }
 
 fn admission_error_ms(milliseconds: i32) -> ConnectError {
@@ -165,6 +168,7 @@ fn admission_error_ms(milliseconds: i32) -> ConnectError {
     })
 }
 
+/// An admission rejection whose details are named as the Connect protocol names them.
 fn bare_admission_error() -> ConnectError {
     ConnectError::resource_exhausted("admission exhausted")
         .with_detail(ErrorDetail::from_message(

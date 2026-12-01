@@ -1279,7 +1279,7 @@ pub mod kv_field_ref {
             skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u32"
         )]
         pub field_position: u32,
-        /// Bit widths of each dimension in the Z-order curve, in order.
+        /// Byte widths of each dimension in the Z-order curve, in order.
         ///
         /// Field 3: `field_widths`
         #[serde(
@@ -4931,7 +4931,7 @@ pub mod kv_predicate_constraint {
         from_json: ::buffa::type_registry::any_from_json::<FloatRange>,
         is_wkt: false,
     };
-    /// Inclusive Decimal128 range (16-byte little-endian).
+    /// Inclusive Decimal128 range (16-byte big-endian).
     #[derive(Clone, PartialEq, Default)]
     #[derive(::serde::Serialize, ::serde::Deserialize)]
     #[serde(default)]
@@ -10145,7 +10145,7 @@ pub mod __buffa {
                 ///
                 /// Field 2: `field_position`
                 pub field_position: u32,
-                /// Bit widths of each dimension in the Z-order curve, in order.
+                /// Byte widths of each dimension in the Z-order curve, in order.
                 ///
                 /// Field 3: `field_widths`
                 pub field_widths: ::buffa::RepeatedView<'a, u32>,
@@ -10548,7 +10548,7 @@ pub mod __buffa {
                 pub fn field_position(&self) -> u32 {
                     self.0.reborrow().field_position
                 }
-                /// Bit widths of each dimension in the Z-order curve, in order.
+                /// Byte widths of each dimension in the Z-order curve, in order.
                 ///
                 /// Field 3: `field_widths`
                 #[must_use]
@@ -15194,7 +15194,7 @@ pub mod __buffa {
                     ::serde::Serialize::serialize(&self.0, __s)
                 }
             }
-            /// Inclusive Decimal128 range (16-byte little-endian).
+            /// Inclusive Decimal128 range (16-byte big-endian).
             #[derive(Clone, Debug, Default)]
             pub struct Decimal128RangeView<'a> {
                 /// Field 1: `min`

@@ -12,7 +12,7 @@
 //!
 //! Example:
 //!   cargo run --release -p exoware-validation -- validate \
-//!     --url http://localhost:8080 \
+//!     --store-url http://localhost:8080 \
 //!     --keys 100
 
 use crate::{
@@ -36,7 +36,7 @@ use clap::ValueEnum;
 use exoware_sdk::{
     keys::{next_key, Key, MAX_KEY_LEN},
     kv_codec::KvReducedValue,
-    PrefixedStoreClient, RangeMode, RangeReduceOp, RangeReduceRequest, RangeReducerSpec,
+    PrefixedStoreClient, RangeMode, RangeReduceOp, RangeReduceParams, RangeReducerSpec,
 };
 use futures::stream::{self, StreamExt};
 use rand::{rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
@@ -331,10 +331,10 @@ impl ScanProgress {
 /// A phase with less budget left than one page is allowed to take cannot see
 /// another request through, so the scan stops here.
 ///
-/// The wording opens with `range scan deadline exceeded`: `e2e-common.sh` in
-/// kv-mk1 greps for that phrase to classify a load-active witness failure as
-/// liveness lag rather than a safety violation. Every path that ends a scan for
-/// want of budget must produce it.
+/// The wording opens with `range scan deadline exceeded`. The hosted Store's
+/// end-to-end scripts grep for that phrase to classify a load-active witness
+/// failure as liveness lag rather than a safety violation. Every path that ends
+/// a scan for want of budget must produce it.
 fn budget_spent_detail(
     ctx: &ValidationCtx<'_>,
     remaining: Duration,
@@ -575,16 +575,16 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
     match cli.mode {
         ValidateMode::Standard => {
-            run_standard_validation(&cli, &client, cli.client.endpoint(), timings).await
+            run_standard_validation(&cli, &client, cli.client.store_url(), timings).await
         }
         ValidateMode::OverlapLedgerWrite => {
             let namespace = cli
                 .namespace
                 .unwrap_or_else(|| default_run_namespace(cli.seed));
-            run_overlap_ledger_write_mode(&cli, &client, cli.client.endpoint(), namespace).await
+            run_overlap_ledger_write_mode(&cli, &client, cli.client.store_url(), namespace).await
         }
         ValidateMode::OverlapLedgerVerify => {
-            run_overlap_ledger_verify_mode(&cli, &client, cli.client.endpoint(), timings).await
+            run_overlap_ledger_verify_mode(&cli, &client, cli.client.store_url(), timings).await
         }
     }
 }
@@ -747,9 +747,8 @@ async fn run_overlap_ledger_write_mode(
         let label = format!("overlap-ledger append index {}", next_index);
         let mut attempt = 0u64;
         loop {
-            let refs = [(&record.key, record.value.as_slice())];
             let ingest = client.ingest();
-            let ingest_future = ingest.put(&refs);
+            let ingest_future = ingest.put(&record.key, &record.value);
             tokio::pin!(ingest_future);
             let put_result = tokio::select! {
                 _ = &mut shutdown => break 'writer,
@@ -1027,7 +1026,7 @@ async fn wait_for_reduce_count_match(
     let last = expected_records
         .last()
         .context("expected_records must not be empty for range reduction match")?;
-    let request = RangeReduceRequest {
+    let request = RangeReduceParams {
         reducers: vec![RangeReducerSpec {
             op: RangeReduceOp::CountAll,
             expr: None,
@@ -1181,7 +1180,6 @@ async fn check_batch_visibility(
     let mut by_key: HashMap<&Key, usize> =
         batch.iter().map(|&idx| (&records[idx].key, idx)).collect();
     let keys: Vec<&Key> = batch.iter().map(|&idx| &records[idx].key).collect();
-    let batch_size = u32::try_from(keys.len()).unwrap_or(u32::MAX);
     let permanent = |err: anyhow::Error| {
         PollOutcome::Permanent(err.context(format!(
             "point-read visibility query failed against {}",
@@ -1192,7 +1190,7 @@ async fn check_batch_visibility(
     let mut stream = match ctx
         .client
         .query()
-        .get_many_with_min_sequence_number(&keys, batch_size, ctx.min_sequence_number)
+        .get_many_with_min_sequence_number(&keys, keys.len(), ctx.min_sequence_number)
         .await
     {
         Ok(stream) => stream,
@@ -2056,8 +2054,8 @@ mod tests {
 
     /// A stall landing within one poll interval of the deadline ends the phase
     /// without any retry re-entering the scan, so the stall itself has to report
-    /// the spent budget. kv-mk1's `witness_failure_is_pure_visibility_lag` greps
-    /// for that phrase; without it a hung witness reads as a safety violation.
+    /// the spent budget. The hosted Store's end-to-end scripts grep for that
+    /// phrase. Without it a hung witness reads as a safety violation.
     #[tokio::test]
     async fn a_stall_that_spends_the_budget_reports_the_deadline_phrase() {
         let namespace = 42;
@@ -2151,7 +2149,7 @@ mod tests {
             RangeScanError::Permanent(err) => err.to_string(),
             other => panic!("an unaffordable budget is a permanent failure: {other:?}"),
         };
-        // kv-mk1's e2e log classifier greps for this phrase; see
+        // The hosted Store's end-to-end scripts grep for this phrase. See
         // `range_scan_deadline_error`.
         assert!(detail.contains("range scan deadline exceeded"));
         assert!(detail.contains("under the 10s one page is allowed"));
@@ -2423,16 +2421,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_config_accepts_value_size_at_explicit_kv_mk1_limit() {
-        let mut config = sample_config(crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE);
-        config.max_value_size = crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE;
+    fn validate_config_accepts_value_size_at_explicit_compat_limit() {
+        let mut config = sample_config(crate::value::COMPAT_MAX_VALUE_SIZE);
+        config.max_value_size = crate::value::COMPAT_MAX_VALUE_SIZE;
         assert!(validate_config(&config).is_ok());
     }
 
     #[test]
     fn validate_config_rejects_value_size_above_explicit_limit() {
-        let mut config = sample_config(crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE + 1);
-        config.max_value_size = crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE;
+        let mut config = sample_config(crate::value::COMPAT_MAX_VALUE_SIZE + 1);
+        config.max_value_size = crate::value::COMPAT_MAX_VALUE_SIZE;
         assert!(validate_config(&config).is_err());
     }
 
