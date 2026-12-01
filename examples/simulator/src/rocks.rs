@@ -216,7 +216,7 @@ use exoware_sdk::{
         decode_policy_document, encode_policy_document, KeysScope, OrderEncoding, PrunePolicy,
         PrunePolicyDocument, RetainPolicy, PRUNE_POLICY_CONTROL_KEY,
     },
-    retention::{validate_retention_policy, RetentionPolicy},
+    retention::{self, RetentionPolicy},
     selector::compile_payload_regex,
 };
 use exoware_server::{
@@ -2073,7 +2073,7 @@ fn read_retention_policy(db: &DB) -> Result<Option<RetentionPolicy>, String> {
         Some(bytes) => {
             let policy = RetentionPolicy::decode(Copying(bytes.as_slice()))
                 .map_err(|e| format!("corrupt retention rule meta row: {e}"))?;
-            validate_retention_policy(&policy)
+            retention::validate_policy(&policy)
                 .map_err(|e| format!("corrupt retention rule meta row: {e}"))?;
             Ok(Some(policy))
         }
@@ -2631,9 +2631,9 @@ impl RocksStore {
     ///
     /// Nothing is deleted here. The merge worker drops the files below the cutoff later (see
     /// `evict_log_files`).
-    fn set_retention(&self, policy: Option<RetentionPolicy>) -> Result<Option<u64>, String> {
+    fn replace_retention(&self, policy: Option<RetentionPolicy>) -> Result<Option<u64>, String> {
         if let Some(policy) = &policy {
-            validate_retention_policy(policy).map_err(|e| e.to_string())?;
+            retention::validate_policy(policy).map_err(|e| e.to_string())?;
         }
 
         // No group is published and no other setter runs from here to the reply. A reader under
@@ -2659,6 +2659,16 @@ impl RocksStore {
         // The window stands still under the lock, so the reply is the oldest sequence under the
         // rule that the swap installed.
         Ok(self.frontiers.oldest_retained())
+    }
+
+    /// Installs `policy` as the retention rule (see `replace_retention`).
+    fn set_retention(&self, policy: RetentionPolicy) -> Result<Option<u64>, String> {
+        self.replace_retention(Some(policy))
+    }
+
+    /// Clears the retention rule (see `replace_retention`).
+    fn clear_retention(&self) -> Result<Option<u64>, String> {
+        self.replace_retention(None)
     }
 
     /// Flushes the state column family and then compacts the files that RocksDB picks for the
@@ -2872,7 +2882,7 @@ impl Log for RocksStore {
         Ok(Some(LogBatch::from_response_bytes(sequence_number, value)))
     }
 
-    async fn oldest_retained_batch(&self) -> Result<Option<u64>, String> {
+    async fn oldest_retained_sequence(&self) -> Result<Option<u64>, String> {
         Ok(self.frontiers.oldest_retained())
     }
 }
@@ -2882,9 +2892,16 @@ impl Log for RocksStore {
 // cutoff from the rule, the log floor and the published frontier (see `Frontiers::retained`), so a
 // batch is evicted the moment a Put that moves the cutoff past it is published.
 impl Retention for RocksStore {
-    async fn set_retention(&self, policy: Option<RetentionPolicy>) -> Result<Option<u64>, String> {
+    async fn set_retention(&self, policy: RetentionPolicy) -> Result<Option<u64>, String> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.set_retention(policy))
+            .await
+            .map_err(|e| format!("retention task failed: {e}"))?
+    }
+
+    async fn clear_retention(&self) -> Result<Option<u64>, String> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.clear_retention())
             .await
             .map_err(|e| format!("retention task failed: {e}"))?
     }
@@ -3160,9 +3177,9 @@ mod tests {
     async fn cancelling_streamed_put_before_eof_never_enqueues() {
         struct SeenBatch(Arc<tokio::sync::Notify>);
 
-        impl exoware_server::ingest::IngestObserver for SeenBatch {
-            fn observe(&self, event: exoware_server::ingest::IngestEvent) {
-                if matches!(event, exoware_server::ingest::IngestEvent::Batch { .. }) {
+        impl exoware_server::ingest::PutObserver for SeenBatch {
+            fn observe(&self, event: exoware_server::ingest::PutEvent) {
+                if matches!(event, exoware_server::ingest::PutEvent::Batch { .. }) {
                     self.0.notify_one();
                 }
             }
@@ -3253,15 +3270,15 @@ mod tests {
             rejected: Arc<std::sync::atomic::AtomicBool>,
         }
 
-        impl exoware_server::ingest::IngestObserver for ExhaustWriter {
-            fn observe(&self, event: exoware_server::ingest::IngestEvent) {
+        impl exoware_server::ingest::PutObserver for ExhaustWriter {
+            fn observe(&self, event: exoware_server::ingest::PutEvent) {
                 match event {
-                    exoware_server::ingest::IngestEvent::Batch { .. } => {
+                    exoware_server::ingest::PutEvent::Batch { .. } => {
                         let available = 1024 * 1024 - self.budget.usage().1;
                         *self.pressure.lock() =
                             Some(self.request.reserve_bytes(available - 1024).unwrap());
                     }
-                    exoware_server::ingest::IngestEvent::Rejected => {
+                    exoware_server::ingest::PutEvent::Rejected => {
                         self.rejected.store(true, Ordering::Release);
                         self.pressure.lock().take();
                     }
@@ -3334,7 +3351,7 @@ mod tests {
             tokio::time::Instant::now() + std::time::Duration::from_secs(5),
             admission,
         )
-        .with_notifier(Some(hub.clone()));
+        .with_notifier(hub.clone());
         let publish_guard = store.frontiers.persist.lock();
         let put_store = store.clone();
         let task = tokio::spawn(async move { put_store.put(&mut input).await });
@@ -3451,7 +3468,7 @@ mod tests {
             tokio::time::Instant::now() + std::time::Duration::from_secs(5),
             admission,
         )
-        .with_notifier(Some(notifier));
+        .with_notifier(notifier);
         let put_store = store.clone();
         let task = tokio::spawn(async move { put_store.put(&mut input).await });
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -4572,12 +4589,12 @@ mod tests {
 
         // Retention evicts batches by number. The merge worker frees the space later.
         store
-            .set_retention(Some(RetentionPolicy::KeepLatest { count: 1 }))
+            .set_retention(RetentionPolicy::KeepLatest { count: 1 })
             .expect("set retention");
         assert!(store.get_batch(first).await.expect("get").is_none());
         assert!(store.get_batch(second).await.expect("get").is_some());
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(second)
         );
     }
@@ -4596,7 +4613,7 @@ mod tests {
             merge_log_rows(&store, first, third);
             assert_eq!(log_files(&store).len(), 1);
             store
-                .set_retention(Some(RetentionPolicy::KeepLatest { count: 1 }))
+                .set_retention(RetentionPolicy::KeepLatest { count: 1 })
                 .expect("set retention");
             (first, second, third)
         };
@@ -4609,7 +4626,7 @@ mod tests {
             assert!(store.get_batch(evicted).await.expect("get").is_none());
         }
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(third)
         );
 
@@ -4617,7 +4634,7 @@ mod tests {
         let fourth = store.put_batch(large_batch(4)).await.expect("put");
         assert!(store.get_batch(third).await.expect("get").is_none());
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(fourth)
         );
     }
@@ -4666,10 +4683,10 @@ mod tests {
                 store.put_batch(small_batch(sequence)).await.expect("put");
             }
             store
-                .set_retention(Some(RetentionPolicy::KeepLatest { count: 1 }))
+                .set_retention(RetentionPolicy::KeepLatest { count: 1 })
                 .expect("set retention");
             assert_eq!(
-                store.oldest_retained_batch().await.expect("oldest"),
+                store.oldest_retained_sequence().await.expect("oldest"),
                 Some(3)
             );
             let group = prepared_write(&store, 3, small_batch(4));
@@ -4689,7 +4706,7 @@ mod tests {
         // leftovers are gone, and the other files are not.
         let store = open();
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(3)
         );
         assert!(store.get_batch(2).await.expect("get").is_none());
@@ -4703,7 +4720,7 @@ mod tests {
         // The rule is installed, so the next group moves the cutoff.
         store.put_batch(small_batch(4)).await.expect("put");
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(4)
         );
     }
@@ -5690,7 +5707,7 @@ mod tests {
         // Cutoff 3 evicts sequences 1 and 2. The dropped range ends at the tail sentinel of
         // sequence 2, below the head sentinel that starts the file of sequence 3.
         store
-            .set_retention(Some(RetentionPolicy::KeepLatest { count: 1 }))
+            .set_retention(RetentionPolicy::KeepLatest { count: 1 })
             .expect("set retention");
         evict(&store, 1).await;
         let after = log_files(&store);
@@ -5726,7 +5743,7 @@ mod tests {
 
         // The cutoff, sequence 11, falls inside the second merged file.
         store
-            .set_retention(Some(RetentionPolicy::KeepLatest { count: 4 }))
+            .set_retention(RetentionPolicy::KeepLatest { count: 4 })
             .expect("set retention");
         let rows = log_rows_from(&store, &log_head_sentinel(9));
         assert_eq!(rows.len(), 3 * 6, "six sequences with their sentinels");
@@ -5744,7 +5761,7 @@ mod tests {
 
         // Reads answer by the cutoff, whatever is on disk.
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(11)
         );
         assert!(store.get_batch(10).await.expect("get").is_none());
@@ -5772,7 +5789,7 @@ mod tests {
         assert_eq!(merge_log_run(&store.db, 2), Ok(true));
         assert_eq!(log_files(&store).len(), 1);
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(13)
         );
         for sequence in 13..=16 {
@@ -5831,7 +5848,7 @@ mod tests {
     async fn assert_small_batches(store: &RocksStore, newest: u64) {
         assert_eq!(store.current_sequence(), newest);
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(1)
         );
         for sequence in 1..=newest {
@@ -6075,7 +6092,7 @@ mod tests {
         let assert_window = |store: RocksStore, oldest: u64, newest: u64| async move {
             assert_eq!(store.current_sequence(), newest);
             assert_eq!(
-                store.oldest_retained_batch().await.expect("oldest"),
+                store.oldest_retained_sequence().await.expect("oldest"),
                 Some(oldest)
             );
             assert!(store.get_batch(oldest - 1).await.expect("get").is_none());
@@ -6101,7 +6118,7 @@ mod tests {
 
             // The cutoff, sequence 8, falls inside that merged file.
             store
-                .set_retention(Some(RetentionPolicy::KeepLatest { count: 5 }))
+                .set_retention(RetentionPolicy::KeepLatest { count: 5 })
                 .expect("set retention");
             assert_window(store.clone(), 8, 12).await;
 
@@ -6479,7 +6496,7 @@ mod tests {
 
         // A setter writes its rows and a group commits while the backlog stands.
         assert_eq!(
-            store.set_retention(Some(RetentionPolicy::KeepLatest { count: 1 })),
+            store.set_retention(RetentionPolicy::KeepLatest { count: 1 }),
             Ok(None)
         );
         let group = prepared_write(&store, 0, small_batch(1));
@@ -6793,7 +6810,7 @@ mod tests {
             // The rule's floor is far above the frontier, and the step's cutoff stops at one above
             // it. The step drops the files of sequences 1 and 2 and leaves the unpublished row.
             store
-                .set_retention(Some(RetentionPolicy::GreaterThan { threshold: 100 }))
+                .set_retention(RetentionPolicy::GreaterThan { threshold: 100 })
                 .expect("set retention");
             evict(&store, 1).await;
             assert_eq!(log_file_keys_present(&store, 2), [false; 3]);
@@ -6815,7 +6832,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oldest_retained_batch_hides_rows_above_published_frontier() {
+    async fn oldest_retained_sequence_hides_rows_above_published_frontier() {
         let dir = tempdir().expect("tempdir");
         let store = RocksStore::open(dir.path(), None).expect("open db");
         seed_log_row(&store, 1, &encoded_log_entry(1, b"k", b"v"));
@@ -6823,7 +6840,10 @@ mod tests {
         // The row's group never published (e.g. its state ingestion is still in flight), so it
         // must stay invisible to both the point read and the oldest-retained probe.
         assert!(store.get_batch(1).await.expect("get").is_none());
-        assert_eq!(store.oldest_retained_batch().await.expect("oldest"), None);
+        assert_eq!(
+            store.oldest_retained_sequence().await.expect("oldest"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -6946,7 +6966,7 @@ mod tests {
         // floor. So only the setter and the Put path can write.
         let store = open_merging(dir.path(), usize::MAX);
         store
-            .set_retention(Some(RetentionPolicy::KeepLatest { count: WINDOW }))
+            .set_retention(RetentionPolicy::KeepLatest { count: WINDOW })
             .expect("set retention");
         let meta_entries = memtable_entries(&store, store.meta_cf());
 
@@ -6957,7 +6977,7 @@ mod tests {
 
         // Eviction is exact at the last acknowledged Put.
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(GROUPS - WINDOW + 1)
         );
         assert!(store
@@ -6992,7 +7012,7 @@ mod tests {
         for round in 0..200 {
             // With the rule cleared, two more groups leave the cutoff more than one below the
             // frontier. So the wide rule retains two batches if its setter runs first.
-            store.set_retention(None).expect("clear retention");
+            store.clear_retention().expect("clear retention");
             for _ in 0..2 {
                 frontier += 1;
                 store.put_batch(small_batch(frontier)).await.expect("put");
@@ -7005,7 +7025,7 @@ mod tests {
                     let (store, barrier) = (&store, &barrier);
                     scope.spawn(move || {
                         barrier.wait();
-                        store.set_retention(Some(rule.clone()))
+                        store.set_retention(rule.clone())
                     })
                 });
                 (
@@ -7050,7 +7070,7 @@ mod tests {
         let (result_tx, result_rx) = mpsc::channel();
         let task = thread::spawn(move || {
             result_tx
-                .send(setter.set_retention(Some(RetentionPolicy::DropAll)))
+                .send(setter.set_retention(RetentionPolicy::DropAll))
                 .expect("result");
         });
 
@@ -7078,12 +7098,12 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let store = RocksStore::open(dir.path(), None).expect("open db");
         let installed = Some(RetentionPolicy::KeepLatest { count: 2 });
-        assert_eq!(store.set_retention(installed.clone()), Ok(None));
+        assert_eq!(store.replace_retention(installed.clone()), Ok(None));
         let floor = read_floor(&store.db, LOG_FLOOR_META_KEY);
 
         // A count of zero would evict like `DropAll` under another name.
         let error = store
-            .set_retention(Some(RetentionPolicy::KeepLatest { count: 0 }))
+            .set_retention(RetentionPolicy::KeepLatest { count: 0 })
             .expect_err("a setter must refuse an invalid rule");
         assert!(error.contains("keep_latest count must be > 0"), "{error}");
 
@@ -7137,15 +7157,13 @@ mod tests {
             for sequence in 1..=4 {
                 store.put_batch(small_batch(sequence)).await.expect("put");
             }
-            let oldest = store
-                .set_retention(Some(rule.clone()))
-                .expect("set retention");
+            let oldest = store.set_retention(rule.clone()).expect("set retention");
             assert_exact(4, oldest).await;
 
             // Each acknowledged Put has already moved the cutoff, with no call in between.
             for sequence in 5..=9 {
                 store.put_batch(small_batch(sequence)).await.expect("put");
-                let oldest = store.oldest_retained_batch().await.expect("oldest");
+                let oldest = store.oldest_retained_sequence().await.expect("oldest");
                 assert_exact(sequence, oldest).await;
             }
         }
@@ -7160,7 +7178,7 @@ mod tests {
         // Batches 5 to `newest` are retained and batch 4 is evicted.
         let assert_window = |store: RocksStore, newest: u64| async move {
             assert_eq!(
-                store.oldest_retained_batch().await.expect("oldest"),
+                store.oldest_retained_sequence().await.expect("oldest"),
                 Some(5)
             );
             assert!(store.get_batch(4).await.expect("get").is_none());
@@ -7185,21 +7203,21 @@ mod tests {
 
             // The rule evicts batches 1 to 4.
             assert_eq!(
-                store.set_retention(Some(RetentionPolicy::KeepLatest { count: 2 })),
+                store.set_retention(RetentionPolicy::KeepLatest { count: 2 }),
                 Ok(Some(5))
             );
 
             // A rule that keeps every batch replaces it, and the log floor row takes the cutoff
             // of the replaced rule.
             assert_eq!(
-                store.set_retention(Some(RetentionPolicy::GreaterThanOrEqual { threshold: 1 })),
+                store.set_retention(RetentionPolicy::GreaterThanOrEqual { threshold: 1 }),
                 Ok(Some(5))
             );
             assert_eq!(read_floor(&store.db, LOG_FLOOR_META_KEY), Ok(5));
             assert_window(store.clone(), 6).await;
 
             // With the rule cleared, later groups are retained beside batches 5 and 6.
-            assert_eq!(store.set_retention(None), Ok(Some(5)));
+            assert_eq!(store.clear_retention(), Ok(Some(5)));
             for sequence in 7..=8 {
                 store.put_batch(small_batch(sequence)).await.expect("put");
             }
@@ -7231,7 +7249,7 @@ mod tests {
             // Batch 6 is the first that the rule keeps.
             let assert_window = |store: RocksStore, newest: u64| async move {
                 assert_eq!(
-                    store.oldest_retained_batch().await.expect("oldest"),
+                    store.oldest_retained_sequence().await.expect("oldest"),
                     (newest >= 6).then_some(6)
                 );
                 for sequence in 1..=newest {
@@ -7250,9 +7268,9 @@ mod tests {
 
                 // The rule is replaced while its floor is still above the frontier, and the log
                 // floor row takes that floor.
-                assert_eq!(store.set_retention(Some(rule)), Ok(None));
+                assert_eq!(store.set_retention(rule), Ok(None));
                 for _ in 0..2 {
-                    assert_eq!(store.set_retention(replacement.clone()), Ok(None));
+                    assert_eq!(store.replace_retention(replacement.clone()), Ok(None));
                     assert_eq!(read_floor(&store.db, LOG_FLOOR_META_KEY), Ok(6));
                 }
                 store.put_batch(small_batch(4)).await.expect("put");
@@ -7284,19 +7302,22 @@ mod tests {
 
             // The step drops every log file.
             store
-                .set_retention(Some(RetentionPolicy::DropAll))
+                .set_retention(RetentionPolicy::DropAll)
                 .expect("set retention");
             evict(&store, 0).await;
             assert_eq!(log_files(&store), []);
 
             // With the rule cleared, the log floor alone says that the batches are evicted.
-            assert_eq!(store.set_retention(None), Ok(None));
+            assert_eq!(store.clear_retention(), Ok(None));
         }
 
         // The state floor is the only record of the frontier.
         let store = RocksStore::open(dir.path(), None).expect("reopen db");
         assert_eq!(store.current_sequence(), 3);
-        assert_eq!(store.oldest_retained_batch().await.expect("oldest"), None);
+        assert_eq!(
+            store.oldest_retained_sequence().await.expect("oldest"),
+            None
+        );
         for sequence in 1..=3 {
             assert!(store.get_batch(sequence).await.expect("get").is_none());
         }
@@ -7304,7 +7325,7 @@ mod tests {
         // The next group continues the sequence, and no rule evicts it.
         assert_eq!(store.put_batch(small_batch(4)).await.expect("put"), 4);
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(4)
         );
     }
@@ -7335,7 +7356,7 @@ mod tests {
         wait_for_log_files(&store, 1).await;
         assert_eq!(log_file_keys_present(&store, 4), [true; 3]);
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(4)
         );
     }
@@ -7351,7 +7372,7 @@ mod tests {
         {
             let store = open_merging(dir.path(), MERGE_FILES);
             store
-                .set_retention(Some(RetentionPolicy::DropAll))
+                .set_retention(RetentionPolicy::DropAll)
                 .expect("set retention");
 
             // Every fourth commit wakes the worker, and its step finds every group published.
@@ -7362,7 +7383,10 @@ mod tests {
                     wait_for_log_files(&store, 0).await;
                 }
             }
-            assert_eq!(store.oldest_retained_batch().await.expect("oldest"), None);
+            assert_eq!(
+                store.oldest_retained_sequence().await.expect("oldest"),
+                None
+            );
         }
 
         // No log row is left, and the sequence continues from the state floor.
@@ -7396,10 +7420,7 @@ mod tests {
         }
 
         // The setter replaces no rule, so the log floor row it stores holds 0.
-        assert_eq!(
-            store.set_retention(Some(RetentionPolicy::DropAll)),
-            Ok(None)
-        );
+        assert_eq!(store.set_retention(RetentionPolicy::DropAll), Ok(None));
         assert_eq!(read_floor(&store.db, LOG_FLOOR_META_KEY), Ok(0));
 
         // A step writes only the state floor row, so a rise in the counter comes from that row.
@@ -7424,7 +7445,7 @@ mod tests {
     /// The oldest retained batch is computed from the cutoff and the frontier. Neither the lookup
     /// nor a setter's reply seeks in the log, whatever the rule retains.
     #[tokio::test]
-    async fn oldest_retained_batch_is_computed_without_a_seek() {
+    async fn oldest_retained_sequence_is_computed_without_a_seek() {
         let dir = tempdir().expect("tempdir");
         let mut config = RocksConfig::default();
         config.base.enable_statistics();
@@ -7439,13 +7460,13 @@ mod tests {
 
         // Without a rule, under a rule that retains one batch and under one that retains none.
         let before = seeks();
-        assert_eq!(store.oldest_retained_batch().await, Ok(Some(1)));
+        assert_eq!(store.oldest_retained_sequence().await, Ok(Some(1)));
         for (rule, oldest) in [
             (RetentionPolicy::KeepLatest { count: 1 }, Some(2)),
             (RetentionPolicy::DropAll, None),
         ] {
-            assert_eq!(store.set_retention(Some(rule)), Ok(oldest));
-            assert_eq!(store.oldest_retained_batch().await, Ok(oldest));
+            assert_eq!(store.set_retention(rule), Ok(oldest));
+            assert_eq!(store.oldest_retained_sequence().await, Ok(oldest));
         }
         assert_eq!(
             seeks(),
@@ -7700,7 +7721,7 @@ mod tests {
         // The retained payloads stay readable from the merged file.
         assert_eq!(store.current_sequence(), 4);
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(1)
         );
         for tag in 1..=4u8 {
@@ -7732,7 +7753,7 @@ mod tests {
 
             // The rule retains the newest batch alone, so the cutoff is the frontier.
             assert_eq!(
-                store.set_retention(Some(RetentionPolicy::KeepLatest { count: 1 })),
+                store.set_retention(RetentionPolicy::KeepLatest { count: 1 }),
                 Ok(Some(4))
             );
             assert_eq!(store.frontiers.retained(), (4, 4));
@@ -7754,7 +7775,7 @@ mod tests {
         let store = RocksStore::open(dir.path(), None).expect("reopen db");
         assert_eq!(store.current_sequence(), 4);
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(4)
         );
     }

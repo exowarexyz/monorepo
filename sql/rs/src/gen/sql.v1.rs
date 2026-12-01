@@ -390,7 +390,9 @@ pub const __TABLES_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::bu
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct Table {
-    /// Name clients pass to `Subscribe.table` / reference in `Query.sql`.
+    /// Exact, case-sensitive table name. Pass it unchanged as `Subscribe.table`.
+    /// In SQL, double-quote it. The quotes are optional for a lower-case
+    /// identifier.
     ///
     /// Field 1: `name`
     #[serde(
@@ -675,9 +677,8 @@ pub struct Column {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub name: ::buffa::alloc::string::String,
-    /// Arrow DataType rendered as its stable debug string (e.g., `Int64`,
-    /// `Utf8`, `Timestamp(Microsecond, None)`, `Decimal128(38, 10)`). Clients
-    /// that need typed handling should match against these exact strings.
+    /// Arrow DataType rendered by its `Display` implementation (e.g., `Int64`,
+    /// `Utf8`, `Decimal128(38, 10)`, `List(Int64)`).
     ///
     /// Field 2: `data_type`
     #[serde(
@@ -1317,8 +1318,9 @@ pub struct QueryResponse {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
     )]
     pub results: ::buffa::bytes::Bytes,
-    /// Highest Store sequence observed by this query. Absent when the query does
-    /// not read Store.
+    /// Highest Store sequence this statement observed. A read observes the
+    /// sequence it read at, and an INSERT observes the sequence of its commit.
+    /// Absent when the statement neither reads from nor writes to the Store.
     ///
     /// Field 3: `sequence_number`
     #[serde(
@@ -2375,7 +2377,9 @@ pub mod __buffa {
         /// Server-registered table.
         #[derive(Clone, Debug, Default)]
         pub struct TableView<'a> {
-            /// Name clients pass to `Subscribe.table` / reference in `Query.sql`.
+            /// Exact, case-sensitive table name. Pass it unchanged as `Subscribe.table`.
+            /// In SQL, double-quote it. The quotes are optional for a lower-case
+            /// identifier.
             ///
             /// Field 1: `name`
             pub name: &'a str,
@@ -2750,7 +2754,9 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
-            /// Name clients pass to `Subscribe.table` / reference in `Query.sql`.
+            /// Exact, case-sensitive table name. Pass it unchanged as `Subscribe.table`.
+            /// In SQL, double-quote it. The quotes are optional for a lower-case
+            /// identifier.
             ///
             /// Field 1: `name`
             #[must_use]
@@ -2821,9 +2827,8 @@ pub mod __buffa {
         pub struct ColumnView<'a> {
             /// Field 1: `name`
             pub name: &'a str,
-            /// Arrow DataType rendered as its stable debug string (e.g., `Int64`,
-            /// `Utf8`, `Timestamp(Microsecond, None)`, `Decimal128(38, 10)`). Clients
-            /// that need typed handling should match against these exact strings.
+            /// Arrow DataType rendered by its `Display` implementation (e.g., `Int64`,
+            /// `Utf8`, `Decimal128(38, 10)`, `List(Int64)`).
             ///
             /// Field 2: `data_type`
             pub data_type: &'a str,
@@ -3083,9 +3088,8 @@ pub mod __buffa {
             pub fn name(&self) -> &'_ str {
                 self.0.reborrow().name
             }
-            /// Arrow DataType rendered as its stable debug string (e.g., `Int64`,
-            /// `Utf8`, `Timestamp(Microsecond, None)`, `Decimal128(38, 10)`). Clients
-            /// that need typed handling should match against these exact strings.
+            /// Arrow DataType rendered by its `Display` implementation (e.g., `Int64`,
+            /// `Utf8`, `Decimal128(38, 10)`, `List(Int64)`).
             ///
             /// Field 2: `data_type`
             #[must_use]
@@ -3842,8 +3846,9 @@ pub mod __buffa {
             ///
             /// Field 1: `results`
             pub results: &'a [u8],
-            /// Highest Store sequence observed by this query. Absent when the query does
-            /// not read Store.
+            /// Highest Store sequence this statement observed. A read observes the
+            /// sequence it read at, and an INSERT observes the sequence of its commit.
+            /// Absent when the statement neither reads from nor writes to the Store.
             ///
             /// Field 3: `sequence_number`
             pub sequence_number: ::core::option::Option<u64>,
@@ -4105,8 +4110,9 @@ pub mod __buffa {
             pub fn results(&self) -> &'_ [u8] {
                 self.0.reborrow().results
             }
-            /// Highest Store sequence observed by this query. Absent when the query does
-            /// not read Store.
+            /// Highest Store sequence this statement observed. A read observes the
+            /// sequence it read at, and an INSERT observes the sequence of its commit.
+            /// Absent when the statement neither reads from nor writes to the Store.
             ///
             /// Field 3: `sequence_number`
             #[must_use]
