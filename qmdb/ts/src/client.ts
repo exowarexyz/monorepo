@@ -484,6 +484,7 @@ export class QmdbOrderedClient {
     options?: CallOptions,
   ): Promise<VerifiedKeyValue> {
     const { tip, minSequenceNumber } = request;
+    assertU64(tip, 'tip');
     assertOptionalMinSequenceNumber(minSequenceNumber);
     await initQmdbWasm();
     const requestedKey = encode_vec_key(toBytes(request.key));
@@ -513,6 +514,7 @@ export class QmdbOrderedClient {
     options?: CallOptions,
   ): Promise<VerifiedKeyLookups> {
     const { tip, minSequenceNumber } = request;
+    assertU64(tip, 'tip');
     assertOptionalMinSequenceNumber(minSequenceNumber);
     await initQmdbWasm();
     const requestedKeys = request.keys.map((key) => encode_vec_key(toBytes(key)));
@@ -550,6 +552,7 @@ export class QmdbOrderedClient {
     options?: CallOptions,
   ): Promise<VerifiedKeyRange> {
     assertU32(request.limit, 'limit', true);
+    assertU64(request.tip, 'tip');
     assertOptionalMinSequenceNumber(request.minSequenceNumber);
     await initQmdbWasm();
     const startKey = encode_vec_key(toBytes(request.startKey));

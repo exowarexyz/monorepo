@@ -344,3 +344,21 @@ test('test_current_clients_reject_invalid_read_floors_before_dispatch', async (t
   }
   assert.equal(requests, 0);
 });
+
+test('test_current_clients_reject_invalid_tips_before_dispatch', async (t) => {
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    requests += 1;
+    throw new Error('unexpected request');
+  });
+  const client = new QmdbOrderedClient('http://qmdb.test');
+  for (const tip of [undefined, -1n, 1n << 64n, 1]) {
+    await assert.rejects(client.get({ key: '', tip }, ''), /tip must be an unsigned 64-bit bigint/);
+    await assert.rejects(client.getMany({ keys: [''], tip }, ''), /tip must be an unsigned 64-bit bigint/);
+    await assert.rejects(
+      client.getRange({ startKey: '', limit: 1, tip }, ''),
+      /tip must be an unsigned 64-bit bigint/,
+    );
+  }
+  assert.equal(requests, 0);
+});
