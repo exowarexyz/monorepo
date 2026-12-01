@@ -21,7 +21,7 @@ use commonware_storage::merkle::{
 };
 use exoware_sdk::{
     keys::Key, limits::MAX_RANGE_MANY_RANGES, PrefixedStoreClient, RangeMode, RangeSpec,
-    ReadSession, StoreKeyPrefix,
+    ReadSession,
 };
 use futures::{stream, StreamExt};
 use std::sync::Mutex;
@@ -209,89 +209,71 @@ where
     let session = ReadSession::fixed(store.clone(), Some(resolved.sequence_number));
     let mut values = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(MAX_RANGE_MANY_RANGES) {
-        let mut ranges = Vec::with_capacity(chunk.len());
-        let mut key_error = None;
-        for key in chunk {
-            match latest_update_range(key.as_ref(), resolved.tip, store.key_prefix()) {
-                Ok(range) => ranges.push(range),
-                Err(error) => {
-                    key_error = Some(error);
-                    break;
-                }
-            }
-        }
-        // Resolve the valid prefix first so a later encoding error cannot mask
-        // an earlier missing or malformed operation.
-        if !ranges.is_empty() {
-            let rows = session
-                .range_many(&ranges, ranges.len())
-                .await?
-                .collect()
-                .await?;
-            let mut hits = Vec::new();
-            for (key, rows) in chunk.iter().zip(rows) {
-                let index = values.len();
-                values.push(None);
-                if let Some((row_key, _)) = rows.first() {
-                    match decode_update_location::<F>(row_key) {
-                        Ok(location) => hits.push((index, key.as_ref(), location)),
-                        Err(error) => {
-                            key_error = Some(error);
-                            break;
-                        }
-                    }
-                }
-            }
-            // Batches come back in key order, so the first error is still the
-            // earliest key's.
-            let session = &session;
-            let mut batches = stream::iter(hits.chunks(OPERATION_READ_BATCH_SIZE))
-                .map(|hits| async move {
-                    let operation_keys: Vec<_> = hits
-                        .iter()
-                        .map(|(_, _, location)| encode_operation_key(*location))
-                        .collect();
-                    let refs: Vec<_> = operation_keys.iter().collect();
-                    let operations = session.get_many(&refs, refs.len()).await?.collect().await?;
-                    Ok::<_, QmdbError>((hits.iter().zip(operation_keys), operations))
-                })
-                .buffered(OPERATION_READS_IN_FLIGHT);
-            while let Some(batch) = batches.next().await {
-                let (hits, operations) = batch?;
-                for (&(index, key, location), operation_key) in hits {
-                    let op_bytes = operations.get(&operation_key).ok_or_else(|| {
-                        QmdbError::CorruptData(format!(
-                            "missing operation row at location {location}"
-                        ))
-                    })?;
-                    values[index] = Some(resolver.resolve_latest_value(location, key, op_bytes)?);
-                }
-            }
-        }
-        if let Some(error) = key_error {
-            return Err(error);
-        }
+        values.extend(get_chunk_at(&session, chunk, resolved.tip, resolver).await?);
     }
     Ok(values)
 }
 
-fn latest_update_range<F: Family>(
-    key: &[u8],
+/// [`get_many_at`] for at most [`MAX_RANGE_MANY_RANGES`] keys.
+async fn get_chunk_at<F, K, V, Q, R>(
+    session: &ReadSession,
+    keys: &[Q],
     tip: Location<F>,
-    prefix: &StoreKeyPrefix,
-) -> Result<RangeSpec, QmdbError> {
-    let start = encode_update_key(key, Location::<F>::new(0))?;
-    if start.len() > prefix.max_logical_key_len() {
-        prefix
-            .encode_key(&start)
-            .map_err(exoware_sdk::ClientError::from)?;
+    resolver: &R,
+) -> Result<Vec<Option<VersionedValue<K, V, F>>>, QmdbError>
+where
+    F: Family,
+    Q: AsRef<[u8]>,
+    R: LatestValueResolver<F, K, V>,
+{
+    let ranges = keys
+        .iter()
+        .map(|key| {
+            Ok(RangeSpec {
+                start: encode_update_key(key.as_ref(), Location::<F>::new(0))?,
+                end: encode_update_key(key.as_ref(), tip)?,
+                limit: 1,
+                mode: RangeMode::Reverse,
+            })
+        })
+        .collect::<Result<Vec<_>, QmdbError>>()?;
+    let rows = session
+        .range_many(&ranges, ranges.len())
+        .await?
+        .collect()
+        .await?;
+
+    // Each found key, by input index, with its operation's location and row key.
+    let mut hits = Vec::new();
+    for (index, (key, rows)) in keys.iter().zip(rows).enumerate() {
+        if let Some((row_key, _)) = rows.first() {
+            let location = decode_update_location::<F>(row_key)?;
+            hits.push((
+                index,
+                key.as_ref(),
+                location,
+                encode_operation_key(location),
+            ));
+        }
     }
-    Ok(RangeSpec {
-        start,
-        end: encode_update_key(key, tip)?,
-        limit: 1,
-        mode: RangeMode::Reverse,
-    })
+    let mut values: Vec<_> = keys.iter().map(|_| None).collect();
+    let mut batches = stream::iter(hits.chunks(OPERATION_READ_BATCH_SIZE))
+        .map(|hits| async move {
+            let keys = hits.iter().map(|hit| &hit.3).collect::<Vec<_>>();
+            let operations = session.get_many(&keys, keys.len()).await?.collect().await?;
+            Ok::<_, QmdbError>((hits, operations))
+        })
+        .buffered(OPERATION_READS_IN_FLIGHT);
+    while let Some(batch) = batches.next().await {
+        let (hits, operations) = batch?;
+        for (index, key, location, operation_key) in hits {
+            let op_bytes = operations.get(operation_key).ok_or_else(|| {
+                QmdbError::CorruptData(format!("missing operation row at location {location}"))
+            })?;
+            values[*index] = Some(resolver.resolve_latest_value(*location, key, op_bytes)?);
+        }
+    }
+    Ok(values)
 }
 
 pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(

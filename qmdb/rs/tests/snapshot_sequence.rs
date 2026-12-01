@@ -183,6 +183,28 @@ impl LoadBalancedQuery {
         });
         snapshot
     }
+
+    /// A cursor over `range` in `snapshot`, counting publication reads.
+    fn cursor(&self, snapshot: &MapSnapshot, range: &ScanRange) -> MapCursor {
+        let publication = range.start <= self.publication_key && self.publication_key <= range.end;
+        if publication {
+            self.publication_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut rows = snapshot
+            .rows
+            .range(range.start.clone()..)
+            .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<Vec<_>>();
+        if !range.forward {
+            rows.reverse();
+        }
+        rows.truncate(range.limit);
+        MapCursor {
+            rows: rows.into(),
+            fail_at_end: publication && self.fail_range_at_end.load(Ordering::SeqCst),
+        }
+    }
 }
 
 impl Sequence for LoadBalancedQuery {
@@ -210,26 +232,17 @@ impl Query for LoadBalancedQuery {
         limit: usize,
         forward: bool,
     ) -> Result<RangeScanResult<Self::RangeScan>, String> {
-        let publication = start <= self.publication_key && self.publication_key <= end;
-        if publication {
-            self.publication_reads.fetch_add(1, Ordering::SeqCst);
-        }
         let snapshot = self.route();
-        let mut rows = snapshot
-            .rows
-            .range(start..)
-            .take_while(|(key, _)| end.is_empty() || *key <= &end)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<Vec<_>>();
-        if !forward {
-            rows.reverse();
-        }
-        rows.truncate(limit);
         Ok(RangeScanResult {
-            scan: MapCursor {
-                rows: rows.into(),
-                fail_at_end: publication && self.fail_range_at_end.load(Ordering::SeqCst),
-            },
+            scan: self.cursor(
+                snapshot,
+                &ScanRange {
+                    start,
+                    end,
+                    limit,
+                    forward,
+                },
+            ),
             sequence_number: snapshot.sequence,
         })
     }
@@ -241,28 +254,8 @@ impl Query for LoadBalancedQuery {
         // One routing decision covers every range, as one snapshot must.
         let snapshot = self.route();
         let scans = ranges
-            .into_iter()
-            .map(|range| {
-                let publication =
-                    range.start <= self.publication_key && self.publication_key <= range.end;
-                if publication {
-                    self.publication_reads.fetch_add(1, Ordering::SeqCst);
-                }
-                let mut rows = snapshot
-                    .rows
-                    .range(range.start.clone()..)
-                    .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect::<Vec<_>>();
-                if !range.forward {
-                    rows.reverse();
-                }
-                rows.truncate(range.limit);
-                MapCursor {
-                    rows: rows.into(),
-                    fail_at_end: publication && self.fail_range_at_end.load(Ordering::SeqCst),
-                }
-            })
+            .iter()
+            .map(|range| self.cursor(snapshot, range))
             .collect();
         Ok(RangeScanManyResult {
             stats: None,

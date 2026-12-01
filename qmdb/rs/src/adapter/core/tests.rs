@@ -7,7 +7,9 @@ use commonware_cryptography::Sha256;
 use commonware_storage::merkle::mmr;
 use commonware_utils::sequence::FixedBytes;
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport};
-use exoware_sdk::{proto::PreferZstdHttpClient, RetryConfig, StoreClient, StoreWriteBatch};
+use exoware_sdk::{
+    proto::PreferZstdHttpClient, RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
+};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -115,13 +117,14 @@ fn assert_pending<T>(poll: std::task::Poll<T>) {
 }
 
 #[tokio::test]
-async fn get_many_at_returns_an_earlier_operation_error_before_a_key_length_error() {
+async fn get_many_at_rejects_a_key_too_long_to_read_before_reading() {
     let (_server, url) = exoware_simulator::open_temp().await.unwrap();
     let raw = StoreClient::new(&url);
     let store = raw.prefixed(StoreKeyPrefix::new("p").unwrap());
     let tip = Location::<mmr::Family>::new(5);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&store, tip, &mut batch).unwrap();
+    // An update row whose operation row is missing.
     batch
         .push(
             &store,
@@ -137,15 +140,25 @@ async fn get_many_at_returns_an_earlier_operation_error_before_a_key_length_erro
             ((0..=MAX_OPERATION_SIZE).into(), ()),
         ),
     );
-    // One key exceeds the namespace limit only; the other exceeds the QMDB layout limit.
-    for length in [243, 244] {
-        let keys = [b"a".to_vec(), vec![1; length]];
-        let err = client.get_many_at(tip, &keys, None).await.unwrap_err();
-        assert!(
-            matches!(err, QmdbError::CorruptData(message) if message.contains("missing operation row"))
-        );
-        assert!(client.get_many_at(tip, &keys[1..], None).await.is_err());
-    }
+    let err = client
+        .get_many_at(tip, &[b"a".to_vec()], None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, QmdbError::CorruptData(message) if message.contains("missing operation row"))
+    );
+
+    // The 243-byte key exceeds the namespace limit only, and the 244-byte key the QMDB layout
+    // limit. Either fails the read before the earlier key's missing operation is found.
+    let keys = [b"a".to_vec(), vec![1; 243]];
+    let err = client.get_many_at(tip, &keys, None).await.unwrap_err();
+    assert!(matches!(err, QmdbError::Client(_)), "{err:?}");
+    let keys = [b"a".to_vec(), vec![1; 244]];
+    let err = client.get_many_at(tip, &keys, None).await.unwrap_err();
+    assert!(
+        matches!(err, QmdbError::SortableKeyTooLarge { .. }),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]

@@ -331,6 +331,24 @@ impl RoutedCurrentQuery {
     fn read_count(&self) -> usize {
         self.reads.lock().unwrap().len()
     }
+
+    /// A cursor over `range`, counting publication reads.
+    fn cursor(&self, range: &ScanRange) -> RoutedCursor {
+        if range.start <= self.publication_key && self.publication_key <= range.end {
+            *self.publication_reads.lock().unwrap() += 1;
+        }
+        let mut rows = self
+            .rows
+            .range(range.start.clone()..)
+            .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<Vec<_>>();
+        if !range.forward {
+            rows.reverse();
+        }
+        rows.truncate(range.limit);
+        RoutedCursor { rows: rows.into() }
+    }
 }
 
 impl Sequence for RoutedCurrentQuery {
@@ -358,23 +376,15 @@ impl Query for RoutedCurrentQuery {
         limit: usize,
         forward: bool,
     ) -> Result<RangeScanResult<Self::RangeScan>, String> {
-        if start <= self.publication_key && self.publication_key <= end {
-            *self.publication_reads.lock().unwrap() += 1;
-        }
-        let sequence_number = self.route();
-        let mut rows = self
-            .rows
-            .range(start..)
-            .take_while(|(key, _)| end.is_empty() || *key <= &end)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<Vec<_>>();
-        if !forward {
-            rows.reverse();
-        }
-        rows.truncate(limit);
+        let scan = self.cursor(&ScanRange {
+            start,
+            end,
+            limit,
+            forward,
+        });
         Ok(RangeScanResult {
-            scan: RoutedCursor { rows: rows.into() },
-            sequence_number,
+            scan,
+            sequence_number: self.route(),
         })
     }
 
@@ -383,30 +393,11 @@ impl Query for RoutedCurrentQuery {
         ranges: Vec<ScanRange>,
     ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
         // One routing decision covers every range, as one snapshot must.
-        let sequence_number = self.route();
-        let scans = ranges
-            .into_iter()
-            .map(|range| {
-                if range.start <= self.publication_key && self.publication_key <= range.end {
-                    *self.publication_reads.lock().unwrap() += 1;
-                }
-                let mut rows = self
-                    .rows
-                    .range(range.start.clone()..)
-                    .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect::<Vec<_>>();
-                if !range.forward {
-                    rows.reverse();
-                }
-                rows.truncate(range.limit);
-                RoutedCursor { rows: rows.into() }
-            })
-            .collect();
+        let scans = ranges.iter().map(|range| self.cursor(range)).collect();
         Ok(RangeScanManyResult {
             stats: None,
             scans,
-            sequence_number,
+            sequence_number: self.route(),
         })
     }
 

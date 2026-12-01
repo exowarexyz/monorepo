@@ -54,8 +54,8 @@ use exoware_proto::{
         prune::v1::PruneRequest as ProtoPruneRequest,
         query::v1::{
             GetManyRequest as ProtoGetManyRequest, GetRequest as ProtoGetRequest,
-            RangeManyRange as ProtoRangeManyRange, RangeManyRequest as ProtoRangeManyRequest,
-            RangeRequest as ProtoRangeRequest, ReduceRequest as ProtoWireReduceRequest,
+            RangeManyRequest as ProtoRangeManyRequest, RangeRequest as ProtoRangeRequest,
+            RangeSpec as ProtoRangeSpec, ReduceRequest as ProtoWireReduceRequest,
         },
     },
     to_domain_reduce_response as proto_to_domain_reduce_response,
@@ -596,7 +596,7 @@ impl PrefixedStoreClient {
             let mut physical = Vec::with_capacity(ranges.len());
             for range in ranges {
                 let (start, end) = self.encode_store_range(&range.start, &range.end)?;
-                physical.push(ProtoRangeManyRange {
+                physical.push(ProtoRangeSpec {
                     start: start.into(),
                     end: end.into(),
                     limit: (range.limit != usize::MAX)
@@ -621,9 +621,9 @@ impl PrefixedStoreClient {
                         response,
                         range_count,
                         options.observed_sequence.clone(),
+                        self.prefix.clone(),
                         self.client.credential,
                     );
-                    stream.key_prefix = Some(self.prefix.clone());
                     stream.pending_frame = stream.read_frame().await?;
                     Ok(stream)
                 })
@@ -1446,7 +1446,7 @@ pub struct RangeManyStream {
     finished: bool,
     reported: Vec<bool>,
     observed_sequence: Option<Arc<ObservedSequence>>,
-    key_prefix: Option<StoreKeyPrefix>,
+    key_prefix: StoreKeyPrefix,
     credential: Credential,
 }
 
@@ -1458,6 +1458,7 @@ impl RangeManyStream {
         >,
         range_count: usize,
         observed_sequence: Option<Arc<ObservedSequence>>,
+        key_prefix: StoreKeyPrefix,
         credential: Credential,
     ) -> Self {
         Self {
@@ -1466,7 +1467,7 @@ impl RangeManyStream {
             finished: false,
             reported: vec![false; range_count],
             observed_sequence,
-            key_prefix: None,
+            key_prefix,
             credential,
         }
     }
@@ -1529,11 +1530,7 @@ impl RangeManyStream {
                 }
                 let mut rows = Vec::with_capacity(result.entries.len());
                 for entry in result.entries {
-                    let key = Bytes::from(entry.key);
-                    let key = match &self.key_prefix {
-                        Some(prefix) => prefix.decode_key(&key)?,
-                        None => key,
-                    };
+                    let key = self.key_prefix.decode_key(&Bytes::from(entry.key))?;
                     rows.push((key, entry.value));
                 }
                 self.reported[range] = true;

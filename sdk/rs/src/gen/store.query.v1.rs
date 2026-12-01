@@ -8431,7 +8431,7 @@ pub const __RANGE_FRAME_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
-pub struct RangeManyRange {
+pub struct RangeSpec {
     /// Field 1: `start`
     #[serde(
         rename = "start",
@@ -8466,9 +8466,9 @@ pub struct RangeManyRange {
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for RangeManyRange {
+impl ::core::fmt::Debug for RangeSpec {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("RangeManyRange")
+        f.debug_struct("RangeSpec")
             .field("start", &self.start)
             .field("end", &self.end)
             .field("limit", &self.limit)
@@ -8476,14 +8476,14 @@ impl ::core::fmt::Debug for RangeManyRange {
             .finish()
     }
 }
-impl RangeManyRange {
+impl RangeSpec {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.RangeManyRange";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.RangeSpec";
 }
-impl RangeManyRange {
+impl RangeSpec {
     #[must_use = "with_* setters return `self` by value; assign or chain the result"]
     #[inline]
     ///Sets [`Self::limit`] to `Some(value)`, consuming and returning `self`.
@@ -8492,14 +8492,14 @@ impl RangeManyRange {
         self
     }
 }
-::buffa::impl_default_instance!(RangeManyRange);
-impl ::buffa::MessageName for RangeManyRange {
+::buffa::impl_default_instance!(RangeSpec);
+impl ::buffa::MessageName for RangeSpec {
     const PACKAGE: &'static str = "store.query.v1";
-    const NAME: &'static str = "RangeManyRange";
-    const FULL_NAME: &'static str = "store.query.v1.RangeManyRange";
-    const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.RangeManyRange";
+    const NAME: &'static str = "RangeSpec";
+    const FULL_NAME: &'static str = "store.query.v1.RangeSpec";
+    const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.RangeSpec";
 }
-impl ::buffa::Message for RangeManyRange {
+impl ::buffa::Message for RangeSpec {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -8610,8 +8610,8 @@ impl ::buffa::Message for RangeManyRange {
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for RangeManyRange {
-    const PROTO_FQN: &'static str = "store.query.v1.RangeManyRange";
+impl ::buffa::ExtensionSet for RangeSpec {
+    const PROTO_FQN: &'static str = "store.query.v1.RangeSpec";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -8619,7 +8619,7 @@ impl ::buffa::ExtensionSet for RangeManyRange {
         &mut self.__buffa_unknown_fields
     }
 }
-impl ::buffa::json_helpers::ProtoElemJson for RangeManyRange {
+impl ::buffa::json_helpers::ProtoElemJson for RangeSpec {
     fn serialize_proto_json<S: ::serde::Serializer>(
         v: &Self,
         s: S,
@@ -8633,10 +8633,10 @@ impl ::buffa::json_helpers::ProtoElemJson for RangeManyRange {
     }
 }
 #[doc(hidden)]
-pub const __RANGE_MANY_RANGE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
-    type_url: "type.googleapis.com/store.query.v1.RangeManyRange",
-    to_json: ::buffa::type_registry::any_to_json::<RangeManyRange>,
-    from_json: ::buffa::type_registry::any_from_json::<RangeManyRange>,
+pub const __RANGE_SPEC_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/store.query.v1.RangeSpec",
+    to_json: ::buffa::type_registry::any_to_json::<RangeSpec>,
+    from_json: ::buffa::type_registry::any_from_json::<RangeSpec>,
     is_wkt: false,
 };
 /// RangeMany reads several ranges at one sequence number. Results stream back
@@ -8655,7 +8655,7 @@ pub struct RangeManyRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
-    pub ranges: ::buffa::alloc::vec::Vec<RangeManyRange>,
+    pub ranges: ::buffa::alloc::vec::Vec<RangeSpec>,
     /// Field 2: `min_sequence_number`
     #[serde(
         rename = "minSequenceNumber",
@@ -22487,7 +22487,7 @@ pub mod __buffa {
         /// One range of a RangeMany request. `start`, `end`, `limit` and `mode` mean
         /// what they mean in `RangeRequest`, and `limit` applies to this range only.
         #[derive(Clone, Debug, Default)]
-        pub struct RangeManyRangeView<'a> {
+        pub struct RangeSpecView<'a> {
             /// Field 1: `start`
             pub start: &'a [u8],
             /// Empty means unbounded above.
@@ -22500,8 +22500,8 @@ pub mod __buffa {
             pub mode: ::buffa::EnumValue<super::super::TraversalMode>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
-        impl<'a> ::buffa::MessageView<'a> for RangeManyRangeView<'a> {
-            type Owned = super::super::RangeManyRange;
+        impl<'a> ::buffa::MessageView<'a> for RangeSpecView<'a> {
+            type Owned = super::super::RangeSpec;
             fn decode_view(
                 buf: &'a [u8],
             ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
@@ -22573,24 +22573,18 @@ pub mod __buffa {
             }
             fn to_owned_message(
                 &self,
-            ) -> ::core::result::Result<
-                super::super::RangeManyRange,
-                ::buffa::DecodeError,
-            > {
+            ) -> ::core::result::Result<super::super::RangeSpec, ::buffa::DecodeError> {
                 self.to_owned_from_source(None)
             }
             #[allow(clippy::useless_conversion, clippy::needless_update)]
             fn to_owned_from_source(
                 &self,
                 __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
-            ) -> ::core::result::Result<
-                super::super::RangeManyRange,
-                ::buffa::DecodeError,
-            > {
+            ) -> ::core::result::Result<super::super::RangeSpec, ::buffa::DecodeError> {
                 #[allow(unused_imports)]
                 use ::buffa::alloc::string::ToString as _;
                 let _ = __buffa_src;
-                ::core::result::Result::Ok(super::super::RangeManyRange {
+                ::core::result::Result::Ok(super::super::RangeSpec {
                     start: (self.start).to_vec(),
                     end: (self.end).to_vec(),
                     limit: self.limit,
@@ -22603,7 +22597,7 @@ pub mod __buffa {
                 })
             }
         }
-        impl<'a> ::buffa::ViewEncode<'a> for RangeManyRangeView<'a> {
+        impl<'a> ::buffa::ViewEncode<'a> for RangeSpecView<'a> {
             #[allow(clippy::needless_borrow, clippy::let_and_return)]
             fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
                 #[allow(unused_imports)]
@@ -22664,7 +22658,7 @@ pub mod __buffa {
         /// fields depends on default-omission rules; serializers that require
         /// known map lengths (e.g. `bincode`) will return a runtime error.
         /// Use the owned message type for those formats.
-        impl<'__a> ::serde::Serialize for RangeManyRangeView<'__a> {
+        impl<'__a> ::serde::Serialize for RangeSpecView<'__a> {
             fn serialize<__S: ::serde::Serializer>(
                 &self,
                 __s: __S,
@@ -22698,24 +22692,22 @@ pub mod __buffa {
                 __map.end()
             }
         }
-        impl<'a> ::buffa::MessageName for RangeManyRangeView<'a> {
+        impl<'a> ::buffa::MessageName for RangeSpecView<'a> {
             const PACKAGE: &'static str = "store.query.v1";
-            const NAME: &'static str = "RangeManyRange";
-            const FULL_NAME: &'static str = "store.query.v1.RangeManyRange";
-            const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.RangeManyRange";
+            const NAME: &'static str = "RangeSpec";
+            const FULL_NAME: &'static str = "store.query.v1.RangeSpec";
+            const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.RangeSpec";
         }
-        ::buffa::impl_default_view_instance!(RangeManyRangeView);
-        ::buffa::impl_view_reborrow!(RangeManyRangeView);
-        /** Self-contained, `'static` owned view of a `RangeManyRange` message.
+        ::buffa::impl_default_view_instance!(RangeSpecView);
+        ::buffa::impl_view_reborrow!(RangeSpecView);
+        /** Self-contained, `'static` owned view of a `RangeSpec` message.
 
- Wraps [`::buffa::OwnedView`]`<`[`RangeManyRangeView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+ Wraps [`::buffa::OwnedView`]`<`[`RangeSpecView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
 
- Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`RangeManyRangeView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`RangeSpecView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
         #[derive(Clone, Debug)]
-        pub struct RangeManyRangeOwnedView(
-            ::buffa::OwnedView<RangeManyRangeView<'static>>,
-        );
-        impl RangeManyRangeOwnedView {
+        pub struct RangeSpecOwnedView(::buffa::OwnedView<RangeSpecView<'static>>);
+        impl RangeSpecOwnedView {
             /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
             ///
             /// The view borrows directly from the buffer's data; the buffer is
@@ -22729,7 +22721,7 @@ pub mod __buffa {
                 bytes: ::buffa::bytes::Bytes,
             ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
                 ::core::result::Result::Ok(
-                    RangeManyRangeOwnedView(::buffa::OwnedView::decode(bytes)?),
+                    RangeSpecOwnedView(::buffa::OwnedView::decode(bytes)?),
                 )
             }
             /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
@@ -22744,7 +22736,7 @@ pub mod __buffa {
                 opts: &::buffa::DecodeOptions,
             ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
                 ::core::result::Result::Ok(
-                    RangeManyRangeOwnedView(
+                    RangeSpecOwnedView(
                         ::buffa::OwnedView::decode_with_options(bytes, opts)?,
                     ),
                 )
@@ -22758,15 +22750,15 @@ pub mod __buffa {
             /// another [`::buffa::DecodeError`] if the re-encoded bytes are
             /// somehow invalid (should not happen for well-formed messages).
             pub fn from_owned(
-                msg: &super::super::RangeManyRange,
+                msg: &super::super::RangeSpec,
             ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
                 ::core::result::Result::Ok(
-                    RangeManyRangeOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                    RangeSpecOwnedView(::buffa::OwnedView::from_owned(msg)?),
                 )
             }
-            /// Borrow the full [`RangeManyRangeView`] with its lifetime tied to `&self`.
+            /// Borrow the full [`RangeSpecView`] with its lifetime tied to `&self`.
             #[must_use]
-            pub fn view(&self) -> &RangeManyRangeView<'_> {
+            pub fn view(&self) -> &RangeSpecView<'_> {
                 self.0.reborrow()
             }
             /// Convert to the owned message type.
@@ -22777,7 +22769,7 @@ pub mod __buffa {
             /// whose contract also governs handles converted from a raw
             /// [`::buffa::OwnedView`].
             #[must_use]
-            pub fn to_owned_message(&self) -> super::super::RangeManyRange {
+            pub fn to_owned_message(&self) -> super::super::RangeSpec {
                 self.0.to_owned_message()
             }
             /// The underlying bytes buffer.
@@ -22813,29 +22805,29 @@ pub mod __buffa {
                 self.0.reborrow().mode
             }
         }
-        impl ::core::convert::From<::buffa::OwnedView<RangeManyRangeView<'static>>>
-        for RangeManyRangeOwnedView {
-            fn from(inner: ::buffa::OwnedView<RangeManyRangeView<'static>>) -> Self {
-                RangeManyRangeOwnedView(inner)
+        impl ::core::convert::From<::buffa::OwnedView<RangeSpecView<'static>>>
+        for RangeSpecOwnedView {
+            fn from(inner: ::buffa::OwnedView<RangeSpecView<'static>>) -> Self {
+                RangeSpecOwnedView(inner)
             }
         }
-        impl ::core::convert::From<RangeManyRangeOwnedView>
-        for ::buffa::OwnedView<RangeManyRangeView<'static>> {
-            fn from(wrapper: RangeManyRangeOwnedView) -> Self {
+        impl ::core::convert::From<RangeSpecOwnedView>
+        for ::buffa::OwnedView<RangeSpecView<'static>> {
+            fn from(wrapper: RangeSpecOwnedView) -> Self {
                 wrapper.0
             }
         }
-        impl ::core::convert::AsRef<::buffa::OwnedView<RangeManyRangeView<'static>>>
-        for RangeManyRangeOwnedView {
-            fn as_ref(&self) -> &::buffa::OwnedView<RangeManyRangeView<'static>> {
+        impl ::core::convert::AsRef<::buffa::OwnedView<RangeSpecView<'static>>>
+        for RangeSpecOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<RangeSpecView<'static>> {
                 &self.0
             }
         }
-        impl ::buffa::HasMessageView for super::super::RangeManyRange {
-            type View<'a> = RangeManyRangeView<'a>;
-            type ViewHandle = RangeManyRangeOwnedView;
+        impl ::buffa::HasMessageView for super::super::RangeSpec {
+            type View<'a> = RangeSpecView<'a>;
+            type ViewHandle = RangeSpecOwnedView;
         }
-        impl ::serde::Serialize for RangeManyRangeOwnedView {
+        impl ::serde::Serialize for RangeSpecOwnedView {
             fn serialize<__S: ::serde::Serializer>(
                 &self,
                 __s: __S,
@@ -22854,7 +22846,7 @@ pub mod __buffa {
             /// Field 1: `ranges`
             pub ranges: ::buffa::RepeatedView<
                 'a,
-                super::super::__buffa::view::RangeManyRangeView<'a>,
+                super::super::__buffa::view::RangeSpecView<'a>,
             >,
             /// Field 2: `min_sequence_number`
             pub min_sequence_number: ::core::option::Option<u64>,
@@ -22922,12 +22914,12 @@ pub mod __buffa {
                         let sub = ::buffa::types::borrow_bytes(&mut cur)?;
                         ctx.register_element_memory(
                             ::core::mem::size_of::<
-                                super::super::__buffa::view::RangeManyRangeView,
+                                super::super::__buffa::view::RangeSpecView,
                             >(),
                         )?;
                         view.ranges
                             .push(
-                                <super::super::__buffa::view::RangeManyRangeView as ::buffa::MessageView>::decode_view_ctx(
+                                <super::super::__buffa::view::RangeSpecView as ::buffa::MessageView>::decode_view_ctx(
                                     sub,
                                     __sub_ctx,
                                 )?,
@@ -23163,7 +23155,7 @@ pub mod __buffa {
                 &self,
             ) -> &::buffa::RepeatedView<
                 '_,
-                super::super::__buffa::view::RangeManyRangeView<'_>,
+                super::super::__buffa::view::RangeSpecView<'_>,
             > {
                 &self.0.reborrow().ranges
             }
@@ -25530,9 +25522,9 @@ pub use self::__buffa::view::RangeFrameView;
 #[doc(inline)]
 pub use self::__buffa::view::RangeFrameOwnedView;
 #[doc(inline)]
-pub use self::__buffa::view::RangeManyRangeView;
+pub use self::__buffa::view::RangeSpecView;
 #[doc(inline)]
-pub use self::__buffa::view::RangeManyRangeOwnedView;
+pub use self::__buffa::view::RangeSpecOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::RangeManyRequestView;
 #[doc(inline)]

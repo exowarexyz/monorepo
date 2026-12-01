@@ -34,16 +34,14 @@ const OVERSHOOT_BUDGET_BYTES: usize = MAX_SCAN_CONCURRENCY * (MAX_KEY_LEN + MAX_
 /// range's report counts this much.
 const ROW_OVERHEAD_BYTES: usize = 16;
 
-/// One step of one range's cursor.
+/// What one cursor pull adds to the response.
 enum Item {
     Rows {
         range: u32,
         rows: VecDeque<(Bytes, Bytes)>,
     },
-    End {
-        range: u32,
-        had_rows: bool,
-    },
+    /// The range ended without rows, so it reports once with no entries.
+    Empty { range: u32 },
 }
 
 type Items = Pin<Box<dyn Stream<Item = Result<Item, String>> + Send>>;
@@ -91,37 +89,45 @@ impl<S: RangeScan + 'static> Stream for Pulls<S> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let live = this.active.len() + this.ready.len() + this.waiting.len();
-        let slots = scan_concurrency(live, this.batch_size, this.max_row_bytes);
-        while this.active.len() < slots {
-            if let Some((range, scan)) = this.ready.pop_front() {
-                this.launch(range, scan, true, slots);
-            } else if let Some((index, scan)) = this.waiting.next() {
-                // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
-                this.launch(index as u32, scan, false, slots);
-            } else {
-                break;
+        loop {
+            let live = this.active.len() + this.ready.len() + this.waiting.len();
+            let slots = scan_concurrency(live, this.batch_size, this.max_row_bytes);
+            while this.active.len() < slots {
+                if let Some((range, scan)) = this.ready.pop_front() {
+                    this.launch(range, scan, true, slots);
+                } else if let Some((index, scan)) = this.waiting.next() {
+                    // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
+                    this.launch(index as u32, scan, false, slots);
+                } else {
+                    break;
+                }
             }
+            let Some((range, scan, had_rows, result)) = ready!(this.active.poll_next_unpin(cx))
+            else {
+                return Poll::Ready(None);
+            };
+            let batch = match result {
+                Ok(batch) => batch,
+                Err(error) => return Poll::Ready(Some(Err(error))),
+            };
+            if batch.rows.is_empty() {
+                // A range that sent rows ends silently.
+                if had_rows {
+                    continue;
+                }
+                return Poll::Ready(Some(Ok(Item::Empty { range })));
+            }
+            let largest = batch
+                .rows
+                .iter()
+                .map(|(key, value)| key.len() + value.len());
+            this.max_row_bytes = this.max_row_bytes.max(largest.max().unwrap_or(0));
+            this.ready.push_back((range, scan));
+            return Poll::Ready(Some(Ok(Item::Rows {
+                range,
+                rows: batch.rows.into(),
+            })));
         }
-        let Some((range, scan, had_rows, result)) = ready!(this.active.poll_next_unpin(cx)) else {
-            return Poll::Ready(None);
-        };
-        Poll::Ready(Some(match result {
-            Err(error) => Err(error),
-            Ok(batch) if batch.rows.is_empty() => Ok(Item::End { range, had_rows }),
-            Ok(batch) => {
-                let largest = batch
-                    .rows
-                    .iter()
-                    .map(|(key, value)| key.len() + value.len());
-                this.max_row_bytes = this.max_row_bytes.max(largest.max().unwrap_or(0));
-                this.ready.push_back((range, scan));
-                Ok(Item::Rows {
-                    range,
-                    rows: batch.rows.into(),
-                })
-            }
-        }))
     }
 }
 
@@ -217,13 +223,11 @@ impl RangeManyFrames {
     /// Move what fits of `item` into `frame`. Returns what is left.
     fn fold(&mut self, frame: &mut Frame, item: Item) -> Option<Item> {
         match item {
-            Item::End { range, had_rows } => {
-                if !had_rows {
-                    if !frame.fits(ROW_OVERHEAD_BYTES, self.batch_size, self.target_bytes) {
-                        return Some(Item::End { range, had_rows });
-                    }
-                    frame.push(range, None, ROW_OVERHEAD_BYTES);
+            Item::Empty { range } => {
+                if !frame.fits(ROW_OVERHEAD_BYTES, self.batch_size, self.target_bytes) {
+                    return Some(Item::Empty { range });
                 }
+                frame.push(range, None, ROW_OVERHEAD_BYTES);
                 None
             }
             Item::Rows { range, mut rows } => {

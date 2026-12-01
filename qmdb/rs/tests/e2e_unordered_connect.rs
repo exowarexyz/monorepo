@@ -1707,7 +1707,6 @@ async fn test_unordered_get_many_at_batches_found_operations() {
             ..Default::default()
         }
     );
-    *query.concurrent_get_many.lock().unwrap() = None;
 
     // With a cached watermark, an empty lookup sends no requests.
     let calls = store_calls(&query, async {

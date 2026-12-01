@@ -546,9 +546,10 @@ impl RocksRangeScanState {
         }
     }
 
-    /// Reads one page and stops at the range or item limit. The iterator moves only when another
-    /// row is wanted, so a page that fills and a scan that reaches its limit make no step past
-    /// their last row. Each row is copied once.
+    /// Reads one page and stops at the range or item limit, or before the row that would pass
+    /// `target_bytes` of keys and values (a page always takes its first row). The iterator moves
+    /// only when another row is wanted, so a page that fills and a scan that reaches its limit
+    /// make no step past their last row. Each row is copied once.
     fn next_batch(
         &mut self,
         max_items: usize,

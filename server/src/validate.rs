@@ -642,7 +642,7 @@ mod tests {
     // -- range_many --
 
     fn range_many_request_bytes(
-        ranges: Vec<exoware_proto::query::RangeManyRange>,
+        ranges: Vec<exoware_proto::query::RangeSpec>,
         batch_size: u32,
     ) -> Vec<u8> {
         use buffa::Message;
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
         assert_eq!(reason(&error), "INVALID_BATCH");
 
-        let ranges = vec![exoware_proto::query::RangeManyRange::default(); MAX_RANGE_MANY_RANGES];
+        let ranges = vec![exoware_proto::query::RangeSpec::default(); MAX_RANGE_MANY_RANGES];
         assert_eq!(
             validate_range_many(&range_many_request_bytes(ranges.clone(), 10))
                 .unwrap()
@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn range_many_rejects_bad_ranges_and_batch_size() {
-        let oversized = exoware_proto::query::RangeManyRange {
+        let oversized = exoware_proto::query::RangeSpec {
             end: vec![0u8; 255],
             ..Default::default()
         };
@@ -700,7 +700,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(reason(&error), "INVALID_KEY_LENGTH");
 
-        let unknown_mode = exoware_proto::query::RangeManyRange {
+        let unknown_mode = exoware_proto::query::RangeSpec {
             mode: buffa::EnumValue::<exoware_proto::query::TraversalMode>::Unknown(99),
             ..Default::default()
         };
@@ -716,7 +716,7 @@ mod tests {
     #[test]
     fn range_many_returns_modes_in_request_order() {
         use exoware_proto::query::TraversalMode;
-        let range = |mode: TraversalMode| exoware_proto::query::RangeManyRange {
+        let range = |mode: TraversalMode| exoware_proto::query::RangeSpec {
             mode: mode.into(),
             ..Default::default()
         };
