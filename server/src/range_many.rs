@@ -13,6 +13,7 @@ use bytes::Bytes;
 use connectrpc::ConnectError;
 use exoware_sdk::{
     common::Entry,
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
     query::{RangeManyFrame, RangeManyResult},
 };
 use futures::{ready, stream::FuturesUnordered, Stream, StreamExt};
@@ -24,16 +25,16 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Cursors pulled at once before any page has come back, and whenever large rows are seen.
-const MIN_SCAN_CONCURRENCY: usize = 4;
+/// Cursors pulled at once before any page has come back.
+const INITIAL_SCAN_CONCURRENCY: usize = 4;
 /// Most cursors pulled at once.
 const MAX_SCAN_CONCURRENCY: usize = 64;
-/// A page may pass its byte target by one row. Cursors are added only while the largest row
-/// seen so far, once per cursor in flight, stays within this budget. With the 32 MiB value
-/// limit, pages of large rows keep four cursors (128 MiB). Pages of small rows, such as
-/// QMDB's update-index rows, let all 64 run. A large row that first appears after small
-/// ones can still meet up to 64 in-flight pages.
-const OVERSHOOT_BUDGET_BYTES: usize = 128 << 20;
+/// A page may pass its byte target by one row. Once pages come back, cursors run only while
+/// the largest row seen so far, once per cursor in flight, fits in four rows of the default
+/// maximum size (about 128 MiB). Rows that large keep four cursors, larger ones allowed by a
+/// raised value limit keep fewer, and small rows, such as QMDB's update-index rows, let all
+/// 64 run. A large row that first appears after small ones can still meet up to 64 pages.
+const OVERSHOOT_BUDGET_BYTES: usize = INITIAL_SCAN_CONCURRENCY * (MAX_KEY_LEN + MAX_VALUE_LEN);
 
 /// Bytes counted per row beyond its key and value, for tags and length prefixes. An empty
 /// range's report counts this much.
@@ -60,10 +61,9 @@ type Pull<S> = Pin<Box<dyn Future<Output = (u32, S, bool, Result<RangeScanBatch,
 /// seen so far allows within [`OVERSHOOT_BUDGET_BYTES`], and never more than there are ranges.
 fn scan_concurrency(pulled: bool, max_row_bytes: usize, ranges: usize) -> usize {
     let slots = if pulled {
-        (OVERSHOOT_BUDGET_BYTES / max_row_bytes.max(1))
-            .clamp(MIN_SCAN_CONCURRENCY, MAX_SCAN_CONCURRENCY)
+        (OVERSHOOT_BUDGET_BYTES / max_row_bytes.max(1)).clamp(1, MAX_SCAN_CONCURRENCY)
     } else {
-        MIN_SCAN_CONCURRENCY
+        INITIAL_SCAN_CONCURRENCY
     };
     slots.min(ranges).max(1)
 }
@@ -311,7 +311,6 @@ impl Stream for RangeManyFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use exoware_sdk::limits::{MAX_KEY_LEN, MAX_VALUE_LEN};
     use std::{
         collections::HashMap,
         sync::{
@@ -714,11 +713,17 @@ mod tests {
     #[test]
     fn concurrency_follows_the_largest_row_seen() {
         let max_row = MAX_KEY_LEN + MAX_VALUE_LEN;
-        assert_eq!(scan_concurrency(false, 0, 1000), MIN_SCAN_CONCURRENCY);
+        assert_eq!(scan_concurrency(false, 0, 1000), INITIAL_SCAN_CONCURRENCY);
         assert_eq!(scan_concurrency(true, 0, 1000), MAX_SCAN_CONCURRENCY);
         assert_eq!(scan_concurrency(true, 100, 1000), MAX_SCAN_CONCURRENCY);
         assert_eq!(scan_concurrency(true, 4 << 20, 1000), 32);
-        assert_eq!(scan_concurrency(true, max_row, 1000), MIN_SCAN_CONCURRENCY);
+        assert_eq!(
+            scan_concurrency(true, max_row, 1000),
+            INITIAL_SCAN_CONCURRENCY
+        );
+        // Values above the default limit, if a server allows them, leave fewer cursors.
+        assert_eq!(scan_concurrency(true, 2 * max_row, 1000), 2);
+        assert_eq!(scan_concurrency(true, 10 * max_row, 1000), 1);
         assert_eq!(scan_concurrency(true, 0, 3), 3);
         assert_eq!(scan_concurrency(false, 0, 1), 1);
     }
@@ -727,12 +732,12 @@ mod tests {
     async fn small_rows_raise_concurrency_from_four_to_the_maximum() {
         let ranges = 200;
         let run = GatedRun::start(ranges, row("k", 1));
-        run.settle_at(MIN_SCAN_CONCURRENCY).await;
+        run.settle_at(INITIAL_SCAN_CONCURRENCY).await;
         // One small page lets the rest of the slots fill.
         run.release.add_permits(1);
         run.settle_at(MAX_SCAN_CONCURRENCY).await;
         let budgets = run.budgets.lock().unwrap().clone();
-        assert!(budgets[..MIN_SCAN_CONCURRENCY]
+        assert!(budgets[..INITIAL_SCAN_CONCURRENCY]
             .iter()
             .all(|&budget| budget == (4096 / 4, (16 << 20) / 4)));
         assert_eq!(budgets.last(), Some(&(4096 / 64, (16 << 20) / 64)));
@@ -747,9 +752,9 @@ mod tests {
             Bytes::from(vec![0u8; MAX_VALUE_LEN]),
         );
         let run = GatedRun::start(ranges, large);
-        run.settle_at(MIN_SCAN_CONCURRENCY).await;
+        run.settle_at(INITIAL_SCAN_CONCURRENCY).await;
         run.release.add_permits(1);
-        run.settle_at(MIN_SCAN_CONCURRENCY).await;
-        assert_eq!(run.finish(ranges).await, MIN_SCAN_CONCURRENCY);
+        run.settle_at(INITIAL_SCAN_CONCURRENCY).await;
+        assert_eq!(run.finish(ranges).await, INITIAL_SCAN_CONCURRENCY);
     }
 }

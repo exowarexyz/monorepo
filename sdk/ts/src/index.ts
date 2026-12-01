@@ -25,6 +25,7 @@ export {
     MAX_REQUEST_MESSAGE_BYTES,
     MAX_VALUE_LEN,
     MAX_KEY_LEN,
+    MAX_RANGE_MANY_RANGES,
     type PutLimits,
 } from './limits.js';
 export {
