@@ -13,7 +13,8 @@ use exoware_sdk as exoware_proto;
 use exoware_sdk::{
     keys::{validate_key_size, MAX_KEY_LEN},
     limits::{
-        PutTooLarge, INGEST_ERROR_DOMAIN, MAX_PUT_ENTRIES, MAX_VALUE_LEN, PUT_TOO_LARGE_REASON,
+        PutTooLarge, INGEST_ERROR_DOMAIN, MAX_PUT_ENTRIES, MAX_RANGE_MANY_RANGES, MAX_VALUE_LEN,
+        PUT_TOO_LARGE_REASON,
     },
 };
 
@@ -247,6 +248,59 @@ pub fn validate_get_many_request(
         ));
     }
     Ok(())
+}
+
+/// Validate RangeMany ranges and batch size before opening a backend snapshot,
+/// and return each range's mode in request order.
+pub fn validate_range_many_request(
+    request: &exoware_proto::store::query::v1::RangeManyRequestView<'_>,
+) -> Result<Vec<RangeMode>, ConnectError> {
+    // buf.validate: repeated.min_items = 1, max_items = 65536
+    if request.ranges.is_empty() || request.ranges.len() > MAX_RANGE_MANY_RANGES {
+        return Err(field_error(
+            "store.query",
+            "ranges",
+            format!(
+                "between 1 and {MAX_RANGE_MANY_RANGES} ranges are required, got {}",
+                request.ranges.len()
+            ),
+            "INVALID_BATCH",
+            format!("range_many request must contain between 1 and {MAX_RANGE_MANY_RANGES} ranges"),
+            [("max_ranges".to_string(), MAX_RANGE_MANY_RANGES.to_string())],
+        ));
+    }
+    let mut modes = Vec::with_capacity(request.ranges.len());
+    for (index, range) in request.ranges.iter().enumerate() {
+        validate_key_field(
+            "store.query",
+            || format!("ranges[{index}].start"),
+            range.start,
+        )?;
+        validate_key_field("store.query", || format!("ranges[{index}].end"), range.end)?;
+        let mode =
+            parse_range_mode(range.mode).map_err(|RangeModeError::UnknownWireValue(v)| {
+                field_error(
+                    "store.query",
+                    format!("ranges[{index}].mode"),
+                    format!("unknown TraversalMode enum value {v}"),
+                    "INVALID_TRAVERSAL_MODE",
+                    "range mode must be TRAVERSAL_MODE_FORWARD (0) or TRAVERSAL_MODE_REVERSE (1)",
+                    [],
+                )
+            })?;
+        modes.push(mode);
+    }
+    if request.batch_size == 0 {
+        return Err(field_error(
+            "store.query",
+            "batch_size",
+            "batch_size must be greater than 0",
+            "INVALID_BATCH_SIZE",
+            "range_many batch_size must be positive",
+            [],
+        ));
+    }
+    Ok(modes)
 }
 
 pub fn validate_reduce_request(
@@ -583,6 +637,98 @@ mod tests {
         let view = exoware_proto::store::query::v1::GetManyRequestView::decode_view(&bytes)
             .expect("parse");
         validate_get_many_request(&view).expect("should be valid");
+    }
+
+    // -- range_many --
+
+    fn range_many_request_bytes(
+        ranges: Vec<exoware_proto::query::RangeManyRange>,
+        batch_size: u32,
+    ) -> Vec<u8> {
+        use buffa::Message;
+        exoware_proto::query::RangeManyRequest {
+            ranges,
+            batch_size,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn validate_range_many(bytes: &[u8]) -> Result<Vec<RangeMode>, ConnectError> {
+        let view = exoware_proto::store::query::v1::RangeManyRequestView::decode_view(bytes)
+            .expect("parse");
+        validate_range_many_request(&view)
+    }
+
+    fn reason(error: &ConnectError) -> String {
+        exoware_proto::decode_connect_error(error)
+            .expect("decode error details")
+            .error_info
+            .expect("error_info detail")
+            .reason
+    }
+
+    #[test]
+    fn range_many_rejects_empty_and_over_cap_ranges() {
+        let error = validate_range_many(&range_many_request_bytes(vec![], 10)).unwrap_err();
+        assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
+        assert_eq!(reason(&error), "INVALID_BATCH");
+
+        let ranges = vec![exoware_proto::query::RangeManyRange::default(); MAX_RANGE_MANY_RANGES];
+        assert_eq!(
+            validate_range_many(&range_many_request_bytes(ranges.clone(), 10))
+                .unwrap()
+                .len(),
+            MAX_RANGE_MANY_RANGES
+        );
+        let mut over = ranges;
+        over.push(Default::default());
+        let error = validate_range_many(&range_many_request_bytes(over, 10)).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_BATCH");
+    }
+
+    #[test]
+    fn range_many_rejects_bad_ranges_and_batch_size() {
+        let oversized = exoware_proto::query::RangeManyRange {
+            end: vec![0u8; 255],
+            ..Default::default()
+        };
+        let error = validate_range_many(&range_many_request_bytes(
+            vec![Default::default(), oversized],
+            10,
+        ))
+        .unwrap_err();
+        assert_eq!(reason(&error), "INVALID_KEY_LENGTH");
+
+        let unknown_mode = exoware_proto::query::RangeManyRange {
+            mode: buffa::EnumValue::<exoware_proto::query::TraversalMode>::Unknown(99),
+            ..Default::default()
+        };
+        let error =
+            validate_range_many(&range_many_request_bytes(vec![unknown_mode], 10)).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_TRAVERSAL_MODE");
+
+        let error = validate_range_many(&range_many_request_bytes(vec![Default::default()], 0))
+            .unwrap_err();
+        assert_eq!(reason(&error), "INVALID_BATCH_SIZE");
+    }
+
+    #[test]
+    fn range_many_returns_modes_in_request_order() {
+        use exoware_proto::query::TraversalMode;
+        let range = |mode: TraversalMode| exoware_proto::query::RangeManyRange {
+            mode: mode.into(),
+            ..Default::default()
+        };
+        let modes = validate_range_many(&range_many_request_bytes(
+            vec![
+                range(TraversalMode::TRAVERSAL_MODE_REVERSE),
+                range(TraversalMode::TRAVERSAL_MODE_FORWARD),
+            ],
+            1,
+        ))
+        .unwrap();
+        assert_eq!(modes, [RangeMode::Reverse, RangeMode::Forward]);
     }
 
     // -- reduce --

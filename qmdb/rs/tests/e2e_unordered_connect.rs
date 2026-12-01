@@ -1591,6 +1591,7 @@ async fn test_unordered_current_proofs_store_calls() {
         get,
         get_many,
         range,
+        ..Default::default()
     };
     // The first proof loads the tip; later ones read only their own rows and nodes
     assert_eq!(
@@ -1629,6 +1630,57 @@ async fn test_unordered_current_proofs_store_calls() {
         .await,
         calls(0, 3, 3),
     );
+    for server in servers {
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_unordered_get_many_at_reads_every_key_in_two_requests() {
+    let (query, store_client, servers) = common::counting_store().await;
+    let source = build_current_source_batch().await;
+    commit_current_upload(&store_client, &source).await;
+    let client = exoware_qmdb::adapter::Unordered::<mmr::Family, Sha256, Digest, Vec<u8>, N>::new(
+        store_client.unprefixed(),
+        fixed_key_op_cfg(),
+    );
+    let tip = source.latest_location;
+    client.latest_published_watermark().await.unwrap();
+
+    // One RangeMany finds each key's latest update and one GetMany loads the found operations
+    let missing = Sha256::fill(0xC3);
+    let mut values = None;
+    let calls = store_calls(&query, async {
+        values = Some(
+            client
+                .get_many_at(tip, &[source.alpha, missing, source.beta], None)
+                .await?,
+        );
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        calls,
+        common::StoreCalls {
+            get_many: 1,
+            range_many: 1,
+            ..Default::default()
+        }
+    );
+    let values = values
+        .unwrap()
+        .into_iter()
+        .map(|value| value.and_then(|value| value.value))
+        .collect::<Vec<_>>();
+    assert_eq!(values, [Some(b"one".to_vec()), None, Some(b"two".to_vec())]);
+
+    // No keys means no requests
+    let calls = store_calls(&query, async {
+        assert!(client.get_many_at(tip, &[], None).await?.is_empty());
+        Ok(())
+    })
+    .await;
+    assert_eq!(calls, common::StoreCalls::default());
     for server in servers {
         server.abort();
     }

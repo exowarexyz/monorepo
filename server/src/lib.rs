@@ -11,6 +11,7 @@
 mod connect;
 mod engine;
 pub mod ingest;
+mod range_many;
 mod reduce;
 mod stream;
 mod validate;
@@ -23,7 +24,8 @@ pub use connect::{
 };
 pub use engine::{
     FilteredBatch, Ingest, IngestError, Log, LogBatch, Prune, Query, QueryExtra, QueryResult,
-    RangeScan, RangeScanBatch, RangeScanResult, Retention, Sequence, StoreEngine,
+    RangeScan, RangeScanBatch, RangeScanManyResult, RangeScanResult, Retention, ScanRange,
+    Sequence, StoreEngine,
 };
 /// Types used by filtered-batch and matcher APIs, re-exported so backends can
 /// use the server API without a version-matched direct SDK dependency.
@@ -45,5 +47,5 @@ pub use stream::{
 };
 pub use validate::{
     put_too_large_error, validate_get_many_request, validate_put_count, validate_put_entry,
-    IngestLimits,
+    validate_range_many_request, IngestLimits,
 };

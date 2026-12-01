@@ -344,6 +344,10 @@ service Service {
   rpc Range(RangeRequest) returns (stream RangeFrame) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // Several range scans read at one sequence number, streamed back in frames.
+  rpc RangeMany(RangeManyRequest) returns (stream RangeManyFrame) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
   // Server-side aggregation over a key range with optional grouping and
   // filtering.
   rpc Reduce(ReduceRequest) returns (stream ReduceResponse) {
@@ -415,6 +419,46 @@ message RangeRequest {
 // single frame with empty `results` and populated `detail`.
 message RangeFrame {
   repeated common.kv.v1.Entry results = 1;
+  // The sequence number is the same in every frame. The metadata reflects the
+  // query after this frame's rows have been read. For a successful stream,
+  // the last detail observed by the client contains the final metadata summary.
+  Detail detail = 2;
+}
+
+// One range of a RangeMany request. `start`, `end`, `limit` and `mode` mean
+// what they mean in `RangeRequest`, and `limit` applies to this range only.
+message RangeManyRange {
+  bytes start = 1 [(buf.validate.field).bytes.max_len = 254];
+  // Empty means unbounded above.
+  bytes end = 2 [(buf.validate.field).bytes.max_len = 254];
+  optional uint32 limit = 3;
+  TraversalMode mode = 4 [(buf.validate.field).enum.defined_only = true];
+}
+
+// RangeMany reads several ranges at one sequence number. Results stream back
+// as frames. Each result names its range by index, so ranges may finish in
+// any order. The rows of one range keep that range's order. A range with no
+// rows reports exactly once with empty `entries`, so a caller can tell an
+// empty range from one still pending. Every range is complete when the stream
+// ends.
+message RangeManyRequest {
+  repeated RangeManyRange ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 65536}];
+  optional uint64 min_sequence_number = 2;
+  // Maximum rows per frame across all ranges. An empty range's report counts
+  // as one row.
+  uint32 batch_size = 3 [(buf.validate.field).uint32.gt = 0];
+}
+
+// Rows read from one range of a RangeMany request.
+message RangeManyResult {
+  // Index of the range in `RangeManyRequest.ranges`.
+  uint32 range = 1;
+  repeated common.kv.v1.Entry entries = 2;
+}
+
+// A batch of RangeMany results.
+message RangeManyFrame {
+  repeated RangeManyResult results = 1;
   // The sequence number is the same in every frame. The metadata reflects the
   // query after this frame's rows have been read. For a successful stream,
   // the last detail observed by the client contains the final metadata summary.

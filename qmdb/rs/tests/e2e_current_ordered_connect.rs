@@ -40,7 +40,8 @@ use exoware_sdk::{
     proto::PreferZstdHttpClient, PrefixedStoreClient, RetryConfig, StoreClient, StoreWriteBatch,
 };
 use exoware_server::{
-    Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanResult, Sequence,
+    Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanManyResult,
+    RangeScanResult, ScanRange, Sequence,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -364,6 +365,37 @@ impl Query for RoutedCurrentQuery {
         rows.truncate(limit);
         Ok(RangeScanResult {
             scan: RoutedCursor { rows: rows.into() },
+            sequence_number,
+        })
+    }
+
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
+        // One routing decision covers every range, as one snapshot must.
+        let sequence_number = self.route();
+        let scans = ranges
+            .into_iter()
+            .map(|range| {
+                if range.start <= self.publication_key && self.publication_key <= range.end {
+                    *self.publication_reads.lock().unwrap() += 1;
+                }
+                let mut rows = self
+                    .rows
+                    .range(range.start.clone()..)
+                    .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Vec<_>>();
+                if !range.forward {
+                    rows.reverse();
+                }
+                rows.truncate(range.limit);
+                RoutedCursor { rows: rows.into() }
+            })
+            .collect();
+        Ok(RangeScanManyResult {
+            scans,
             sequence_number,
         })
     }

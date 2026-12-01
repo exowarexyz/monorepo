@@ -51,7 +51,8 @@ use exoware_sdk::{
 use exoware_server::{
     ingest::{BudgetConfig, ByteLease, DecodeBuffers, IngestBudget, RequestLease},
     Ingest, IngestError, Log, LogBatch, Prune, PutError, PutInput, Query, QueryExtra, QueryResult,
-    RangeScan, RangeScanBatch, RangeScanResult, Retention, Sequence, StreamNotifier,
+    RangeScan, RangeScanBatch, RangeScanManyResult, RangeScanResult, Retention, ScanRange,
+    Sequence, StreamNotifier,
 };
 use parking_lot::Mutex;
 use regex::bytes::Regex;
@@ -138,14 +139,15 @@ impl OwnedRocksSnapshot {
     }
 }
 
-/// The iterator drops before its snapshot, which drops before the database.
+/// The iterator drops before its snapshot, which drops before the database. Several iterators
+/// can share one snapshot.
 struct OwnedRocksIterator {
     iter: DBIterator<'static>,
-    _snapshot: OwnedRocksSnapshot,
+    _snapshot: Arc<OwnedRocksSnapshot>,
 }
 
 impl OwnedRocksIterator {
-    fn new(snapshot: OwnedRocksSnapshot, mode: IteratorMode<'_>) -> Self {
+    fn new(snapshot: Arc<OwnedRocksSnapshot>, mode: IteratorMode<'_>) -> Self {
         let iter = snapshot.snapshot.iterator(mode);
         Self {
             iter,
@@ -159,7 +161,9 @@ impl OwnedRocksIterator {
 }
 
 struct RocksRangeScanState {
-    iterator: OwnedRocksIterator,
+    snapshot: Arc<OwnedRocksSnapshot>,
+    /// Opened on the first read, so cursors that are waiting their turn hold no iterator.
+    iterator: Option<OwnedRocksIterator>,
     start: Bytes,
     end: Bytes,
     limit: usize,
@@ -169,23 +173,16 @@ struct RocksRangeScanState {
 }
 
 impl RocksRangeScanState {
-    /// Creates an iterator positioned at the first row that may belong to the requested range.
-    fn new(
-        snapshot: OwnedRocksSnapshot,
+    const fn new(
+        snapshot: Arc<OwnedRocksSnapshot>,
         start: Bytes,
         end: Bytes,
         limit: usize,
         forward: bool,
     ) -> Self {
-        let mode = if forward {
-            IteratorMode::From(start.as_ref(), Direction::Forward)
-        } else if end.is_empty() {
-            IteratorMode::End
-        } else {
-            IteratorMode::From(end.as_ref(), Direction::Reverse)
-        };
         Self {
-            iterator: OwnedRocksIterator::new(snapshot, mode),
+            snapshot,
+            iterator: None,
             start,
             end,
             limit,
@@ -201,9 +198,20 @@ impl RocksRangeScanState {
             return Ok(Vec::new());
         }
 
+        // Position the iterator at the first row that may belong to the range.
+        let iterator = self.iterator.get_or_insert_with(|| {
+            let mode = if self.forward {
+                IteratorMode::From(self.start.as_ref(), Direction::Forward)
+            } else if self.end.is_empty() {
+                IteratorMode::End
+            } else {
+                IteratorMode::From(self.end.as_ref(), Direction::Reverse)
+            };
+            OwnedRocksIterator::new(self.snapshot.clone(), mode)
+        });
         let mut batch = Vec::new();
         while batch.len() < max_items && !self.done {
-            let Some(item) = self.iterator.next() else {
+            let Some(item) = iterator.next() else {
                 self.done = true;
                 break;
             };
@@ -244,8 +252,8 @@ pub struct RocksRangeScanCursor {
 
 impl RocksRangeScanCursor {
     /// Stores scan state in an `Option` so it can be moved into `spawn_blocking` per page.
-    fn new(
-        snapshot: OwnedRocksSnapshot,
+    const fn new(
+        snapshot: Arc<OwnedRocksSnapshot>,
         start: Bytes,
         end: Bytes,
         limit: usize,
@@ -261,7 +269,7 @@ impl RocksRangeScanCursor {
 
 impl RangeScan for RocksRangeScanCursor {
     async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
-        let Some(mut state) = self.state.take() else {
+        let Some(mut state) = self.state.take_if(|state| !state.done) else {
             return Ok(RangeScanBatch::default());
         };
         let (state, result) = tokio::task::spawn_blocking(move || {
@@ -1401,7 +1409,10 @@ impl RocksStore {
 
         let (start, end) = prefix.bounds();
         let mut rows = RocksRangeScanState::new(
-            OwnedRocksSnapshot::capture(self.db.clone(), &self.frontiers),
+            Arc::new(OwnedRocksSnapshot::capture(
+                self.db.clone(),
+                &self.frontiers,
+            )),
             start,
             end,
             usize::MAX,
@@ -1695,10 +1706,40 @@ impl Query for RocksStore {
         limit: usize,
         forward: bool,
     ) -> Result<RangeScanResult<Self::RangeScan>, String> {
-        let snapshot = OwnedRocksSnapshot::capture(self.db.clone(), &self.frontiers);
+        let snapshot = Arc::new(OwnedRocksSnapshot::capture(
+            self.db.clone(),
+            &self.frontiers,
+        ));
         let sequence_number = snapshot.sequence_number;
         Ok(RangeScanResult {
             scan: RocksRangeScanCursor::new(snapshot, start, end, limit, forward),
+            sequence_number,
+        })
+    }
+
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
+        let snapshot = Arc::new(OwnedRocksSnapshot::capture(
+            self.db.clone(),
+            &self.frontiers,
+        ));
+        let sequence_number = snapshot.sequence_number;
+        let scans = ranges
+            .into_iter()
+            .map(|range| {
+                RocksRangeScanCursor::new(
+                    snapshot.clone(),
+                    range.start,
+                    range.end,
+                    range.limit,
+                    range.forward,
+                )
+            })
+            .collect();
+        Ok(RangeScanManyResult {
+            scans,
             sequence_number,
         })
     }
@@ -2542,7 +2583,10 @@ mod tests {
         // A cursor keeps the database, and therefore the owned directory, alive after every
         // store handle is gone.
         let cursor = RocksRangeScanCursor::new(
-            OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers),
+            Arc::new(OwnedRocksSnapshot::capture(
+                store.db.clone(),
+                &store.frontiers,
+            )),
             Bytes::new(),
             Bytes::new(),
             usize::MAX,

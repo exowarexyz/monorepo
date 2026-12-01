@@ -26,6 +26,7 @@ import {
 import {
     GetManyRequestSchema,
     GetRequestSchema as QueryGetRequestSchema,
+    RangeManyRequestSchema,
     RangeRequestSchema,
     ReduceRequestSchema,
     TraversalMode as RangeMode,
@@ -68,6 +69,23 @@ export interface RangeResultItem {
 export interface RangeResult {
     sequenceNumber: bigint;
     results: RangeResultItem[];
+}
+
+/**
+ * One range of a `rangeMany` read, with the bounds, limit and mode of `range`. An absent or empty
+ * `end` is unbounded above, and an absent `limit` means no limit.
+ */
+export interface RangeSpec {
+    start?: Uint8Array;
+    end?: Uint8Array;
+    limit?: number;
+    mode?: RangeMode;
+}
+
+export interface RangeManyResult {
+    sequenceNumber: bigint;
+    /** Each range's rows, indexed like the request. */
+    results: RangeResultItem[][];
 }
 
 export interface StoreBatchEntry {
@@ -642,6 +660,61 @@ async function performRange(
     }
 }
 
+async function performRangeMany(
+    client: StoreClient,
+    ranges: RangeSpec[],
+    batchSize: number = 4096,
+    minSequenceNumber?: bigint,
+    detailObserver?: DetailObserver,
+    prefix?: StoreKeyPrefix,
+    options?: CallOptions,
+): Promise<RangeManyResult> {
+    const effective = normalizeMinSequenceNumber(minSequenceNumber);
+    const req = create(RangeManyRequestSchema, {
+        ranges: ranges.map((range) => {
+            const physicalRange = encodeStoreRange(prefix, range.start, range.end);
+            return {
+                start: physicalRange.start,
+                end: physicalRange.end,
+                mode: range.mode ?? RangeMode.FORWARD,
+                ...(range.limit !== undefined ? { limit: range.limit } : {}),
+            };
+        }),
+        batchSize,
+        ...(effective !== undefined ? { minSequenceNumber: effective } : {}),
+    });
+    const results: RangeResultItem[][] = ranges.map(() => []);
+    const reported: boolean[] = ranges.map(() => false);
+    let sequenceNumber = 0n;
+    try {
+        const stream = client.query.rangeMany(req, options);
+        for await (const frame of stream) {
+            for (const result of frame.results) {
+                if (result.range >= ranges.length) {
+                    throw new Error(
+                        `rangeMany result names range ${result.range}, but the request has ${ranges.length} ranges`,
+                    );
+                }
+                reported[result.range] = true;
+                for (const row of result.entries) {
+                    results[result.range].push({ key: decodeStoreKey(prefix, row.key), value: row.value });
+                }
+            }
+            if (frame.detail) {
+                sequenceNumber = frame.detail.sequenceNumber;
+                detailObserver?.(frame.detail);
+            }
+        }
+    } catch (e) {
+        mapConnectToHttpError(e, client.credential);
+    }
+    const missing = reported.indexOf(false);
+    if (missing !== -1) {
+        throw new Error(`rangeMany stream ended without reporting range ${missing}`);
+    }
+    return { sequenceNumber, results };
+}
+
 async function* performReduce(
     client: StoreClient,
     start: Uint8Array,
@@ -937,6 +1010,23 @@ export class ReadSession {
         );
     }
 
+    /** Read several ranges at one sequence number in one `RangeMany` request. */
+    async rangeMany(
+        ranges: RangeSpec[],
+        batchSize: number = 4096,
+        options?: CallOptions,
+    ): Promise<RangeManyResult> {
+        return performRangeMany(
+            this.client,
+            ranges,
+            batchSize,
+            this.minSequenceNumber(),
+            (detail) => this.observe(detail),
+            this.keyPrefix,
+            options,
+        );
+    }
+
     async *rangeReduce(
         start: Uint8Array,
         end: Uint8Array,
@@ -1071,6 +1161,24 @@ export class PrefixedStoreClient {
             limit,
             batchSize,
             mode,
+            minSequenceNumber,
+            undefined,
+            this.keyPrefix,
+            options,
+        );
+    }
+
+    /** Read several ranges at one sequence number in one `RangeMany` request. */
+    async rangeMany(
+        ranges: RangeSpec[],
+        batchSize: number = 4096,
+        minSequenceNumber?: bigint,
+        options?: CallOptions,
+    ): Promise<RangeManyResult> {
+        return performRangeMany(
+            this.client,
+            ranges,
+            batchSize,
             minSequenceNumber,
             undefined,
             this.keyPrefix,

@@ -14,7 +14,7 @@ use exoware_sdk::{
     prune_policy,
     selector::Selector as DomainSelector,
     PreferZstdHttpClient, PrefixedStoreClient, RangeMode, RangeReduceOp, RangeReduceParams,
-    RangeReducerSpec, RetryConfig, StoreClient,
+    RangeReducerSpec, RangeSpec, RetryConfig, StoreClient, StoreKeyPrefix,
 };
 use futures::StreamExt;
 
@@ -281,6 +281,69 @@ async fn range_empty_result() {
         .await
         .expect("range");
     assert!(rows.is_empty());
+}
+
+// -- range_many --
+
+#[tokio::test]
+async fn range_many_reads_each_range_through_a_prefix() {
+    let (_task, url) = exoware_simulator::open_temp().await.expect("open_temp");
+    let store = StoreClient::builder()
+        .url(&url)
+        .retry_config(RetryConfig::disabled())
+        .build()
+        .expect("build client");
+    let client = store.prefixed(StoreKeyPrefix::new("ns/").expect("prefix"));
+    let outside = store.unprefixed();
+    outside
+        .ingest()
+        .put(&key(b"zz"), b"outside")
+        .await
+        .expect("put outside the prefix");
+    let sequence = client
+        .ingest()
+        .put_many(&[
+            (&key(b"a"), b"1"),
+            (&key(b"b"), b"2"),
+            (&key(b"c"), b"3"),
+            (&key(b"d"), b"4"),
+        ])
+        .await
+        .expect("put");
+
+    let range = |start: &[u8], end: &[u8], limit: usize, mode: RangeMode| RangeSpec {
+        start: key(start),
+        end: key(end),
+        limit,
+        mode,
+    };
+    let session = client.create_session();
+    let ranges = session
+        .range_many(
+            &[
+                range(b"a", b"c", usize::MAX, RangeMode::Forward),
+                range(b"a", b"d", 1, RangeMode::Reverse),
+                range(b"x", b"y", usize::MAX, RangeMode::Forward),
+                // An empty end stays inside the prefix.
+                range(b"c", b"", usize::MAX, RangeMode::Forward),
+            ],
+            2,
+        )
+        .await
+        .expect("range_many")
+        .collect()
+        .await
+        .expect("collect");
+    let keys = |rows: &[(Key, Bytes)]| rows.iter().map(|(k, _)| k.to_vec()).collect::<Vec<_>>();
+    assert_eq!(
+        keys(&ranges[0]),
+        [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]
+    );
+    assert_eq!(keys(&ranges[1]), [b"d".to_vec()]);
+    assert!(ranges[2].is_empty());
+    assert_eq!(keys(&ranges[3]), [b"c".to_vec(), b"d".to_vec()]);
+    assert_eq!(ranges[1][0].1.as_ref(), b"4");
+    assert!(session.evaluated_sequence() >= Some(sequence));
 }
 
 // -- reduce (count_all) --

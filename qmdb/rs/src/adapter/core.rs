@@ -19,8 +19,8 @@ use commonware_parallel::Strategy;
 use commonware_storage::merkle::{
     hasher::Hasher as MerkleHasher, mem::Mem, Family, Location, Position,
 };
-use exoware_sdk::{keys::Key, RangeMode, ReadSession};
-use std::sync::Mutex;
+use exoware_sdk::{keys::Key, limits::MAX_RANGE_MANY_RANGES, RangeMode, RangeSpec, ReadSession};
+use std::{collections::HashMap, sync::Mutex};
 
 pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
     session: &ReadSession,
@@ -183,6 +183,9 @@ pub(crate) async fn load_latest_update_row<F: Family>(
 
 /// Loads each key's latest operation at `tip` and decodes it with `resolver`.
 /// The session must require the watermark sequence.
+///
+/// Each chunk of keys costs two Store requests: one RangeMany for the keys'
+/// latest update rows, then one GetMany for their operations.
 pub(crate) async fn get_many_at<F, K, V, Q, R>(
     session: &ReadSession,
     keys: &[Q],
@@ -194,22 +197,83 @@ where
     Q: AsRef<[u8]>,
     R: LatestValueResolver<F, K, V>,
 {
-    let futs = keys.iter().map(|key| {
-        let key_bytes = key.as_ref();
-        async move {
-            let Some((row_key, _row_value)) =
-                load_latest_update_row(session, tip, key_bytes).await?
-            else {
+    let mut values = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(MAX_RANGE_MANY_RANGES) {
+        values.extend(get_chunk_at(session, chunk, tip, resolver).await?);
+    }
+    Ok(values)
+}
+
+async fn get_chunk_at<F, K, V, Q, R>(
+    session: &ReadSession,
+    keys: &[Q],
+    tip: Location<F>,
+    resolver: &R,
+) -> Result<Vec<Option<VersionedValue<K, V, F>>>, QmdbError>
+where
+    F: Family,
+    Q: AsRef<[u8]>,
+    R: LatestValueResolver<F, K, V>,
+{
+    let ranges = keys
+        .iter()
+        .map(|key| {
+            Ok(RangeSpec {
+                start: encode_update_key(key.as_ref(), Location::<F>::new(0))?,
+                end: encode_update_key(key.as_ref(), tip)?,
+                limit: 1,
+                mode: RangeMode::Reverse,
+            })
+        })
+        .collect::<Result<Vec<_>, QmdbError>>()?;
+    let rows = session
+        .range_many(&ranges, ranges.len())
+        .await?
+        .collect()
+        .await?;
+
+    // Keep each key's decode error in place, so the first error is reported in
+    // key order, as if each key were read on its own.
+    let locations = rows
+        .iter()
+        .map(|rows| {
+            rows.first()
+                .map(|(row_key, _)| decode_update_location::<F>(row_key))
+                .transpose()
+        })
+        .collect::<Vec<_>>();
+    let operation_keys = locations
+        .iter()
+        .filter_map(|location| match location {
+            Ok(Some(location)) => Some(encode_operation_key(*location)),
+            _ => None,
+        })
+        .collect::<Vec<Key>>();
+    let operations = if operation_keys.is_empty() {
+        HashMap::new()
+    } else {
+        let refs = operation_keys.iter().collect::<Vec<_>>();
+        session.get_many(&refs, refs.len()).await?.collect().await?
+    };
+
+    keys.iter()
+        .zip(locations)
+        .map(|(key, location)| {
+            let Some(location) = location? else {
                 return Ok(None);
             };
-            let location = decode_update_location(&row_key)?;
-            let op_bytes = load_operation_bytes_at(session, location).await?;
-            Ok(Some(
-                resolver.resolve_latest_value(location, key_bytes, op_bytes)?,
-            ))
-        }
-    });
-    futures::future::join_all(futs).await.into_iter().collect()
+            let Some(op_bytes) = operations.get(&encode_operation_key(location)) else {
+                return Err(QmdbError::CorruptData(format!(
+                    "missing operation row at location {location}"
+                )));
+            };
+            Ok(Some(resolver.resolve_latest_value(
+                location,
+                key.as_ref(),
+                op_bytes.to_vec(),
+            )?))
+        })
+        .collect()
 }
 
 pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(

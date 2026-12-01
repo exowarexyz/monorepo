@@ -12,10 +12,12 @@ import {
     GetManyFrameSchema,
     GetResponseSchema,
     RangeFrameSchema,
+    RangeManyFrameSchema,
     ReduceParamsSchema,
     ReduceResponseSchema,
     type GetRequest,
     type GetManyRequest,
+    type RangeManyRequest,
     type RangeRequest,
     type ReduceRequest,
 } from '../src/gen/ts/store/v1/query_pb';
@@ -57,6 +59,30 @@ test('monotonic sessions advance across point and range reads without treating t
     expect(session.minSequenceNumber()).toBe(9n);
     expect(getFloors).toEqual([5n]);
     expect(rangeFloors).toEqual([7n]);
+});
+
+test('rangeMany sends the session floor, observes the sequence and checks range indexes', async () => {
+    const floors: Array<bigint | undefined> = [];
+    let results = [{ range: 1, entries: [{ key: new Uint8Array([1, 9]), value: key }] }, { range: 0, entries: [] }];
+    const client = mockClient({
+        rangeMany: async function* (request) {
+            floors.push((request as RangeManyRequest).minSequenceNumber);
+            yield create(RangeManyFrameSchema, { results, detail: { sequenceNumber: 11n } });
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client, new StoreKeyPrefix(new Uint8Array([1]))), 5n);
+
+    const ranges = [{ start: key }, { start: key, limit: 1 }];
+    const result = await session.rangeMany(ranges);
+    expect(floors).toEqual([5n]);
+    expect(session.evaluatedSequence()).toBe(11n);
+    expect(result.results).toEqual([[], [{ key: new Uint8Array([9]), value: key }]]);
+
+    results = [{ range: 2, entries: [] }];
+    await expect(session.rangeMany(ranges)).rejects.toThrow('names range 2');
+    results = [{ range: 0, entries: [] }];
+    await expect(session.rangeMany(ranges)).rejects.toThrow('without reporting range 1');
+    expect(floors).toEqual([5n, 11n, 11n]);
 });
 
 test('fixed floors are handle-local while observations are shared across clones and clients', async () => {

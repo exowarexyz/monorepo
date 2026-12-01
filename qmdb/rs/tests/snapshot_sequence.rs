@@ -17,7 +17,8 @@ use commonware_utils::{NZUsize, NZU16, NZU64};
 use exoware_qmdb::{service::proto::qmdb::v1::GetOperationRangeRequest, QmdbError};
 use exoware_sdk::{RetryConfig, StoreClient, StoreWriteBatch};
 use exoware_server::{
-    Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanResult, Sequence,
+    Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanManyResult,
+    RangeScanResult, ScanRange, Sequence,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -220,6 +221,42 @@ impl Query for LoadBalancedQuery {
                 rows: rows.into(),
                 fail_at_end: publication && self.fail_range_at_end.load(Ordering::SeqCst),
             },
+            sequence_number: snapshot.sequence,
+        })
+    }
+
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
+        // One routing decision covers every range, as one snapshot must.
+        let snapshot = self.route();
+        let scans = ranges
+            .into_iter()
+            .map(|range| {
+                let publication =
+                    range.start <= self.publication_key && self.publication_key <= range.end;
+                if publication {
+                    self.publication_reads.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut rows = snapshot
+                    .rows
+                    .range(range.start.clone()..)
+                    .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Vec<_>>();
+                if !range.forward {
+                    rows.reverse();
+                }
+                rows.truncate(range.limit);
+                MapCursor {
+                    rows: rows.into(),
+                    fail_at_end: publication && self.fail_range_at_end.load(Ordering::SeqCst),
+                }
+            })
+            .collect();
+        Ok(RangeScanManyResult {
+            scans,
             sequence_number: snapshot.sequence,
         })
     }

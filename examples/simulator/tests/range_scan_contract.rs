@@ -1,7 +1,7 @@
 //! Contract tests for store capabilities (RocksDB simulator).
 
 use bytes::Bytes;
-use exoware_server::{Query, RangeScan, Sequence};
+use exoware_server::{Query, RangeScan, ScanRange, Sequence};
 use exoware_simulator::RocksStore;
 use std::future::Future;
 use tempfile::tempdir;
@@ -342,4 +342,78 @@ fn get_many_values_match_their_batch_sequence_during_commits() {
         assert_eq!(result.value[1].1, expected);
     }
     done.join().expect("writer");
+}
+
+// -- range_scan_many --
+
+fn scan_range(start: &[u8], end: &[u8], limit: usize, forward: bool) -> ScanRange {
+    ScanRange {
+        start: Bytes::copy_from_slice(start),
+        end: Bytes::copy_from_slice(end),
+        limit,
+        forward,
+    }
+}
+
+fn drain(mut cursor: impl RangeScan) -> Vec<(Bytes, Bytes)> {
+    let mut rows = Vec::new();
+    loop {
+        let batch = block_on(cursor.next_batch(1)).expect("scan");
+        if batch.rows.is_empty() {
+            break;
+        }
+        rows.extend(batch.rows);
+    }
+    rows
+}
+
+#[test]
+fn range_scan_many_honors_each_range() {
+    let dir = tempdir().expect("tempdir");
+    let store = RocksStore::open(dir.path(), None).expect("open db");
+    seed_abc(&store);
+    let result = block_on(store.range_scan_many(vec![
+        scan_range(b"a", b"b", usize::MAX, true),
+        scan_range(b"a", b"c", 2, false),
+        scan_range(b"x", b"z", usize::MAX, true),
+        scan_range(b"b", b"", usize::MAX, true),
+        scan_range(b"a", b"c", 0, true),
+    ]))
+    .expect("open scans");
+    let rows = result.scans.into_iter().map(drain).collect::<Vec<_>>();
+    assert_eq!(keys(&rows[0]), [b"a".as_slice(), b"b"]);
+    assert_eq!(keys(&rows[1]), [b"c".as_slice(), b"b"]);
+    assert!(rows[2].is_empty());
+    assert_eq!(keys(&rows[3]), [b"b".as_slice(), b"c"]);
+    assert!(rows[4].is_empty());
+}
+
+#[test]
+fn range_scan_many_reads_every_range_from_one_snapshot() {
+    let dir = tempdir().expect("tempdir");
+    let store = RocksStore::open(dir.path(), None).expect("open db");
+    seed_abc(&store);
+    let opened_at = store.current_sequence();
+    let result = block_on(store.range_scan_many(vec![
+        scan_range(b"a", b"b", usize::MAX, true),
+        scan_range(b"b", b"", usize::MAX, false),
+    ]))
+    .expect("open scans");
+    assert_eq!(result.sequence_number, opened_at);
+
+    // Cursors open their iterators lazily, but still read the state they were opened at.
+    put_batch(
+        &store,
+        vec![
+            (Bytes::from_static(b"b"), Bytes::from_static(b"changed")),
+            (Bytes::from_static(b"d"), Bytes::from_static(b"4")),
+        ],
+    );
+    let rows = result.scans.into_iter().map(drain).collect::<Vec<_>>();
+    assert_eq!(
+        rows[0][1],
+        (Bytes::from_static(b"b"), Bytes::from_static(b"2"))
+    );
+    assert_eq!(keys(&rows[1]), [b"c".as_slice(), b"b"]);
+    assert_eq!(rows[1][1].1, Bytes::from_static(b"2"));
 }

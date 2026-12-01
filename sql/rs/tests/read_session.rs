@@ -15,8 +15,8 @@ use exoware_sdk::{
     common::kv::v1::Entry,
     kv_codec::StoredRow,
     store::query::v1::{
-        Detail, GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame, RangeRequest,
-        ReduceRequest, ReduceResponse, Service, ServiceServer,
+        Detail, GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame, RangeManyFrame,
+        RangeManyRequest, RangeRequest, ReduceRequest, ReduceResponse, Service, ServiceServer,
     },
     transport::set_tcp_nodelay,
     PrefixedStoreClient, ReadSession, StoreClient,
@@ -79,6 +79,14 @@ impl Service for RangeHarness {
         _ctx: RequestContext,
         _request: ServiceRequest<'_, ReduceRequest>,
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
+        Err(ConnectError::unimplemented("test harness"))
+    }
+
+    async fn range_many(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, RangeManyRequest>,
+    ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
         Err(ConnectError::unimplemented("test harness"))
     }
 }

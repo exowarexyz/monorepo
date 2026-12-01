@@ -319,6 +319,13 @@ impl Query for Backend {
             extra: QueryExtra::new(),
         })
     }
+    async fn range_scan_many(
+        &self,
+        _ranges: Vec<exoware_server::ScanRange>,
+    ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+        Err("SQL never sends RangeMany".to_string())
+    }
+
     async fn range_scan(
         &self,
         start: Bytes,

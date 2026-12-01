@@ -39,6 +39,27 @@ pub struct RangeScanResult<S> {
     pub sequence_number: u64,
 }
 
+/// One range of [`Query::range_scan_many`], with the bounds, limit and direction
+/// of [`Query::range_scan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanRange {
+    pub start: Bytes,
+    /// Empty means unbounded above.
+    pub end: Bytes,
+    pub limit: usize,
+    pub forward: bool,
+}
+
+/// Range cursors opened at one sequence number.
+#[derive(Debug)]
+pub struct RangeScanManyResult<S> {
+    /// One cursor per requested range, in request order.
+    pub scans: Vec<S>,
+    /// Store sequence at which every cursor is evaluated. It must remain fixed
+    /// for the cursors' lifetime.
+    pub sequence_number: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RangeScanBatch {
     /// Rows read by this cursor pull.
@@ -126,6 +147,19 @@ pub trait Query: Sequence {
         limit: usize,
         forward: bool,
     ) -> impl Future<Output = Result<RangeScanResult<Self::RangeScan>, String>> + Send;
+
+    /// One cursor per range, all evaluated at one sequence number. Serves
+    /// `store.query.v1.RangeMany`.
+    ///
+    /// The server keeps every cursor until it ends but pulls only a bounded
+    /// number at once, so defer expensive per-cursor work to the first
+    /// `next_batch`. Each response frame carries the `extra` of the last batch
+    /// read before it, from whichever cursor, so a backend that reports
+    /// cumulative metadata should accumulate it across all cursors of one call.
+    fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> impl Future<Output = Result<RangeScanManyResult<Self::RangeScan>, String>> + Send;
 
     /// Batch-get plus backend-specific query metadata. Returns `(key, Option<value>)`
     /// for each input key, preserving order.

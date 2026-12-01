@@ -78,7 +78,8 @@ Custom GetMany handlers should call
 `validate_get_many_request(request.view())` before opening a snapshot, then
 check its sequence against `min_sequence_number`. Use
 `consistency_not_ready_error(required, current)` when the snapshot is behind
-to return the standard details and retry hint.
+to return the standard details and retry hint. Custom RangeMany handlers should
+likewise call `validate_range_many_request(request.view())` first.
 
 ## Configure limits and resources
 

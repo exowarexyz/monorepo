@@ -36,7 +36,8 @@ use exoware_sdk::{
     },
     query::{
         Detail, GetManyEntry, GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame,
-        RangeRequest, ReduceRequest, ReduceResponse, Service, ServiceServer, TraversalMode,
+        RangeManyFrame, RangeManyRequest, RangeManyResult, RangeRequest, ReduceRequest,
+        ReduceResponse, Service, ServiceServer, TraversalMode,
     },
     PrefixedStoreClient, RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
@@ -87,6 +88,7 @@ enum Call {
     Get(GetRequest),
     GetMany(GetManyRequest),
     Range(RangeRequest),
+    RangeMany(RangeManyRequest),
 }
 
 #[derive(Default)]
@@ -284,6 +286,59 @@ impl Service for Store {
         _: ServiceRequest<'_, ReduceRequest>,
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
         panic!("operation proofs must not reduce Store rows")
+    }
+
+    // Serves the update-index lookups of `get_many_at`, at the publication's sequence like the
+    // reverse lookups they replace.
+    async fn range_many(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, RangeManyRequest>,
+    ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+        let request = request.to_owned_message();
+        let (results, sequence) = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(Call::RangeMany(request.clone()));
+            self.changed.notify_one();
+            let results = request
+                .ranges
+                .iter()
+                .enumerate()
+                .map(|(index, range)| {
+                    let mut entries = state
+                        .rows
+                        .iter()
+                        .filter(|(key, _)| {
+                            key.as_slice() >= range.start.as_slice()
+                                && (range.end.is_empty() || key.as_slice() <= range.end.as_slice())
+                        })
+                        .map(|(key, value)| Entry {
+                            key: key.clone(),
+                            value: value.clone(),
+                            ..Default::default()
+                        })
+                        .collect::<Vec<_>>();
+                    if range.mode == TraversalMode::Reverse {
+                        entries.reverse();
+                    }
+                    entries.truncate(range.limit.unwrap_or(u32::MAX) as usize);
+                    RangeManyResult {
+                        range: index as u32,
+                        entries,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            (results, state.publication_sequence)
+        };
+        require_floor(request.min_sequence_number, sequence)?;
+        Ok(connectrpc::Response::stream(futures::stream::iter([Ok(
+            RangeManyFrame {
+                results,
+                detail: detail(sequence).into(),
+                ..Default::default()
+            },
+        )])))
     }
 }
 
@@ -1299,6 +1354,12 @@ async fn cold_root_and_value_reads_send_floor_to_watermark_lookup() {
             );
             if published {
                 result.unwrap_or_else(|error| panic!("{name} must succeed: {error}"));
+                // Batched update lookups require the sequence that made the publication visible.
+                for call in &calls {
+                    if let Call::RangeMany(range_many) = call {
+                        assert_eq!(range_many.min_sequence_number, Some(23), "{name}");
+                    }
+                }
             } else {
                 assert!(
                     matches!(
