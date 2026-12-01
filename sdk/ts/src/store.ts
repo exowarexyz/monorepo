@@ -16,6 +16,7 @@ import { ErrorInfoSchema } from './gen/ts/google/rpc/error_details_pb.js';
 import { PutRequestSchema } from './gen/ts/log/v1/ingest_pb.js';
 import {
     MAX_KEY_LEN,
+    MAX_RANGE_MANY_RANGES,
     normalizePutLimits,
     putEncodedLen,
     putEntryEncodedLen,
@@ -300,7 +301,6 @@ async function performPut(
     }
 }
 
-const MAX_RANGE_MANY_RANGES = 65_536;
 const MAX_U64 = (1n << 64n) - 1n;
 
 function normalizeMinSequenceNumber(value?: bigint): bigint | undefined {

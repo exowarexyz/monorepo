@@ -62,7 +62,8 @@ pub struct RangeScanManyResult<S> {
     /// One cursor per requested range, in request order.
     pub scans: Vec<S>,
     /// Source of frame metadata, sampled again after every cursor reaches EOF.
-    /// Leave absent when the backend has no request-wide metadata.
+    /// RangeMany ignores each cursor's [`RangeScanBatch::extra`], so when this
+    /// is absent its frames carry no metadata.
     pub stats: Option<Arc<dyn RangeManyStats>>,
     /// Store sequence at which every cursor is evaluated. It must remain fixed
     /// for the cursors' lifetime.
@@ -73,7 +74,8 @@ pub struct RangeScanManyResult<S> {
 pub struct RangeScanBatch {
     /// Rows read by this cursor pull.
     pub rows: Vec<(Bytes, Bytes)>,
-    /// Backend-specific query metadata after reading these rows.
+    /// Backend-specific query metadata after reading these rows. RangeMany
+    /// reports [`RangeScanManyResult::stats`] instead.
     pub extra: QueryExtra,
 }
 
@@ -176,8 +178,7 @@ pub trait Query: Sequence {
     /// The server keeps every cursor until it ends but pulls only a bounded
     /// number at once, so defer expensive per-cursor work to the first
     /// pull. Backends that report metadata update the shared
-    /// [`RangeScanManyResult::stats`] as they read. Per-cursor batch metadata
-    /// serves single-range queries.
+    /// [`RangeScanManyResult::stats`] as they read.
     fn range_scan_many(
         &self,
         ranges: Vec<ScanRange>,
