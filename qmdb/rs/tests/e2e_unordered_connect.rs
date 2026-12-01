@@ -1680,8 +1680,15 @@ async fn test_unordered_get_many_at_batches_found_operations() {
         *key = source.alpha;
     }
     keys.push(source.beta);
+    // The two operation batches are read at the same time: each GetMany waits for the other.
+    query.require_concurrent_get_many(2);
     let calls = store_calls(&query, async {
-        let values = client.get_many_at(tip, &keys, None).await?;
+        let values = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.get_many_at(tip, &keys, None),
+        )
+        .await
+        .expect("operation batches overlap")?;
         assert_eq!(values.len(), keys.len());
         for (key, value) in keys.iter().zip(values) {
             assert_eq!(
@@ -1700,6 +1707,7 @@ async fn test_unordered_get_many_at_batches_found_operations() {
             ..Default::default()
         }
     );
+    *query.concurrent_get_many.lock().unwrap() = None;
 
     // With a cached watermark, an empty lookup sends no requests.
     let calls = store_calls(&query, async {

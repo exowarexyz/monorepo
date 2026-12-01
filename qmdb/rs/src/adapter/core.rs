@@ -23,7 +23,8 @@ use exoware_sdk::{
     keys::Key, limits::MAX_RANGE_MANY_RANGES, PrefixedStoreClient, RangeMode, RangeSpec,
     ReadSession, StoreKeyPrefix,
 };
-use std::sync::Mutex;
+use futures::{stream, StreamExt};
+use std::{collections::HashMap, sync::Mutex};
 
 pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
     session: &ReadSession,
@@ -186,12 +187,14 @@ pub(crate) async fn load_latest_update_row<F: Family>(
 
 // At the maximum encoded operation size, one GetMany holds at most 16 MiB of operations.
 const OPERATION_READ_BATCH_SIZE: usize = 256;
+// Operation GetMany requests in flight at once, holding up to about 64 MiB.
+const OPERATION_READS_IN_FLIGHT: usize = 4;
 
 /// Loads each key's latest operation at `tip` and decodes it with `resolver`.
 /// The reads use the sequence that made the watermark visible.
 ///
-/// RangeMany locates the latest updates. Smaller GetMany requests bound the raw
-/// operation bytes held while constructing the result.
+/// RangeMany locates the latest updates. Smaller GetMany requests, a few at a
+/// time, bound the raw operation bytes held while constructing the result.
 pub(crate) async fn get_many_at<F, K, V, Q, R>(
     store: &PrefixedStoreClient,
     keys: &[Q],
@@ -225,7 +228,7 @@ where
                 .await?
                 .collect()
                 .await?;
-            let mut hits = Vec::with_capacity(OPERATION_READ_BATCH_SIZE.min(rows.len()));
+            let mut hits = Vec::new();
             for (key, rows) in chunk.iter().zip(rows) {
                 let index = values.len();
                 values.push(None);
@@ -237,13 +240,30 @@ where
                             break;
                         }
                     }
-                    if hits.len() == OPERATION_READ_BATCH_SIZE {
-                        resolve_operations(&session, &hits, &mut values, resolver).await?;
-                        hits.clear();
-                    }
                 }
             }
-            resolve_operations(&session, &hits, &mut values, resolver).await?;
+            // Batches come back in key order, so the first error is still the
+            // earliest key's.
+            let session = &session;
+            let mut batches = stream::iter(hits.chunks(OPERATION_READ_BATCH_SIZE))
+                .map(|hits| async move {
+                    Ok::<_, QmdbError>((hits, read_operations(session, hits).await?))
+                })
+                .buffered(OPERATION_READS_IN_FLIGHT);
+            while let Some(batch) = batches.next().await {
+                let (hits, operations) = batch?;
+                for &(index, key, location) in hits {
+                    let op_bytes =
+                        operations
+                            .get(&encode_operation_key(location))
+                            .ok_or_else(|| {
+                                QmdbError::CorruptData(format!(
+                                    "missing operation row at location {location}"
+                                ))
+                            })?;
+                    values[index] = Some(resolver.resolve_latest_value(location, key, op_bytes)?);
+                }
+            }
         }
         if let Some(error) = key_error {
             return Err(error);
@@ -271,32 +291,17 @@ fn latest_update_range<F: Family>(
     })
 }
 
-async fn resolve_operations<F, K, V, R>(
+/// The stored operations at the locations of `hits`, in one GetMany.
+async fn read_operations<F: Family>(
     session: &ReadSession,
     hits: &[(usize, &[u8], Location<F>)],
-    values: &mut [Option<VersionedValue<K, V, F>>],
-    resolver: &R,
-) -> Result<(), QmdbError>
-where
-    F: Family,
-    R: LatestValueResolver<F, K, V>,
-{
-    if hits.is_empty() {
-        return Ok(());
-    }
+) -> Result<HashMap<Key, Bytes>, QmdbError> {
     let operation_keys: Vec<_> = hits
         .iter()
         .map(|(_, _, location)| encode_operation_key(*location))
         .collect();
     let refs = operation_keys.iter().collect::<Vec<_>>();
-    let operations = session.get_many(&refs, refs.len()).await?.collect().await?;
-    for (&(index, key, location), operation_key) in hits.iter().zip(&operation_keys) {
-        let op_bytes = operations.get(operation_key).ok_or_else(|| {
-            QmdbError::CorruptData(format!("missing operation row at location {location}"))
-        })?;
-        values[index] = Some(resolver.resolve_latest_value(location, key, op_bytes)?);
-    }
-    Ok(())
+    Ok(session.get_many(&refs, refs.len()).await?.collect().await?)
 }
 
 pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(

@@ -2319,6 +2319,15 @@ mod tests {
     }
 
     impl RangeScan for Cursor {
+        // A test double: its pages ignore the byte target.
+        async fn next_batch_bounded(
+            &mut self,
+            max_items: usize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
+            self.next_batch(max_items).await
+        }
+
         async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
             Ok(RangeScanBatch {
                 rows: self.rows.by_ref().take(max_items).collect(),
