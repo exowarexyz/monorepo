@@ -137,7 +137,11 @@ pub trait Query: Sequence {
 
 /// Prune mutation capability.
 pub trait Prune: Send + Sync + 'static {
-    /// Apply a validated prune policy document sequentially.
+    /// Store a validated prune policy document in place of the one stored before. A stored
+    /// policy also applies to keys written after this call. `Ok` means the backend has stored
+    /// the document. Pruning is best effort. Keys a policy selects can stay readable for a while,
+    /// and keys can still be removed for a while after a document replaces the policy that
+    /// selected them.
     fn apply_prune_policies(
         &self,
         document: PrunePolicyDocument,

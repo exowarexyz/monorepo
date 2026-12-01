@@ -1,7 +1,9 @@
 //! Naive reference storage for local development. User keys and values are written as-is to
-//! RocksDB. A `log` column family keeps one row per commit group, the exact
-//! `log.stream.v1.GetResponse` bytes the stream service serves for that sequence, loaded on
-//! demand. A `meta` column family holds the state-floor row and the retention rule.
+//! RocksDB's default column family, in descending key order (see `state_cf_options`). A `log`
+//! column family keeps one row per commit group, the exact `log.stream.v1.GetResponse` bytes the
+//! stream service serves for that sequence, loaded on demand. A `meta` column family holds the
+//! state-floor row, the retention rule and the prune policies. Both store their keys in ascending
+//! order.
 //!
 //! Everything is addressed by key. Recovery and pruning never assume which SST files rows live
 //! in for their correctness, so RocksDB is free to place and compact them however it likes.
@@ -82,9 +84,76 @@
 //! # Floor and retention
 //!
 //! `open` derives the frontier from the newest retained log row and the state floor, a meta row
-//! that key pruning and retention enforcement raise (see `RocksStore::raise_state_floor` and
-//! `RocksStore::prune_log`). A separate meta row persists the active retention rule (see the
-//! [`Retention`] impl), and the ingest path re-enforces that rule as the log grows.
+//! that retention enforcement raises (see `RocksStore::prune_log`), and `open` raises it to a row
+//! it re-applies. A separate meta row persists the active retention rule (see the [`Retention`]
+//! impl), and the ingest path re-enforces that rule as the log grows.
+//!
+//! # Key pruning
+//!
+//! Pruning is lazy by design. A Prune call stores the request's document in a meta row, in place of
+//! the document stored before, and replies. Its policies are compiled from the bytes it stores,
+//! before they are written, and handed to the state family's compaction filters once the row is
+//! durable (see `RocksStore::install_prune_policies` and `PruneFilter`). The rows a policy removes
+//! leave later, when RocksDB compacts the files that hold them, and the store schedules no
+//! compaction for that.
+//!
+//! ```text
+//!   Prune call   -----------[ write row ][ swap ]--> reply
+//!                                       |       |
+//!   meta row     .......................[############ stored document ##########################
+//!   policies     ...............................[####### compiled policies #####################
+//!                                                                 |                   |
+//!                                                                 v                   v
+//!   compactions  -----------[ started before the swap ]----[ newer files ]-----[ every file ]--->
+//!   a read finds k1 and k8 ..............................................| k1 ..............| none
+//!
+//!   # held from here on         | the compaction above has finished
+//! ```
+//!
+//! Both rows are ones a policy of the document removes, k1 in the oldest file and k8 in a new one.
+//! A compaction of the newer files removes k8, and k1 stays readable until a compaction takes the
+//! oldest file.
+//!
+//! A filter keeps the list of compiled policies it was built with. RocksDB builds a filter when a
+//! compaction starts on a range of keys, and a compaction split into several ranges builds one
+//! filter per range. Every filter built after the swap applies the request's document, to rows
+//! written before the call and to rows written after it, until another request replaces the
+//! document. A filter built before the swap decides the rest of its range under the list it holds.
+//! Its removals land when its compaction finishes, which can be after the reply, and they can take
+//! rows that the request's document keeps (see `PruneFilter`).
+//!
+//! Which rows `KeepLatest` removes depends on the other rows of their group, and a filter is shown
+//! one row at a time. The state family stores its keys in descending order, so a compaction shows
+//! the rows of a group newest first where the group's keys sort together and their key order
+//! follows their order values. The filter counts the rows of a group as they pass. It removes a
+//! row only when it has kept at least `count` rows of the group and the row ranks below every one
+//! of them (see `PruneFilter`). It decides from the rows it is shown alone.
+//!
+//! ```text
+//!   KeepLatest 2 over group g, whose versions 1 to 7 are live
+//!
+//!   newer file    g|7    g|6
+//!   older file                  g|5    g|4    g|3    g|2    g|1
+//!
+//!   a compaction of the older file is shown   g|5    g|4    g|3    g|2    g|1
+//!   and decides                               keep   keep   remove remove remove
+//!
+//!   a later one of both files is shown        g|7    g|6    g|5    g|4
+//!   and decides                               keep   keep   remove remove
+//! ```
+//!
+//! A filter counts only the rows its compaction shows it. The first compaction is not shown
+//! versions 6 and 7, so versions 4 and 5 wait for a compaction that takes them together with two
+//! newer rows. A group whose keys do not sort together, or that a split compaction cuts, can keep
+//! extra rows in the same way. A filter removes none of the newest `count` rows ever written to a
+//! group of a `KeepLatest` policy it holds.
+//!
+//! `open` loads the document before the store serves. Re-applying the newest log row at open (see
+//! `replay_newest_log_row`) can bring back rows of its commit group that a compaction had removed.
+//! It does so once for a row, since it stores the row's sequence as the state floor. A policy that
+//! is still installed can remove them again when a compaction takes them. A `KeepLatest` policy
+//! does so only when that compaction also shows it `count` newer rows of their group. A row that
+//! no installed policy removes stays.
 
 #[cfg(test)]
 use buffa::Message;
@@ -103,7 +172,10 @@ use exoware_sdk::{
         MAX_RESPONSE_ELEMENT_MEMORY_BYTES, MAX_RESPONSE_MESSAGE_BYTES,
     },
     log::stream::v1::GetResponseView as StreamGetResponseView,
-    prune_policy::{KeysScope, OrderEncoding, PrunePolicyDocument, RetainPolicy},
+    prune_policy::{
+        decode_policy_document, encode_policy_document, KeysScope, OrderEncoding, PrunePolicy,
+        PrunePolicyDocument, RetainPolicy, PRUNE_POLICY_CONTROL_KEY,
+    },
     retention::{self, RetentionPolicy},
     selector::compile_payload_regex,
 };
@@ -113,21 +185,25 @@ use exoware_server::{
     RangeScan, RangeScanBatch, RangeScanResult, Retention, Sequence, StreamNotifier,
 };
 use parking_lot::Mutex;
-use regex::bytes::Regex;
+use regex::bytes::{Captures, Regex};
 use rocksdb::{
+    compaction_filter::CompactionFilter,
+    compaction_filter_factory::{CompactionFilterContext, CompactionFilterFactory},
     BlockBasedOptions, BottommostLevelCompaction, ColumnFamily, ColumnFamilyDescriptor,
-    CompactOptions, DBCompactionStyle, DBCompressionType, DBIterator, Direction,
-    IngestExternalFileOptions, IteratorMode, Options, Snapshot, SstFileWriter, WriteOptions, DB,
+    CompactOptions, CompactionDecision, DBCompactionStyle, DBCompressionType, DBIterator,
+    Direction, IngestExternalFileOptions, IteratorMode, Options, Snapshot, SstFileWriter,
+    WriteOptions, DB,
 };
 use std::{
-    cmp::Ordering as CmpOrdering,
     collections::BTreeMap,
+    ffi::CStr,
+    marker::PhantomPinned,
     num::NonZeroUsize,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, OnceLock,
     },
     thread,
 };
@@ -137,7 +213,12 @@ use tracing::debug;
 /// Column family of the state rows, RocksDB's default one.
 const STATE_CF: &str = rocksdb::DEFAULT_COLUMN_FAMILY_NAME;
 
-/// Column family of the store's own rows, the state floor and the retention rule.
+/// Name of RocksDB's built-in comparator for descending keys, the order of the state column
+/// family (see [`state_cf_options`]).
+const STATE_COMPARATOR: &str = "rocksdb.ReverseBytewiseComparator";
+
+/// Column family of the store's own rows, the state floor, the retention rule and the prune
+/// policies.
 const META_CF: &str = "meta";
 
 /// Meta row holding the state floor, a sequence number (see [`read_state_floor`]).
@@ -147,12 +228,9 @@ const SEQ_META_KEY: &[u8] = b"sequence";
 /// [`RetentionPolicy`]). Absence of the row means no rule is installed.
 const RETENTION_META_KEY: &[u8] = b"retention";
 
-/// Rows a key prune copies out of its scan in one step. It holds no more values than that at
-/// once. The value is a round number.
-const PRUNE_SCAN_BATCH_SIZE: usize = 4096;
-
-/// Most keys a key prune deletes in one write batch. The value is a round number.
-const PRUNE_DELETE_CHUNK_KEYS: usize = 4096;
+/// Meta row holding the installed prune policies as the SDK encodes a
+/// [`PrunePolicyDocument`]. Absence of the row means no policy is installed.
+const PRUNE_META_KEY: &[u8] = PRUNE_POLICY_CONTROL_KEY.as_bytes();
 
 /// Default for [`RocksWritePipelineConfig::max_commit_batch_bytes`]. A larger wave commits
 /// more requests at once and holds more memory while it is queued or staged. The value is a
@@ -306,6 +384,18 @@ struct RocksRangeScanState {
 
 impl RocksRangeScanState {
     /// Creates an iterator positioned at the first row that may belong to the requested range.
+    ///
+    /// ```text
+    ///   stored order         e      d      c      b      a
+    ///
+    ///   forward over [b, d]         d  <-  c  <-  b          seeks back to b, then steps backward
+    ///   reverse over [b, d]         d  ->  c  ->  b          seeks to d, then steps forward
+    /// ```
+    ///
+    /// The state family stores its keys in descending order (see `state_cf_options`). So a
+    /// forward scan walks RocksDB's iterator backward, from the smallest key at or above `start`.
+    /// A reverse scan walks it forward, from the largest key at or below `end`, or from the first
+    /// stored key when `end` is empty.
     fn new(
         snapshot: OwnedRocksSnapshot,
         start: Bytes,
@@ -314,11 +404,11 @@ impl RocksRangeScanState {
         forward: bool,
     ) -> Self {
         let mode = if forward {
-            IteratorMode::From(start.as_ref(), Direction::Forward)
+            IteratorMode::From(start.as_ref(), Direction::Reverse)
         } else if end.is_empty() {
-            IteratorMode::End
+            IteratorMode::Start
         } else {
-            IteratorMode::From(end.as_ref(), Direction::Reverse)
+            IteratorMode::From(end.as_ref(), Direction::Forward)
         };
         Self {
             iterator: OwnedRocksIterator::new(snapshot, mode),
@@ -414,35 +504,33 @@ impl RangeScan for RocksRangeScanCursor {
     }
 }
 
-struct KeyEntry {
-    key: Bytes,
-    order_value: Vec<u8>,
+/// A key's order value, decoded as the `order_by` of its policy declares. The order values of one
+/// policy all have the same variant, so they compare by value.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Order {
+    U64(u64),
+    I64(i64),
+    Bytes(Vec<u8>),
 }
 
-/// Extracts the per-key ordering value used to decide which matching keys a prune policy retains.
-fn extract_order_value(payload: &[u8], regex: &Regex, scope: &KeysScope) -> Option<Vec<u8>> {
-    let order_by = scope.order_by.as_ref()?;
-    let captures = regex.captures(payload)?;
-    let matched = captures.name(&order_by.capture_group)?;
-    let raw = matched.as_bytes();
-    match order_by.encoding {
-        OrderEncoding::BytesAsc => Some(raw.to_vec()),
-        OrderEncoding::U64Be | OrderEncoding::I64Be => {
-            if raw.len() == 8 {
-                Some(raw.to_vec())
-            } else {
-                None
-            }
-        }
-    }
+/// The order value of a matched key, or `None` when the key lacks the one its policy declares.
+/// An integer order value is exactly eight bytes. A policy that declares no order gives every
+/// key the same empty value.
+fn extract_order_value(captures: &Captures<'_>, scope: &KeysScope) -> Option<Order> {
+    let Some(order_by) = &scope.order_by else {
+        return Some(Order::Bytes(Vec::new()));
+    };
+    let raw = captures.name(&order_by.capture_group)?.as_bytes();
+    Some(match order_by.encoding {
+        OrderEncoding::BytesAsc => Order::Bytes(raw.to_vec()),
+        OrderEncoding::U64Be => Order::U64(u64::from_be_bytes(raw.try_into().ok()?)),
+        OrderEncoding::I64Be => Order::I64(i64::from_be_bytes(raw.try_into().ok()?)),
+    })
 }
 
-/// Builds the grouping key that scopes retention independently within a key prune policy.
-fn extract_group_key(payload: &[u8], regex: &Regex, scope: &KeysScope) -> Option<Vec<u8>> {
-    if scope.group_by.capture_groups.is_empty() {
-        return Some(Vec::new());
-    }
-    let captures = regex.captures(payload)?;
+/// Builds the grouping key that scopes retention independently within a key prune policy. A
+/// policy that names no group capture gives every key the same empty grouping key.
+fn extract_group_key(captures: &Captures<'_>, scope: &KeysScope) -> Option<Vec<u8>> {
     let mut group_key = Vec::new();
     for group_name in &scope.group_by.capture_groups {
         let matched = captures.name(group_name)?;
@@ -453,73 +541,276 @@ fn extract_group_key(payload: &[u8], regex: &Regex, scope: &KeysScope) -> Option
     Some(group_key)
 }
 
-/// Compares captured policy order values according to the encoding declared by the key scope.
-fn compare_order_values(a: &[u8], b: &[u8], scope: &KeysScope) -> CmpOrdering {
-    match scope.order_by.as_ref().map(|o| &o.encoding) {
-        Some(OrderEncoding::U64Be) => {
-            let a_val = a.try_into().map(u64::from_be_bytes).unwrap_or(0);
-            let b_val = b.try_into().map(u64::from_be_bytes).unwrap_or(0);
-            a_val.cmp(&b_val)
-        }
-        Some(OrderEncoding::I64Be) => {
-            let a_val = a.try_into().map(i64::from_be_bytes).unwrap_or(0);
-            let b_val = b.try_into().map(i64::from_be_bytes).unwrap_or(0);
-            a_val.cmp(&b_val)
-        }
-        Some(OrderEncoding::BytesAsc) | None => a.cmp(b),
+/// One installed prune policy, compiled once when the store installs it or loads it at open.
+struct CompiledPolicy {
+    prefix: Prefix,
+    regex: Regex,
+    scope: KeysScope,
+    retain: RetainPolicy,
+}
+
+impl CompiledPolicy {
+    /// Compiles `policy`, or says why the store cannot apply it.
+    fn compile(policy: &PrunePolicy) -> Result<Self, String> {
+        let scope = policy.scope.clone();
+        let prefix =
+            Prefix::new(scope.selector.prefix.clone()).map_err(|e| format!("policy: {e}"))?;
+        let regex = compile_payload_regex(&scope.selector.payload_regex)
+            .map_err(|e| format!("policy: {e}"))?;
+        Ok(Self {
+            prefix,
+            regex,
+            scope,
+            retain: policy.retain.clone(),
+        })
+    }
+
+    /// The captures of `key`, or `None` when the policy does not select it. The policy selects a
+    /// key under its prefix when the regex's match spans the whole payload.
+    fn member<'k>(&self, key: &'k [u8]) -> Option<Captures<'k>> {
+        let payload = self.prefix.strip_slice(key)?;
+        let captures = self.regex.captures(payload)?;
+        (captures.get(0)?.len() == payload.len()).then_some(captures)
     }
 }
 
-/// Encodes a retention threshold into the same representation used by captured order values.
-fn threshold_order_value(scope: &KeysScope, threshold: u64) -> Result<[u8; 8], String> {
-    match scope.order_by.as_ref().map(|o| &o.encoding) {
-        Some(OrderEncoding::U64Be) => Ok(threshold.to_be_bytes()),
-        Some(OrderEncoding::I64Be | OrderEncoding::BytesAsc) => Err(
-            "threshold retention requires order_by.encoding = u64_be for key scopes".to_string(),
-        ),
-        None => Err("threshold retention requires order_by for key scopes".to_string()),
+/// Decodes a prune policy row and compiles its policies, in document order. The compiled
+/// policies own every byte they use, copied out of `row`.
+fn compile_policy_row(row: &[u8]) -> Result<Arc<[CompiledPolicy]>, String> {
+    let document = decode_policy_document(row).map_err(|e| format!("{e:#}"))?;
+    document
+        .policies
+        .iter()
+        .map(CompiledPolicy::compile)
+        .collect()
+}
+
+/// The installed prune policies, shared by the Prune call and the state family's filters.
+//
+// The two locks are separate so that a filter never waits for an install's write. An install
+// holds `install` across a synced write, and that write can wait on a write stall that ends
+// only when state compactions run. Every state compaction builds a filter first.
+#[derive(Default)]
+struct PrunePolicies {
+    /// Held by an install from its write of the meta row to its swap, so the row and `compiled`
+    /// change in the same order.
+    install: Mutex<()>,
+    /// The policies of the meta row, compiled. A filter takes the list when it is built and
+    /// keeps that list. `open` publishes the stored policies once it has read them, so a filter
+    /// built before that holds the empty list.
+    compiled: Mutex<Arc<[CompiledPolicy]>>,
+    /// Held by a test to stop an install right before it writes the meta row. While its flag
+    /// is set, that write fails without reaching RocksDB.
+    #[cfg(test)]
+    write_gate: Mutex<bool>,
+}
+
+impl PrunePolicies {
+    /// The compiled policies, as a filter built now takes them.
+    fn current(&self) -> Arc<[CompiledPolicy]> {
+        self.compiled.lock().clone()
+    }
+
+    /// Replaces the compiled policies. Filters built from now on take `compiled`.
+    fn publish(&self, compiled: Arc<[CompiledPolicy]>) {
+        *self.compiled.lock() = compiled;
     }
 }
 
-/// Selects the keys to delete from one already-partitioned retention group.
-fn keys_to_delete(
-    mut entries: Vec<KeyEntry>,
-    scope: &KeysScope,
-    retain: &RetainPolicy,
-) -> Result<Vec<Bytes>, String> {
-    entries.sort_by(|a, b| compare_order_values(&a.order_value, &b.order_value, scope));
+/// Builds the state family's compaction filters.
+//
+// RocksDB can call `create` from several compaction threads at once, and the binding forms a
+// `&mut` to this one object for each call. So the factory holds only a handle to shared
+// state. The marker makes it `!Unpin`, and the compiler does not assume a `&mut` to such a
+// type to be unique, since a pinned value can hold pointers into itself.
+struct PruneFilterFactory(Arc<PrunePolicies>, PhantomPinned);
 
-    match retain {
-        RetainPolicy::KeepLatest { count } => {
-            if entries.len() <= *count {
-                return Ok(Vec::new());
+impl CompactionFilterFactory for PruneFilterFactory {
+    type Filter = PruneFilter;
+
+    fn create(&mut self, _context: CompactionFilterContext) -> PruneFilter {
+        PruneFilter {
+            policies: self.0.current(),
+            run: None,
+        }
+    }
+
+    fn name(&self) -> &CStr {
+        c"exoware.prune"
+    }
+}
+
+/// The `KeepLatest` keys of one group that a filter was shown one after another.
+struct Run {
+    /// Index of the group's policy in the filter's list.
+    policy: usize,
+    /// The group's key, as `extract_group_key` builds it.
+    group: Vec<u8>,
+    /// Keys of the run that the filter kept. It stops rising at the largest value it can hold.
+    kept: usize,
+    /// The lowest order value among the kept keys, with its key. Two keys with one order value
+    /// rank by key.
+    least: Option<(Order, Box<[u8]>)>,
+}
+
+/// Applies the prune policies installed when it was built to the keys of one compaction, or of
+/// one range of a compaction that RocksDB splits. For each key, RocksDB shows it the newest
+/// version among the files the compaction rewrites, when that version is a value, and puts a
+/// tombstone in place of a version it removes. A compaction that takes the oldest file can drop
+/// the tombstone, and it keeps the tombstone while an open snapshot still shows an older version
+/// of the key.
+///
+/// A threshold rule and `DropAll` decide from the key alone. `KeepLatest` counts. The state
+/// family stores its keys in descending order (see `state_cf_options`). So the keys of a group
+/// reach the filter newest first where they sort together and their key order follows their
+/// order values:
+///
+/// ```text
+///   shown, in order    b|3    b|2    b|1    a|9    a|8    a|7    a|6
+///   kept before it     0      1      2      0      1      2      2
+///   decision           keep   keep   remove keep   keep   remove remove
+///
+///   the policy keeps the latest 2, and a|9 is version 9 of group a
+/// ```
+///
+/// A run is the keys of one group that are shown one after another. A key is removed only when
+/// the run has kept at least `count` keys and the key ranks below every one of them, by order
+/// value and then by key. A key of another group, of another policy or of none ends the run, and
+/// a later key of the first group starts a new one. So a group whose keys do not sort together
+/// can keep extra keys. The filter holds one run in memory, whatever the `count`.
+//
+// Every key a filter is shown was written by a client. So a filter removes no key among the
+// newest `count` keys ever written to a group of a `KeepLatest` policy it holds, whichever
+// documents the store held before. While a store has held one document only, a key leaves a
+// group in no other way, so those keys are also the group's newest `count` live keys.
+//
+// A shown key can be an older copy of a key that a filter removed, when the tombstone is in a
+// newer file that the compaction does not take. Under one document that is harmless, because
+// `count` written keys rank above the removed key and so above every key it helps to remove.
+// After a document is replaced by a different one, a key that the earlier document removed can
+// still be counted when an older copy of it is shown. So such a group can keep fewer than
+// `count` of the keys that remain.
+//
+// The filter decides from the keys its compaction shows it alone. A newer key of the group in a
+// file the compaction did not take is not counted, and neither is one in another range of a
+// split compaction. A key that is kept for that reason stays until a compaction shows it
+// together with `count` newer keys of its group.
+//
+// RocksDB does not run the filter on flushes or ingested files, so a row a policy removes leaves
+// only when a compaction takes the file that holds it. The filter never writes to the database
+// or takes the publication lock.
+//
+// A removal does not advance the store's sequence, and a snapshot does not shield the version
+// of a row that a compaction removes. What a query sees depends on when its read starts,
+// because RocksDB fixes the files a read uses at that moment. A point read or a multi-key read
+// sees all the removals of a finished compaction or none of them. A range cursor keeps the
+// files it opened on for all its pages.
+//
+// A query that captured its snapshot before a compaction finished and starts its read afterward
+// misses a row when the version that compaction removed is the one its snapshot showed. A query
+// whose snapshot predates the removed version still sees the version that snapshot showed,
+// until a compaction removes that one too. The `count` rows that let `KeepLatest` remove a
+// version can be newer than that snapshot, so such a query can find fewer than `count` rows of
+// a group.
+//
+// A filter keeps the policy list it was built with. RocksDB builds a filter when a compaction
+// starts on a range of keys, and a compaction split into several ranges builds one filter per
+// range. A request can replace the stored document while filters run, and such a filter decides
+// the rest of its range under the list it holds.
+//
+// The removals of such a filter land when its compaction finishes, and that can be after the
+// request is answered. They take only rows written before the compaction started, and they can
+// take rows that the request's document keeps. So a group can hold fewer rows than a
+// `KeepLatest` policy of the request keeps.
+struct PruneFilter {
+    /// The policies the store held when this filter was built.
+    policies: Arc<[CompiledPolicy]>,
+    /// The run that the key shown last belongs to, if it was a `KeepLatest` key.
+    run: Option<Run>,
+}
+
+impl CompactionFilter for PruneFilter {
+    fn filter(&mut self, _level: u32, key: &[u8], _value: &[u8]) -> CompactionDecision {
+        // The run ends here unless this key continues it.
+        let run = self.run.take();
+
+        // Policy prefixes never nest, so at most one policy selects a key.
+        let Some((index, policy)) = self
+            .policies
+            .iter()
+            .enumerate()
+            .find(|(_, policy)| policy.prefix.matches(key))
+        else {
+            return CompactionDecision::Keep;
+        };
+
+        // A `KeepLatest` policy with no group capture gives every key the same empty group (see
+        // `extract_group_key`), and the filter counts no rows in that group. It keeps every key
+        // under such a policy whether or not the policy selects it, so the regex is not run.
+        if matches!(policy.retain, RetainPolicy::KeepLatest { .. })
+            && policy.scope.group_by.capture_groups.is_empty()
+        {
+            return CompactionDecision::Keep;
+        }
+        let Some(captures) = policy.member(key) else {
+            return CompactionDecision::Keep;
+        };
+
+        // A rule reads only the captures it uses, as kv-mk1 does. A key that lacks one of them
+        // stays.
+        let order = || extract_order_value(&captures, &policy.scope);
+        let removes = match policy.retain {
+            RetainPolicy::DropAll => true,
+
+            // The SDK accepts a threshold only over `u64_be` order values.
+            RetainPolicy::GreaterThan { threshold } => {
+                order().is_some_and(|order| order <= Order::U64(threshold))
             }
-            Ok(entries[..entries.len() - count]
-                .iter()
-                .map(|e| e.key.clone())
-                .collect())
+            RetainPolicy::GreaterThanOrEqual { threshold } => {
+                order().is_some_and(|order| order < Order::U64(threshold))
+            }
+            RetainPolicy::KeepLatest { count } => {
+                let (Some(group), Some(order)) =
+                    (extract_group_key(&captures, &policy.scope), order())
+                else {
+                    return CompactionDecision::Keep;
+                };
+                let mut run = run
+                    .filter(|run| run.policy == index && run.group == group)
+                    .unwrap_or(Run {
+                        policy: index,
+                        group,
+                        kept: 0,
+                        least: None,
+                    });
+
+                // The key ranks below every kept key of its run when it ranks below the least
+                // of them. A removed key is not counted, so `count` kept keys rank above each
+                // key the run removes.
+                let below = run
+                    .least
+                    .as_ref()
+                    .is_some_and(|(least, least_key)| (&order, key) < (least, &**least_key));
+                let removes = below && run.kept >= count;
+                if !removes {
+                    run.kept = run.kept.saturating_add(1);
+                    if below || run.least.is_none() {
+                        run.least = Some((order, key.into()));
+                    }
+                }
+                self.run = Some(run);
+                removes
+            }
+        };
+        if removes {
+            CompactionDecision::Remove
+        } else {
+            CompactionDecision::Keep
         }
-        RetainPolicy::GreaterThan { threshold } => {
-            let threshold = threshold_order_value(scope, *threshold)?;
-            Ok(entries
-                .iter()
-                .filter(|e| {
-                    compare_order_values(&e.order_value, &threshold, scope) != CmpOrdering::Greater
-                })
-                .map(|e| e.key.clone())
-                .collect())
-        }
-        RetainPolicy::GreaterThanOrEqual { threshold } => {
-            let threshold = threshold_order_value(scope, *threshold)?;
-            Ok(entries
-                .iter()
-                .filter(|e| {
-                    compare_order_values(&e.order_value, &threshold, scope) == CmpOrdering::Less
-                })
-                .map(|e| e.key.clone())
-                .collect())
-        }
-        RetainPolicy::DropAll => Ok(entries.iter().map(|e| e.key.clone()).collect()),
+    }
+
+    fn name(&self) -> &CStr {
+        c"exoware.prune"
     }
 }
 
@@ -1231,18 +1522,20 @@ fn log_tail_sentinel(sequence: u64) -> [u8; LOG_BATCH_KEY_LEN + 1] {
     key
 }
 
-/// Stages the current-state SST: the group's rows sorted by key, with the last write per key
-/// winning (in arrival order across coalesced requests). Built with [`state_cf_options`], so
-/// it is uncompressed and carries the key filter that compaction writes.
+/// Stages the current-state SST: the group's rows sorted by key in the state family's order,
+/// largest key first, with the last write per key winning (in arrival order across coalesced
+/// requests). Built with [`state_cf_options`], so it is uncompressed and carries the key filter
+/// that compaction writes.
 fn stage_state_file(path: &Path, rows: &[(Bytes, Bytes)]) -> Result<usize, String> {
     let mut order: Vec<usize> = (0..rows.len()).collect();
 
     // Arrival indices preserve the newest duplicate without a sorting workspace.
-    order.sort_unstable_by(|a, b| rows[*a].0.cmp(&rows[*b].0).then_with(|| a.cmp(b)));
+    order.sort_unstable_by(|a, b| rows[*b].0.cmp(&rows[*a].0).then_with(|| a.cmp(b)));
 
-    // The writer requires strictly increasing keys. Sorting by key with arrival order as the
-    // tiebreak places each key's newest write last in its run, so writing only the final row
-    // of every run both collapses the duplicates and keeps the write that wins.
+    // The writer requires keys that strictly advance in the family's order. Sorting by key with
+    // arrival order as the tiebreak places each key's newest write last in its run, so writing
+    // only the final row of every run both collapses the duplicates and keeps the write that
+    // wins.
     let options = state_cf_options();
     let mut writer = SstFileWriter::create(&options);
     writer.open(path).map_err(|e| e.to_string())?;
@@ -1285,8 +1578,7 @@ fn stage_state_file(path: &Path, rows: &[(Bytes, Bytes)]) -> Result<usize, Strin
 ///
 /// The lock is `Frontiers::persist`. A state read takes it in `OwnedRocksSnapshot::capture`, and a
 /// log read does not. A log trim holds it for its tombstone and floor batch
-/// (`RocksStore::prune_log`). A key prune takes it for its scan snapshot and again to raise the
-/// floor (`RocksStore::raise_state_floor`), and scans and deletes outside it.
+/// (`RocksStore::prune_log`). Key pruning never takes it (see `PruneFilter`).
 //
 // The panic drops the group's response channels, so waiting callers observe an error even
 // though the open-time repair may restore the group. This at-least-once ambiguity is accepted
@@ -1297,14 +1589,15 @@ fn commit_group(db: &DB, frontiers: &Frontiers, group: PreparedWrite) {
 
     // The log goes first because the durable row alone defines the group (an ingested state
     // file without its log row could leave keys in the store that were never part of a
-    // sequenced batch). It needs no lock against a concurrent prune. A prune only deletes rows
-    // at or below a published frontier it loaded earlier, and this sequence sits above every
-    // published frontier until publish.
+    // sequenced batch). It needs no lock against a concurrent log trim. A trim only deletes
+    // rows at or below a published frontier it loaded earlier, and this sequence sits above
+    // every published frontier until publish.
     ingest_staged_file(db, LOG_CF, &group.log);
 
-    // Ingest and publish under the publication lock. A prune loads the published frontier as its
-    // state floor under the same lock, so no scan-visible state row can outrun the frontier
-    // covering it (a key prune must never delete a row the floor does not cover).
+    // Ingest and publish under the publication lock. A snapshot is captured under the same lock,
+    // so it never holds a state row above the frontier it reports. A log trim records the
+    // published frontier as the state floor under it too, so the floor covers only groups whose
+    // state is applied.
     let publish_guard = frontiers.persist.lock();
     ingest_staged_file(db, STATE_CF, &group.state);
 
@@ -1396,9 +1689,9 @@ fn sequence_from_log_key(key: &[u8]) -> Result<u64, String> {
     Ok(u64::from_be_bytes(raw))
 }
 
-/// Reads the state-floor meta row, defaulting to zero when no prune has written it yet. A
-/// malformed row is corruption and fails the open: silently treating it as zero would let the
-/// replay resurrect key-pruned rows.
+/// Reads the state-floor meta row, defaulting to zero when the row was never written. A
+/// malformed row is corruption and fails the open. Reading it as zero would let `open` derive a
+/// frontier below sequences the store has already issued.
 fn read_state_floor(db: &DB) -> Result<u64, String> {
     let meta_cf = db
         .cf_handle(META_CF)
@@ -1440,6 +1733,23 @@ fn read_retention_policy(db: &DB) -> Result<Option<RetentionPolicy>, String> {
     }
 }
 
+/// Reads the stored prune policy row and compiles its policies, or none when the row is absent.
+/// A row that fails to decode or validate is corruption and fails the open.
+fn read_prune_policies(db: &DB) -> Result<Arc<[CompiledPolicy]>, String> {
+    let meta_cf = db
+        .cf_handle(META_CF)
+        .expect("meta CF must exist (created on open)");
+    match db
+        .get_cf(meta_cf, PRUNE_META_KEY)
+        .map_err(|e| e.to_string())?
+    {
+        Some(row) => {
+            compile_policy_row(&row).map_err(|e| format!("corrupt prune policy meta row: {e}"))
+        }
+        None => Ok(Arc::default()),
+    }
+}
+
 /// Lowest sequence a retention rule keeps against `frontier`: the exclusive cutoff for log
 /// trimming, so every row below it is evicted and the row at it (if any) is the oldest retained.
 /// Mirrors the floor math the stream service owns end to end.
@@ -1452,14 +1762,16 @@ const fn retention_floor(policy: &RetentionPolicy, frontier: u64) -> u64 {
     }
 }
 
-/// Re-applies the newest retained log row to the state column family and returns its sequence
-/// (zero when the log is empty). `open` takes the larger of that and `floor` as the frontier.
+/// Re-applies the newest retained log row to the state column family when it is above `floor`,
+/// the state floor, and stores its sequence as the state floor in the same write. Returns its
+/// sequence (zero when the log is empty). `open` takes the larger of that and `floor` as the
+/// frontier.
 ///
 /// ```text
 ///   sequence           5     6     7     8
 ///   log rows                [6]   [7]   [8]
 ///
-///   floor 7      ####################]   ^ re-applied       frontier 8
+///   floor 7      ####################]   ^ re-applied       frontier 8, floor 8
 ///   floor 8      ##########################]   left alone   frontier 8
 ///
 ///   log rows                (none)
@@ -1474,13 +1786,24 @@ const fn retention_floor(policy: &RetentionPolicy, frontier: u64) -> u64 {
 /// its state. Re-applying is idempotent because the row's entries are the newest writes for
 /// their keys.
 ///
-/// A row at or below `floor` is never replayed, because its state is authoritative and key pruning
-/// may have deleted rows a replay would resurrect. Ingestion is atomic, so no row is partial, and
-/// a re-applied row that fails to decode is corrupt and fails the open.
+/// A row at or below `floor` is not replayed. A log trim takes the floor from the published
+/// frontier, and this function takes it from the row whose state it writes in the same batch. So
+/// the state of every group at or below the floor is already applied. A crash before that batch
+/// is durable leaves the floor below the row, and the next `open` repeats the repair. Ingestion
+/// is atomic, so no row is partial, and a re-applied row that fails to decode is corrupt and fails
+/// the open.
+///
+/// Re-applying can bring back rows of the group that a compaction had removed (see
+/// `PruneFilter`). A policy that is still installed can remove them again when a compaction takes
+/// them, and a row that no installed policy removes stays. The stored floor keeps a later `open`
+/// from bringing them back again.
 fn replay_newest_log_row(db: &DB, floor: u64) -> Result<u64, String> {
     let log_cf = db
         .cf_handle(LOG_CF)
         .expect("log CF must exist (created on open)");
+    let meta_cf = db
+        .cf_handle(META_CF)
+        .expect("meta CF must exist (created on open)");
 
     // Skip the sentinel rows that bracket each log row.
     let mut newest = db.iterator_cf(log_cf, IteratorMode::End).filter(|item| {
@@ -1504,6 +1827,7 @@ fn replay_newest_log_row(db: &DB, floor: u64) -> Result<u64, String> {
     for entry in response.entries.iter() {
         batch.put(entry.key, entry.value);
     }
+    batch.put_cf(meta_cf, SEQ_META_KEY, sequence.to_le_bytes());
 
     // Synced: once a later commit moves the newest row past this group, a repair lost to power
     // loss would never be re-run.
@@ -1564,6 +1888,14 @@ pub struct RocksConfig {
     /// compaction slot while it is scheduled, even under level-zero pressure. A pass that
     /// RocksDB runs as several jobs frees the slot between them.
     ///
+    /// A callback that the caller installs in these options, such as a logger, runs on RocksDB's
+    /// threads. It must not drop the last handle to the store or wait for the store to close,
+    /// because the close waits for that thread.
+    ///
+    /// With more than two jobs, or with `max_subcompactions` above one, several compaction
+    /// filters can run at once. Each counts only the rows of its own compaction or range, so a
+    /// group whose rows two of them share can keep extra rows (see `PruneFilter`).
+    ///
     /// `max_open_files` can be lower than the number of SST files. RocksDB closes the files read
     /// least recently, and the log files are rarely read back. Below the number of state files
     /// that reads probe, those reads reopen tables.
@@ -1583,10 +1915,25 @@ pub struct RocksConfig {
 /// Options for the state column family. Ingested state SSTs can overlap one another, so compaction
 /// has to merge them. Universal compaction merges whole sorted runs, and compression stays off to
 /// match the staged files. The raised level-zero triggers let a larger compaction backlog build
-/// before RocksDB slows or stops writes such as prunes. A ribbon filter lets a point read skip the
-/// runs that lack its key in fewer bytes than a bloom filter.
+/// before RocksDB slows or stops writes such as log trims. A ribbon filter lets a point read skip
+/// the runs that lack its key in fewer bytes than a bloom filter.
+///
+/// The family stores its keys in descending order, under RocksDB's own reverse comparator. A
+/// compaction then shows its filter the keys of a group newest first, where the group's keys sort
+/// together and their key order follows their order values (see `PruneFilter`). The comparator is
+/// part of the stored format, and RocksDB refuses to open a family under another one.
 fn state_cf_options() -> Options {
-    let mut opts = Options::default();
+    // The comparator comes first, because the options that carry it are a copy that RocksDB
+    // makes of the defaults. Every other option is set on a copy of that one. RocksDB parses the
+    // string once for the process, since every staged state file takes these options.
+    static REVERSED: OnceLock<Options> = OnceLock::new();
+    let mut opts = REVERSED
+        .get_or_init(|| {
+            Options::default()
+                .get_options_from_string(format!("comparator={STATE_COMPARATOR}"))
+                .expect("RocksDB must know its reverse comparator")
+        })
+        .clone();
     opts.set_compression_type(DBCompressionType::None);
     opts.set_bottommost_compression_type(DBCompressionType::None);
     opts.set_compaction_style(DBCompactionStyle::Universal);
@@ -1598,6 +1945,24 @@ fn state_cf_options() -> Options {
     table.set_ribbon_filter(10.0);
     opts.set_block_based_table_factory(&table);
     opts
+}
+
+/// Turns a failed open into the store's error. RocksDB refuses a column family whose stored keys
+/// were ordered by another comparator than the one it is opened with. A directory whose state
+/// family holds keys in another order cannot be read in place, and its state has to be rebuilt.
+/// Every other error is passed on as RocksDB gave it.
+fn state_order_error(path: &Path, error: rocksdb::Error) -> String {
+    // RocksDB names the comparator that the open asked for and then the one the family was
+    // written under. Only the state family asks for the reverse comparator.
+    let refused =
+        format!("Invalid argument: {STATE_COMPARATOR}: does not match existing comparator ");
+    if error.as_ref().starts_with(&refused) {
+        return format!(
+            "the store at {} keeps its state in another key order and must be rebuilt: {error}",
+            path.display()
+        );
+    }
+    error.to_string()
 }
 
 /// Options for the log column family and for the log files staged for ingestion into it. Log rows
@@ -1637,6 +2002,8 @@ pub struct RocksStore {
     /// across reopens). The ingest path reads it on every commit to trim continuously, so a
     /// cheap cache keeps a rule-less store off the disk on that hot path.
     retention: Arc<Mutex<Option<RetentionPolicy>>>,
+    /// The prune policies that the state family's compaction filters apply.
+    prune: Arc<PrunePolicies>,
 }
 
 impl RocksStore {
@@ -1682,11 +2049,19 @@ impl RocksStore {
         db_options.create_if_missing(true);
         db_options.create_missing_column_families(true);
 
-        let cf_state = ColumnFamilyDescriptor::new(STATE_CF, state_cf_options());
+        // The filter factory has to be in the options before the database opens, but the
+        // policies are stored inside the database. So the factory starts with an empty cell,
+        // and the stored policies go into it once they are read below. A filter built before
+        // that has no policy and keeps every key of its compaction.
+        let prune = Arc::new(PrunePolicies::default());
+        let mut state_options = state_cf_options();
+        state_options
+            .set_compaction_filter_factory(PruneFilterFactory(prune.clone(), PhantomPinned));
+        let cf_state = ColumnFamilyDescriptor::new(STATE_CF, state_options);
         let cf_meta = ColumnFamilyDescriptor::new(META_CF, Options::default());
         let cf_log = ColumnFamilyDescriptor::new(LOG_CF, log_cf_options());
         let db = DB::open_cf_descriptors(&db_options, path, vec![cf_state, cf_meta, cf_log])
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| state_order_error(path, e))?;
 
         let db = Arc::new(Database {
             db,
@@ -1701,6 +2076,9 @@ impl RocksStore {
 
         // Restore the retention rule so the ingest path keeps enforcing it after a reopen.
         let retention = Arc::new(Mutex::new(read_retention_policy(&db)?));
+
+        // Restore the prune policies so compactions keep applying them after a reopen.
+        prune.publish(read_prune_policies(&db)?);
 
         // The bottom-priority pool belongs to the process-wide default environment, so this
         // sizes it for every store that uses that environment.
@@ -1719,6 +2097,7 @@ impl RocksStore {
             frontiers,
             writer,
             retention,
+            prune,
         };
         // Re-apply the rule against the reopened log before serving reads: a crash can
         // lose the last (unsynced) trim, and a batch observed as evicted must never
@@ -1747,43 +2126,6 @@ impl RocksStore {
     #[cfg(test)]
     fn get_raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>, rocksdb::Error> {
         self.db.get(key)
-    }
-
-    /// Raises the durable state floor to the published frontier, marking every published row
-    /// as state the open-time replay must never re-apply. Loaded and written under the
-    /// publish lock, so the floor covers every row a prune's scan could have observed (a
-    /// group's state becomes scan-visible only under the same lock hold that publishes it)
-    /// and concurrent raises never regress it. Unsynced: the floor only has to be durable by
-    /// the time the prune acks, and the caller's final synced write flushes it.
-    fn raise_state_floor(&self) -> Result<(), String> {
-        let _guard = self.frontiers.persist.lock();
-        let mut batch = rocksdb::WriteBatch::default();
-        batch.put_cf(
-            self.meta_cf(),
-            SEQ_META_KEY,
-            self.frontiers
-                .published
-                .load(Ordering::Acquire)
-                .to_le_bytes(),
-        );
-        self.db.write(batch).map_err(|e| e.to_string())
-    }
-
-    /// Deletes keys in bounded chunks. The final synced write makes every deletion durable.
-    fn delete_keys(&self, keys: &[Bytes]) -> Result<(), String> {
-        let mut chunks = keys.chunks(PRUNE_DELETE_CHUNK_KEYS).peekable();
-        while let Some(chunk) = chunks.next() {
-            let mut batch = rocksdb::WriteBatch::default();
-            for k in chunk {
-                batch.delete(k.as_ref());
-            }
-            if chunks.peek().is_none() {
-                write_synced_batch(&self.db, batch)?;
-            } else {
-                self.db.write(batch).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
     }
 
     /// Deletes replay-log rows with sequence numbers below `cutoff_exclusive`. A no-op when
@@ -1852,81 +2194,46 @@ impl RocksStore {
         Ok(())
     }
 
-    /// Applies each prune policy in document order to current rows. A prune document is
-    /// Keys-only; sequence-log retention is handled by `log.retention.v1.SetRetention`
-    /// (see the [`Retention`] impl).
-    fn apply_prune_policies(&self, document: PrunePolicyDocument) -> Result<(), String> {
-        for policy in &document.policies {
-            self.apply_key_prune_policy(&policy.scope, &policy.retain)?;
-        }
+    /// Replaces the installed policies with those of `document`. Once this returns `Ok`, the
+    /// document is durable and every compaction filter built from then on applies it. A filter
+    /// built earlier keeps the list it was built with. A compaction split into several ranges
+    /// builds one filter per range, so one that is already running can still build a filter that
+    /// applies the document. The rows a policy removes leave when a compaction takes the files
+    /// that hold them.
+    //
+    // A prune document covers keys only. Sequence-log retention is set through
+    // `log.retention.v1.SetRetention` (see the `Retention` impl).
+    fn install_prune_policies(&self, document: PrunePolicyDocument) -> Result<(), String> {
+        // The store applies what it stores. The policies are compiled from the bytes of the row
+        // before the row is written, as `open` compiles them from the stored row, so they hold
+        // no buffer of the request. A filter can drop the last handle to a compiled list on a
+        // compaction thread, and it then frees only memory the store allocated.
+        let row = encode_policy_document(&document).map_err(|e| e.to_string())?;
+        let compiled = compile_policy_row(&row)?;
+
+        // The row is durable before the swap, so no compaction applies a policy that a crash
+        // could forget.
+        let _install = self.prune.install.lock();
+        self.write_prune_row(row)?;
+        self.prune.publish(compiled);
         Ok(())
     }
 
-    /// Scans matching current keys in bounded chunks, groups them, and deletes non-retained rows.
-    fn apply_key_prune_policy(
-        &self,
-        scope: &KeysScope,
-        retain: &RetainPolicy,
-    ) -> Result<(), String> {
-        let prefix =
-            Prefix::new(scope.selector.prefix.clone()).map_err(|e| format!("policy: {e}"))?;
-        let regex = compile_payload_regex(&scope.selector.payload_regex)
-            .map_err(|e| format!("policy: {e}"))?;
-
-        let (start, end) = prefix.bounds();
-        let mut rows = RocksRangeScanState::new(
-            OwnedRocksSnapshot::capture(self.db.clone(), &self.frontiers),
-            start,
-            end,
-            usize::MAX,
-            true,
-        );
-        let mut groups: BTreeMap<Vec<u8>, Vec<KeyEntry>> = BTreeMap::new();
-
-        loop {
-            let batch = rows.next_batch(PRUNE_SCAN_BATCH_SIZE)?;
-            if batch.is_empty() {
-                break;
-            }
-
-            for (key, _value) in batch {
-                let payload = match prefix.strip(&key) {
-                    Ok(payload) => payload,
-                    Err(_) => continue,
-                };
-                if !regex.is_match(&payload) {
-                    continue;
-                }
-
-                let group_key = match extract_group_key(&payload, &regex, scope) {
-                    Some(group_key) => group_key,
-                    None => continue,
-                };
-                let order_value = extract_order_value(&payload, &regex, scope).unwrap_or_default();
-
-                groups
-                    .entry(group_key)
-                    .or_default()
-                    .push(KeyEntry { key, order_value });
-            }
+    /// Writes the prune policy row with one synced put, so the row is durable once this returns
+    /// `Ok`.
+    //
+    // A single put reports a value that RocksDB refuses to store. A put into a write batch
+    // does not report that through the binding.
+    fn write_prune_row(&self, row: Vec<u8>) -> Result<(), String> {
+        #[cfg(test)]
+        if *self.prune.write_gate.lock() {
+            return Err("the write of the prune policy row failed".to_string());
         }
-
-        let mut all_deletes = Vec::new();
-        for (_group_key, entries) in groups {
-            all_deletes.extend(keys_to_delete(entries, scope, retain)?);
-        }
-        if all_deletes.is_empty() {
-            return Ok(());
-        }
-
-        // The floor is raised before the deletes, and the final synced chunk makes both durable
-        // before the reply. The floor keeps the newest-log-row replay at reopen from restoring the
-        // rows this prune scanned. Pruning is garbage collection and stays best-effort against a
-        // concurrent put. A put that publishes after the floor is raised and rewrites a key this
-        // prune then deletes loses that row, and a reopen replays it while it is still the newest
-        // log row.
-        self.raise_state_floor()?;
-        self.delete_keys(&all_deletes)
+        let mut synced = WriteOptions::default();
+        synced.set_sync(true);
+        self.db
+            .put_cf_opt(self.meta_cf(), PRUNE_META_KEY, row, &synced)
+            .map_err(|e| e.to_string())
     }
 
     /// Lowest retained log sequence at or below the published frontier, or `None` when the log
@@ -2008,6 +2315,16 @@ impl RocksStore {
         self.store_retention_policy(None)?;
         *self.retention.lock() = None;
         self.enforce_retention()
+    }
+
+    /// Flushes the state column family and then compacts the files that RocksDB picks for the
+    /// manual compaction, every file the family has at that moment. It returns when RocksDB is
+    /// done, and a failed compaction goes unreported. With `max_subcompactions` above one RocksDB
+    /// can split the compaction into ranges, and a group that a split cuts can keep extra rows
+    /// (see `PruneFilter`). It lets a test prune at a known point.
+    #[doc(hidden)]
+    pub fn compact_state(&self) {
+        self.db.compact_range(None::<&[u8]>, None::<&[u8]>);
     }
 
     /// Commits a batch and returns its sequence number. Queued batches may share a sequence.
@@ -2205,12 +2522,12 @@ impl Query for RocksStore {
     }
 }
 
-// Pruning scans the full selector range and issues synced writes, so it runs on the blocking
-// pool instead of occupying a Tokio worker.
+// Installing policies issues a synced write, so it runs on the blocking pool instead of occupying
+// a Tokio worker.
 impl Prune for RocksStore {
     async fn apply_prune_policies(&self, document: PrunePolicyDocument) -> Result<(), String> {
         let store = self.clone();
-        tokio::task::spawn_blocking(move || store.apply_prune_policies(document))
+        tokio::task::spawn_blocking(move || store.install_prune_policies(document))
             .await
             .map_err(|e| format!("prune task failed: {e}"))?
     }
@@ -2302,8 +2619,11 @@ mod tests {
     use super::*;
     use buffa::encoding::varint_len;
     use exoware_sdk::{
+        kv_codec::Utf8,
         limits::{put_entry_encoded_len, MAX_VALUE_LEN},
         log::ingest::v1::PutRequest,
+        prune_policy::{GroupBy, OrderBy, PRUNE_POLICY_DOCUMENT_VERSION},
+        selector::Selector,
     };
     use exoware_server::{Ingest, Log, Sequence};
     use std::collections::BTreeSet;
@@ -2973,7 +3293,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_multi_get_survives_commit_and_prune() {
+    fn snapshot_multi_get_survives_commit_and_misses_pruned_rows() {
         let dir = tempdir().expect("tempdir");
         let store = RocksStore::open(dir.path(), None).expect("open db");
         let rows = vec![
@@ -2987,28 +3307,29 @@ mod tests {
             prepared_write(
                 &store,
                 1,
-                vec![
-                    (Bytes::from_static(b"a"), Bytes::from_static(b"new")),
-                    (Bytes::from_static(b"b"), Bytes::from_static(b"new")),
-                ],
+                vec![(Bytes::from_static(b"a"), Bytes::from_static(b"new"))],
             ),
         );
-        store.raise_state_floor().expect("floor");
-        store
-            .delete_keys(&[Bytes::from_static(b"b")])
-            .expect("prune");
-        let values = snapshot.snapshot.multi_get([b"a", b"b"]);
         assert_eq!(snapshot.sequence_number, 1);
-        for value in values {
-            assert_eq!(value.expect("snapshot value"), Some(b"old".to_vec()));
-        }
+        let read = |snapshot: &OwnedRocksSnapshot| -> Vec<Option<Vec<u8>>> {
+            snapshot
+                .snapshot
+                .multi_get([b"a", b"b"])
+                .into_iter()
+                .map(|value| value.expect("snapshot value"))
+                .collect()
+        };
+        let old = Some(b"old".to_vec());
+        assert_eq!(read(&snapshot), [old.clone(), old.clone()]);
+
+        // A policy removes `b` and a compaction applies it. The snapshot keeps the value of
+        // `a` that the commit replaced, and it does not shield `b` from the removal.
+        install(&store, vec![drop_key(b"b")]);
+        store.compact_state();
+        assert_eq!(read(&snapshot), [old, None]);
         let latest = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
         assert_eq!(latest.sequence_number, 2);
-        assert_eq!(
-            latest.snapshot.get(b"a").expect("new value"),
-            Some(b"new".to_vec())
-        );
-        assert_eq!(latest.snapshot.get(b"b").expect("deleted"), None);
+        assert_eq!(read(&latest), [Some(b"new".to_vec()), None]);
     }
 
     #[test]
@@ -3560,6 +3881,782 @@ mod tests {
         );
     }
 
+    /// A policy under `prefix` over keys laid out as a group, two zero bytes and a big-endian
+    /// version. It groups keys by the group and orders them by the version.
+    fn versioned_policy(prefix: &[u8], retain: RetainPolicy) -> PrunePolicy {
+        PrunePolicy {
+            scope: KeysScope {
+                selector: Selector {
+                    prefix: Bytes::copy_from_slice(prefix),
+                    payload_regex: Utf8::from(
+                        "(?s-u)^(?P<group>[^\\x00]*)\\x00\\x00(?P<version>.{8})$",
+                    ),
+                },
+                group_by: GroupBy {
+                    capture_groups: vec![Utf8::from("group")],
+                },
+                order_by: Some(OrderBy {
+                    capture_group: Utf8::from("version"),
+                    encoding: OrderEncoding::U64Be,
+                }),
+            },
+            retain,
+        }
+    }
+
+    /// The key of `version` of `group` for [`versioned_policy`].
+    fn versioned_key(prefix: &[u8], group: &[u8], version: u64) -> Vec<u8> {
+        [prefix, group, &[0, 0], &version.to_be_bytes()].concat()
+    }
+
+    /// Installs `policies` as a Prune request does.
+    fn install(store: &RocksStore, policies: Vec<PrunePolicy>) {
+        store
+            .install_prune_policies(PrunePolicyDocument {
+                version: PRUNE_POLICY_DOCUMENT_VERSION,
+                policies,
+            })
+            .expect("install policies");
+    }
+
+    /// A policy that removes the one row keyed `key`.
+    fn drop_key(key: &'static [u8]) -> PrunePolicy {
+        PrunePolicy {
+            scope: KeysScope {
+                selector: Selector {
+                    prefix: Bytes::from_static(key),
+                    payload_regex: Utf8::from("(?s-u)^$"),
+                },
+                group_by: GroupBy::default(),
+                order_by: None,
+            },
+            retain: RetainPolicy::DropAll,
+        }
+    }
+
+    /// A filter over the policies in `shared`, built as RocksDB builds one for a compaction.
+    fn filter_over(shared: &Arc<PrunePolicies>) -> PruneFilter {
+        PruneFilterFactory(shared.clone(), PhantomPinned).create(CompactionFilterContext {
+            is_full_compaction: false,
+            is_manual_compaction: false,
+        })
+    }
+
+    /// A filter over `policies` with no database behind it.
+    fn filter_of(policies: Vec<PrunePolicy>) -> PruneFilter {
+        let row = encode_policy_document(&PrunePolicyDocument {
+            version: PRUNE_POLICY_DOCUMENT_VERSION,
+            policies,
+        })
+        .expect("encode");
+        let shared = Arc::new(PrunePolicies::default());
+        shared.publish(compile_policy_row(&row).expect("compile"));
+        filter_over(&shared)
+    }
+
+    /// Whether `filter` removes `key`.
+    fn removes(filter: &mut PruneFilter, key: &[u8]) -> bool {
+        matches!(filter.filter(0, key, b""), CompactionDecision::Remove)
+    }
+
+    /// Shows `filter` the `keys` largest first, the order in which the state family stores them
+    /// and a compaction shows them. Returns the keys it removes, smallest first.
+    fn removed(filter: &mut PruneFilter, keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut shown = keys.to_vec();
+        shown.sort_unstable_by(|a, b| b.cmp(a));
+        shown.retain(|key| removes(filter, key));
+        shown.reverse();
+        shown
+    }
+
+    /// The policies of the stored document, in document order.
+    fn stored_policies(store: &RocksStore) -> Vec<PrunePolicy> {
+        let row = store
+            .db
+            .get_cf(store.meta_cf(), PRUNE_META_KEY)
+            .expect("read row")
+            .expect("a policy row must be stored");
+        decode_policy_document(&row).expect("decode row").policies
+    }
+
+    /// The prefixes of the policies in the stored document, in document order.
+    fn stored_prefixes(store: &RocksStore) -> Vec<Vec<u8>> {
+        stored_policies(store)
+            .iter()
+            .map(|policy| policy.scope.selector.prefix.to_vec())
+            .collect()
+    }
+
+    /// Waits until `ready` holds, and panics with `what` if thirty seconds pass first.
+    fn wait_until(ready: impl Fn() -> bool, what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn only_the_last_prune_request_decides_after_reopen() {
+        let dir = tempdir().expect("tempdir");
+        {
+            let store = RocksStore::open(dir.path(), None).expect("open db");
+            install(&store, vec![versioned_policy(&[1], RetainPolicy::DropAll)]);
+            install(
+                &store,
+                vec![
+                    versioned_policy(&[2], RetainPolicy::DropAll),
+                    versioned_policy(&[3], RetainPolicy::DropAll),
+                ],
+            );
+        }
+
+        // The stored document is the second request's, so only its policies decide after a
+        // reopen.
+        let store = RocksStore::open(dir.path(), None).expect("reopen db");
+        assert_eq!(stored_prefixes(&store), [[2], [3]]);
+        let mut filter = filter_over(&store.prune);
+        assert!(!removes(&mut filter, &versioned_key(&[1], b"row", 1)));
+        assert!(removes(&mut filter, &versioned_key(&[2], b"row", 1)));
+        assert!(removes(&mut filter, &versioned_key(&[3], b"row", 1)));
+    }
+
+    #[test]
+    fn prune_install_syncs_the_wal() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = RocksConfig::default();
+        config.db_options.enable_statistics();
+
+        // The clone shares the database's statistics.
+        let statistics = config.db_options.clone();
+        let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+        let synced = || statistics.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced);
+
+        // An install writes only the meta row, so a rise in the counter comes from that row.
+        let before = synced();
+        install(&store, vec![versioned_policy(&[1], RetainPolicy::DropAll)]);
+        assert!(
+            synced() > before,
+            "the policy row must be synced before the request is answered"
+        );
+    }
+
+    #[test]
+    fn prune_install_holds_its_lock_until_the_swap() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        install(&store, vec![versioned_policy(&[1], RetainPolicy::DropAll)]);
+        thread::scope(|scope| {
+            // The test holds the write gate, so a second install stops right before its write,
+            // as it would while RocksDB stalls writes. It has taken the install lock by then.
+            let gate = store.prune.write_gate.lock();
+            let second = scope
+                .spawn(|| install(&store, vec![versioned_policy(&[2], RetainPolicy::DropAll)]));
+            wait_until(
+                || store.prune.install.is_locked(),
+                "the second install must take its lock before its write",
+            );
+            assert_eq!(stored_prefixes(&store), [[1]]);
+
+            // The test holds the lock on the compiled list and opens the gate, so the install
+            // writes its row and then waits at the swap. It still holds the install lock, so no
+            // third install can write its row and swap ahead of it.
+            let compiled = store.prune.compiled.lock();
+            drop(gate);
+            wait_until(
+                || stored_prefixes(&store) == [[2]],
+                "the second install must write its row",
+            );
+            assert!(store.prune.install.is_locked());
+            drop(compiled);
+            second.join().expect("the second install must not panic");
+        });
+        assert_eq!(stored_prefixes(&store), [[2]]);
+        let mut filter = filter_over(&store.prune);
+        assert!(!removes(&mut filter, &versioned_key(&[1], b"row", 1)));
+        assert!(removes(&mut filter, &versioned_key(&[2], b"row", 1)));
+    }
+
+    #[test]
+    fn prune_install_that_fails_its_write_changes_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        let document = |prefix: &[u8]| PrunePolicyDocument {
+            version: PRUNE_POLICY_DOCUMENT_VERSION,
+            policies: vec![versioned_policy(prefix, RetainPolicy::DropAll)],
+        };
+        store
+            .install_prune_policies(document(&[1]))
+            .expect("install policies");
+        let compiled = store.prune.current();
+
+        // The write of the second request's row fails. The request gets the error, and the
+        // row and the compiled list stay as the first request left them.
+        *store.prune.write_gate.lock() = true;
+        let error = store
+            .install_prune_policies(document(&[2]))
+            .expect_err("an install whose write fails must return an error");
+        assert_eq!(error, "the write of the prune policy row failed");
+        assert_eq!(stored_prefixes(&store), [[1]]);
+        assert!(
+            Arc::ptr_eq(&store.prune.current(), &compiled),
+            "a failed install must leave the compiled list as it was"
+        );
+
+        // The failed install released its lock, and the request succeeds when it is sent again.
+        *store.prune.write_gate.lock() = false;
+        store
+            .install_prune_policies(document(&[2]))
+            .expect("install policies");
+        assert_eq!(stored_prefixes(&store), [[2]]);
+    }
+
+    #[test]
+    fn prune_install_keeps_none_of_the_requests_buffers() {
+        /// A one-byte prefix in a buffer that reports when it is freed.
+        struct Reporting(Arc<std::sync::atomic::AtomicBool>);
+
+        impl AsRef<[u8]> for Reporting {
+            fn as_ref(&self) -> &[u8] {
+                &[1]
+            }
+        }
+
+        impl Drop for Reporting {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut policy = versioned_policy(&[1], RetainPolicy::DropAll);
+        policy.scope.selector.prefix = Bytes::from_owner(Reporting(freed.clone()));
+        install(&store, vec![policy]);
+
+        // The policies the store applies are compiled from the bytes it stores. So the request's
+        // buffer is freed when the install returns, on the thread that ran it, and no filter
+        // frees it later on a compaction thread.
+        assert!(
+            freed.load(Ordering::Acquire),
+            "an install must not keep a buffer of its request"
+        );
+        let mut filter = filter_over(&store.prune);
+        assert!(removes(&mut filter, &versioned_key(&[1], b"row", 1)));
+    }
+
+    // A value this long needs a 64-bit address space.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn prune_row_write_reports_a_value_rocksdb_refuses() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        install(&store, vec![versioned_policy(&[1], RetainPolicy::DropAll)]);
+
+        // The value is one byte longer than the longest that RocksDB stores. RocksDB refuses it
+        // by its length, so its zeroed pages are never read or written.
+        let refused = vec![0u8; u32::MAX as usize + 1];
+        let error = store
+            .write_prune_row(refused)
+            .expect_err("RocksDB must refuse the value");
+        assert!(error.contains("value is too large"), "{error}");
+        assert_eq!(stored_prefixes(&store), [[1]]);
+    }
+
+    #[test]
+    fn filter_does_not_wait_for_an_install_that_waits_on_its_write() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        install(&store, vec![versioned_policy(&[1], RetainPolicy::DropAll)]);
+        let keys = [
+            versioned_key(&[1], b"row", 1),
+            versioned_key(&[2], b"row", 1),
+        ];
+
+        // The test holds the write gate, so a second install stops right before its write with
+        // the install lock held, as it would while RocksDB stalls writes.
+        let gate = store.prune.write_gate.lock();
+        thread::scope(|scope| {
+            let second = scope
+                .spawn(|| install(&store, vec![versioned_policy(&[2], RetainPolicy::DropAll)]));
+            wait_until(
+                || store.prune.install.is_locked(),
+                "the second install must reach its write",
+            );
+
+            // A filter is built meanwhile, as a compaction that could end the stall builds one.
+            // It does not wait for the install, and it decides under the first request's list.
+            let (sender, decided) = mpsc::channel();
+            let (prune, keys) = (&store.prune, &keys);
+            scope.spawn(move || {
+                let mut filter = filter_over(prune);
+                sender
+                    .send(removed(&mut filter, keys))
+                    .expect("the test must still wait for the decisions");
+            });
+            let gone = decided
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("a filter must not wait for an install");
+            assert_eq!(gone, [keys[0].clone()]);
+            assert_eq!(stored_prefixes(&store), [[1]]);
+            drop(gate);
+            second.join().expect("the second install must not panic");
+        });
+
+        // The install has finished, and a filter decides under its list.
+        let mut filter = filter_over(&store.prune);
+        assert_eq!(removed(&mut filter, &keys), [keys[1].clone()]);
+    }
+
+    #[test]
+    fn prune_rules_decide_from_one_key() {
+        let filter = |policy| filter_of(vec![policy]);
+        let key = |version| versioned_key(&[1], b"row", version);
+
+        let mut drop_all = filter(versioned_policy(&[1], RetainPolicy::DropAll));
+        assert!(removes(&mut drop_all, &key(1)));
+
+        // A key outside the prefix stays, and so does a key under it whose payload the regex
+        // rejects.
+        assert!(!removes(&mut drop_all, &versioned_key(&[2], b"row", 1)));
+        assert!(!removes(&mut drop_all, &[1, b'r', 0, 0, 9]));
+
+        let mut greater_than = filter(versioned_policy(
+            &[1],
+            RetainPolicy::GreaterThan { threshold: 4 },
+        ));
+        assert!(removes(&mut greater_than, &key(3)));
+        assert!(removes(&mut greater_than, &key(4)));
+        assert!(!removes(&mut greater_than, &key(5)));
+
+        let mut at_least = filter(versioned_policy(
+            &[1],
+            RetainPolicy::GreaterThanOrEqual { threshold: 4 },
+        ));
+        assert!(removes(&mut at_least, &key(3)));
+        assert!(!removes(&mut at_least, &key(4)));
+        assert!(!removes(&mut at_least, &key(5)));
+
+        // A threshold reads no group capture, so a key whose group capture took no part in the
+        // match is decided by its order value. A key is left alone when its order capture is not
+        // the eight bytes of the declared encoding.
+        let mut loose = versioned_policy(&[1], RetainPolicy::GreaterThanOrEqual { threshold: 1 });
+        loose.scope.selector.payload_regex =
+            Utf8::from("(?s-u)^(?:(?P<group>a)|b)(?P<version>.*)$");
+        let mut loose = filter(loose);
+        assert!(removes(&mut loose, &[1, b'b', 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!removes(&mut loose, &[1, b'b', 0, 0, 0, 0, 0, 0, 0, 1]));
+        assert!(!removes(&mut loose, &[1, b'a', 9, 9, 9]));
+        assert!(removes(&mut loose, &[1, b'a', 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!removes(&mut loose, &[1, b'a', 0, 0, 0, 0, 0, 0, 0, 1]));
+
+        // A `KeepLatest` policy keeps the first key of a group that a filter is shown, whatever
+        // its order value, since the filter has counted none above it.
+        let mut keep_latest = filter(versioned_policy(
+            &[1],
+            RetainPolicy::KeepLatest { count: 1 },
+        ));
+        assert!(!removes(&mut keep_latest, &key(1)));
+    }
+
+    #[test]
+    fn policy_selects_a_key_only_when_its_regex_matches_the_whole_payload() {
+        // The regex has no anchors, so it also matches inside a longer payload.
+        let mut policy = versioned_policy(&[1], RetainPolicy::DropAll);
+        policy.scope.selector.payload_regex =
+            Utf8::from("(?s-u)(?P<group>[a-z]+)\\x00\\x00(?P<version>.{8})");
+        let mut filter = filter_of(vec![policy]);
+        let whole = versioned_key(&[1], b"row", 1);
+        assert!(removes(&mut filter, &whole));
+
+        // A match of part of the payload selects nothing, whether the bytes it leaves out come
+        // before it or after it.
+        let byte_before = [&[1, b'-'][..], &whole[1..]].concat();
+        let byte_after = [&whole[..], b"-"].concat();
+        assert!(!removes(&mut filter, &byte_before));
+        assert!(!removes(&mut filter, &byte_after));
+    }
+
+    #[test]
+    fn keep_latest_keeps_a_key_without_its_group_capture() {
+        // The group capture takes no part in the match of a payload that starts with `b`.
+        // `KeepLatest` reads the group, so such a key stays, also after a newer one.
+        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        policy.scope.selector.payload_regex =
+            Utf8::from("(?s-u)^(?:(?P<group>a)|b)(?P<version>.{8})$");
+        let mut filter = filter_of(vec![policy]);
+        let key = |version: u64| [&[1, b'b'][..], &version.to_be_bytes()].concat();
+        assert!(!removes(&mut filter, &key(9)));
+        assert!(!removes(&mut filter, &key(1)));
+    }
+
+    #[test]
+    fn rule_keeps_a_key_without_the_order_value_it_reads() {
+        // The order capture takes any number of bytes, and it takes no part in the match of a
+        // payload that ends in a dash.
+        let filter = |retain: RetainPolicy, encoding: Option<OrderEncoding>| {
+            let mut policy = versioned_policy(&[1], retain);
+            policy.scope.selector.payload_regex =
+                Utf8::from("(?s-u)^(?P<group>[a-z])(?:-|(?P<version>.*))$");
+            policy.scope.order_by = encoding.map(|encoding| OrderBy {
+                capture_group: Utf8::from("version"),
+                encoding,
+            });
+            filter_of(vec![policy])
+        };
+        let eight_bytes = [1, b'a', 0, 0, 0, 0, 0, 0, 0, 9];
+        let three_bytes = [1, b'a', 9, 9, 9];
+        let no_capture = [1, b'a', b'-'];
+
+        // `DropAll` reads no capture, so it removes every key its regex matches.
+        for encoding in [
+            None,
+            Some(OrderEncoding::U64Be),
+            Some(OrderEncoding::I64Be),
+            Some(OrderEncoding::BytesAsc),
+        ] {
+            let mut filter = filter(RetainPolicy::DropAll, encoding);
+            assert!(removes(&mut filter, &eight_bytes));
+            assert!(removes(&mut filter, &three_bytes));
+            assert!(removes(&mut filter, &no_capture));
+        }
+
+        // A threshold reads the order value. An integer order value is exactly eight bytes. A
+        // key with any other capture, or with none, is kept.
+        let mut threshold = filter(
+            RetainPolicy::GreaterThanOrEqual {
+                threshold: u64::MAX,
+            },
+            Some(OrderEncoding::U64Be),
+        );
+        assert!(removes(&mut threshold, &eight_bytes));
+        assert!(!removes(&mut threshold, &three_bytes));
+        assert!(!removes(&mut threshold, &no_capture));
+
+        // `KeepLatest` reads the order value too. Each key is shown after a newer key of its
+        // group, so its own order value decides.
+        let newest = [1, b'a', 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let removes_after_newest = |encoding, key: &[u8]| {
+            let mut filter = filter(RetainPolicy::KeepLatest { count: 1 }, Some(encoding));
+            assert!(!removes(&mut filter, &newest));
+            removes(&mut filter, key)
+        };
+        for encoding in [OrderEncoding::U64Be, OrderEncoding::I64Be] {
+            assert!(removes_after_newest(encoding.clone(), &eight_bytes));
+            assert!(!removes_after_newest(encoding.clone(), &three_bytes));
+            assert!(!removes_after_newest(encoding, &no_capture));
+        }
+
+        // A byte order value has any length, and the capture still has to take part.
+        assert!(removes_after_newest(OrderEncoding::BytesAsc, &eight_bytes));
+        assert!(removes_after_newest(OrderEncoding::BytesAsc, &three_bytes));
+        assert!(!removes_after_newest(OrderEncoding::BytesAsc, &no_capture));
+    }
+
+    #[test]
+    fn keep_latest_without_a_group_capture_keeps_every_key() {
+        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        policy.scope.group_by = GroupBy::default();
+        let keys: Vec<Vec<u8>> = (1..=3)
+            .map(|version| versioned_key(&[1], b"row", version))
+            .collect();
+
+        // With no group capture every key has the same empty group, and the filter does not
+        // count rows in it. It keeps every key under the policy.
+        let mut filter = filter_of(vec![policy]);
+        assert!(removed(&mut filter, &keys).is_empty());
+        assert!(filter.run.is_none());
+    }
+
+    #[test]
+    fn reopen_rejects_corrupt_prune_policies() {
+        // A row that does not decode.
+        let dir = tempdir().expect("tempdir");
+        {
+            let store = RocksStore::open(dir.path(), None).expect("open db");
+            store
+                .db
+                .put_cf(store.meta_cf(), PRUNE_META_KEY, [0xFF; 3])
+                .expect("write row");
+        }
+        let Err(error) = RocksStore::open(dir.path(), None) else {
+            panic!("an undecodable document must fail open");
+        };
+        assert!(error.contains("corrupt prune policy meta row"), "{error}");
+
+        // A row that decodes to a document the SDK rejects.
+        let dir = tempdir().expect("tempdir");
+        {
+            let store = RocksStore::open(dir.path(), None).expect("open db");
+            let document = PrunePolicyDocument {
+                version: PRUNE_POLICY_DOCUMENT_VERSION,
+                policies: vec![versioned_policy(
+                    &[1],
+                    RetainPolicy::KeepLatest { count: 0 },
+                )],
+            };
+            store
+                .db
+                .put_cf(store.meta_cf(), PRUNE_META_KEY, document.encode())
+                .expect("write row");
+        }
+        let Err(error) = RocksStore::open(dir.path(), None) else {
+            panic!("an invalid document must fail open");
+        };
+        assert!(error.contains("keep_latest count must be > 0"), "{error}");
+    }
+
+    #[test]
+    fn keep_latest_accepts_a_count_above_any_group() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+
+        // The store accepts a count of `usize::MAX` and stores it as sent.
+        let policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: usize::MAX });
+        install(&store, vec![policy.clone()]);
+        assert_eq!(stored_policies(&store), [policy]);
+
+        // Group a has five versions and group b has three. No group has that many rows, so
+        // nothing is removed, and the filter holds one run whatever the count.
+        let keys: Vec<Vec<u8>> = [(b"a", 1..=5), (b"b", 1..=3)]
+            .into_iter()
+            .flat_map(|(group, versions)| {
+                versions.map(|version| versioned_key(&[1], group, version))
+            })
+            .collect();
+        let mut filter = filter_over(&store.prune);
+        assert!(removed(&mut filter, &keys).is_empty());
+        assert_eq!(filter.run.as_ref().map(|run| run.kept), Some(5));
+    }
+
+    #[test]
+    fn keep_latest_removes_all_but_the_latest_count_of_each_group() {
+        let key = |group: &[u8], version| versioned_key(&[1], group, version);
+
+        // The one version of group b is higher than every version of group a.
+        let keys: Vec<Vec<u8>> = [(b"a", 1..=4), (b"b", 9..=9), (b"c", 1..=2)]
+            .into_iter()
+            .flat_map(|(group, versions)| versions.map(move |version| key(group, version)))
+            .collect();
+
+        // Shown every key, the filter removes all but the latest `count` of each group.
+        for (count, expected) in [
+            (
+                1,
+                vec![key(b"a", 1), key(b"a", 2), key(b"a", 3), key(b"c", 1)],
+            ),
+            (2, vec![key(b"a", 1), key(b"a", 2)]),
+            (3, vec![key(b"a", 1)]),
+            (4, vec![]),
+        ] {
+            let mut filter = filter_of(vec![versioned_policy(
+                &[1],
+                RetainPolicy::KeepLatest { count },
+            )]);
+            assert_eq!(removed(&mut filter, &keys), expected, "keep latest {count}");
+        }
+    }
+
+    #[test]
+    fn keep_latest_counts_only_the_keys_a_compaction_shows() {
+        let key = |version| versioned_key(&[1], b"a", version);
+        let policy = || versioned_policy(&[1], RetainPolicy::KeepLatest { count: 2 });
+
+        // Versions 4 and 5 are in a file the compaction did not take. The filter does not count
+        // them, so it keeps versions 2 and 3, the latest two it is shown.
+        let mut filter = filter_of(vec![policy()]);
+        assert_eq!(removed(&mut filter, &[key(1), key(2), key(3)]), [key(1)]);
+
+        // A compaction that takes every file shows all five and leaves versions 4 and 5.
+        let mut filter = filter_of(vec![policy()]);
+        let all: Vec<Vec<u8>> = (1..=5).map(key).collect();
+        assert_eq!(removed(&mut filter, &all), all[..3]);
+    }
+
+    #[test]
+    fn keep_latest_breaks_ties_by_key_order() {
+        // Two rows of one group share an order value. The later key counts as the newer.
+        let policy = |count| {
+            let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count });
+            policy.scope.selector.payload_regex =
+                Utf8::from("(?s-u)^(?P<group>[a-z])(?P<version>.{8})[xyz]$");
+            policy
+        };
+        let key = |last: u8| [&[1, b'a'][..], &7u64.to_be_bytes(), &[last]].concat();
+        let mut filter = filter_of(vec![policy(1)]);
+        assert_eq!(removed(&mut filter, &[key(b'x'), key(b'y')]), [key(b'x')]);
+
+        // With a third row of the same order value and a count of two, the first row has two
+        // newer rows and the second has one.
+        let mut filter = filter_of(vec![policy(2)]);
+        assert_eq!(
+            removed(&mut filter, &[key(b'x'), key(b'y'), key(b'z')]),
+            [key(b'x')]
+        );
+    }
+
+    #[test]
+    fn keep_latest_counts_each_policy_under_its_own_rule() {
+        // Both prefixes hold three versions of a group of the same name. The keys of the second
+        // policy are shown first, and the first key of the first policy ends their run. So no
+        // key counts under the other policy. The filter keeps two rows under the first policy
+        // and one under the second.
+        let keys: Vec<Vec<u8>> = [1, 2]
+            .into_iter()
+            .flat_map(|prefix| (1..=3).map(move |version| versioned_key(&[prefix], b"a", version)))
+            .collect();
+        let mut filter = filter_of(vec![
+            versioned_policy(&[1], RetainPolicy::KeepLatest { count: 2 }),
+            versioned_policy(&[2], RetainPolicy::KeepLatest { count: 1 }),
+        ]);
+        assert_eq!(
+            removed(&mut filter, &keys),
+            [keys[0].clone(), keys[3].clone(), keys[4].clone()]
+        );
+    }
+
+    #[test]
+    fn keep_latest_compares_i64_order_values_as_signed() {
+        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        policy.scope.order_by = Some(OrderBy {
+            capture_group: Utf8::from("version"),
+            encoding: OrderEncoding::I64Be,
+        });
+
+        // The bytes of a negative version sort after those of a positive one, so the filter is
+        // shown the versions as -1, -2, 5.
+        let key = |version: i64| [&[1, b'a', 0, 0][..], &version.to_be_bytes()].concat();
+        let keys = [key(5), key(-2), key(-1)];
+
+        // Version -1 is shown first and kept. Version -2 is older and removed. Version 5 is
+        // newer than the kept -1, so it is kept as well, and it is the newest of the group.
+        let mut filter = filter_of(vec![policy]);
+        assert_eq!(removed(&mut filter, &keys), [key(-2)]);
+    }
+
+    #[test]
+    fn keep_latest_compares_byte_order_values_bytewise() {
+        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        policy.scope.selector.payload_regex =
+            Utf8::from("(?s-u)^(?P<group>[a-z])[xyz](?P<version>.*)$");
+        policy.scope.order_by = Some(OrderBy {
+            capture_group: Utf8::from("version"),
+            encoding: OrderEncoding::BytesAsc,
+        });
+
+        // A tag sorts the keys of the group before their order values do. The filter is shown
+        // the order values b, ab and then a, and b sorts after the longer ab.
+        let key = |tag: u8, order: &[u8]| [&[1, b'a', tag][..], order].concat();
+        let keys = [key(b'x', b"a"), key(b'y', b"ab"), key(b'z', b"b")];
+        let mut filter = filter_of(vec![policy.clone()]);
+        assert_eq!(removed(&mut filter, &keys), keys[..2]);
+
+        // Shown ab first and then b, the filter keeps both, since b is the newer.
+        let keys = [key(b'y', b"b"), key(b'z', b"ab")];
+        let mut filter = filter_of(vec![policy]);
+        assert!(removed(&mut filter, &keys).is_empty());
+    }
+
+    #[test]
+    fn keep_latest_keeps_groups_apart_whose_captures_join_to_the_same_bytes() {
+        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        policy.scope.selector.payload_regex =
+            Utf8::from("(?s-u)^(?P<first>[a-z]*)/(?P<second>[a-z]*)(?P<version>.{8})$");
+        policy.scope.group_by.capture_groups = vec![Utf8::from("first"), Utf8::from("second")];
+
+        // The captures of group (a, bc) and of group (ab, c) both join to abc.
+        let key = |group: &[u8], version: u64| [&[1][..], group, &version.to_be_bytes()].concat();
+        let keys = [key(b"a/bc", 1), key(b"a/bc", 2), key(b"ab/c", 2)];
+
+        // The row of group (ab, c) is shown first. Version 2 of group (a, bc) has the same
+        // version and the smaller key, and it is kept as the newest of its own group.
+        let mut filter = filter_of(vec![policy]);
+        assert_eq!(removed(&mut filter, &keys), [key(b"a/bc", 1)]);
+    }
+
+    #[test]
+    fn keep_latest_keeps_extra_keys_when_a_group_does_not_sort_together() {
+        // The version comes first in the key, so the versions of one group are apart. Each key
+        // is shown after a key of another group or after none, so nothing is removed.
+        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        policy.scope.selector.payload_regex =
+            Utf8::from("(?s-u)^(?P<version>.{8})(?P<group>[a-z])$");
+        let key = |version: u64, group: u8| [&[1][..], &version.to_be_bytes(), &[group]].concat();
+        let keys = [key(1, b'a'), key(1, b'b'), key(2, b'a'), key(2, b'b')];
+        let mut filter = filter_of(vec![policy]);
+        assert!(removed(&mut filter, &keys).is_empty());
+    }
+
+    #[test]
+    fn keep_latest_keeps_the_newest_when_order_runs_against_key_order() {
+        // A tag sorts the keys of a group before their versions do.
+        let policy = |count| {
+            let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count });
+            policy.scope.selector.payload_regex =
+                Utf8::from("(?s-u)^(?P<group>[a-z])[xyz](?P<version>.{8})$");
+            policy
+        };
+        let key = |tag: u8, version: u64| [&[1, b'a', tag][..], &version.to_be_bytes()].concat();
+
+        // The filter is shown the versions as 1, 9, 5. It keeps 1, the first shown. Neither 9
+        // nor 5 is older than every kept version, so both stay, and the newest stays with them.
+        let rising = [key(b'x', 5), key(b'y', 9), key(b'z', 1)];
+        let mut filter = filter_of(vec![policy(1)]);
+        assert!(removed(&mut filter, &rising).is_empty());
+
+        // Shown as 9, 1, 5, the filter keeps 9 and removes both versions that are older.
+        let falling = [key(b'x', 5), key(b'y', 1), key(b'z', 9)];
+        let mut filter = filter_of(vec![policy(1)]);
+        assert_eq!(removed(&mut filter, &falling), falling[..2]);
+
+        // With a count of two it keeps 9 and 1. Version 5 is newer than the kept 1, so the run
+        // has not kept two versions above it, and it stays.
+        let mut filter = filter_of(vec![policy(2)]);
+        assert!(removed(&mut filter, &falling).is_empty());
+    }
+
+    #[test]
+    fn filter_keeps_the_policies_it_was_built_with() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        install(
+            &store,
+            vec![
+                versioned_policy(&[1], RetainPolicy::DropAll),
+                versioned_policy(&[2], RetainPolicy::KeepLatest { count: 1 }),
+            ],
+        );
+        let dropped: Vec<Vec<u8>> = (1..=2)
+            .map(|version| versioned_key(&[1], b"row", version))
+            .collect();
+        let versions: Vec<Vec<u8>> = (1..=2)
+            .map(|version| versioned_key(&[2], b"row", version))
+            .collect();
+
+        // The filter is in the middle of a compaction when a request replaces both policies
+        // with one that keeps every row.
+        let mut filter = filter_over(&store.prune);
+        assert!(removes(&mut filter, &dropped[0]));
+        install(
+            &store,
+            vec![versioned_policy(
+                &[1],
+                RetainPolicy::GreaterThanOrEqual { threshold: 0 },
+            )],
+        );
+
+        // The filter decides the rest of its compaction under the list it was built with, and
+        // that includes the rows it counts after the request.
+        assert!(removes(&mut filter, &dropped[1]));
+        assert_eq!(removed(&mut filter, &versions), versions[..1]);
+
+        // A filter built after the request decides under the request's list.
+        let mut filter = filter_over(&store.prune);
+        assert!(removed(&mut filter, &dropped).is_empty());
+        assert!(removed(&mut filter, &versions).is_empty());
+    }
+
     /// Number of retained rows in the log column family.
     fn live_log_rows(store: &RocksStore) -> usize {
         store
@@ -3570,6 +4667,114 @@ mod tests {
                     .map_or(true, |(key, _)| key.len() == LOG_BATCH_KEY_LEN)
             })
             .count()
+    }
+
+    #[test]
+    fn keep_latest_keeps_count_rows_while_many_files_compact() {
+        const COUNT: usize = 3;
+        const GROUPS: usize = 8;
+        for seed in [1u64, 2, 3] {
+            let dir = tempdir().expect("tempdir");
+
+            // The default of two background jobs runs one compaction at a time, and four let
+            // RocksDB run more. Whether two compactions run at once is up to RocksDB.
+            let mut config = RocksConfig::default();
+            config.db_options.set_max_background_jobs(4);
+            let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+            install(
+                &store,
+                vec![versioned_policy(
+                    &[1],
+                    RetainPolicy::KeepLatest { count: COUNT },
+                )],
+            );
+            let key = |group: usize, version: u64| {
+                Bytes::from(versioned_key(&[1], &[b'a' + group as u8], version))
+            };
+            let row = Bytes::from_static(b"row");
+            let mut state = seed;
+            let mut random = |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % below
+            };
+
+            // The first commit's file spans every key, so each later file overlaps it.
+            let mut sequence = 0;
+            let mut commit = |rows: Vec<(Bytes, Bytes)>| {
+                commit_and_apply(&store, prepared_write(&store, sequence, rows));
+                sequence += 1;
+            };
+            commit(vec![
+                (Bytes::from_static(&[0]), row.clone()),
+                (Bytes::from_static(&[255]), row.clone()),
+            ]);
+
+            // Every version ever written, by group, and how many of them are gone.
+            let mut written = vec![BTreeSet::new(); GROUPS];
+            let mut pruned = 0;
+            let anchor = Bytes::from_static(&[0, 1]);
+            for _ in 0..3 {
+                // Thirty-two files arrive, twice as many as start a compaction. Each file
+                // rewrites one key, so it overlaps every other file and makes a sorted run of its
+                // own. It adds up to three versions, most of them the newest of their group, and
+                // some a version written before.
+                for _ in 0..32 {
+                    let mut rows = BTreeMap::from([(anchor.clone(), row.clone())]);
+                    for _ in 0..3 {
+                        let group = random(GROUPS as u64) as usize;
+                        let newest = written[group].last().copied().unwrap_or(0);
+                        let version = if random(4) == 0 {
+                            1 + random(newest + 1)
+                        } else {
+                            newest + 1
+                        };
+                        written[group].insert(version);
+                        rows.insert(key(group, version), row.clone());
+                    }
+                    commit(rows.into_iter().collect());
+                }
+                store
+                    .db
+                    .wait_for_compact(&rocksdb::WaitForCompactOptions::default())
+                    .expect("wait for compaction");
+
+                // The compactions removed rows, and the latest `COUNT` versions of every group are
+                // still there.
+                let live = |group: usize, version: &u64| {
+                    store.get_raw(&key(group, *version)).expect("get").is_some()
+                };
+                let mut gone = 0;
+                for (group, versions) in written.iter().enumerate() {
+                    gone += versions
+                        .iter()
+                        .filter(|version| !live(group, version))
+                        .count();
+                    for version in versions.iter().rev().take(COUNT) {
+                        assert!(
+                            live(group, version),
+                            "seed {seed}: group {group} must keep {version} of {versions:?}"
+                        );
+                    }
+                }
+                assert!(gone > pruned, "seed {seed}: the compactions must prune");
+                pruned = gone;
+            }
+
+            // A compaction of every file leaves exactly the latest `COUNT` versions of each
+            // group.
+            store.compact_state();
+            for (group, versions) in written.iter().enumerate() {
+                let live: Vec<u64> = versions
+                    .iter()
+                    .copied()
+                    .filter(|version| store.get_raw(&key(group, *version)).expect("get").is_some())
+                    .collect();
+                let latest: Vec<u64> = versions.iter().rev().take(COUNT).rev().copied().collect();
+                assert_eq!(live, latest, "seed {seed}: group {group}");
+            }
+        }
     }
 
     /// Readability of each key of `sequence`'s log file in file order (head sentinel, row,
@@ -4169,7 +5374,7 @@ mod tests {
             );
         }
 
-        // A second reopen replays again (the floor only advances on prune); idempotent.
+        // A second reopen finds the row at the state floor and leaves the state as it is.
         drop(store);
         let store = RocksStore::open(dir.path(), None).expect("reopen db again");
         assert_eq!(store.current_sequence(), 2);
@@ -4177,6 +5382,78 @@ mod tests {
             store.get_raw(b"k2").expect("get").as_deref(),
             Some(b"v2" as &[u8])
         );
+    }
+
+    /// `open` re-applies a log row once. It stores the row's sequence as the state floor with
+    /// the rows, in one synced write, so the next `open` leaves the row alone and brings back
+    /// none of its rows that left the state since.
+    #[tokio::test]
+    async fn open_replays_a_log_row_once() {
+        let dir = tempdir().expect("tempdir");
+        let (key, value) = small_batch(3).remove(0);
+
+        // Opens the store and returns it with the number of WAL syncs of the open.
+        let open = || {
+            let mut config = RocksConfig::default();
+            config.db_options.enable_statistics();
+
+            // The clone shares the database's statistics.
+            let statistics = config.db_options.clone();
+            let store = RocksStore::open(dir.path(), Some(config)).expect("open db");
+            let synced = statistics.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced);
+            (store, synced)
+        };
+        {
+            let (store, _) = open();
+            for sequence in 1..=2 {
+                store.put_batch(small_batch(sequence)).await.expect("put");
+            }
+
+            // Group 3 has its log row and not its state, as a crash between the two ingestions
+            // would leave it.
+            let group = prepared_write(&store, 2, small_batch(3));
+            ingest_staged_file(&store.db, LOG_CF, &group.log);
+        }
+        let replay = {
+            // The reopen re-applies row 3 and stores its sequence as the state floor.
+            let (store, synced) = open();
+            assert_eq!(store.current_sequence(), 3);
+            assert_eq!(
+                store.get_raw(&key).expect("get").as_deref(),
+                Some(&value[..])
+            );
+            assert_eq!(read_state_floor(&store.db), Ok(3));
+
+            // The row leaves the state, as a compaction under a prune policy removes it.
+            store
+                .db
+                .delete(&key)
+                .expect("the state row must be deleted");
+            synced
+        };
+        {
+            // Row 3 is at the state floor, so the next reopen does not re-apply it. The reopen
+            // before it synced one write more, its replay.
+            let (store, synced) = open();
+            assert_eq!(store.current_sequence(), 3);
+            assert_eq!(
+                store.get_raw(&key).expect("get"),
+                None,
+                "a row at the state floor must not be re-applied"
+            );
+            assert_eq!(
+                replay,
+                synced + 1,
+                "the re-applied rows and the state floor must be synced"
+            );
+            store.put_batch(small_batch(4)).await.expect("put");
+        }
+
+        // Row 4 is above the state floor, so the reopen re-applies it and raises the floor.
+        let (store, _) = open();
+        assert_eq!(store.current_sequence(), 4);
+        assert_eq!(read_state_floor(&store.db), Ok(4));
+        assert_eq!(store.get_raw(&key).expect("get"), None);
     }
 
     #[tokio::test]
@@ -4276,16 +5553,161 @@ mod tests {
                 "level0_file_num_compaction_trigger=16".to_string(),
                 "level0_slowdown_writes_trigger=1024".to_string(),
                 "level0_stop_writes_trigger=2048".to_string(),
+                "comparator=rocksdb.ReverseBytewiseComparator".to_string(),
             ],
+        );
+        assert_lines(
+            "meta",
+            &["comparator=leveldb.BytewiseComparator".to_string()],
         );
         assert_lines(
             "log",
             &[
+                "comparator=leveldb.BytewiseComparator".to_string(),
                 "compression=kNoCompression".to_string(),
                 "bottommost_compression=kNoCompression".to_string(),
                 format!("target_file_size_base={LOG_MERGE_TARGET_BYTES}"),
             ],
         );
+    }
+
+    /// The state family holds its keys largest first, in a staged file as in the memtable. A
+    /// client scan still returns them in the order it asks for.
+    #[tokio::test]
+    async fn state_family_stores_keys_in_descending_order() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        let row = |key: &'static [u8]| (Bytes::from_static(key), Bytes::from_static(b"row"));
+
+        // One group arrives out of order and is ingested as a file. Another key is written to
+        // the memtable, as the replay at open writes.
+        store
+            .put_batch(vec![row(b"b"), row(b"e"), row(b"a"), row(b"d")])
+            .await
+            .expect("put");
+        store.db.put(b"c", b"row").expect("put");
+        let stored: Vec<Box<[u8]>> = store
+            .db
+            .iterator(IteratorMode::Start)
+            .map(|item| item.expect("state row").0)
+            .collect();
+        assert_eq!(
+            stored,
+            [b"e", b"d", b"c", b"b", b"a"].map(|key| key[..].into())
+        );
+
+        // Both client orders read the same rows.
+        let scan = |forward| {
+            let store = store.clone();
+            async move {
+                let mut cursor = store
+                    .range_scan(
+                        Bytes::from_static(b"b"),
+                        Bytes::from_static(b"d"),
+                        10,
+                        forward,
+                    )
+                    .await
+                    .expect("scan")
+                    .scan;
+                let rows = cursor.next_batch(10).await.expect("page").rows;
+                rows.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(scan(true).await, ["b", "c", "d"]);
+        assert_eq!(scan(false).await, ["d", "c", "b"]);
+    }
+
+    /// A group that writes one key several times leaves the last of those writes, wherever the
+    /// key's other writes stand in the group.
+    #[tokio::test]
+    async fn staged_state_file_keeps_the_last_write_of_a_key() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        let row = |key: &'static [u8], value: &'static [u8]| {
+            (Bytes::from_static(key), Bytes::from_static(value))
+        };
+        store
+            .put_batch(vec![
+                row(b"b", b"first"),
+                row(b"c", b"only"),
+                row(b"b", b"second"),
+                row(b"a", b"only"),
+                row(b"b", b"last"),
+            ])
+            .await
+            .expect("put");
+        assert_eq!(
+            store.get_raw(b"b").expect("get").as_deref(),
+            Some(&b"last"[..])
+        );
+    }
+
+    /// A directory whose state family holds keys in ascending order is refused, with an error
+    /// that says the state has to be rebuilt. Its rows stay readable under their own order.
+    #[test]
+    fn open_refuses_a_state_family_in_ascending_key_order() {
+        let dir = tempdir().expect("tempdir");
+        let families = || {
+            [STATE_CF, META_CF, LOG_CF]
+                .map(|family| ColumnFamilyDescriptor::new(family, Options::default()))
+        };
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        options.create_missing_column_families(true);
+        {
+            let db = DB::open_cf_descriptors(&options, dir.path(), families()).expect("open db");
+            db.put(b"key", b"value").expect("put");
+        }
+        let Err(error) = RocksStore::open(dir.path(), None) else {
+            panic!("a state family in ascending order must fail open");
+        };
+        assert_eq!(
+            error,
+            format!(
+                "the store at {} keeps its state in another key order and must be rebuilt: \
+                 Invalid argument: rocksdb.ReverseBytewiseComparator: does not match existing \
+                 comparator leveldb.BytewiseComparator",
+                dir.path().display()
+            )
+        );
+
+        // The directory's own order still reads the row.
+        let db = DB::open_cf_descriptors(&options, dir.path(), families()).expect("reopen db");
+        assert_eq!(db.get(b"key").expect("get").as_deref(), Some(&b"value"[..]));
+    }
+
+    /// An open that fails for another reason returns RocksDB's own error, even one that quotes
+    /// the words of a comparator refusal. Only a refused state order asks for a rebuild.
+    #[test]
+    fn open_passes_on_an_error_that_is_not_about_the_state_order() {
+        const EXTRA_CF: &str = "does not match existing comparator";
+        let dir = tempdir().expect("tempdir");
+        drop(RocksStore::open(dir.path(), None).expect("open db"));
+        let families = || {
+            [
+                ColumnFamilyDescriptor::new(STATE_CF, state_cf_options()),
+                ColumnFamilyDescriptor::new(META_CF, Options::default()),
+                ColumnFamilyDescriptor::new(LOG_CF, log_cf_options()),
+            ]
+        };
+
+        // The directory gains a column family that the store does not open.
+        {
+            let mut db = DB::open_cf_descriptors(&Options::default(), dir.path(), families())
+                .expect("open db");
+            db.create_cf(EXTRA_CF, &Options::default())
+                .expect("create family");
+        }
+        let Err(native) = DB::open_cf_descriptors(&Options::default(), dir.path(), families())
+        else {
+            panic!("RocksDB must refuse an open that leaves a family out");
+        };
+        assert!(native.as_ref().contains(EXTRA_CF), "{native}");
+        let Err(error) = RocksStore::open(dir.path(), None) else {
+            panic!("an open that leaves a family out must fail");
+        };
+        assert_eq!(error, native.to_string());
     }
 
     /// Ingested state SSTs serve reads before compaction rewrites them, so they must be
@@ -4480,9 +5902,10 @@ mod tests {
             .await
             .expect("put");
 
-        store
-            .delete_keys(std::slice::from_ref(&key))
-            .expect("delete primary row");
+        // A policy removes the state row, and the log row outlives it.
+        install(&store, vec![drop_key(b"key")]);
+        store.compact_state();
+        assert_eq!(store.get_raw(&key).expect("get"), None);
 
         let batch = store
             .get_batch(sequence)

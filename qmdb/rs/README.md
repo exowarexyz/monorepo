@@ -253,9 +253,15 @@ restart. Every upload to a namespace must belong to one operation history.
 Current-state rows are versioned by batch location. Unchanged chunks and nodes
 are inherited from earlier batches. Retain the rows needed for every historical
 tip you promise to serve. Source bitmap pruning does not delete Store rows or set
-backend retention. The [`adapter::prune`](src/adapter/prune.rs) helpers construct
-policies for update-index rows. Applications choose Store pruning and replay-log
-retention separately.
+backend retention. Applications choose Store pruning and replay-log retention
+separately.
+
+The [`adapter::prune`](src/adapter/prune.rs) helpers build Store prune policies
+for update-index rows. A Prune request replaces the stored policies as a whole,
+so send every policy that should hold in one request. A stored policy also
+covers rows written later. Pruning is best effort, so rows a policy selects can
+stay readable for a while, and rows can still be removed for a while after a
+request replaces the policy that selected them.
 
 ### Pin omission
 

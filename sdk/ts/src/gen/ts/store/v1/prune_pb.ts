@@ -58,8 +58,7 @@ export type PolicyGroupBy = Message<"store.prune.v1.PolicyGroupBy"> & {
   /**
    * Named capture groups from `common.kv.v1.Selector.payload_regex` whose
    * matched bytes are concatenated (length-prefixed) to form each group's
-   * identity. Must not contain duplicates. When empty, all matched keys
-   * belong to a single group.
+   * identity. Must not contain duplicates.
    *
    * @generated from field: repeated string capture_groups = 1;
    */
@@ -324,6 +323,12 @@ export const PolicyOrderEncodingSchema: GenEnum<PolicyOrderEncoding> = /*@__PURE
  */
 export const Service: GenService<{
   /**
+   * Stores the request's policies in place of every policy stored before, so
+   * one request must carry every policy that should hold. A stored policy also
+   * applies to keys written after the request. Pruning is best effort. Keys a
+   * policy selects can stay readable for a while, and keys can still be removed
+   * for a while after a request replaces the policy that selected them.
+   *
    * @generated from rpc store.prune.v1.Service.Prune
    */
   prune: {
