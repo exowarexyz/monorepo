@@ -153,7 +153,7 @@ async fn killed_writer_reopens_with_every_acknowledged_row() {
             "the reopened frontier {frontier} must cover acknowledged sequence {acked}"
         );
         assert_eq!(
-            store.oldest_retained_batch().await.expect("oldest"),
+            store.oldest_retained_sequence().await.expect("oldest"),
             Some(1)
         );
         for sequence in 1..=frontier {

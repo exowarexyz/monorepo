@@ -12,7 +12,9 @@ message TablesRequest {}
 
 // Server-registered table.
 message Table {
-  // Name clients pass to `Subscribe.table` / reference in `Query.sql`.
+  // Exact, case-sensitive table name. Pass it unchanged as `Subscribe.table`.
+  // In SQL, double-quote it. The quotes are optional for a lower-case
+  // identifier.
   string name = 1;
   // Columns in declaration order. `Subscribe` emits rows in this order.
   repeated Column columns = 2;
@@ -25,9 +27,8 @@ message Table {
 // One column of a registered `Table`.
 message Column {
   string name = 1;
-  // Arrow DataType rendered as its stable debug string (e.g., `Int64`,
-  // `Utf8`, `Timestamp(Microsecond, None)`, `Decimal128(38, 10)`). Clients
-  // that need typed handling should match against these exact strings.
+  // Arrow DataType rendered by its `Display` implementation (e.g., `Int64`,
+  // `Utf8`, `Decimal128(38, 10)`, `List(Int64)`).
   string data_type = 2;
   bool nullable = 3;
 }

@@ -24,7 +24,7 @@ use connectrpc::{
 };
 use exoware_qmdb::{
     adapter::upload::{stage_watermark, Publication},
-    proof::{RawKeyExclusionProof, RawKeyLookupProof, VerifiedKeyLookup},
+    proof::{KeyLookupProof, VerifiedKeyLookup},
     service::proto::qmdb::v1::{
         current_key_lookup_result, CurrentOperationServiceClient,
         GetCurrentOperationRangeRequest as ProtoGetCurrentOperationRangeRequest,
@@ -65,7 +65,8 @@ type ConnectClient = exoware_qmdb::service::client::Ordered<
 >;
 /// One commit's writes, where `None` deletes the key.
 type TipWrites = Vec<(Vec<u8>, Option<Vec<u8>>)>;
-type KeyExclusionProof = RawKeyExclusionProof<Digest, Vec<u8>, Vec<u8>, N, mmr::Family>;
+type KeyExclusionProof =
+    exoware_qmdb::proof::KeyExclusionProof<Digest, Vec<u8>, Vec<u8>, N, mmr::Family>;
 type Db = LocalQmdbDb<
     mmr::Family,
     cw_tokio::Context,
@@ -81,9 +82,7 @@ fn encoded_key(key: &[u8]) -> Bytes {
     key.to_vec().encode()
 }
 
-async fn spawn_qmdb_server(
-    raw_store: PrefixedStoreClient,
-) -> (tokio::task::JoinHandle<()>, String) {
+async fn spawn_qmdb_server(store: PrefixedStoreClient) -> (tokio::task::JoinHandle<()>, String) {
     common::spawn_connect_service(exoware_qmdb::service::server::ordered_stack::<
         mmr::Family,
         Sha256,
@@ -91,7 +90,7 @@ async fn spawn_qmdb_server(
         Vec<u8>,
         N,
         VariableEncoding<Vec<u8>>,
-    >(raw_store, op_cfg(), key_cfg()))
+    >(store, op_cfg(), key_cfg()))
     .await
 }
 
@@ -247,7 +246,7 @@ async fn build_grafted_boundary_source_batch() -> SourceBatch {
 }
 
 async fn commit_upload(store_client: &StoreClient, batch: &SourceBatch) {
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_publications(&upload_client, &batch.publications)
         .await
         .expect("commit upload");
@@ -255,7 +254,7 @@ async fn commit_upload(store_client: &StoreClient, batch: &SourceBatch) {
 
 /// Stage the rows a writer stores for `source`, preparing each publication from its encoding.
 fn current_snapshot_rows(source: &SourceBatch) -> BTreeMap<Bytes, Bytes> {
-    let staging = PrefixedStoreClient::empty(StoreClient::new("http://127.0.0.1:1"));
+    let staging = StoreClient::new("http://127.0.0.1:1").unprefixed();
     let publications = source
         .publications
         .iter()
@@ -268,7 +267,7 @@ fn current_snapshot_rows(source: &SourceBatch) -> BTreeMap<Bytes, Bytes> {
 }
 
 fn publication_key() -> Bytes {
-    let staging = PrefixedStoreClient::empty(StoreClient::new("http://127.0.0.1:1"));
+    let staging = StoreClient::new("http://127.0.0.1:1").unprefixed();
     let mut batch = StoreWriteBatch::new();
     stage_watermark(&staging, Location::<mmr::Family>::new(0), &mut batch)
         .expect("stage watermark key");
@@ -472,16 +471,25 @@ async fn miss_proof(
 ) -> KeyExclusionProof {
     let key = key.as_bytes().to_vec();
     let mut lookups = ordered
-        .get_many_raw(tip.latest_location, std::slice::from_ref(&key), None)
+        .get_many_proofs(tip.latest_location, std::slice::from_ref(&key), None)
         .await
-        .expect("get_many_raw");
-    let Some(RawKeyLookupProof::Miss(proof)) = lookups.pop() else {
+        .expect("get_many_proofs");
+    let Some(KeyLookupProof::Miss(proof)) = lookups.pop() else {
         panic!("{} should be a miss", text(&key));
     };
-    assert_eq!(proof.watermark, tip.latest_location);
+    assert_eq!(proof.tip, tip.latest_location);
     assert_eq!(proof.root, tip.root);
     assert_eq!(proof.requested_key, key);
     assert!(proof.verify::<Sha256>());
+
+    let direct = ordered
+        .get_many(tip.latest_location, std::slice::from_ref(&key), None)
+        .await
+        .expect("get_many");
+    assert!(matches!(
+        direct.as_slice(),
+        [VerifiedKeyLookup::Miss { root, key: missed }] if root == &tip.root && missed == &key
+    ));
 
     let verified = connect
         .get_many(
@@ -494,7 +502,7 @@ async fn miss_proof(
         .expect("connect get_many");
     assert!(matches!(
         verified.as_slice(),
-        [VerifiedKeyLookup::Miss { key: missed }] if missed == &key
+        [VerifiedKeyLookup::Miss { root, key: missed }] if root == &tip.root && missed == &key
     ));
     proof
 }
@@ -527,29 +535,37 @@ async fn range_page(
 ) -> RangePage {
     let start = start.as_bytes().to_vec();
     let end = end.map(|end| end.as_bytes().to_vec());
-    let raw = ordered
-        .get_range_raw(tip.latest_location, start.clone(), end.clone(), limit, None)
+    let proof = ordered
+        .get_range_proof(tip.latest_location, start.clone(), end.clone(), limit, None)
         .await
-        .expect("get_range_raw");
-    for entry in &raw.entries {
+        .expect("get_range_proof");
+    assert_eq!(proof.root, tip.root);
+    for entry in &proof.entries {
         assert_eq!(entry.root, tip.root);
         assert!(entry.verify::<Sha256>());
     }
-    if let Some(proof) = &raw.start_proof {
-        assert_eq!(proof.root, tip.root);
-        assert_eq!(proof.requested_key, start);
-        assert!(proof.verify::<Sha256>());
+    if let Some(start_proof) = &proof.start_proof {
+        assert_eq!(start_proof.root, tip.root);
+        assert_eq!(start_proof.requested_key, start);
+        assert!(start_proof.verify::<Sha256>());
     }
-    let keys = raw
+    let keys = proof
         .entries
         .iter()
         .map(|entry| text(entry.operation.key().expect("entry key")))
         .collect::<Vec<_>>();
 
+    let direct = ordered
+        .get_range(tip.latest_location, start.clone(), end.clone(), limit, None)
+        .await
+        .expect("get_range");
+    assert_eq!(direct.root, tip.root);
+
     let verified = connect
         .get_range(tip.latest_location, start, end, limit, None, &tip.root)
         .await
         .expect("connect get_range");
+    assert_eq!(verified.root, tip.root);
     let verified_keys = verified
         .entries
         .iter()
@@ -560,7 +576,7 @@ async fn range_page(
     RangePage {
         keys,
         next_start_key: verified.next_start_key.as_deref().map(text),
-        start_proof: raw.start_proof.as_ref().map(cover),
+        start_proof: proof.start_proof.as_ref().map(cover),
     }
 }
 
@@ -643,8 +659,8 @@ fn tamper_get_many_response(mut response: ProtoGetManyResponse) -> ProtoGetManyR
 
 #[tokio::test]
 async fn test_ordered_connect_rejects_malformed_request_keys() {
-    let raw_store = PrefixedStoreClient::empty(StoreClient::new("http://127.0.0.1:1"));
-    let (server, url) = spawn_qmdb_server(raw_store).await;
+    let store = StoreClient::new("http://127.0.0.1:1").unprefixed();
+    let (server, url) = spawn_qmdb_server(store).await;
     let lookup = rpc_client(&url);
     let ranges = range_rpc_client(&url);
     // A one-byte value length without its payload is invalid Vec key encoding
@@ -697,8 +713,8 @@ async fn test_ordered_connect_rejects_malformed_request_keys() {
 
 #[tokio::test]
 async fn test_ordered_connect_rejects_get_range_limit_above_maximum() {
-    let raw_store = PrefixedStoreClient::empty(StoreClient::new("http://127.0.0.1:1"));
-    let (server, url) = spawn_qmdb_server(raw_store).await;
+    let store = StoreClient::new("http://127.0.0.1:1").unprefixed();
+    let (server, url) = spawn_qmdb_server(store).await;
     let ranges = range_rpc_client(&url);
     let request = |limit| ProtoGetRangeRequest {
         start_key: encoded_key(b"alpha"),
@@ -719,8 +735,7 @@ async fn test_ordered_connect_get_returns_current_key_value_proof() {
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = key_lookup_client(&qmdb_url);
 
     let proof = connect_client
@@ -740,15 +755,44 @@ async fn test_ordered_connect_get_returns_current_key_value_proof() {
 }
 
 #[tokio::test]
+async fn test_ordered_operations_return_the_current_root() {
+    let store_client = common::local_store_client().await;
+    let source = build_source_batch().await;
+    commit_upload(&store_client, &source).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
+    let tip = source.latest_location;
+    let locations = [Location::new(0), tip];
+    let expected = locations
+        .iter()
+        .map(|&location| {
+            (
+                location,
+                source.operations[location.as_u64() as usize].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let native = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg())
+        .operations(tip, &locations, None)
+        .await
+        .expect("native operations");
+    assert_eq!(native.tip, tip);
+    assert_eq!(native.root, source.root);
+    assert_eq!(native.operations, expected);
+
+    let verified = key_lookup_client(&qmdb_url)
+        .operations(tip, &locations, None, &source.root)
+        .await
+        .expect("client operations");
+    assert_eq!(verified, native);
+}
+
+#[tokio::test]
 async fn test_ordered_get_after_grafted_boundary_returns_current_key_value_proof() {
     let store_client = common::local_store_client().await;
     let source = build_grafted_boundary_source_batch().await;
-    let ordered_client = TestOrderedClient::new(
-        PrefixedStoreClient::empty(store_client.clone()),
-        op_cfg(),
-        key_cfg(),
-    );
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let ordered_client = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg());
+    let upload_client = store_client.unprefixed();
     common::commit_publications(&upload_client, &source.publications)
         .await
         .expect("commit upload");
@@ -769,8 +813,7 @@ async fn test_ordered_connect_get_many_returns_current_key_lookup_proofs() {
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = key_lookup_client(&qmdb_url);
 
     let proof = connect_client
@@ -809,8 +852,7 @@ async fn test_ordered_connect_get_many_returns_miss_proofs_and_rejects_duplicate
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = key_lookup_client(&qmdb_url);
 
     let proof = connect_client
@@ -827,7 +869,7 @@ async fn test_ordered_connect_get_many_returns_miss_proofs_and_rejects_duplicate
     let aardvark = b"aardvark".to_vec();
     assert!(matches!(
         &proof[1],
-        VerifiedKeyLookup::Miss { key } if key == &aardvark
+        VerifiedKeyLookup::Miss { root, key } if root == &source.root && key == &aardvark
     ));
 
     let err = connect_client
@@ -847,8 +889,7 @@ async fn test_ordered_connect_get_range_verifies_complete_empty_and_partial_page
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = key_lookup_client(&qmdb_url);
 
     let complete = connect_client
@@ -898,6 +939,7 @@ async fn test_ordered_connect_get_range_verifies_complete_empty_and_partial_page
         )
         .await
         .expect("empty get_range");
+    assert_eq!(empty.root, source.root);
     assert!(empty.next_start_key.is_none());
     assert!(empty.entries.is_empty());
 }
@@ -916,13 +958,8 @@ async fn test_ordered_connect_miss_proofs_cover_keys_below_between_and_above_act
     )
     .await;
     upload_tips(&store_client, &tips).await;
-    let ordered = TestOrderedClient::new(
-        PrefixedStoreClient::empty(store_client.clone()),
-        op_cfg(),
-        key_cfg(),
-    );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let ordered = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg());
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect = key_lookup_client(&qmdb_url);
     let tip = &tips[0];
 
@@ -954,13 +991,8 @@ async fn test_ordered_connect_miss_proofs_skip_deleted_keys() {
     )
     .await;
     upload_tips(&store_client, &tips).await;
-    let ordered = TestOrderedClient::new(
-        PrefixedStoreClient::empty(store_client.clone()),
-        op_cfg(),
-        key_cfg(),
-    );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let ordered = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg());
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect = key_lookup_client(&qmdb_url);
     let tip = &tips[1];
 
@@ -1006,13 +1038,8 @@ async fn test_ordered_connect_miss_proofs_ignore_versions_above_tip() {
     .await;
     assert_ne!(tips[0].root, tips[1].root);
     upload_tips(&store_client, &tips).await;
-    let ordered = TestOrderedClient::new(
-        PrefixedStoreClient::empty(store_client.clone()),
-        op_cfg(),
-        key_cfg(),
-    );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let ordered = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg());
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect = key_lookup_client(&qmdb_url);
     let (earlier, later) = (&tips[0], &tips[1]);
 
@@ -1079,13 +1106,8 @@ async fn test_ordered_connect_miss_proofs_use_commit_when_every_key_is_deleted()
     )
     .await;
     upload_tips(&store_client, &tips).await;
-    let ordered = TestOrderedClient::new(
-        PrefixedStoreClient::empty(store_client.clone()),
-        op_cfg(),
-        key_cfg(),
-    );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let ordered = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg());
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect = key_lookup_client(&qmdb_url);
     let (earlier, empty) = (&tips[0], &tips[1]);
 
@@ -1118,13 +1140,8 @@ async fn test_ordered_connect_get_range_walks_past_deleted_keys() {
     )
     .await;
     upload_tips(&store_client, &tips).await;
-    let ordered = TestOrderedClient::new(
-        PrefixedStoreClient::empty(store_client.clone()),
-        op_cfg(),
-        key_cfg(),
-    );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let ordered = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg());
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect = key_lookup_client(&qmdb_url);
     let tip = &tips[1];
 
@@ -1188,15 +1205,11 @@ async fn test_historical_bounded_range_skips_future_suffix() {
     )
     .await;
     upload_tips(&store_client, &tips).await;
-    let ordered = TestOrderedClient::new(
-        PrefixedStoreClient::empty(store_client),
-        op_cfg(),
-        key_cfg(),
-    );
+    let ordered = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg());
 
     query.reset_update_reads();
     let range = ordered
-        .get_range_raw(
+        .get_range_proof(
             tips[0].latest_location,
             b"a".to_vec(),
             Some(b"b".to_vec()),
@@ -1245,13 +1258,8 @@ async fn test_ordered_connect_miss_proofs_walk_long_deleted_runs_in_growing_page
     )
     .await;
     upload_tips(&store_client, &tips).await;
-    let ordered = TestOrderedClient::new(
-        PrefixedStoreClient::empty(store_client.clone()),
-        op_cfg(),
-        key_cfg(),
-    );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let ordered = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg());
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect = key_lookup_client(&qmdb_url);
     let tip = &tips[1];
     let (first, last) = (long_run_key(0), long_run_key(LONG_RUN + 1));
@@ -1287,13 +1295,8 @@ async fn test_ordered_connect_get_range_spans_walk_pages() {
     )
     .await;
     upload_tips(&store_client, &tips).await;
-    let ordered = TestOrderedClient::new(
-        PrefixedStoreClient::empty(store_client.clone()),
-        op_cfg(),
-        key_cfg(),
-    );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let ordered = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg());
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect = key_lookup_client(&qmdb_url);
     let (first, last) = (long_run_key(0), long_run_key(LONG_RUN + 1));
 
@@ -1311,8 +1314,8 @@ async fn test_ordered_connect_get_range_spans_walk_pages() {
     // locations without reading the index again
     let limit = 40;
     query.reset_update_reads();
-    let raw = ordered
-        .get_range_raw(
+    let proof = ordered
+        .get_range_proof(
             tips[0].latest_location,
             long_run_key(1).into_bytes(),
             None,
@@ -1320,8 +1323,8 @@ async fn test_ordered_connect_get_range_spans_walk_pages() {
             None,
         )
         .await
-        .expect("get_range_raw");
-    assert_eq!(raw.entries.len(), limit as usize);
+        .expect("get_range_proof");
+    assert_eq!(proof.entries.len(), limit as usize);
     assert_eq!(query.update_reads(), (1, 128));
     let earlier = range_page(&ordered, &connect, &tips[0], &long_run_key(1), None, limit).await;
     assert_eq!(
@@ -1344,13 +1347,13 @@ async fn miss_reads(
 ) -> (usize, usize) {
     query.reset_update_reads();
     ordered
-        .get_many_raw(
+        .get_many_proofs(
             tip.latest_location,
             std::slice::from_ref(&key.as_bytes().to_vec()),
             None,
         )
         .await
-        .expect("get_many_raw");
+        .expect("get_many_proofs");
     query.update_reads()
 }
 
@@ -1371,13 +1374,8 @@ async fn test_ordered_connect_walks_settle_hot_keys_without_reading_every_versio
     batches.push(tip_writes(&[("a", Some("a0")), ("b", None)]));
     let tips = build_source_tips("current_ordered_variable_mmr_connect_hot_key", batches).await;
     upload_tips(&store_client, &tips).await;
-    let ordered = TestOrderedClient::new(
-        PrefixedStoreClient::empty(store_client.clone()),
-        op_cfg(),
-        key_cfg(),
-    );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let ordered = TestOrderedClient::new(store_client.unprefixed(), op_cfg(), key_cfg());
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect = key_lookup_client(&qmdb_url);
     let (active, deleted) = (&tips[versions - 2], &tips[versions - 1]);
 
@@ -1427,8 +1425,7 @@ async fn test_current_endpoints_enforce_cold_minimum_and_use_cached_publication(
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let lookup = rpc_client(&qmdb_url);
     let ranges = range_rpc_client(&qmdb_url);
     let current_operations = current_operation_rpc_client(&qmdb_url);
@@ -1442,7 +1439,7 @@ async fn test_current_endpoints_enforce_cold_minimum_and_use_cached_publication(
                 ..Default::default()
             })
             .await
-            .expect_err("cold get publication lookup must enforce the sequence minimum")
+            .expect_err("cold get watermark lookup must enforce the sequence minimum")
             .code,
         lookup
             .get_many(ProtoGetManyRequest {
@@ -1452,7 +1449,7 @@ async fn test_current_endpoints_enforce_cold_minimum_and_use_cached_publication(
                 ..Default::default()
             })
             .await
-            .expect_err("cold get_many publication lookup must enforce the sequence minimum")
+            .expect_err("cold get_many watermark lookup must enforce the sequence minimum")
             .code,
         ranges
             .get_range(ProtoGetRangeRequest {
@@ -1464,7 +1461,7 @@ async fn test_current_endpoints_enforce_cold_minimum_and_use_cached_publication(
                 ..Default::default()
             })
             .await
-            .expect_err("cold get_range publication lookup must enforce the sequence minimum")
+            .expect_err("cold get_range watermark lookup must enforce the sequence minimum")
             .code,
         current_operations
             .get_current_operation_range(ProtoGetCurrentOperationRangeRequest {
@@ -1475,9 +1472,7 @@ async fn test_current_endpoints_enforce_cold_minimum_and_use_cached_publication(
                 ..Default::default()
             })
             .await
-            .expect_err(
-                "cold current operation publication lookup must enforce the sequence minimum",
-            )
+            .expect_err("cold current operation watermark lookup must enforce the sequence minimum")
             .code,
     ];
     assert_eq!(cold_errors, [connectrpc::ErrorCode::Aborted; 4]);
@@ -1585,7 +1580,7 @@ async fn test_current_endpoints_keep_floor_for_every_dependent_read() {
         .retry_config(RetryConfig::disabled())
         .build()
         .expect("routed Store client");
-    let (qmdb_server, qmdb_url) = spawn_qmdb_server(PrefixedStoreClient::empty(store)).await;
+    let (qmdb_server, qmdb_url) = spawn_qmdb_server(store.unprefixed()).await;
     let lookup = rpc_client(&qmdb_url);
     let ranges = range_rpc_client(&qmdb_url);
     let current_operations = current_operation_rpc_client(&qmdb_url);
@@ -1720,8 +1715,7 @@ async fn test_ordered_connect_client_rejects_get_range_boundary_omission() {
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let rpc = rpc_client(&qmdb_url);
     let range_rpc = range_rpc_client(&qmdb_url);
 
@@ -1787,8 +1781,7 @@ async fn test_ordered_connect_client_rejects_empty_unbounded_get_range_before_ne
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let rpc = rpc_client(&qmdb_url);
     let range_rpc = range_rpc_client(&qmdb_url);
 
@@ -1854,8 +1847,7 @@ async fn test_ordered_connect_client_rejects_invalid_get_proof() {
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let rpc = rpc_client(&qmdb_url);
 
     let raw_get_response = rpc
@@ -1899,7 +1891,7 @@ async fn test_ordered_connect_client_rejects_invalid_get_proof() {
     assert!(matches!(
         err,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::CurrentKeyValue
+            kind: exoware_qmdb::ProofKind::KeyValue
         }
     ));
 }
@@ -1910,8 +1902,7 @@ async fn test_ordered_connect_client_rejects_invalid_get_many_proof() {
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let rpc = rpc_client(&qmdb_url);
 
     let raw_get_response = rpc
@@ -1955,7 +1946,7 @@ async fn test_ordered_connect_client_rejects_invalid_get_many_proof() {
     assert!(matches!(
         err,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::CurrentKeyValue
+            kind: exoware_qmdb::ProofKind::KeyValue
         }
     ));
 }
@@ -1966,8 +1957,7 @@ async fn test_ordered_connect_client_rejects_get_many_proof_for_different_key() 
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let rpc = rpc_client(&qmdb_url);
 
     let raw_get_many_response = rpc
@@ -2001,7 +1991,7 @@ async fn test_ordered_connect_client_rejects_get_many_proof_for_different_key() 
     assert!(matches!(
         err,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::CurrentKeyValue
+            kind: exoware_qmdb::ProofKind::KeyValue
         }
     ));
 }
@@ -2012,8 +2002,7 @@ async fn test_ordered_connect_client_rejects_get_range_page_shorter_than_limit()
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let rpc = rpc_client(&qmdb_url);
     let range_rpc = range_rpc_client(&qmdb_url);
 
