@@ -694,11 +694,14 @@ async fn connect_requests_enforce_declared_field_lengths() {
         1
     );
 
-    // Each request breaks one declared length, by one past its limit or by an empty table name.
-    let mut errors = vec![(
-        "sql",
-        query_error(&client, &padded("SELECT 1", 65_536)).await,
-    )];
+    // Each request breaks one declared length, by one past its limit or by an empty field.
+    let mut errors = vec![
+        (
+            "sql",
+            query_error(&client, &padded("SELECT 1", 65_536)).await,
+        ),
+        ("sql", query_error(&client, "").await),
+    ];
     for (field, request) in [
         (
             "table",
@@ -726,7 +729,8 @@ async fn connect_requests_enforce_declared_field_lengths() {
         errors.push((field, subscribe_error(&client, request).await));
     }
 
-    // Each rejection is invalid_argument, names its field, and carries the sql error domain.
+    // Each rejection is invalid_argument, names its field, and carries the sql error domain
+    // and the field length reason.
     for (field, error) in errors {
         assert_eq!(error.code, ErrorCode::InvalidArgument, "{field}: {error:?}");
         let details = exoware_sdk::proto::decode_connect_error(&error)
@@ -739,13 +743,11 @@ async fn connect_requests_enforce_declared_field_lengths() {
                 .field,
             field
         );
-        assert_eq!(
-            details
-                .error_info
-                .expect("the details must include an ErrorInfo")
-                .domain,
-            "sql"
-        );
+        let error_info = details
+            .error_info
+            .expect("the details must include an ErrorInfo");
+        assert_eq!(error_info.domain, "sql");
+        assert_eq!(error_info.reason, "INVALID_FIELD_LENGTH");
     }
 
     // A predicate at its 4,096-character limit opens a subscription that stays open.

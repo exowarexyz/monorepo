@@ -897,6 +897,38 @@ mod tests {
         ] {
             check(&model, spec, case, constraints, exact);
         }
+
+        // The primary key follows another column here, so a key position is not the index of
+        // its table column.
+        let (model, specs) = indexed_table(
+            &[
+                ("tag", DataType::Int64),
+                ("a", DataType::Int64),
+                ("name", DataType::Utf8),
+            ],
+            &["a", "name"],
+            &[&["tag"]],
+        );
+        let [tag, a, name] = [0, 1, 2];
+        for (case, constraints, exact) in [
+            (
+                "suffix range after another column",
+                vec![(tag, is(7)), (a, from(5))],
+                true,
+            ),
+            (
+                "suffix IN list after another column",
+                vec![(tag, is(7)), (a, IntIn(vec![5, 6]))],
+                false,
+            ),
+            (
+                "string suffix column after another column",
+                vec![(tag, is(7)), (a, is(5)), (name, named())],
+                false,
+            ),
+        ] {
+            check(&model, &specs[0], case, constraints, exact);
+        }
     }
 
     /// A text value long enough that the namespace of one table cannot hold its index keys.

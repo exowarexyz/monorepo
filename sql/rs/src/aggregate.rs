@@ -3457,6 +3457,49 @@ mod tests {
             PushdownValueExpr::Div(Box::new(PushdownValueExpr::Column(3)), Box::new(zero(-0.0))),
             PushdownValueExpr::Div(Box::new(PushdownValueExpr::Column(3)), Box::new(zero(-0.0)))
         );
+
+        // An integer literal equals only the same value, and an operation equals only one with
+        // equal operands on both sides.
+        let int = |value: i64| PushdownValueExpr::Literal(KvReducedValue::Int64(value));
+        let plus_one = |col_idx: usize| {
+            PushdownValueExpr::Add(
+                Box::new(PushdownValueExpr::Column(col_idx)),
+                Box::new(int(1)),
+            )
+        };
+        assert_ne!(int(1), int(2));
+        assert_ne!(plus_one(3), plus_one(0));
+        assert_ne!(
+            plus_one(3),
+            PushdownValueExpr::Add(Box::new(PushdownValueExpr::Column(3)), Box::new(int(2)))
+        );
+
+        // Arms that differ in an integer literal or a left operand must not share an argument.
+        for (sql, expected) in [
+            (
+                "SELECT SUM(CASE WHEN status = 'open' THEN 1 WHEN status = 'closed' THEN 2 END) \
+                 FROM orders",
+                6,
+            ),
+            (
+                "SELECT SUM(CASE WHEN id = 1 THEN amount + 1 WHEN id = 2 THEN id + 1 END) \
+                 FROM orders",
+                14,
+            ),
+        ] {
+            fixture.rows.reductions.lock().unwrap().clear();
+            let native = values(&fixture.native, sql).await.unwrap();
+            assert_eq!(native, [[ScalarValue::Int64(Some(expected))]], "{sql}");
+            assert_eq!(
+                values(fixture.context.datafusion(), sql).await.unwrap(),
+                native,
+                "{sql}"
+            );
+            assert!(
+                fixture.rows.reductions.lock().unwrap().is_empty(),
+                "arms with different values must not share one reducer argument: {sql}"
+            );
+        }
     }
 
     /// Jobs share a request only when the Store would receive the same group keys and row

@@ -3428,6 +3428,38 @@ mod tests {
         );
     }
 
+    /// An index range that runs out before the limit leaves its requests sized, so the next
+    /// range asks only for the rows the limit still needs.
+    #[tokio::test]
+    async fn an_index_range_that_runs_out_keeps_limit_sizing() {
+        // Tag 7 has one row and tag 9 has four, so the first range ends short of the limit.
+        let fixture = Fixture::new(
+            vec![
+                column("id", DataType::Int64, false),
+                column("tag", DataType::Int64, false),
+                column("amount", DataType::Int64, false),
+            ],
+            &["id"],
+            vec![index("tag", &["tag"], &[])],
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4])),
+                Arc::new(Int64Array::from(vec![7, 9, 9, 9, 9])),
+                Arc::new(Int64Array::from(vec![0, 10, 20, 30, 40])),
+            ],
+        )
+        .await;
+
+        // The second range must ask for the two rows the first one left.
+        let requests = fixture
+            .check("SELECT * FROM orders WHERE tag IN (7, 9) LIMIT 3")
+            .await;
+        assert_eq!(
+            shape(&requests),
+            [("Range", 3), ("GetMany", 1), ("Range", 2), ("GetMany", 2)],
+            "a range that runs out must not stop sizing requests by the limit"
+        );
+    }
+
     /// A range request carries the limit only when the range bounds enforce the whole
     /// predicate. Otherwise entries the key check rejects would each use up a request.
     #[tokio::test]
@@ -3954,6 +3986,58 @@ mod tests {
                 "{sql} must scan the name index and check rows only when exact={exact} is \
                  false\n{rendered}"
             );
+        }
+    }
+
+    /// A covering index scan judges each primary-key bound by the table column it names, so a
+    /// primary key listed after other columns keeps its row filter exactly where it needs one.
+    #[tokio::test]
+    async fn exact_index_scans_hold_when_the_primary_key_follows_other_columns() {
+        // The primary key (a, name) follows tag. Its text column turns off key checks, so the
+        // range bounds and the row filter are the only checks on a and name.
+        let fixture = Fixture::new(
+            vec![
+                column("tag", DataType::Int64, false),
+                column("a", DataType::Int64, false),
+                column("name", DataType::Utf8, false),
+                column("v", DataType::Int64, false),
+            ],
+            &["a", "name"],
+            vec![index("tag", &["tag"], &["v"])],
+            vec![
+                Arc::new(Int64Array::from(vec![7, 7, 7, 7, 9, 9, 7, 8])),
+                Arc::new(Int64Array::from(vec![4, 5, 6, 7, 5, 6, 5, 6])),
+                Arc::new(StringArray::from(vec![
+                    "p", "q", "r", "s", "t", "u", "x", "x",
+                ])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8])),
+            ],
+        )
+        .await;
+
+        // The bounds encode an integer range on a after a fixed tag, but not an IN list on a
+        // or a value of name. Tag 7 holds rows outside each of those constraints.
+        for (predicate, exact) in [
+            ("tag = 7 AND a >= 5", true),
+            ("tag IN (7, 9) AND a = 6", true),
+            ("tag = 7 AND a IN (5, 6)", false),
+            ("tag = 7 AND a >= 5 AND name = 'x'", false),
+        ] {
+            let sql = format!("SELECT a, name, v FROM orders WHERE {predicate} ORDER BY a, name");
+            fixture.check(&sql).await;
+            let (scan, rendered) = fixture.scan(&sql).await;
+            assert!(
+                scan.plan.index.is_some()
+                    && scan.filter.is_none() == exact
+                    && rendered.contains(&format!("exact={exact}, row_recheck={}, ", !exact)),
+                "{sql} must scan the tag index and check rows only when exact={exact} is \
+                 false\n{rendered}"
+            );
+            fixture
+                .check(&format!(
+                    "SELECT COUNT(*), SUM(v) FROM orders WHERE {predicate}"
+                ))
+                .await;
         }
     }
 

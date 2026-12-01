@@ -1889,12 +1889,24 @@ mod tests {
         }
         assert_eq!((store.puts(), staged.len()), (1, 1));
 
-        // A value over the value limit fits no write. It names the limit and changes nothing.
-        let error = stage_ingest_entry(
+        // A value of exactly the 33,554,432-byte value limit is staged.
+        stage_ingest_entry(
             &client,
             &mut staged,
             &key(18),
-            Bytes::from(vec![0; MAX_VALUE_LEN + 1]),
+            Bytes::from(vec![0; 33_554_432]),
+        )
+        .await
+        .expect("a value of exactly the Store limit must be staged");
+        assert_eq!((store.puts(), staged.len()), (1, 2));
+
+        // A value one byte over the value limit fits no write. It names the limit and changes
+        // nothing.
+        let error = stage_ingest_entry(
+            &client,
+            &mut staged,
+            &key(19),
+            Bytes::from(vec![0; 33_554_433]),
         )
         .await
         .expect_err("a value over the Store limit must be rejected");
@@ -1902,7 +1914,7 @@ mod tests {
             matches!(&error, DataFusionError::Plan(message) if message.contains("limit of one Store value")),
             "{error}"
         );
-        assert_eq!((store.puts(), staged.len()), (1, 1));
+        assert_eq!((store.puts(), staged.len()), (1, 2));
 
         // A flush sends what is staged, and an empty batch sends nothing.
         for _ in 0..2 {
