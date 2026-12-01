@@ -40,7 +40,7 @@ fn unary_calls_accept_pinned_response_bodies() {
         <T::ResponseBody as Body>::Error: Display,
     {
         let _ = OperationLogClient::<T, Family, Sha256, u8>::new;
-        let _ = OperationLogClient::<T, Family, Sha256, u8>::get_operation_range;
+        let _ = OperationLogClient::<T, Family, Sha256, u8>::operation_range;
     }
     check::<PreferZstdHttpClient>();
 }
