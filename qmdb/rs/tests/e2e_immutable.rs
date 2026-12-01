@@ -18,7 +18,7 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{sequence::FixedBytes, NZUsize, NZU16, NZU64};
-use exoware_sdk::{PrefixedStoreClient, StoreClient};
+use exoware_sdk::StoreClient;
 use std::num::NonZeroU64;
 
 type Digest = commonware_cryptography::sha256::Digest;
@@ -57,13 +57,13 @@ type FixedClient = exoware_qmdb::adapter::Immutable<
 
 fn variable_client(store_client: StoreClient) -> VariableClient {
     VariableClient::new(
-        PrefixedStoreClient::empty(store_client),
+        store_client.unprefixed(),
         (((0..=10000).into(), ()), ((0..=10000).into(), ())),
     )
 }
 
 fn fixed_client(store_client: StoreClient) -> FixedClient {
-    FixedClient::new(PrefixedStoreClient::empty(store_client), ())
+    FixedClient::new(store_client.unprefixed(), ())
 }
 
 struct VariableSource {
@@ -198,7 +198,7 @@ async fn test_immutable_round_trip() {
     let store_client = common::local_store_client().await;
     let source = build_variable_source().await;
 
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_operations::<mmr::Family, _>(
         &upload_client,
         &source.operations,
@@ -211,7 +211,7 @@ async fn test_immutable_round_trip() {
         || {
             let qmdb_client = variable_client(store_client.clone());
             let loc = source.latest_location;
-            async move { qmdb_client.root_at(loc).await }
+            async move { qmdb_client.root_at(loc, None).await }
         },
         "root_at",
     )
@@ -220,7 +220,7 @@ async fn test_immutable_round_trip() {
 
     let qmdb_client = variable_client(store_client.clone());
     let got = qmdb_client
-        .get_at(&source.queried_key, source.latest_location)
+        .get_at(source.latest_location, &source.queried_key, None)
         .await
         .expect("get_at")
         .expect("present");
@@ -228,7 +228,7 @@ async fn test_immutable_round_trip() {
     assert_eq!(got.value, Some(source.queried_value.clone()));
     assert_eq!(
         qmdb_client
-            .get_at(&b"a".to_vec(), source.latest_location)
+            .get_at(source.latest_location, &b"a".to_vec(), None)
             .await
             .expect("prefix key")
             .expect("present")
@@ -236,7 +236,7 @@ async fn test_immutable_round_trip() {
         Some(b"alpha".to_vec()),
     );
     assert!(qmdb_client
-        .get_at(&b"a\0\0".to_vec(), source.latest_location)
+        .get_at(source.latest_location, &b"a\0\0".to_vec(), None)
         .await
         .expect("missing key")
         .is_none());
@@ -259,7 +259,7 @@ async fn test_immutable_fixed_round_trip() {
     let store_client = common::local_store_client().await;
     let source = build_fixed_source().await;
 
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_operations::<mmr::Family, _>(&upload_client, &source.operations, &())
         .await
         .expect("commit fixed upload");
@@ -268,7 +268,7 @@ async fn test_immutable_fixed_round_trip() {
         || {
             let qmdb_client = fixed_client(store_client.clone());
             let loc = source.latest_location;
-            async move { qmdb_client.root_at(loc).await }
+            async move { qmdb_client.root_at(loc, None).await }
         },
         "fixed root_at",
     )
@@ -280,7 +280,7 @@ async fn test_immutable_fixed_round_trip() {
 
     let qmdb_client = fixed_client(store_client.clone());
     let got = qmdb_client
-        .get_at(&source.queried_key, source.latest_location)
+        .get_at(source.latest_location, &source.queried_key, None)
         .await
         .expect("fixed get_at")
         .expect("present");
