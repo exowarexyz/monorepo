@@ -53,7 +53,9 @@ export const TablesRequestSchema: GenMessage<TablesRequest> = /*@__PURE__*/
  */
 export type Table = Message<"sql.v1.Table"> & {
   /**
-   * Name clients pass to `Subscribe.table` / reference in `Query.sql`.
+   * Exact, case-sensitive table name. Pass it unchanged as `Subscribe.table`.
+   * In SQL, double-quote it. The quotes are optional for a lower-case
+   * identifier.
    *
    * @generated from field: string name = 1;
    */
@@ -100,9 +102,8 @@ export type Column = Message<"sql.v1.Column"> & {
   name: string;
 
   /**
-   * Arrow DataType rendered as its stable debug string (e.g., `Int64`,
-   * `Utf8`, `Timestamp(Microsecond, None)`, `Decimal128(38, 10)`). Clients
-   * that need typed handling should match against these exact strings.
+   * Arrow DataType rendered by its `Display` implementation (e.g., `Int64`,
+   * `Utf8`, `Decimal128(38, 10)`, `List(Int64)`).
    *
    * @generated from field: string data_type = 2;
    */

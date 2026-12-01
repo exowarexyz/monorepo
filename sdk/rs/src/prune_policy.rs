@@ -131,7 +131,9 @@ impl Read for RetainPolicy {
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         match u8::read(buf)? {
             0 => Ok(Self::KeepLatest {
-                count: u64::read(buf)? as usize,
+                count: usize::try_from(u64::read(buf)?).map_err(|_| {
+                    CodecError::Invalid("RetainPolicy", "keep_latest count does not fit in usize")
+                })?,
             }),
             1 => Ok(Self::GreaterThan {
                 threshold: u64::read(buf)?,

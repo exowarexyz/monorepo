@@ -3,7 +3,7 @@ use crate::{
     query::Detail,
 };
 use base64::Engine;
-use buffa::Message;
+use buffa::MessageName;
 use buffa_types::google::protobuf::Any;
 use connectrpc::{error::ErrorDetail, ConnectError, ErrorCode};
 
@@ -19,20 +19,20 @@ pub struct DecodedConnectError {
 }
 
 pub fn with_bad_request_detail(err: ConnectError, detail: BadRequest) -> ConnectError {
-    err.with_detail(pack_detail(&detail, BadRequest::TYPE_URL))
+    err.with_detail(ErrorDetail::from_message(BadRequest::FULL_NAME, &detail))
 }
 
 pub fn with_error_info_detail(err: ConnectError, detail: ErrorInfo) -> ConnectError {
-    err.with_detail(pack_detail(&detail, ErrorInfo::TYPE_URL))
+    err.with_detail(ErrorDetail::from_message(ErrorInfo::FULL_NAME, &detail))
 }
 
 pub fn with_retry_info_detail(err: ConnectError, detail: RetryInfo) -> ConnectError {
-    err.with_detail(pack_detail(&detail, RetryInfo::TYPE_URL))
+    err.with_detail(ErrorDetail::from_message(RetryInfo::FULL_NAME, &detail))
 }
 
 /// Attaches [`Detail`] (`store.query.v1.Detail`) for query RPC error responses.
 pub fn with_query_detail(err: ConnectError, detail: Detail) -> ConnectError {
-    err.with_detail(pack_detail(&detail, Detail::TYPE_URL))
+    err.with_detail(ErrorDetail::from_message(Detail::FULL_NAME, &detail))
 }
 
 pub fn decode_connect_error(err: &ConnectError) -> Result<DecodedConnectError, buffa::DecodeError> {
@@ -68,15 +68,6 @@ pub fn decode_connect_error(err: &ConnectError) -> Result<DecodedConnectError, b
     }
 
     Ok(decoded)
-}
-
-fn pack_detail<M: Message>(message: &M, type_url: &str) -> ErrorDetail {
-    let any = Any::pack(message, type_url.to_string());
-    ErrorDetail {
-        type_url: any.type_url,
-        value: Some(base64::engine::general_purpose::STANDARD_NO_PAD.encode(any.value)),
-        debug: None,
-    }
 }
 
 fn decode_detail(detail: &ErrorDetail) -> Result<Any, buffa::DecodeError> {
@@ -127,6 +118,39 @@ mod tests {
                 Some(detail.clone())
             );
         }
+    }
+
+    #[test]
+    fn details_carry_connect_type_names() {
+        // The Connect protocol names a detail by its bare message name. A client that looks a
+        // detail up by that name finds nothing under an `Any` type URL.
+        let err = with_query_detail(
+            with_retry_info_detail(
+                with_error_info_detail(
+                    with_bad_request_detail(
+                        ConnectError::invalid_argument("bad"),
+                        BadRequest::default(),
+                    ),
+                    ErrorInfo::default(),
+                ),
+                RetryInfo::default(),
+            ),
+            Detail::default(),
+        );
+        let names: Vec<_> = err
+            .details
+            .iter()
+            .map(|detail| detail.type_url.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "google.rpc.BadRequest",
+                "google.rpc.ErrorInfo",
+                "google.rpc.RetryInfo",
+                "store.query.v1.Detail",
+            ]
+        );
     }
 
     #[test]

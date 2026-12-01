@@ -23,7 +23,11 @@ use exoware_sdk::kv_codec::decode_stored_row;
 use exoware_sdk::{
     keys::Key,
     kv_codec::{StoredRow, StoredValue},
-    PrefixedStoreClient, StoreBatchUpload, StoreWriteBatch,
+    limits::{
+        put_entry_encoded_len, PutTooLarge, MAX_PUT_ENTRIES, MAX_REQUEST_MESSAGE_BYTES,
+        MAX_VALUE_LEN,
+    },
+    PrefixedStoreClient, ReadSession, StoreWriteBatch, StoreWriteBatchUpload,
 };
 use futures::{future::BoxFuture, TryStreamExt};
 use std::{
@@ -34,17 +38,17 @@ use std::{
 
 /// Encodes rows of one table into Store entries.
 #[derive(Debug)]
-pub struct TableWriter {
+pub(crate) struct TableRowEncoder {
     /// Table layout that determines the primary-key and row-value encodings.
     model: Arc<TableModel>,
     /// Secondary indexes. Each row produces one index entry per spec, in this order.
     index_specs: Arc<Vec<ResolvedIndexSpec>>,
 }
 
-impl TableWriter {
+impl TableRowEncoder {
     /// Encodes `values`, given in table column order, as the base-row entry followed by one
     /// entry per secondary index.
-    pub fn encode_row(&self, values: Vec<CellValue>) -> Result<Vec<(Key, Bytes)>, String> {
+    pub(crate) fn encode_row(&self, values: Vec<CellValue>) -> Result<Vec<(Key, Bytes)>, String> {
         let row = KvRow { values };
         if row.values.len() != self.model.columns.len() {
             return Err(format!(
@@ -54,7 +58,8 @@ impl TableWriter {
             ));
         }
         let base_key = encode_primary_key_from_row(self.model.table_prefix, &row, &self.model)?;
-        let stored = stored_row_from_cells(&row, &self.model).map_err(|e| format!("{e}"))?;
+        let stored =
+            stored_row_from_cells(&row, &self.model).map_err(|e| e.message().into_owned())?;
         let pk_payload = base_key.slice(self.model.primary_key_prefix.len()..);
         let mut out = Vec::with_capacity(1 + self.index_specs.len());
         out.push((base_key, stored.encode()));
@@ -66,38 +71,74 @@ impl TableWriter {
     }
 }
 
+/// Checks a batch against the limits the Store places on one write, after an entry with a
+/// value of `value_len` bytes brings the batch to `entries` entries and `encoded_len` encoded
+/// bytes.
+///
+/// A value over `MAX_VALUE_LEN` fails with `Plan`, more than `MAX_PUT_ENTRIES` entries with
+/// `PutTooLarge`, and more than `MAX_REQUEST_MESSAGE_BYTES` encoded bytes with
+/// `ResourcesExhausted`.
+fn check_put_limits(value_len: usize, entries: usize, encoded_len: usize) -> DataFusionResult<()> {
+    if value_len > MAX_VALUE_LEN {
+        return Err(DataFusionError::Plan(format!(
+            "a {value_len}-byte value exceeds the {MAX_VALUE_LEN}-byte limit of one Store value"
+        )));
+    }
+    if entries > MAX_PUT_ENTRIES {
+        return Err(DataFusionError::External(Box::new(PutTooLarge {
+            entries,
+            max_entries: MAX_PUT_ENTRIES,
+        })));
+    }
+    if encoded_len > MAX_REQUEST_MESSAGE_BYTES {
+        return Err(DataFusionError::ResourcesExhausted(format!(
+            "batch exceeds the {MAX_REQUEST_MESSAGE_BYTES}-byte limit of one Store write"
+        )));
+    }
+    Ok(())
+}
+
 /// Buffers rows across a schema's tables for upload in atomic Store batches.
+///
+/// `insert` rejects caller input with `DataFusionError::Plan`: an unknown table, a row of
+/// the wrong shape or type, or a key or value over the Store's limit for one. It rejects a
+/// row that would take the pending rows past the entry or byte limit of one Store write
+/// with the error SQL `INSERT` returns for that limit. Upload failures from `flush` are
+/// returned as `DataFusionError::External` wrapping the Store client error.
 #[derive(Debug)]
 pub struct BatchWriter {
     /// Store client whose namespace prefixes staged keys and that commits each batch.
-    client: PrefixedStoreClient,
+    store: PrefixedStoreClient,
     /// Row encoders keyed by registered table name.
-    tables: HashMap<String, TableWriter>,
+    tables: HashMap<String, TableRowEncoder>,
     /// Next ID assigned when pending entries are taken into a new batch. Retries reuse
     /// their original ID.
     next_request_id: u64,
-    /// Batches whose upload failed, awaiting retry by `prepare_flush` in request ID order.
+    /// Batches whose upload failed, awaiting retry by `prepare_upload` in request ID order.
     /// The mutex lets upload outcomes be reported through a shared reference.
-    failed_prepared: Mutex<Vec<PreparedBatch>>,
+    failed_prepared: Mutex<Vec<PreparedUpload>>,
     /// Encoded entries not yet taken into a batch, in insert order. Each row adds its
     /// base entry and then its index entries.
     pub(crate) pending_entries: Vec<(Key, Bytes)>,
+    /// Encoded size of `pending_entries` in one Store write under the client's namespace.
+    pending_encoded_len: usize,
 }
 
 /// Entries taken from a `BatchWriter` for one upload attempt.
 ///
-/// Report the outcome with `mark_flush_persisted` or `mark_flush_failed`. The writer retains
-/// no copy until `mark_flush_failed` queues the batch for retry.
+/// Report the outcome with `StoreWriteBatchUpload::mark_upload_persisted` or
+/// `StoreWriteBatchUpload::mark_upload_failed`. The writer retains no copy until
+/// `mark_upload_failed` queues the batch for retry.
 #[derive(Debug)]
 #[must_use]
-pub struct PreparedBatch {
+pub struct PreparedUpload {
     /// Writer-assigned ID retained across retries.
     request_id: u64,
     /// Encoded entries in insert order, retained until the upload outcome is reported.
     entries: Vec<(Key, Bytes)>,
 }
 
-impl PreparedBatch {
+impl PreparedUpload {
     pub const fn request_id(&self) -> u64 {
         self.request_id
     }
@@ -111,11 +152,11 @@ impl PreparedBatch {
     }
 }
 
-/// Outcome of a persisted `PreparedBatch`.
+/// Outcome of a persisted `PreparedUpload`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BatchReceipt {
+pub struct UploadReceipt {
     /// Request ID of the persisted batch.
-    pub writer_request_id: u64,
+    pub request_id: u64,
     /// Number of key-value entries written, counting index entries separately from base rows.
     pub entry_count: usize,
     /// Store sequence number returned by the commit.
@@ -123,13 +164,13 @@ pub struct BatchReceipt {
 }
 
 impl BatchWriter {
-    pub(crate) fn new(client: PrefixedStoreClient, tables: &[(String, Arc<KvTable>)]) -> Self {
+    pub(crate) fn new(store: PrefixedStoreClient, tables: &[(String, Arc<KvTable>)]) -> Self {
         let tables = tables
             .iter()
             .map(|(name, table)| {
                 (
                     name.clone(),
-                    TableWriter {
+                    TableRowEncoder {
                         model: table.model.clone(),
                         index_specs: table.index_specs.clone(),
                     },
@@ -137,69 +178,83 @@ impl BatchWriter {
             })
             .collect();
         Self {
-            client,
+            store,
             tables,
             next_request_id: 0,
             failed_prepared: Mutex::new(Vec::new()),
             pending_entries: Vec::new(),
+            pending_encoded_len: 0,
         }
     }
 
-    /// Buffers one row's base and index entries. A row whose keys would exceed the Store
-    /// key limit under the client's namespace is rejected before anything is buffered, so
-    /// every prepared batch can be staged.
+    /// Buffers one row's base and index entries.
+    ///
+    /// A row is rejected before anything is buffered when a key under the client's namespace
+    /// or a value exceeds the Store's limit for one, or when the row would take the pending
+    /// rows past the entry or byte limit of one Store write. Every prepared batch can
+    /// therefore be staged and fits one Store write. A row rejected for the entry or byte
+    /// limit fits once a `flush` has taken the pending rows, unless it exceeds that limit
+    /// alone. Each `flush` retries one earlier failed batch while any remains, and leaves the
+    /// pending rows in place.
     pub fn insert(
         &mut self,
         table_name: &str,
         values: Vec<CellValue>,
-    ) -> Result<&mut Self, String> {
-        let writer = self
+    ) -> DataFusionResult<&mut Self> {
+        let encoder = self
             .tables
             .get(table_name)
-            .ok_or_else(|| format!("unknown table '{table_name}'"))?;
-        let entries = writer.encode_row(values)?;
-        for (key, _) in &entries {
-            self.client
+            .ok_or_else(|| DataFusionError::Plan(format!("unknown table '{table_name}'")))?;
+        let entries = encoder.encode_row(values).map_err(DataFusionError::Plan)?;
+        let mut entry_count = self.pending_entries.len();
+        let mut encoded_len = self.pending_encoded_len;
+        for (key, value) in &entries {
+            let key = self
+                .store
                 .encode_store_key(key)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            entry_count += 1;
+            encoded_len += put_entry_encoded_len(&key, value);
+            check_put_limits(value.len(), entry_count, encoded_len)?;
         }
         self.pending_entries.extend(entries);
+        self.pending_encoded_len = encoded_len;
         Ok(self)
     }
 
-    pub fn pending_count(&self) -> usize {
+    /// Counts encoded entries awaiting upload: one base entry plus one entry per secondary
+    /// index for each buffered row, including entries in failed batches retained for retry.
+    pub fn pending_entry_count(&self) -> usize {
         self.pending_entries.len()
             + self
                 .failed_prepared
                 .lock()
                 .expect("failed prepared mutex poisoned")
                 .iter()
-                .map(PreparedBatch::entry_count)
+                .map(PreparedUpload::entry_count)
                 .sum::<usize>()
     }
 
-    /// Flushes the next prepared batch and returns its Store sequence number, or zero when
-    /// nothing is pending.
-    pub async fn flush(&mut self) -> DataFusionResult<u64> {
-        Ok(self
-            .flush_with_receipt()
-            .await?
-            .map(|receipt| receipt.store_sequence_number)
-            .unwrap_or(0))
-    }
-
-    /// Flushes the next prepared batch and returns its receipt, or `None` when nothing is
-    /// pending.
-    pub async fn flush_with_receipt(&mut self) -> DataFusionResult<Option<BatchReceipt>> {
-        let Some(prepared) = self.prepare_flush()? else {
+    /// Uploads the next prepared batch and returns its Store sequence number, or `None`
+    /// when nothing is pending.
+    ///
+    /// A batch whose upload fails is retained. Each call retries one failed batch alone,
+    /// lowest request ID first, and the pending rows wait until those batches have been
+    /// drained. A batch the Store rejects on every attempt therefore holds back the rows
+    /// behind it until the caller takes it with `prepare_upload` and drops it, which
+    /// discards its rows.
+    pub async fn flush(&mut self) -> DataFusionResult<Option<u64>> {
+        let Some(prepared) = self.prepare_upload()? else {
             return Ok(None);
         };
-        Ok(Some(self.commit_upload(prepared).await?))
+        Ok(Some(
+            self.commit_upload(prepared).await?.store_sequence_number,
+        ))
     }
 
     /// Takes the failed batch with the lowest request ID, or else every pending entry as a new
     /// batch. Returns `None` when neither exists.
-    pub fn prepare_flush(&mut self) -> DataFusionResult<Option<PreparedBatch>> {
+    pub fn prepare_upload(&mut self) -> DataFusionResult<Option<PreparedUpload>> {
         if let Some(prepared) = self.take_failed_prepared() {
             return Ok(Some(prepared));
         }
@@ -208,45 +263,14 @@ impl BatchWriter {
         }
         let request_id = self.next_request_id;
         self.next_request_id += 1;
-        Ok(Some(PreparedBatch {
+        self.pending_encoded_len = 0;
+        Ok(Some(PreparedUpload {
             request_id,
             entries: std::mem::take(&mut self.pending_entries),
         }))
     }
 
-    pub fn stage_flush(
-        &self,
-        prepared: &PreparedBatch,
-        batch: &mut StoreWriteBatch,
-    ) -> DataFusionResult<()> {
-        for (key, value) in &prepared.entries {
-            batch
-                .push(&self.client, key, value)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        }
-        Ok(())
-    }
-
-    pub fn mark_flush_persisted(
-        &self,
-        prepared: PreparedBatch,
-        sequence_number: u64,
-    ) -> BatchReceipt {
-        BatchReceipt {
-            writer_request_id: prepared.request_id,
-            entry_count: prepared.entry_count(),
-            store_sequence_number: sequence_number,
-        }
-    }
-
-    pub fn mark_flush_failed(&self, prepared: PreparedBatch) {
-        self.failed_prepared
-            .lock()
-            .expect("failed prepared mutex poisoned")
-            .push(prepared);
-    }
-
-    fn take_failed_prepared(&self) -> Option<PreparedBatch> {
+    fn take_failed_prepared(&self) -> Option<PreparedUpload> {
         let mut failed = self
             .failed_prepared
             .lock()
@@ -259,13 +283,13 @@ impl BatchWriter {
     }
 }
 
-impl StoreBatchUpload for BatchWriter {
-    type Prepared = PreparedBatch;
-    type Receipt = BatchReceipt;
+impl StoreWriteBatchUpload for BatchWriter {
+    type Prepared = PreparedUpload;
+    type Receipt = UploadReceipt;
     type Error = DataFusionError;
 
-    fn store_client(&self) -> &PrefixedStoreClient {
-        &self.client
+    fn store(&self) -> &PrefixedStoreClient {
+        &self.store
     }
 
     fn stage_upload(
@@ -273,7 +297,12 @@ impl StoreBatchUpload for BatchWriter {
         prepared: &mut Self::Prepared,
         batch: &mut StoreWriteBatch,
     ) -> Result<(), Self::Error> {
-        self.stage_flush(prepared, batch)
+        for (key, value) in &prepared.entries {
+            batch
+                .push(&self.store, key, value)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
+        Ok(())
     }
 
     fn commit_error(&self, error: exoware_sdk::ClientError) -> Self::Error {
@@ -289,7 +318,13 @@ impl StoreBatchUpload for BatchWriter {
         Self: Sync + 'a,
         Self::Prepared: 'a,
     {
-        Box::pin(async move { self.mark_flush_persisted(prepared, sequence_number) })
+        Box::pin(async move {
+            UploadReceipt {
+                request_id: prepared.request_id,
+                entry_count: prepared.entry_count(),
+                store_sequence_number: sequence_number,
+            }
+        })
     }
 
     fn mark_upload_failed<'a>(
@@ -302,15 +337,24 @@ impl StoreBatchUpload for BatchWriter {
         Self::Prepared: 'a,
     {
         Box::pin(async move {
-            self.mark_flush_failed(prepared);
+            self.failed_prepared
+                .lock()
+                .expect("failed prepared mutex poisoned")
+                .push(prepared);
         })
     }
 }
 
 /// DataFusion sink for `INSERT` into one table.
 ///
-/// Encodes every input row with its index entries and commits them in one atomic Store write
-/// after the input ends. Reports the number of input rows written.
+/// Stages each input row with its index entries in one Store write batch while it reads the
+/// input, and commits the batch as one atomic write after the input ends. Reports the number of
+/// input rows written. When the executing context has a `ReadSession`, the commit is recorded
+/// in it as an observation. An INSERT that writes no rows sends and records nothing.
+///
+/// The batch must fit the Store's limits for one write, which `check_put_limits` applies to
+/// each staged entry. On the first entry that passes a limit, the sink stops reading and fails
+/// without sending anything.
 #[derive(Debug)]
 pub(crate) struct KvIngestSink {
     /// Table provider supplying the sink's schema, row encodings, and Store namespace.
@@ -331,21 +375,35 @@ impl DataSink for KvIngestSink {
 
     async fn write_all(
         &self,
-        data: SendableRecordBatchStream,
-        _context: &Arc<TaskContext>,
+        mut data: SendableRecordBatchStream,
+        context: &Arc<TaskContext>,
     ) -> DataFusionResult<u64> {
-        let mut data = data;
-        let mut pending_entries = Vec::new();
+        let store = &self.table.store;
+        let mut staged = StoreWriteBatch::new();
         let mut logical_rows_written = 0u64;
 
         while let Some(batch) = data.try_next().await? {
-            let encoded_entries =
-                encode_insert_entries(&batch, &self.table.model, &self.table.index_specs)?;
+            for (key, value) in
+                encode_insert_entries(&batch, &self.table.model, &self.table.index_specs)?
+            {
+                let value_len = value.len();
+                staged
+                    .push(store, &key, value)
+                    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+                check_put_limits(value_len, staged.len(), staged.encoded_len())?;
+            }
             logical_rows_written += batch.num_rows() as u64;
-            pending_entries.extend(encoded_entries);
         }
 
-        flush_ingest_batch(&self.table.client, &mut pending_entries).await?;
+        if !staged.is_empty() {
+            let sequence_number = staged
+                .commit(store.client())
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if let Some(session) = context.session_config().get_extension::<ReadSession>() {
+                session.observe_write(sequence_number);
+            }
+        }
         Ok(logical_rows_written)
     }
 }
@@ -360,14 +418,14 @@ pub(crate) fn encode_insert_entries(
     for row_idx in 0..batch.num_rows() {
         let row = extract_row(&columns, row_idx, model)?;
         let base_key = encode_primary_key_from_row(model.table_prefix, &row, model)
-            .map_err(DataFusionError::Execution)?;
+            .map_err(DataFusionError::Plan)?;
         let stored = stored_row_from_cells(&row, model)?;
         let pk_payload = base_key.slice(model.primary_key_prefix.len()..);
         out.push((base_key, stored.encode()));
 
         for spec in index_specs {
             let secondary_key = encode_secondary_index_key_with_pk(spec, model, &row, &pk_payload)
-                .map_err(DataFusionError::Execution)?;
+                .map_err(DataFusionError::Plan)?;
             out.push((secondary_key, encode_index_value(&stored, spec)));
         }
     }
@@ -436,7 +494,7 @@ fn extract_row(
             )?),
             ColumnKind::Utf8 => CellValue::Utf8(string_value_at(array, row_idx, &col.name)?),
             ColumnKind::FixedSizeBinary(_) => {
-                CellValue::FixedBinary(fixed_binary_value_at(array, row_idx, &col.name)?)
+                CellValue::FixedSizeBinary(fixed_size_binary_value_at(array, row_idx, &col.name)?)
             }
             ColumnKind::Binary => CellValue::Binary(binary_value_at(array, row_idx, &col.name)?),
             ColumnKind::List(elem) => list_value_at(array, row_idx, &col.name, elem)?,
@@ -549,7 +607,7 @@ pub(crate) fn encode_non_pk_cell_value(
             Ok(Some(StoredValue::Bytes(v.to_le_bytes().to_vec())))
         }
         (ColumnKind::Utf8, CellValue::Utf8(v)) => Ok(Some(StoredValue::Utf8(v.clone()))),
-        (ColumnKind::FixedSizeBinary(n), CellValue::FixedBinary(v)) => {
+        (ColumnKind::FixedSizeBinary(n), CellValue::FixedSizeBinary(v)) => {
             if v.len() != n {
                 return Err(DataFusionError::Execution(format!(
                     "column '{}' expects FixedSizeBinary({n}) value with exactly {n} bytes, got {}",
@@ -635,7 +693,7 @@ pub(crate) fn decode_base_row(
             (ColumnKind::Utf8, StoredValue::Utf8(v)) => CellValue::Utf8(v.as_str().to_string()),
             (ColumnKind::Binary, StoredValue::Bytes(v)) => CellValue::Binary(v.as_slice().to_vec()),
             (ColumnKind::FixedSizeBinary(_), StoredValue::Bytes(v)) => {
-                CellValue::FixedBinary(v.as_slice().to_vec())
+                CellValue::FixedSizeBinary(v.as_slice().to_vec())
             }
             (ColumnKind::List(elem), StoredValue::List(items)) => {
                 let mut cells = Vec::with_capacity(items.len());
@@ -729,7 +787,7 @@ fn binary_value_at(
     )))
 }
 
-fn fixed_binary_value_at(
+fn fixed_size_binary_value_at(
     array: &ArrayRef,
     row_idx: usize,
     column_name: &str,
@@ -817,40 +875,81 @@ fn collect_list<A: ArrayAccessor>(
     range.map(|idx| cell(values.value(idx))).collect()
 }
 
+/// Stages one entry of a write whose entries need not commit together, such as the index
+/// entries of a backfill.
+///
+/// When the entry would take `staged` past a limit of one Store write, the staged entries are
+/// committed first, so no write is sent that the Store's limits refuse. An entry that passes a
+/// limit alone can never be written and fails with the error `check_put_limits` gives it.
+pub(crate) async fn stage_ingest_entry(
+    store: &PrefixedStoreClient,
+    staged: &mut StoreWriteBatch,
+    key: &Key,
+    value: Bytes,
+) -> DataFusionResult<()> {
+    let store_key = store
+        .encode_store_key(key)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let entry_len = put_entry_encoded_len(&store_key, &value);
+    check_put_limits(value.len(), 1, entry_len)?;
+    if check_put_limits(
+        value.len(),
+        staged.len() + 1,
+        staged.encoded_len() + entry_len,
+    )
+    .is_err()
+    {
+        flush_ingest_batch(store, staged).await?;
+    }
+    staged
+        .push(store, key, value)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(())
+}
+
+/// Commits the staged entries as one Store write and empties the batch. An empty batch sends
+/// nothing.
 pub(crate) async fn flush_ingest_batch(
-    client: &PrefixedStoreClient,
-    entries: &mut Vec<(Key, Bytes)>,
-) -> DataFusionResult<u64> {
-    if entries.is_empty() {
-        return Ok(0);
+    store: &PrefixedStoreClient,
+    staged: &mut StoreWriteBatch,
+) -> DataFusionResult<()> {
+    if staged.is_empty() {
+        return Ok(());
     }
-    let mut batch = StoreWriteBatch::new();
-    for (key, value) in entries.iter() {
-        batch
-            .push(client, key, value)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    }
-    let token = batch
-        .commit(client.client())
+    staged
+        .commit(store.client())
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    entries.clear();
-    Ok(token)
+    staged.clear();
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::{append_archived_non_pk_value, make_column_builder};
-    use bytes::Bytes;
-    use datafusion::arrow::{
-        array::{
-            builder::Int64Builder, BinaryArray, BinaryViewArray, Int64Array, LargeBinaryArray,
-            ListBuilder, StringArray, UInt64Array,
-        },
-        datatypes::{DataType, Field, Schema},
+    use crate::{
+        builder::{append_archived_non_pk_value, make_column_builder},
+        KvSchema, SqlContext, SqlContextBuilder,
     };
-    use exoware_sdk::{kv_codec::decode_stored_row, StoreClient, StoreKeyPrefix};
+    use buffa::Message;
+    use bytes::Bytes;
+    use datafusion::{
+        arrow::{
+            array::{
+                builder::Int64Builder, BinaryArray, BinaryViewArray, Int64Array, LargeBinaryArray,
+                ListBuilder, StringArray, UInt64Array,
+            },
+            datatypes::{DataType, Field, Schema},
+        },
+        logical_expr::{create_udf, ColumnarValue, Volatility},
+        prelude::{SessionConfig, SessionContext as DataFusionContext},
+    };
+    use exoware_sdk::{
+        kv_codec::decode_stored_row,
+        limits::{PutTooLarge, MAX_PUT_ENTRIES, MAX_REQUEST_MESSAGE_BYTES, MAX_VALUE_LEN},
+        ReadSession, RetryConfig, StoreClient, StoreKeyPrefix,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn secondary_index_storage_encoding_is_stable() {
@@ -900,7 +999,7 @@ mod tests {
                         CellValue::Date32(-2),
                         CellValue::UInt64(9),
                         note,
-                        CellValue::FixedBinary(vec![0x12, 0xfe]),
+                        CellValue::FixedSizeBinary(vec![0x12, 0xfe]),
                         CellValue::Int64(-7),
                     ],
                 };
@@ -920,7 +1019,7 @@ mod tests {
                 let stored = decode_stored_row(&base).unwrap();
                 let pk = [
                     CellValue::UInt64(9),
-                    CellValue::FixedBinary(vec![0x12, 0xfe]),
+                    CellValue::FixedSizeBinary(vec![0x12, 0xfe]),
                 ];
                 assert_eq!(
                     hex::encode(
@@ -943,19 +1042,17 @@ mod tests {
     fn oversized_index_keys_preserve_writer_and_backfill_errors() {
         // The 251-byte primary key fits in the base key, but the index key that appends it to
         // the tag exceeds the Store key limit.
-        let schema = crate::KvSchema::new(PrefixedStoreClient::empty(StoreClient::new(
-            "http://127.0.0.1:1",
-        )))
-        .table(
-            "orders",
-            vec![
-                TableColumnConfig::new("id", DataType::Utf8, false),
-                TableColumnConfig::new("tag", DataType::Utf8, false),
-            ],
-            vec!["id".into()],
-            vec![IndexSpec::new("tag_idx", vec!["tag".into()]).unwrap()],
-        )
-        .unwrap();
+        let schema = crate::KvSchema::new(StoreClient::new("http://127.0.0.1:1").unprefixed())
+            .table(
+                "orders",
+                vec![
+                    TableColumnConfig::new("id", DataType::Utf8, false),
+                    TableColumnConfig::new("tag", DataType::Utf8, false),
+                ],
+                vec!["id".into()],
+                vec![IndexSpec::new("tag_idx", vec!["tag".into()]).unwrap()],
+            )
+            .unwrap();
         let row = KvRow {
             values: vec![
                 CellValue::Utf8("i".repeat(251)),
@@ -966,11 +1063,11 @@ mod tests {
 
         // A failed insert must not leave the base entry pending on its own.
         let mut writer = schema.batch_writer();
-        assert_eq!(
+        assert!(matches!(
             writer.insert("orders", row.values.clone()).unwrap_err(),
-            expected
-        );
-        assert_eq!(writer.pending_count(), 0);
+            DataFusionError::Plan(msg) if msg == expected
+        ));
+        assert_eq!(writer.pending_entry_count(), 0);
 
         // Backfill rebuilds the index key from the stored base row and must fail with the
         // writer's error.
@@ -1008,8 +1105,8 @@ mod tests {
         let err = writer
             .insert("orders", vec![CellValue::Utf8("i".repeat(251))])
             .unwrap_err();
-        assert!(err.contains("exceeds max"), "{err}");
-        assert_eq!(writer.pending_count(), 0);
+        assert!(err.to_string().contains("exceeds max"), "{err}");
+        assert_eq!(writer.pending_entry_count(), 0);
     }
 
     fn extract_row_from_batch(
@@ -1246,13 +1343,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn store_batch_upload_stage_preserves_rows_for_failed_retry() {
-        let writer = BatchWriter::new(
-            PrefixedStoreClient::empty(StoreClient::new("http://127.0.0.1:1")),
-            &[],
-        );
-        let mut prepared = PreparedBatch {
+    #[tokio::test]
+    async fn flush_without_pending_rows_returns_none() {
+        let mut writer = BatchWriter::new(StoreClient::new("http://127.0.0.1:1").unprefixed(), &[]);
+        assert_eq!(writer.flush().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn stage_upload_preserves_entries_for_failed_retry() {
+        let writer = BatchWriter::new(StoreClient::new("http://127.0.0.1:1").unprefixed(), &[]);
+        let mut prepared = PreparedUpload {
             request_id: 7,
             entries: vec![
                 (Bytes::from_static(b"a"), Bytes::from_static(&[1])),
@@ -1262,20 +1362,597 @@ mod tests {
         let entries = prepared.entries.clone();
         let mut batch = StoreWriteBatch::new();
 
-        StoreBatchUpload::stage_upload(&writer, &mut prepared, &mut batch).expect("stage flush");
+        StoreWriteBatchUpload::stage_upload(&writer, &mut prepared, &mut batch)
+            .expect("stage upload");
 
         assert_eq!(batch.len(), 2);
         assert_eq!(prepared.entry_count(), 2);
         assert_eq!(prepared.entries, entries);
 
-        writer.mark_flush_failed(prepared);
+        StoreWriteBatchUpload::mark_upload_failed(&writer, prepared, String::new()).await;
         let mut retry = writer.take_failed_prepared().expect("failed batch queued");
         assert_eq!(retry.entry_count(), 2);
 
         let mut retry_batch = StoreWriteBatch::new();
-        StoreBatchUpload::stage_upload(&writer, &mut retry, &mut retry_batch).expect("stage retry");
+        StoreWriteBatchUpload::stage_upload(&writer, &mut retry, &mut retry_batch)
+            .expect("stage retry");
         assert_eq!(retry_batch.len(), 2);
         assert_eq!(retry.entries, entries);
+    }
+
+    /// A Store that counts the Puts it receives and acknowledges each with `sequence_number`,
+    /// except that it rejects a Put of more than `max_entries` entries when that limit is set.
+    #[derive(Clone)]
+    struct AckingStore {
+        puts: Arc<AtomicUsize>,
+        sequence_number: u64,
+        max_entries: Option<usize>,
+    }
+
+    impl AckingStore {
+        fn new(sequence_number: u64) -> Self {
+            Self {
+                puts: Arc::new(AtomicUsize::new(0)),
+                sequence_number,
+                max_entries: None,
+            }
+        }
+
+        fn store_client(&self) -> StoreClient {
+            StoreClient::builder()
+                .url("http://acking-store.test")
+                .client_transport(self.clone())
+                .retry_config(RetryConfig::disabled())
+                .build()
+                .unwrap()
+        }
+
+        fn client(&self) -> PrefixedStoreClient {
+            self.store_client().unprefixed()
+        }
+
+        fn puts(&self) -> usize {
+            self.puts.load(Ordering::SeqCst)
+        }
+
+        /// Builds a context over this Store with the table `items (id BIGINT, body TEXT)`.
+        fn items_context(
+            &self,
+            configure: impl FnOnce(SqlContextBuilder) -> SqlContextBuilder,
+        ) -> SqlContext {
+            let client = self.client();
+            let ctx = configure(SqlContext::builder(client.clone())).build();
+            ctx.register_schema(items_schema(client, &[])).unwrap();
+            ctx
+        }
+    }
+
+    /// Declares the table `items (id BIGINT, body TEXT)` with one index per name in `indexes`,
+    /// each on `id`.
+    fn items_schema(client: PrefixedStoreClient, indexes: &[&str]) -> KvSchema {
+        KvSchema::new(client)
+            .table(
+                "items",
+                vec![
+                    TableColumnConfig::new("id", DataType::Int64, false),
+                    TableColumnConfig::new("body", DataType::Utf8, true),
+                ],
+                vec!["id".into()],
+                indexes
+                    .iter()
+                    .map(|name| IndexSpec::new(*name, vec!["id".into()]).unwrap())
+                    .collect(),
+            )
+            .unwrap()
+    }
+
+    fn item(id: i64, body: impl Into<String>) -> Vec<CellValue> {
+        vec![CellValue::Int64(id), CellValue::Utf8(body.into())]
+    }
+
+    impl connectrpc::client::ClientTransport for AckingStore {
+        type ResponseBody = axum::body::Body;
+        type Error = connectrpc::ConnectError;
+
+        fn send(
+            &self,
+            request: axum::http::Request<connectrpc::client::ClientBody>,
+        ) -> connectrpc::client::BoxFuture<
+            'static,
+            Result<axum::http::Response<Self::ResponseBody>, Self::Error>,
+        > {
+            assert_eq!(request.uri().path(), "/log.ingest.v1.Service/Put");
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            let response = exoware_sdk::ingest::PutResponse {
+                sequence_number: self.sequence_number,
+                ..Default::default()
+            };
+            let max_entries = self.max_entries;
+            Box::pin(async move {
+                if let Some(max_entries) = max_entries {
+                    let body = axum::body::to_bytes(
+                        axum::body::Body::new(request.into_body()),
+                        usize::MAX,
+                    )
+                    .await
+                    .unwrap();
+                    let put = exoware_sdk::ingest::PutRequest::decode_from_slice(&body).unwrap();
+                    if put.kvs.len() > max_entries {
+                        return Err(connectrpc::ConnectError::invalid_argument(
+                            "the Put has too many entries",
+                        ));
+                    }
+                }
+                Ok(axum::http::Response::builder()
+                    .header("content-type", "application/proto")
+                    .body(axum::body::Body::from(response.encode_to_bytes()))
+                    .unwrap())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn insert_past_the_put_entry_limit_stops_reading_and_sends_nothing() {
+        let store = AckingStore::new(7);
+        let ctx = store.items_context(|builder| builder);
+
+        // `tally` counts the input rows that reach the sink.
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let tally = pulled.clone();
+        ctx.register_udf(create_udf(
+            "tally",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Volatile,
+            Arc::new(move |args: &[ColumnarValue]| {
+                if let ColumnarValue::Array(ids) = &args[0] {
+                    tally.fetch_add(ids.len(), Ordering::Relaxed);
+                }
+                Ok(args[0].clone())
+            }),
+        ));
+
+        // Each row writes one entry, so the input passes the limit two thirds of the way in.
+        let rows = MAX_PUT_ENTRIES * 3 / 2;
+        let error = ctx
+            .sql(&format!(
+                "INSERT INTO items SELECT tally(value), 'x' FROM generate_series(1, {rows})"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .expect_err("an INSERT past the entry limit must fail");
+        let DataFusionError::External(root) = error.find_root() else {
+            panic!("the INSERT must fail with the Store's entry limit: {error}");
+        };
+        assert_eq!(
+            root.downcast_ref::<PutTooLarge>(),
+            Some(&PutTooLarge {
+                entries: MAX_PUT_ENTRIES + 1,
+                max_entries: MAX_PUT_ENTRIES,
+            }),
+            "{error}"
+        );
+        assert_eq!(store.puts(), 0, "a rejected INSERT must send no Put");
+        assert!(
+            pulled.load(Ordering::Relaxed) < rows,
+            "the sink must stop reading its input once the limit is passed"
+        );
+
+        // A small INSERT still commits in one Put.
+        ctx.sql("INSERT INTO items VALUES (1, 'a'), (2, NULL)")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(store.puts(), 1);
+    }
+
+    /// Returns body lengths for eighteen `items` rows that fill one Store write to exactly its
+    /// byte limit: the length of the first seventeen bodies, then the length of the last.
+    fn bodies_filling_one_put(table: &KvTable) -> (usize, usize) {
+        // Bytes that one row adds to the write, computed with the sink's own encoder.
+        let row_len = |body_len: usize| {
+            let batch = RecordBatch::try_new(
+                table.model.schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1])),
+                    Arc::new(StringArray::from(vec!["x".repeat(body_len)])),
+                ],
+            )
+            .unwrap();
+            let mut staged = StoreWriteBatch::new();
+            for (key, value) in
+                encode_insert_entries(&batch, &table.model, &table.index_specs).unwrap()
+            {
+                staged.push(&table.store, &key, value).unwrap();
+            }
+            staged.encoded_len()
+        };
+
+        let body_len = 15 * 1024 * 1024;
+        let last_row = MAX_REQUEST_MESSAGE_BYTES - 17 * row_len(body_len);
+        let mut last_len = last_row - row_len(0);
+        for _ in 0..3 {
+            last_len = last_len + last_row - row_len(last_len);
+        }
+        assert_eq!(
+            row_len(last_len),
+            last_row,
+            "the last body must fill the limit exactly"
+        );
+        assert_eq!(row_len(last_len + 1), last_row + 1);
+        (body_len, last_len)
+    }
+
+    #[tokio::test]
+    async fn insert_of_exactly_the_put_byte_limit_commits_and_one_byte_more_sends_nothing() {
+        let store = AckingStore::new(7);
+
+        // One-row input batches keep the input small while the staged write grows.
+        let ctx = store
+            .items_context(|builder| builder.with_config(SessionConfig::new().with_batch_size(1)));
+        let provider = ctx.table_provider("items").await.unwrap();
+        let table = provider.downcast_ref::<KvTable>().unwrap();
+
+        let (body_len, last_len) = bodies_filling_one_put(table);
+        for extra in [0, 1] {
+            let puts = store.puts();
+            let result = ctx
+                .sql(&format!(
+                    "INSERT INTO items SELECT value, \
+                     repeat('x', CASE WHEN value <= 17 THEN {body_len} ELSE {} END) \
+                     FROM generate_series(1, 18)",
+                    last_len + extra
+                ))
+                .await
+                .unwrap()
+                .collect()
+                .await;
+            if extra == 0 {
+                result.expect("an INSERT of exactly the byte limit must commit");
+                assert_eq!(store.puts(), puts + 1, "the INSERT must commit in one Put");
+            } else {
+                let error = result.expect_err("an INSERT one byte past the limit must fail");
+                assert!(
+                    matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
+                    "the INSERT must fail with the Store's byte limit: {error}"
+                );
+                assert_eq!(store.puts(), puts, "a rejected INSERT must send no Put");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn insert_of_a_value_over_the_store_limit_sends_nothing() {
+        let store = AckingStore::new(7);
+        let ctx = store.items_context(|builder| builder);
+
+        // The stored row wraps the body, so its value is longer than the limit.
+        let error = ctx
+            .sql(&format!(
+                "INSERT INTO items VALUES (1, repeat('x', {MAX_VALUE_LEN}))"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .expect_err("an INSERT of a value over the Store limit must fail");
+        assert!(
+            matches!(error.find_root(), DataFusionError::Plan(_)),
+            "{error}"
+        );
+        assert_eq!(store.puts(), 0, "a rejected INSERT must send no Put");
+    }
+
+    #[tokio::test]
+    async fn insert_of_a_key_over_a_limit_fails_as_the_writer_does() {
+        let store = AckingStore::new(7);
+        let namespace = StoreKeyPrefix::new(Bytes::from_static(b"ns/")).unwrap();
+        let orders = |client: PrefixedStoreClient, indexes: Vec<IndexSpec>| {
+            let ctx = SqlContext::new(client.clone());
+            let columns = vec![
+                TableColumnConfig::new("id", DataType::Utf8, false),
+                TableColumnConfig::new("tag", DataType::Utf8, false),
+            ];
+            let schema = KvSchema::new(client)
+                .table("orders", columns, vec!["id".into()], indexes)
+                .unwrap();
+            ctx.register_schema(schema).unwrap();
+            ctx
+        };
+        let tag_index = || vec![IndexSpec::new("tag_idx", vec!["tag".into()]).unwrap()];
+
+        for (name, ctx, id_len) in [
+            // The primary key alone is longer than a Store key.
+            ("primary key", orders(store.client(), vec![]), 300),
+            // The base key fits, and the index key that appends it to the tag does not.
+            ("index key", orders(store.client(), tag_index()), 251),
+            // The base key fits a Store key but not the keys the namespace leaves.
+            (
+                "namespace",
+                orders(store.store_client().prefixed(namespace), vec![]),
+                251,
+            ),
+        ] {
+            let error = ctx
+                .sql(&format!(
+                    "INSERT INTO orders VALUES (repeat('i', {id_len}), 't')"
+                ))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .expect_err("an INSERT of a key over a limit must fail");
+            assert!(
+                matches!(error.find_root(), DataFusionError::Plan(_)),
+                "{name}: {error}"
+            );
+            assert_eq!(store.puts(), 0, "a rejected INSERT must send no Put");
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_rejects_a_value_over_the_store_limit_and_uploads_later_rows() {
+        let (_task, url) = exoware_simulator::open_temp()
+            .await
+            .expect("the simulator must start");
+        let client = StoreClient::new(&url).unprefixed();
+        let mut writer = items_schema(client.clone(), &[]).batch_writer();
+        let ctx = SqlContext::new(client.clone());
+        ctx.register_schema(items_schema(client, &[])).unwrap();
+
+        // The stored row wraps the body, so its value is longer than the limit.
+        let error = writer
+            .insert("items", item(1, "x".repeat(MAX_VALUE_LEN)))
+            .map(|_| ())
+            .expect_err("a value over the Store limit must be rejected");
+        assert!(matches!(error, DataFusionError::Plan(_)), "{error}");
+        assert_eq!(writer.pending_entry_count(), 0);
+
+        writer.insert("items", item(2, "b")).unwrap();
+        writer
+            .flush()
+            .await
+            .expect("a row inserted after a rejected row must upload");
+        let batches = ctx
+            .sql("SELECT id FROM items")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, [2]);
+    }
+
+    #[tokio::test]
+    async fn writer_holds_rows_up_to_the_put_entry_limit_and_rejects_the_next_until_flush() {
+        let store = AckingStore::new(7);
+
+        // Each row writes a base entry and two index entries, so the pending rows stop two
+        // entries short of the limit.
+        let mut writer = items_schema(store.client(), &["first", "second"]).batch_writer();
+        let rows = MAX_PUT_ENTRIES / 3;
+        for id in 0..rows {
+            writer.insert("items", item(id as i64, "")).unwrap();
+        }
+        assert_eq!(writer.pending_entry_count(), MAX_PUT_ENTRIES - 2);
+
+        // The next row is rejected whole and leaves the pending rows as they were.
+        let error = writer
+            .insert("items", item(rows as i64, ""))
+            .map(|_| ())
+            .expect_err("a row past the entry limit must be rejected");
+        let DataFusionError::External(root) = &error else {
+            panic!("the row must fail with the Store's entry limit: {error}");
+        };
+        assert_eq!(
+            root.downcast_ref::<PutTooLarge>(),
+            Some(&PutTooLarge {
+                entries: MAX_PUT_ENTRIES + 1,
+                max_entries: MAX_PUT_ENTRIES,
+            }),
+            "{error}"
+        );
+        assert_eq!(writer.pending_entry_count(), MAX_PUT_ENTRIES - 2);
+
+        assert_eq!(writer.flush().await.unwrap(), Some(7));
+        assert_eq!(store.puts(), 1, "the pending rows must commit in one Put");
+        writer.insert("items", item(rows as i64, "")).unwrap();
+        assert_eq!(writer.pending_entry_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn writer_holds_exactly_the_put_byte_limit_until_its_pending_rows_are_flushed() {
+        let store = AckingStore::new(7);
+        let ctx = store.items_context(|builder| builder);
+        let provider = ctx.table_provider("items").await.unwrap();
+        let (body_len, last_len) =
+            bodies_filling_one_put(provider.downcast_ref::<KvTable>().unwrap());
+
+        // An earlier batch whose upload failed stays first in line for the next flush.
+        let mut writer = items_schema(store.client(), &[]).batch_writer();
+        writer.insert("items", item(0, "")).unwrap();
+        let failed = writer.prepare_upload().unwrap().expect("the first row");
+        StoreWriteBatchUpload::mark_upload_failed(&writer, failed, String::new()).await;
+
+        for id in 1..=17 {
+            writer
+                .insert("items", item(id, "x".repeat(body_len)))
+                .unwrap();
+        }
+        let error = writer
+            .insert("items", item(18, "x".repeat(last_len + 1)))
+            .map(|_| ())
+            .expect_err("a row one byte past the limit must be rejected");
+        assert!(
+            matches!(error, DataFusionError::ResourcesExhausted(_)),
+            "the row must fail with the Store's byte limit: {error}"
+        );
+        assert_eq!(writer.pending_entry_count(), 18);
+
+        writer
+            .insert("items", item(18, "x".repeat(last_len)))
+            .unwrap();
+
+        // The first flush retries the failed batch alone, so the pending rows are still full.
+        assert_eq!(writer.flush().await.unwrap(), Some(7));
+        assert_eq!(writer.pending_entry_count(), 18);
+        writer
+            .insert("items", item(19, ""))
+            .map(|_| ())
+            .expect_err("the pending rows must still be full");
+
+        assert_eq!(writer.flush().await.unwrap(), Some(7));
+        assert_eq!(store.puts(), 2, "the pending rows must commit in one Put");
+        writer.insert("items", item(19, "")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_batch_the_store_always_rejects_is_retried_until_the_caller_discards_it() {
+        // This Store accepts fewer entries in one Put than the writer allows.
+        let store = AckingStore {
+            max_entries: Some(1),
+            ..AckingStore::new(7)
+        };
+        let mut writer = items_schema(store.client(), &[]).batch_writer();
+        writer.insert("items", item(1, "a")).unwrap();
+        writer.insert("items", item(2, "b")).unwrap();
+        writer
+            .flush()
+            .await
+            .expect_err("the Store must reject two entries");
+
+        // The rejected batch is retried ahead of the later row and fails again.
+        writer.insert("items", item(3, "c")).unwrap();
+        writer
+            .flush()
+            .await
+            .expect_err("the retry must be rejected");
+        assert_eq!(store.puts(), 2);
+        assert_eq!(writer.pending_entry_count(), 3);
+
+        let rejected = writer
+            .prepare_upload()
+            .unwrap()
+            .expect("the rejected batch");
+        assert_eq!((rejected.request_id(), rejected.entry_count()), (0, 2));
+        drop(rejected);
+        assert_eq!(writer.pending_entry_count(), 1);
+        assert_eq!(writer.flush().await.unwrap(), Some(7));
+        assert_eq!(writer.pending_entry_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn staged_entries_commit_before_a_write_would_pass_a_limit() {
+        let store = AckingStore::new(7);
+        let client = store.client();
+        let key = |id: u8| Key::from(vec![b'k', id]);
+
+        // Seventeen 15 MiB values fit one write, and the eighteenth would pass its byte limit.
+        let value = Bytes::from(vec![0; 15 * 1024 * 1024]);
+        let mut staged = StoreWriteBatch::new();
+        for id in 0..18 {
+            stage_ingest_entry(&client, &mut staged, &key(id), value.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!((store.puts(), staged.len()), (1, 1));
+
+        // A value of exactly the 33,554,432-byte value limit is staged.
+        stage_ingest_entry(
+            &client,
+            &mut staged,
+            &key(18),
+            Bytes::from(vec![0; 33_554_432]),
+        )
+        .await
+        .expect("a value of exactly the Store limit must be staged");
+        assert_eq!((store.puts(), staged.len()), (1, 2));
+
+        // A value one byte over the value limit fits no write. It names the limit and changes
+        // nothing.
+        let error = stage_ingest_entry(
+            &client,
+            &mut staged,
+            &key(19),
+            Bytes::from(vec![0; 33_554_433]),
+        )
+        .await
+        .expect_err("a value over the Store limit must be rejected");
+        assert!(
+            matches!(&error, DataFusionError::Plan(message) if message.contains("limit of one Store value")),
+            "{error}"
+        );
+        assert_eq!((store.puts(), staged.len()), (1, 2));
+
+        // A flush sends what is staged, and an empty batch sends nothing.
+        for _ in 0..2 {
+            flush_ingest_batch(&client, &mut staged).await.unwrap();
+            assert_eq!((store.puts(), staged.len()), (2, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn insert_records_its_commit_as_an_observation() {
+        // Zero is a real commit sequence and is recorded like any other.
+        for sequence_number in [0, 11] {
+            let store = AckingStore::new(sequence_number);
+            let observed_after = async |ctx: &SqlContext, sql: &str| {
+                ctx.sql(sql).await.unwrap().collect().await.unwrap();
+                let session = ctx.read_session();
+                (session.evaluated_sequence(), session.min_sequence_number())
+            };
+
+            // A monotonic session requires the commit for later reads.
+            let ctx = store.items_context(|builder| builder);
+            assert_eq!(
+                observed_after(&ctx, "INSERT INTO items VALUES (1, 'a')").await,
+                (Some(sequence_number), Some(sequence_number))
+            );
+
+            // A fixed session reports the commit and keeps its floor.
+            let fixed = ReadSession::fixed(store.client(), Some(5));
+            let ctx = store.items_context(|builder| builder.with_read_session(fixed));
+            assert_eq!(
+                observed_after(&ctx, "INSERT INTO items VALUES (2, 'b')").await,
+                (Some(sequence_number), Some(5))
+            );
+
+            // An INSERT that writes no rows sends nothing and records nothing.
+            let ctx = store.items_context(|builder| builder);
+            assert_eq!(
+                observed_after(&ctx, "INSERT INTO items SELECT 3, 'c' WHERE false").await,
+                (None, None)
+            );
+            assert_eq!(store.puts(), 2);
+
+            // A DataFusion context without a read session still commits.
+            let plain = DataFusionContext::new();
+            plain
+                .register_table("items", ctx.table_provider("items").await.unwrap())
+                .unwrap();
+            plain
+                .sql("INSERT INTO items VALUES (4, 'd')")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(store.puts(), 3);
+        }
     }
 
     /// Pins the bytes `encode_insert_entries` writes for base rows and for

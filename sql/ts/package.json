@@ -1,6 +1,6 @@
 {
   "name": "@exowarexyz/sql",
-  "version": "2026.9.0",
+  "version": "2026.11.0",
   "description": "Browser client for the Exoware SQL streaming service.",
   "type": "module",
   "license": "(MIT OR Apache-2.0)",
@@ -27,7 +27,7 @@
   ],
   "scripts": {
     "build:proto": "buf generate --template buf.gen.yaml",
-    "build": "npm run build:proto && rm -rf dist && tsc",
+    "build": "rm -rf dist && tsc",
     "lint": "tsc --noEmit",
     "prepublishOnly": "npm run build",
     "test": "npm run build && node --test tests/*.test.mjs"
