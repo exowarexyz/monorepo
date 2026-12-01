@@ -58,7 +58,8 @@ export type PolicyGroupBy = Message<"store.prune.v1.PolicyGroupBy"> & {
   /**
    * Named capture groups from `common.kv.v1.Selector.payload_regex` whose
    * matched bytes are concatenated (length-prefixed) to form each group's
-   * identity. Must not contain duplicates.
+   * identity. Must not contain duplicates. When empty, each matched key is
+   * its own group.
    *
    * @generated from field: repeated string capture_groups = 1;
    */
