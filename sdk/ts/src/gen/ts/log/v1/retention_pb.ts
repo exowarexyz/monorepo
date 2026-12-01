@@ -138,8 +138,8 @@ export const RetentionPolicySchema: GenMessage<RetentionPolicy> = /*@__PURE__*/
  */
 export type SetRetentionRequest = Message<"log.retention.v1.SetRetentionRequest"> & {
   /**
-   * The rule to install. Absent -> clear the rule: the batches already evicted
-   * stay evicted.
+   * The rule to install. Absent -> clear the rule. Clearing a rule does not
+   * bring evicted batches back.
    *
    * @generated from field: log.retention.v1.RetentionPolicy policy = 1;
    */
@@ -180,10 +180,9 @@ export const SetRetentionResponseSchema: GenMessage<SetRetentionResponse> = /*@_
  * Retention over the sequence log that `log.ingest.v1` appends to and
  * `log.stream.v1` serves.
  *
- * Retention is a stored rule. It stays in force until it is replaced or
- * cleared, and as the log grows it evicts whatever falls below the rule's
- * floor. A batch below the floor can stay readable for a while after the
- * floor has passed it.
+ * Retention is a stored rule. As the log grows it evicts whatever falls below
+ * the rule's floor. A batch below the floor can stay readable for a while
+ * after the floor has passed it.
  *
  * Evicted batches surface to `log.stream.v1` subscribers and
  * point-lookups as `OUT_OF_RANGE` with an `ErrorInfo { reason:

@@ -318,9 +318,9 @@ pub trait Log: Sequence {
 
 /// Sequence-log retention capability (`log.retention.v1.SetRetention`).
 pub trait Retention: Send + Sync + 'static {
-    /// Store the retention rule, or clear it with `None`. The rule stays in force until it is
-    /// replaced or cleared, and the batches below its floor are evicted. They can stay readable
-    /// for a while after the call, and clearing a rule does not bring evicted batches back.
+    /// Store the retention rule, or clear it with `None`. The batches below the rule's floor are
+    /// evicted. They can stay readable for a while after the call, and clearing a rule does not
+    /// bring evicted batches back.
     /// Returns the lowest sequence retained under the rule (`None` when the log is empty / no
     /// floor).
     fn set_retention(
