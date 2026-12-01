@@ -330,6 +330,8 @@ pub struct CountingQuery {
     /// Store requests of each kind.
     pub calls: std::sync::Mutex<StoreCalls>,
     overlap: std::sync::Mutex<Option<OverlapGate>>,
+    /// Makes each `GetMany` wait until this many are in flight at once.
+    pub concurrent_get_many: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Barrier>>>,
 }
 
 /// Store requests served by a [`CountingQuery`], by kind.
@@ -366,6 +368,14 @@ impl CountingQuery {
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.update_rows
             .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Require `count` `GetMany` requests to be in flight at once; a test fails by
+    /// timing out if they are not.
+    #[allow(dead_code)]
+    pub fn require_concurrent_get_many(&self, count: usize) {
+        *self.concurrent_get_many.lock().unwrap() =
+            Some(std::sync::Arc::new(tokio::sync::Barrier::new(count)));
     }
 
     /// Require the next `GetMany` and the next range read of `range_family` to
@@ -431,6 +441,21 @@ impl exoware_server::RangeScan for CountingScan {
         }
         Ok(batch)
     }
+
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        target_bytes: usize,
+    ) -> Result<exoware_server::RangeScanBatch, String> {
+        let batch = self
+            .inner
+            .next_batch_bounded(max_items, target_bytes)
+            .await?;
+        if let Some(rows) = &self.update_rows {
+            rows.fetch_add(batch.rows.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(batch)
+    }
 }
 
 impl exoware_server::Sequence for CountingQuery {
@@ -456,6 +481,10 @@ impl exoware_server::Query for CountingQuery {
     ) -> Result<exoware_server::QueryResult<Vec<(bytes::Bytes, Option<bytes::Bytes>)>>, String>
     {
         self.calls.lock().unwrap().get_many += 1;
+        let concurrent = self.concurrent_get_many.lock().unwrap().clone();
+        if let Some(barrier) = concurrent {
+            barrier.wait().await;
+        }
         if let Some(barrier) = self.overlap_barrier(true, None) {
             barrier.wait().await;
         }
@@ -526,6 +555,7 @@ pub async fn counting_store() -> (
         update_rows: Default::default(),
         calls: Default::default(),
         overlap: Default::default(),
+        concurrent_get_many: Default::default(),
     });
     let (store_server, store_url) = spawn_connect_service(exoware_server::connect_stack(
         exoware_server::AppState::new(store),

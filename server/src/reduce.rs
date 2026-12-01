@@ -1800,6 +1800,15 @@ mod tests {
         #[derive(Clone)]
         struct Rows(Vec<(Bytes, Bytes)>);
         impl RangeScan for Rows {
+            // A test double: its pages ignore the byte target.
+            async fn next_batch_bounded(
+                &mut self,
+                max_items: usize,
+                _target_bytes: usize,
+            ) -> Result<crate::RangeScanBatch, String> {
+                self.next_batch(max_items).await
+            }
+
             async fn next_batch(
                 &mut self,
                 max_items: usize,

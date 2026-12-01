@@ -90,17 +90,18 @@ pub trait RangeScan: Send {
         max_items: usize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
 
-    /// Pull a RangeMany page within a row limit and a soft payload-byte target.
-    /// A nonempty cursor must make progress even when its first row exceeds the target.
-    /// Backends that know row sizes while scanning can pack small rows more efficiently.
+    /// Pull a RangeMany page of up to `max_items` rows whose keys and values
+    /// total about `target_bytes`. Stop before the row that would pass the
+    /// target, except that a page always takes its first row, so a cursor makes
+    /// progress when one row exceeds the target. EOF works as in `next_batch`.
+    ///
+    /// The target is what bounds RangeMany's memory, so a backend that cannot
+    /// see row sizes before reading should still return small pages.
     fn next_batch_bounded(
         &mut self,
         max_items: usize,
         target_bytes: usize,
-    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send {
-        let max_row_bytes = exoware_sdk::limits::MAX_KEY_LEN + exoware_sdk::limits::MAX_VALUE_LEN;
-        self.next_batch(max_items.min((target_bytes / max_row_bytes).max(1)))
-    }
+    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
 }
 
 /// Local sequence frontier visible to this process.
