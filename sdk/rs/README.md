@@ -129,8 +129,15 @@ The builder accepts a [custom transport](https://docs.rs/exoware-sdk/latest/exow
 or independent HTTP/2 connection pools through `balanced_http2_transport`.
 Those pools require prior-knowledge h2c for HTTP, where the connection starts
 with HTTP/2 without an upgrade, or HTTP/2 negotiated through ALPN for HTTPS.
-Request timeouts bound unary calls and stream opening, not the lifetime of an
-opened stream.
+
+The default transport has no request timeout until you set one with
+`request_timeout`, so a call on a dead connection can wait forever. A request
+timeout bounds a unary call, the opening of a stream through its first frame,
+and each later wait for the next frame of a query stream. It never ends a
+stream that keeps delivering. An open subscription has no timeout, because one
+with nothing to deliver is healthy. `balanced_http2_transport` detects a dead
+connection under an open subscription with HTTP/2 keepalive pings. The default
+transport does not.
 
 ## Status
 
