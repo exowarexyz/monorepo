@@ -19,8 +19,21 @@ impl KvSchema {
     /// the policy through the same [`exoware_sdk::PrefixedStoreClient`] used to
     /// create this schema.
     ///
-    /// Store pruning does not cascade to secondary indexes. Disable this
-    /// base-row retention policy before adding indexes to the table.
+    /// A Prune request replaces the stored policies as a whole, so send the
+    /// policies of all tables in one request. A stored policy also covers
+    /// versions written later. Pruning is best effort, so old versions can stay
+    /// readable for a while after the request.
+    ///
+    /// Store pruning does not cascade to secondary indexes, so end this policy
+    /// before adding an index to the table. Versions can still disappear for a
+    /// while after a request replaces the policy, so an index added right away
+    /// can hold entries for versions that are gone.
+    ///
+    /// To end the policy, send a request that leaves it out. A request needs at
+    /// least one policy, so if no other policy should stay stored, send one
+    /// with the same scope and
+    /// `RetainPolicy::GreaterThanOrEqual { threshold: 0 }` to keep every
+    /// version.
     pub fn keep_latest_versions_policy(
         &self,
         table_name: &str,

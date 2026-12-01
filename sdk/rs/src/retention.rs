@@ -8,8 +8,9 @@ use anyhow::ensure;
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt, Write};
 
-/// A sequence-log retention rule. Interpreted directly over sequence numbers;
-/// the stream service tracks the live frontier and evicts continuously.
+/// A sequence-log retention rule, interpreted directly over sequence numbers.
+/// Batches below its floor are evicted, and they can stay readable for a
+/// while.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RetentionPolicy {
     /// Keep the newest `count` batches, sliding the retained window forward as
@@ -19,7 +20,8 @@ pub enum RetentionPolicy {
     GreaterThan { threshold: u64 },
     /// Retain sequence numbers greater than or equal to `threshold`.
     GreaterThanOrEqual { threshold: u64 },
-    /// Retain nothing: evict up to the live frontier, continuously.
+    /// Retain nothing. Every batch is below the floor, which follows the
+    /// frontier as the log grows.
     DropAll,
 }
 
