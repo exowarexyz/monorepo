@@ -9,8 +9,7 @@ use std::{num::NonZeroUsize, time::Duration};
 const DEFAULT_INITIAL_BACKOFF_MS: u64 = 50;
 const DEFAULT_MAX_BACKOFF_MS: u64 = 1_000;
 
-// The SDK waits forever on a dead connection unless a request timeout is set, and no retry runs
-// until the request fails.
+// No retry runs until a request fails, so a request on a dead connection has to time out.
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
 // Deterministic validation values contain long zero-filled regions. Zstd keeps

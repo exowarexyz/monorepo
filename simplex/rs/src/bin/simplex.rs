@@ -21,14 +21,8 @@ use commonware_parallel::Sequential;
 use commonware_utils::{non_empty, ordered::Set, N3f1, TestRng};
 use exoware_sdk::{StoreClient, StoreKeyPrefix, StoreWriteBatch, StoreWriteBatchUpload};
 use exoware_simplex::{encode_block_data, keys, Finalized, Notarized, SimplexWriter};
-use std::{
-    num::{NonZeroU32, NonZeroU64},
-    time::Duration,
-};
+use std::num::{NonZeroU32, NonZeroU64};
 use tracing::info;
-
-// Without a request timeout a Store call on a dead connection never returns.
-const STORE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const DEMO_NAMESPACE: &[u8] = b"_EXOWARE_SIMPLEX_DEMO";
 const DEMO_FIXTURE_SEED: u64 = 7;
@@ -273,11 +267,7 @@ async fn seed(
     info!(store_url, interval_secs, "starting simplex seed");
 
     let writer = SimplexWriter::new(
-        StoreClient::builder()
-            .url(store_url)
-            .request_timeout(STORE_REQUEST_TIMEOUT)
-            .build()?
-            .prefixed(StoreKeyPrefix::new(store_prefix)?),
+        StoreClient::new(store_url).prefixed(StoreKeyPrefix::new(store_prefix)?),
     );
     let schemes = demo_schemes();
     let verification_material = schemes[0].identity().encode();

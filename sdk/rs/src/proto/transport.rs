@@ -69,7 +69,7 @@ use tower::{util::BoxCloneSyncService, ServiceExt};
 use tracing::warn;
 
 const DEFAULT_CONNECTIONS_PER_ORIGIN: NonZeroUsize = NonZeroUsize::new(4).unwrap();
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
