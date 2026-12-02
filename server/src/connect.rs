@@ -766,17 +766,20 @@ where
             .into_iter()
             .zip(request.ranges.iter())
             .map(|(scan, range)| Reduction {
-                plan: plans[range.params as usize].clone(),
+                plan: range.params as usize,
                 scan,
             })
             .collect();
-        Ok(connectrpc::Response::stream(reduce_many_frames(
+        let frames = reduce_many_frames(
+            plans,
             reductions,
             result.sequence_number,
             self.state.context.clone(),
             self.state.reduce_many_concurrency,
             FRAME_TARGET_BYTES,
-        )))
+        )
+        .map_err(reduce_error)?;
+        Ok(connectrpc::Response::stream(frames))
     }
 }
 

@@ -1350,9 +1350,14 @@ pub type ReduceManyStream = BoxStream<
     Result<connectrpc::StreamMessage<proto_query::ReduceManyFrame>, ClientError>,
 >;
 
-/// What one range of a `ReduceMany` request must report: `Some(reducers)` for scalar
-/// params, `None` for grouped params.
-type ReduceManyShape = Option<usize>;
+/// What one range of a `ReduceMany` request must report.
+#[derive(Clone, Copy, Debug)]
+enum ReduceManyShape {
+    /// One result with this many values, one per reducer.
+    Scalar { reducers: usize },
+    /// Groups, in any number of results.
+    Grouped,
+}
 
 /// Checks a request's range count and params indexes, and returns the shape of each range.
 fn reduce_many_shapes(
@@ -1376,7 +1381,13 @@ fn reduce_many_shapes(
                     params.len()
                 ))
             })?;
-            Ok(params.group_by.is_empty().then_some(params.reducers.len()))
+            Ok(if params.group_by.is_empty() {
+                ReduceManyShape::Scalar {
+                    reducers: params.reducers.len(),
+                }
+            } else {
+                ReduceManyShape::Grouped
+            })
         })
         .collect()
 }
@@ -1419,17 +1430,19 @@ impl ReduceManyOrder {
                 )));
             }
             match shape {
-                Some(_) if repeat => {
+                ReduceManyShape::Scalar { .. } if repeat => {
                     return Err(ClientError::WireFormat(format!(
                         "scalar range {range} reported more than once"
                     )));
                 }
-                Some(reducers) if result.results.len() != reducers || !result.groups.is_empty() => {
+                ReduceManyShape::Scalar { reducers }
+                    if result.results.len() != reducers || !result.groups.is_empty() =>
+                {
                     return Err(ClientError::WireFormat(format!(
                         "scalar range {range} returned an invalid result shape"
                     )));
                 }
-                None if !result.results.is_empty() => {
+                ReduceManyShape::Grouped if !result.results.is_empty() => {
                     return Err(ClientError::WireFormat(format!(
                         "grouped range {range} returned scalar results"
                     )));

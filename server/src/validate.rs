@@ -346,6 +346,9 @@ pub fn validate_reduce_many_request(
             ));
         }
     }
+    // Every params entry must be used, so the server plans nothing it will not run. With the
+    // cap on ranges, this also caps the params.
+    let mut used = vec![false; request.params.len()];
     for (index, range) in request.ranges.iter().enumerate() {
         validate_key_field(
             "store.query",
@@ -353,7 +356,7 @@ pub fn validate_reduce_many_request(
             range.start,
         )?;
         validate_key_field("store.query", || format!("ranges[{index}].end"), range.end)?;
-        if range.params as usize >= request.params.len() {
+        let Some(used) = used.get_mut(range.params as usize) else {
             return Err(field_error(
                 "store.query",
                 format!("ranges[{index}].params"),
@@ -366,13 +369,8 @@ pub fn validate_reduce_many_request(
                 "reduce_many range must name one of the request's params",
                 [],
             ));
-        }
-    }
-    // Every params entry must be used, so the server plans nothing it will not run. With the
-    // cap on ranges, this also caps the params.
-    let mut used = vec![false; request.params.len()];
-    for range in request.ranges.iter() {
-        used[range.params as usize] = true;
+        };
+        *used = true;
     }
     if let Some(index) = used.iter().position(|used| !used) {
         return Err(reduce_many_params_error(

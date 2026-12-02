@@ -310,26 +310,6 @@ impl ReducePlan {
         )
     }
 
-    fn execute(
-        &self,
-        source: Arc<dyn ExecutionPlan>,
-        context: Arc<TaskContext>,
-    ) -> DfResult<SendableRecordBatchStream> {
-        let stream = self.physical_plan(source)?.execute(0, context)?;
-        let schema = stream.schema();
-
-        // Native temporal kernels can panic on extreme timestamps. Terminate the
-        // request after a panic so operator state is never polled again.
-        let stream = AssertUnwindSafe(stream).catch_unwind().map(|result| {
-            result.unwrap_or_else(|_| {
-                Err(DataFusionError::Internal(
-                    "native Reduce execution panicked".into(),
-                ))
-            })
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
-    }
-
     fn extracted_batch(&self, rows: Vec<ExtractedReductionRow>) -> DfResult<RecordBatch> {
         let row_count = rows.len();
         let mut columns = (0..self.fields.len())
@@ -400,7 +380,7 @@ pub(crate) enum Input {
     /// One of this many ReduceMany reductions that can run at once. Each pulls pages against
     /// its input budget (see [`input_batch_bytes`]). Pages cut by bytes can batch a range's
     /// rows differently than a Reduce would, which can change the last digits of a float sum.
-    Shared(usize),
+    ReduceMany(usize),
 }
 
 /// The byte target of one reduction's input batches, of which `share` reductions can be in
@@ -431,27 +411,73 @@ pub(crate) fn plan_reduce(
     Ok(Arc::new(ReducePlan::new(Arc::new(params), context)?))
 }
 
-/// Run `plan` over `scan`.
-pub(crate) fn run_reduce<S: RangeScan + 'static>(
-    plan: &Arc<ReducePlan>,
-    scan: S,
-    input: Input,
+/// Reduce one partition of `aggregate`'s input.
+fn run_partition(
+    aggregate: &AggregateExec,
+    partition: usize,
     context: Arc<TaskContext>,
-) -> Result<SendableRecordBatchStream, RangeError> {
-    let partition = ReducePartition {
-        scan: Mutex::new(Some(scan)),
-        plan: plan.clone(),
-        input,
-    };
-    let source = StreamingTableExec::try_new(
-        plan.schema.clone(),
-        vec![Arc::new(partition)],
-        None,
-        [],
-        false,
-        None,
-    )?;
-    Ok(plan.execute(Arc::new(source), context)?)
+) -> DfResult<SendableRecordBatchStream> {
+    let stream = aggregate.execute(partition, context)?;
+    let schema = stream.schema();
+
+    // Native temporal kernels can panic on extreme timestamps. Terminate the
+    // request after a panic so operator state is never polled again.
+    let stream = AssertUnwindSafe(stream).catch_unwind().map(|result| {
+        result.unwrap_or_else(|_| {
+            Err(DataFusionError::Internal(
+                "native Reduce execution panicked".into(),
+            ))
+        })
+    });
+    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+}
+
+/// One plan's reductions over several cursors. The cursors are the partitions of one
+/// physical plan, so the plan is built once, not once per cursor. For a small range,
+/// building it costs about as much as reducing the range.
+pub(crate) struct Reductions {
+    /// What every cursor is reduced with.
+    plan: Arc<ReducePlan>,
+    /// Aggregates one partition at a time. Partition `i` reads the cursor given `i`th.
+    aggregate: AggregateExec,
+}
+
+impl Reductions {
+    /// Reductions of `plan` over each of `scans`, which read their cursors as `input` says.
+    pub(crate) fn new<S: RangeScan + 'static>(
+        plan: Arc<ReducePlan>,
+        scans: Vec<S>,
+        input: &Input,
+    ) -> Result<Self, RangeError> {
+        let partitions = scans
+            .into_iter()
+            .map(|scan| -> Arc<dyn PartitionStream> {
+                Arc::new(ReducePartition {
+                    scan: Mutex::new(Some(scan)),
+                    plan: plan.clone(),
+                    input: input.clone(),
+                })
+            })
+            .collect();
+        let source =
+            StreamingTableExec::try_new(plan.schema.clone(), partitions, None, [], false, None)?;
+        let aggregate = plan.physical_plan(Arc::new(source))?;
+        Ok(Self { plan, aggregate })
+    }
+
+    /// The plan every cursor is reduced with.
+    pub(crate) const fn plan(&self) -> &Arc<ReducePlan> {
+        &self.plan
+    }
+
+    /// Start reducing the cursor given `partition`th. Each one can be reduced once.
+    pub(crate) fn run(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream, RangeError> {
+        Ok(run_partition(&self.aggregate, partition, context)?)
+    }
 }
 
 pub(crate) async fn execute_reduce<Q: Query>(
@@ -470,7 +496,8 @@ pub(crate) async fn execute_reduce<Q: Query>(
         .await
         .map_err(RangeError::Backend)?;
     let extra = Arc::new(Mutex::new(QueryExtra::new()));
-    let batches = run_reduce(&plan, scan, Input::Reduce(extra.clone()), context)?;
+    let batches = Reductions::new(plan.clone(), vec![scan], &Input::Reduce(extra.clone()))?
+        .run(0, context)?;
     Ok(ReduceExecution {
         batches,
         extra,
@@ -511,7 +538,7 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
     fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
         let share = match self.input {
             Input::Reduce(_) => 1,
-            Input::Shared(share) => share,
+            Input::ReduceMany(share) => share,
         };
         let state = InputState {
             plan: self.plan.clone(),
@@ -530,7 +557,7 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
             if state.pending.is_empty() && state.extracted.is_none() {
                 let batch = match &state.input {
                     Input::Reduce(_) => state.scan.next_batch(REDUCE_BATCH_ROWS).await,
-                    Input::Shared(_) => {
+                    Input::ReduceMany(_) => {
                         state
                             .scan
                             .next_batch_bounded(REDUCE_BATCH_ROWS, state.batch_bytes)
@@ -1120,7 +1147,11 @@ mod tests {
                 false,
                 None,
             )?;
-            let stream = plan.execute(Arc::new(source), Arc::new(TaskContext::default()))?;
+            let stream = run_partition(
+                &plan.physical_plan(Arc::new(source))?,
+                0,
+                Arc::new(TaskContext::default()),
+            )?;
             let schema = stream.schema();
             let batches = stream.try_collect::<Vec<_>>().await?;
             let mut batch = concat_batches(&schema, &batches).map_err(DataFusionError::from)?;
@@ -1605,7 +1636,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut stream = plan.execute(Arc::new(source), context).unwrap();
+        let mut stream =
+            run_partition(&plan.physical_plan(Arc::new(source)).unwrap(), 0, context).unwrap();
         let actual = stream.next().await.unwrap();
         match expected {
             Err(_) => assert!(
@@ -1925,7 +1957,7 @@ mod tests {
                 count / 8,
                 budget / 4,
                 context.clone(),
-                Input::Shared(4),
+                Input::ReduceMany(4),
             ));
             cases.push((
                 params,

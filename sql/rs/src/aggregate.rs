@@ -1009,7 +1009,17 @@ async fn execute_reduce_many(
             .collect::<Vec<_>>(),
     );
     let jobs = Arc::new(request.jobs);
-    let scalar = source.spec.group_count == 0;
+    // Whether each scalar result must reach the final aggregate as its own one-row batch. The
+    // scalar final aggregate sums a batch with lane-parallel kernels, so batching several
+    // ranges would round a float SUM or AVG differently from adding them in request order.
+    // Only float states round. Counts, integer and decimal sums, MIN and MAX come out the
+    // same however the rows are batched.
+    let one_row_batches = source.spec.group_count == 0
+        && source
+            .schema()
+            .fields()
+            .iter()
+            .any(|field| field.data_type().is_floating());
     let frames = session
         .range_reduce_many_stream(&params, &request.ranges)
         .await
@@ -1033,11 +1043,8 @@ async fn execute_reduce_many(
             // next of its rows to hand out.
             futures::stream::unfold((0, None::<(RecordBatch, usize)>), move |(start, rows)| {
                 let _timer = decode_time.timer();
-                // A scalar result is handed on as its own one-row batch: the scalar final
-                // aggregate sums each batch with lane-parallel kernels, so one batch per job
-                // would round float SUM and AVG differently from adding ranges in request
-                // order. The rows are decoded together and sliced apart, which costs less
-                // than building a batch per row.
+                // One-row batches are sliced from a batch decoded once, which costs less than
+                // building a batch per row.
                 if let Some((batch, row)) = rows {
                     if row < batch.num_rows() {
                         let one = batch.slice(row, 1);
@@ -1051,16 +1058,16 @@ async fn execute_reduce_many(
                 if start == results.len() {
                     return futures::future::ready(None);
                 }
-                // Consecutive results of one job are decoded as one batch. For a grouped job
-                // that batch is handed on whole, since the grouped final aggregate merges rows
-                // one at a time in order, so batching cannot change a result.
+                // Consecutive results of one job are decoded as one batch. The grouped final
+                // aggregate merges rows one at a time in order, so a grouped batch is always
+                // handed on whole.
                 let job_of = |index: usize| range_jobs[results[index].range as usize];
                 let end = (start + 1..results.len())
                     .find(|&index| job_of(index) != job_of(start))
                     .unwrap_or(results.len());
                 let step =
                     match source.decode_reduce_batch(&jobs[job_of(start)], &results[start..end]) {
-                        Ok(batch) if scalar && batch.num_rows() > 0 => {
+                        Ok(batch) if one_row_batches && batch.num_rows() > 0 => {
                             (Ok(batch.slice(0, 1)), (end, Some((batch, 1))))
                         }
                         batch => (batch, (end, None)),

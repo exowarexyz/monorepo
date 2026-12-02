@@ -14,7 +14,7 @@
 
 use crate::{
     connect::{query_detail, reduce_error},
-    reduce::{decode_group, run_reduce, Input, RangeError, ReducePlan, REDUCE_BATCH_ROWS},
+    reduce::{decode_group, Input, RangeError, ReducePlan, Reductions, REDUCE_BATCH_ROWS},
     RangeScan,
 };
 use buffa::Message;
@@ -51,19 +51,19 @@ enum Piece {
 }
 
 /// A piece with the index of its range.
-type Item = (u32, Piece);
+type RangePiece = (u32, Piece);
 /// The pieces of one range, or of every range in request order.
-type Pieces = Pin<Box<dyn Stream<Item = Result<Item, RangeError>> + Send>>;
+type Pieces = Pin<Box<dyn Stream<Item = Result<RangePiece, RangeError>> + Send>>;
 
 /// Whether `item` is the last a reduction sends.
-const fn ends_range(item: &Result<Item, RangeError>) -> bool {
+const fn ends_range(item: &Result<RangePiece, RangeError>) -> bool {
     matches!(item, Err(_) | Ok((_, Piece::Results(..) | Piece::End)))
 }
 
-/// One range of a ReduceMany request with the plan of its params.
+/// One range of a ReduceMany request.
 pub(crate) struct Reduction<S> {
-    /// The plan of the range's params.
-    pub(crate) plan: Arc<ReducePlan>,
+    /// Index of the plan to reduce the range with.
+    pub(crate) plan: usize,
     /// The cursor over the range's rows.
     pub(crate) scan: S,
 }
@@ -76,7 +76,7 @@ fn group_pieces(
     batch: RecordBatch,
     plan: Arc<ReducePlan>,
     target_bytes: usize,
-) -> impl Stream<Item = Result<Item, RangeError>> {
+) -> impl Stream<Item = Result<RangePiece, RangeError>> {
     stream::unfold(0, move |mut row| {
         let mut groups = VecDeque::new();
         let mut bytes = 0;
@@ -103,18 +103,18 @@ fn group_pieces(
     })
 }
 
-/// Decoded results of one reduction: one [`Piece::Results`] for a scalar reduction, or
-/// [`Piece::Groups`] then [`Piece::End`] for a grouped one. `share` is how many reductions
-/// can run at once, and `target_bytes` is the size of a frame.
-fn range_pieces<S: RangeScan + 'static>(
+/// Decoded results of the reduction of one cursor of `reductions`: one [`Piece::Results`]
+/// for a scalar reduction, or [`Piece::Groups`] then [`Piece::End`] for a grouped one.
+/// `target_bytes` is the size of a frame.
+fn range_pieces(
     range: u32,
-    reduction: Reduction<S>,
+    reductions: &Reductions,
+    partition: usize,
     context: Arc<TaskContext>,
-    share: usize,
     target_bytes: usize,
 ) -> Pieces {
-    let Reduction { plan, scan } = reduction;
-    let batches = match run_reduce(&plan, scan, Input::Shared(share), context) {
+    let plan = reductions.plan().clone();
+    let batches = match reductions.run(partition, context) {
         Ok(batches) => batches,
         Err(error) => return Box::pin(stream::once(future::ready(Err(error)))),
     };
@@ -195,7 +195,7 @@ struct InOrder {
 }
 
 impl Stream for InOrder {
-    type Item = Result<Item, RangeError>;
+    type Item = Result<RangePiece, RangeError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -230,22 +230,24 @@ pub(crate) struct ReduceManyFrames {
     /// The sequence number every frame carries.
     sequence_number: u64,
     /// What a full frame could not take.
-    carry: Option<Item>,
+    carry: Option<RangePiece>,
     /// The frame being built, kept while the next result is pending so frames fill up.
     frame: Frame,
     /// Whether the last frame or an error has been sent.
     done: bool,
 }
 
-/// Frames for the reductions of one request, one per range, at `sequence_number`. At most
-/// `concurrency` ranges are started and not yet sent.
+/// Frames for the reductions of one request, one per range, at `sequence_number`. Each
+/// range is reduced with the entry of `plans` it names. At most `concurrency` ranges are
+/// started and not yet sent.
 pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
+    plans: Vec<Arc<ReducePlan>>,
     reductions: Vec<Reduction<S>>,
     sequence_number: u64,
     context: Arc<TaskContext>,
     concurrency: NonZeroUsize,
     target_bytes: usize,
-) -> ReduceManyFrames {
+) -> Result<ReduceManyFrames, RangeError> {
     // One range gains nothing from its own task, and the handoff costs a one-point
     // aggregate about 20 µs on a multi-thread runtime.
     let spawn = reductions.len() > 1 && spawn_reductions();
@@ -253,15 +255,31 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
     // only build reductions that sit idle and register with the memory pool.
     let concurrency = if spawn { concurrency.get() } else { 1 };
     // How many reductions can run at once.
-    let share = concurrency.min(reductions.len());
-    let waiting = reductions
+    let input = Input::ReduceMany(concurrency.min(reductions.len()));
+    // The ranges of one plan are the partitions of one physical plan. `places` is each
+    // range's plan and its partition there.
+    let mut scans = plans.iter().map(|_| Vec::new()).collect::<Vec<_>>();
+    let places = reductions
+        .into_iter()
+        .map(|Reduction { plan, scan }| {
+            scans[plan].push(scan);
+            (plan, scans[plan].len() - 1)
+        })
+        .collect::<Vec<_>>();
+    let plans = plans
+        .into_iter()
+        .zip(scans)
+        .map(|(plan, scans)| Reductions::new(plan, scans, &input).map(Arc::new))
+        .collect::<Result<Vec<_>, _>>()?;
+    let waiting = places
         .into_iter()
         .enumerate()
-        .map(move |(range, reduction)| {
+        .map(move |(range, (plan, partition))| {
             // The server validates at most MAX_REDUCE_MANY_RANGES ranges, so indexes fit.
             let range = range as u32;
             let context = context.clone();
-            let pieces = move || range_pieces(range, reduction, context, share, target_bytes);
+            let reductions = plans[plan].clone();
+            let pieces = move || range_pieces(range, &reductions, partition, context, target_bytes);
             if spawn {
                 spawn_pieces(pieces)
             } else {
@@ -273,7 +291,7 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
         started: VecDeque::new(),
         concurrency,
     };
-    ReduceManyFrames {
+    Ok(ReduceManyFrames {
         items: Box::pin(items),
         sequence_number,
         carry: None,
@@ -282,7 +300,7 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
             ..Default::default()
         },
         done: false,
-    }
+    })
 }
 
 /// A frame being filled, with its byte limit.
@@ -331,7 +349,7 @@ impl Frame {
     }
 
     /// Move what fits of `item` into the frame. Returns what is left.
-    fn fold(&mut self, (range, piece): Item) -> Option<Item> {
+    fn fold(&mut self, (range, piece): RangePiece) -> Option<RangePiece> {
         match piece {
             Piece::End => {
                 // A range with no groups reports once, with none.
@@ -595,12 +613,23 @@ mod tests {
         }
     }
 
-    /// The reductions of `specs`, with cursors that report to `probe`.
-    fn reductions(specs: Vec<Spec>, probe: &Arc<Probe>) -> Vec<Reduction<Cursor>> {
-        specs
+    /// The plans and reductions of `specs`, with cursors that report to `probe`. Specs that
+    /// hold the same plan share its entry.
+    fn reductions(
+        specs: Vec<Spec>,
+        probe: &Arc<Probe>,
+    ) -> (Vec<Arc<ReducePlan>>, Vec<Reduction<Cursor>>) {
+        let mut plans = Vec::<Arc<ReducePlan>>::new();
+        let reductions = specs
             .into_iter()
             .map(|spec| Reduction {
-                plan: spec.plan,
+                plan: plans
+                    .iter()
+                    .position(|plan| Arc::ptr_eq(plan, &spec.plan))
+                    .unwrap_or_else(|| {
+                        plans.push(spec.plan.clone());
+                        plans.len() - 1
+                    }),
                 scan: Cursor {
                     rows: spec.rows.into(),
                     delay: spec.delay,
@@ -611,7 +640,8 @@ mod tests {
                     started: false,
                 },
             })
-            .collect()
+            .collect();
+        (plans, reductions)
     }
 
     /// The frame stream of a request for `specs`.
@@ -621,13 +651,16 @@ mod tests {
         concurrency: usize,
         target_bytes: usize,
     ) -> ReduceManyFrames {
+        let (plans, reductions) = reductions(specs, probe);
         reduce_many_frames(
-            reductions(specs, probe),
+            plans,
+            reductions,
             SEQUENCE,
             Arc::new(TaskContext::default()),
             NonZeroUsize::new(concurrency).unwrap(),
             target_bytes,
         )
+        .unwrap()
     }
 
     /// Runs `test` on a current-thread runtime, where reductions are polled inline, and on a
@@ -728,6 +761,39 @@ mod tests {
                 .extra
                 .is_empty()));
             assert_eq!(probe.dropped.load(Ordering::SeqCst), 5);
+        });
+    }
+
+    #[test]
+    fn ranges_that_share_a_plan_are_reduced_apart() {
+        on_both_runtimes(|_| async {
+            let probe = Arc::new(Probe::default());
+            // Ranges 0, 2 and 3 share one plan, so they are partitions of one physical plan.
+            let shared = count_all();
+            let rows = |count: u32| (0..count).map(|key| row(key, "a")).collect::<Vec<_>>();
+            let specs = vec![
+                spec(shared.clone(), rows(3)),
+                spec(count_by_group(), rows(2)),
+                spec(shared.clone(), rows(0)),
+                spec(shared, rows(5)),
+            ];
+            let frames = reduce(specs, &probe, 4, 16 << 20).collect::<Vec<_>>().await;
+            let results = frames
+                .iter()
+                .flat_map(|frame| frame.as_ref().unwrap().results.iter())
+                .map(|result| {
+                    let counted = result
+                        .results
+                        .iter()
+                        .chain(result.groups.iter().flat_map(|group| group.results.iter()));
+                    (result.range, counted.map(count).collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                results,
+                [(0, vec![3]), (1, vec![2]), (2, vec![0]), (3, vec![5])]
+            );
+            assert_eq!(probe.dropped.load(Ordering::SeqCst), 4);
         });
     }
 
@@ -976,15 +1042,19 @@ mod tests {
         let rows = (0..200)
             .map(|key| row(key, &format!("{key:04}{}", "x".repeat(1000))))
             .collect();
-        let reduction = reductions(vec![spec(count_by_group(), rows)], &probe)
-            .pop()
-            .unwrap();
+        let (mut plans, mut reductions) = reductions(vec![spec(count_by_group(), rows)], &probe);
+        let reductions = Reductions::new(
+            plans.pop().unwrap(),
+            vec![reductions.pop().unwrap().scan],
+            &Input::ReduceMany(1),
+        )
+        .unwrap();
         let target_bytes = 4096;
         let pieces = range_pieces(
             0,
-            reduction,
+            &reductions,
+            0,
             Arc::new(TaskContext::default()),
-            1,
             target_bytes,
         )
         .try_collect::<Vec<_>>()
