@@ -185,18 +185,8 @@ impl LoadBalancedQuery {
         if publication {
             self.publication_reads.fetch_add(1, Ordering::SeqCst);
         }
-        let mut rows = snapshot
-            .rows
-            .range(range.start.clone()..)
-            .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<Vec<_>>();
-        if !range.forward {
-            rows.reverse();
-        }
-        rows.truncate(range.limit);
         MapCursor {
-            rows: rows.into(),
+            rows: common::rows_in_range(&snapshot.rows, range).into(),
             fail_at_end: publication && self.fail_range_at_end.load(Ordering::SeqCst),
         }
     }

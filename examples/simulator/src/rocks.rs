@@ -546,8 +546,9 @@ impl RocksRangeScanState {
 
     /// Reads one page and stops at the range or item limit, or before the row that would pass
     /// `target_bytes` of keys and values (a page always takes its first row). The iterator moves
-    /// only when another row is wanted, so a page that fills and a scan that reaches its limit
-    /// make no step past their last row. Each row is copied once.
+    /// only when another row is wanted, so a page that reaches its row limit or its byte target,
+    /// and a scan that reaches its limit, make no step past their last row. A row that would pass
+    /// the byte target is kept for the next page. Each row is copied once.
     fn next_batch(
         &mut self,
         max_items: usize,
@@ -559,7 +560,7 @@ impl RocksRangeScanState {
 
         let mut batch = Vec::new();
         let mut bytes = 0;
-        while batch.len() < max_items && bytes < target_bytes.max(1) && !self.done {
+        while batch.len() < max_items && (batch.is_empty() || bytes < target_bytes) && !self.done {
             self.advance();
             let iter = &self.iterator.iter;
             let Some((key, value)) = iter.item() else {
@@ -573,7 +574,7 @@ impl RocksRangeScanState {
             }
 
             let row_bytes = key.len() + value.len();
-            if !batch.is_empty() && row_bytes > target_bytes.saturating_sub(bytes) {
+            if !batch.is_empty() && bytes + row_bytes > target_bytes {
                 self.unread = true;
                 break;
             }
@@ -2840,21 +2841,20 @@ impl Query for RocksStore {
         limit: usize,
         forward: bool,
     ) -> Result<RangeScanResult<Self::RangeScan>, String> {
-        let snapshot = Arc::new(OwnedRocksSnapshot::capture(
-            self.db.clone(),
-            &self.frontiers,
-        ));
-        let sequence_number = snapshot.sequence_number;
+        let RangeScanManyResult {
+            mut scans,
+            sequence_number,
+        } = self
+            .range_scan_many(vec![ScanRange {
+                start,
+                end,
+                limit,
+                forward,
+            }])
+            .await?;
+        let scan = scans.pop().ok_or("range_scan_many opened no cursor")?;
         Ok(RangeScanResult {
-            scan: RocksRangeScanCursor::new(
-                snapshot,
-                ScanRange {
-                    start,
-                    end,
-                    limit,
-                    forward,
-                },
-            ),
+            scan,
             sequence_number,
         })
     }
@@ -7599,7 +7599,7 @@ mod tests {
     }
 
     /// A scan moves its iterator only when another row is wanted. A scan that reaches its limit,
-    /// and a page that fills below it by rows or by bytes, make no step past their last row.
+    /// and a page that reaches its row limit or its byte target, make no step past their last row.
     #[tokio::test]
     async fn scan_steps_only_when_another_row_is_wanted() {
         let dir = tempdir().expect("tempdir");

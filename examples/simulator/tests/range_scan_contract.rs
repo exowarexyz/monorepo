@@ -40,7 +40,7 @@ fn scan(
     limit: usize,
     forward: bool,
 ) -> Vec<(Bytes, Bytes)> {
-    let mut cursor = block_on(store.range_scan(
+    let cursor = block_on(store.range_scan(
         Bytes::copy_from_slice(start),
         Bytes::copy_from_slice(end),
         limit,
@@ -48,15 +48,7 @@ fn scan(
     ))
     .expect("open scan")
     .scan;
-    let mut rows = Vec::new();
-    loop {
-        let batch = block_on(cursor.next_batch(usize::MAX)).expect("scan");
-        if batch.rows.is_empty() {
-            break;
-        }
-        rows.extend(batch.rows);
-    }
-    rows
+    drain(cursor, usize::MAX)
 }
 
 fn get_value(store: &RocksStore, key: &[u8]) -> Option<Bytes> {
@@ -355,11 +347,11 @@ fn scan_range(start: &[u8], end: &[u8], limit: usize, forward: bool) -> ScanRang
     }
 }
 
-/// Reads a cursor to its end, one row per pull.
-fn drain(mut cursor: impl RangeScan) -> Vec<(Bytes, Bytes)> {
+/// Reads a cursor to its end, `max_items` rows per pull.
+fn drain(mut cursor: impl RangeScan, max_items: usize) -> Vec<(Bytes, Bytes)> {
     let mut rows = Vec::new();
     loop {
-        let batch = block_on(cursor.next_batch(1)).expect("scan");
+        let batch = block_on(cursor.next_batch(max_items)).expect("scan");
         if batch.rows.is_empty() {
             break;
         }
@@ -381,7 +373,11 @@ fn range_scan_many_honors_each_range() {
         scan_range(b"a", b"c", 0, true),
     ]))
     .expect("open scans");
-    let rows = result.scans.into_iter().map(drain).collect::<Vec<_>>();
+    let rows = result
+        .scans
+        .into_iter()
+        .map(|cursor| drain(cursor, 1))
+        .collect::<Vec<_>>();
     assert_eq!(keys(&rows[0]), [b"a".as_slice(), b"b"]);
     assert_eq!(keys(&rows[1]), [b"c".as_slice(), b"b"]);
     assert!(rows[2].is_empty());
@@ -433,7 +429,11 @@ fn range_scan_many_reads_every_range_from_one_snapshot() {
             (Bytes::from_static(b"d"), Bytes::from_static(b"4")),
         ],
     );
-    let rows = result.scans.into_iter().map(drain).collect::<Vec<_>>();
+    let rows = result
+        .scans
+        .into_iter()
+        .map(|cursor| drain(cursor, 1))
+        .collect::<Vec<_>>();
     assert_eq!(
         rows[0][1],
         (Bytes::from_static(b"b"), Bytes::from_static(b"2"))

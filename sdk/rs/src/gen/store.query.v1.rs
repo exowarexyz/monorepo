@@ -8676,8 +8676,8 @@ pub struct RangeManyRequest {
     )]
     pub min_sequence_number: ::core::option::Option<u64>,
     /// Maximum rows per frame across all ranges. An empty range's report counts
-    /// as one row. The server caps this at 4,096. A frame waits to fill, so a
-    /// smaller value sends rows sooner.
+    /// as one row. The server caps this at 4,096. A smaller value sends rows
+    /// sooner.
     ///
     /// Field 3: `batch_size`
     #[serde(
@@ -23679,8 +23679,8 @@ pub mod __buffa {
             /// Field 2: `min_sequence_number`
             pub min_sequence_number: ::core::option::Option<u64>,
             /// Maximum rows per frame across all ranges. An empty range's report counts
-            /// as one row. The server caps this at 4,096. A frame waits to fill, so a
-            /// smaller value sends rows sooner.
+            /// as one row. The server caps this at 4,096. A smaller value sends rows
+            /// sooner.
             ///
             /// Field 3: `batch_size`
             pub batch_size: u32,
@@ -23998,8 +23998,8 @@ pub mod __buffa {
                 self.0.reborrow().min_sequence_number
             }
             /// Maximum rows per frame across all ranges. An empty range's report counts
-            /// as one row. The server caps this at 4,096. A frame waits to fill, so a
-            /// smaller value sends rows sooner.
+            /// as one row. The server caps this at 4,096. A smaller value sends rows
+            /// sooner.
             ///
             /// Field 3: `batch_size`
             #[must_use]

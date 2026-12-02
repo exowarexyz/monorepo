@@ -78,11 +78,23 @@ test('rangeMany sends the session floor, observes the sequence and checks range 
     expect(session.evaluatedSequence()).toBe(11n);
     expect(result.results).toEqual([[], [{ key: new Uint8Array([9]), value: key }]]);
 
-    results = [{ range: 2, entries: [] }];
+    // The next request carries the sequence the session saw.
+    await session.rangeMany(ranges);
+    expect(floors).toEqual([5n, 11n]);
+});
+
+test('rangeMany rejects a range index outside the request and a range that never reports', async () => {
+    let results = [{ range: 2, entries: [] }];
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield create(RangeManyFrameSchema, { results, detail: { sequenceNumber: 11n } });
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    const ranges = [{ start: key }, { start: key }];
     await expect(session.rangeMany(ranges)).rejects.toThrow('names range 2');
     results = [{ range: 0, entries: [] }];
     await expect(session.rangeMany(ranges)).rejects.toThrow('without reporting range 1');
-    expect(floors).toEqual([5n, 11n, 11n]);
 });
 
 test('rangeMany rejects frames at different sequence numbers', async () => {
@@ -94,6 +106,17 @@ test('rangeMany rejects frames at different sequence numbers', async () => {
     });
     const session = ReadSession.monotonic(new PrefixedStoreClient(client));
     await expect(session.rangeMany([{ start: key }])).rejects.toThrow('sequence number 12');
+});
+
+test('rangeMany fails when the stream fails after a frame', async () => {
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield create(RangeManyFrameSchema, { results: [{ range: 0, entries: [] }], detail: { sequenceNumber: 11n } });
+            throw new ConnectError('cursor failed', Code.Internal);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('cursor failed');
 });
 
 test('rangeMany is unaffected when the caller changes the array after the call', async () => {
@@ -113,6 +136,16 @@ test('rangeMany rejects no ranges and more than 4,096', async () => {
     const session = ReadSession.monotonic(new PrefixedStoreClient(mockClient({})));
     await expect(session.rangeMany([])).rejects.toThrow('got 0');
     await expect(session.rangeMany(new Array(4097))).rejects.toThrow('got 4097');
+});
+
+test('rangeMany rejects a limit or batch size that is not a whole number in range', async () => {
+    const session = ReadSession.monotonic(new PrefixedStoreClient(mockClient({})));
+    for (const limit of [Infinity, -1, 1.5, NaN, 2 ** 32]) {
+        await expect(session.rangeMany([{ start: key, limit }])).rejects.toThrow('ranges[0].limit');
+    }
+    for (const batchSize of [0, 2.5, 2 ** 32]) {
+        await expect(session.rangeMany([{ start: key }], batchSize)).rejects.toThrow('batchSize');
+    }
 });
 
 test('fixed floors are handle-local while observations are shared across clones and clients', async () => {
