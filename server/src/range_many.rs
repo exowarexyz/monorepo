@@ -43,8 +43,6 @@ type Pull<S> = Pin<Box<dyn Future<Output = (u32, S, bool, Result<RangeScanBatch,
 /// in flight, so the rows of one range keep their order. A cursor drops when it reports EOF.
 struct Pulls<S> {
     waiting: std::iter::Enumerate<std::vec::IntoIter<S>>,
-    /// Cursors that returned rows and wait for their next pull. They go before new cursors.
-    ready: VecDeque<(u32, S)>,
     active: FuturesUnordered<Pull<S>>,
     batch_size: usize,
     target_bytes: usize,
@@ -64,17 +62,14 @@ impl<S: RangeScan + 'static> Pulls<S> {
 
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Item, String>>> {
         loop {
-            let live = self.active.len() + self.ready.len() + self.waiting.len();
+            let live = self.active.len() + self.waiting.len();
             let slots = MAX_SCAN_CONCURRENCY.min(live);
             while self.active.len() < slots {
-                if let Some((range, scan)) = self.ready.pop_front() {
-                    self.launch(range, scan, true, slots);
-                } else if let Some((index, scan)) = self.waiting.next() {
-                    // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
-                    self.launch(index as u32, scan, false, slots);
-                } else {
+                let Some((index, scan)) = self.waiting.next() else {
                     break;
-                }
+                };
+                // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
+                self.launch(index as u32, scan, false, slots);
             }
             let Some((range, scan, had_rows, result)) = ready!(self.active.poll_next_unpin(cx))
             else {
@@ -91,7 +86,8 @@ impl<S: RangeScan + 'static> Pulls<S> {
                 }
                 return Poll::Ready(Some(Ok(Item::Empty { range })));
             }
-            self.ready.push_back((range, scan));
+            // The cursor takes back the slot its pull just freed, ahead of waiting cursors.
+            self.launch(range, scan, true, slots);
             return Poll::Ready(Some(Ok(Item::Rows {
                 range,
                 rows: batch.rows.into(),
@@ -122,7 +118,6 @@ pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     RangeManyFrames {
         pulls: Pulls {
             waiting: result.scans.into_iter().enumerate(),
-            ready: VecDeque::new(),
             active: FuturesUnordered::new(),
             batch_size,
             target_bytes,
