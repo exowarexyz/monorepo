@@ -8440,7 +8440,7 @@ pub struct RangeSpec {
         with = "::buffa::json_helpers::bytes",
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
     )]
-    pub start: ::buffa::alloc::vec::Vec<u8>,
+    pub start: ::buffa::bytes::Bytes,
     /// Upper bound of the range, inclusive. Empty means unbounded above.
     ///
     /// Field 2: `end`
@@ -8449,7 +8449,7 @@ pub struct RangeSpec {
         with = "::buffa::json_helpers::bytes",
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
     )]
-    pub end: ::buffa::alloc::vec::Vec<u8>,
+    pub end: ::buffa::bytes::Bytes,
     /// Most rows to return from this range. Unset means no limit.
     ///
     /// Field 3: `limit`
@@ -8576,14 +8576,14 @@ impl ::buffa::Message for RangeSpec {
                     tag,
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
-                ::buffa::types::merge_bytes(&mut self.start, buf)?;
+                self.start = ::buffa::types::decode_bytes_to_bytes(buf)?;
             }
             2u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
-                ::buffa::types::merge_bytes(&mut self.end, buf)?;
+                self.end = ::buffa::types::decode_bytes_to_bytes(buf)?;
             }
             3u32 => {
                 ::buffa::encoding::check_wire_type(
@@ -8609,8 +8609,8 @@ impl ::buffa::Message for RangeSpec {
         ::core::result::Result::Ok(())
     }
     fn clear(&mut self) {
-        self.start.clear();
-        self.end.clear();
+        self.start = ::core::default::Default::default();
+        self.end = ::core::default::Default::default();
         self.limit = ::core::option::Option::None;
         self.mode = ::buffa::EnumValue::from(0);
         self.__buffa_unknown_fields.clear();
@@ -22604,8 +22604,8 @@ pub mod __buffa {
                 use ::buffa::alloc::string::ToString as _;
                 let _ = __buffa_src;
                 ::core::result::Result::Ok(super::super::RangeSpec {
-                    start: (self.start).to_vec(),
-                    end: (self.end).to_vec(),
+                    start: ::buffa::view::bytes_from_source(__buffa_src, self.start),
+                    end: ::buffa::view::bytes_from_source(__buffa_src, self.end),
                     limit: self.limit,
                     mode: self.mode,
                     __buffa_unknown_fields: self

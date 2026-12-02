@@ -85,6 +85,17 @@ test('rangeMany sends the session floor, observes the sequence and checks range 
     expect(floors).toEqual([5n, 11n, 11n]);
 });
 
+test('rangeMany rejects frames at different sequence numbers', async () => {
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield create(RangeManyFrameSchema, { results: [{ range: 0, entries: [] }], detail: { sequenceNumber: 11n } });
+            yield create(RangeManyFrameSchema, { results: [], detail: { sequenceNumber: 12n } });
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('sequence number 12');
+});
+
 test('rangeMany validates against the submitted batch when the caller reuses the array', async () => {
     const client = mockClient({
         rangeMany: async function* () {
