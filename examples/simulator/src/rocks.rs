@@ -560,7 +560,7 @@ impl RocksRangeScanState {
 
         let mut batch = Vec::new();
         let mut bytes = 0;
-        while batch.len() < max_items && bytes < target_bytes.max(1) && !self.done {
+        while batch.len() < max_items && !self.done {
             self.advance();
             let iter = &self.iterator.iter;
             let Some((key, value)) = iter.item() else {
@@ -615,11 +615,7 @@ impl RangeScan for RocksRangeScanCursor {
         max_items: usize,
         target_bytes: usize,
     ) -> Result<RangeScanBatch, String> {
-        // A finished scan answers without a trip to the blocking pool.
-        let Some(state) = self
-            .state
-            .take_if(|state| !matches!(state, CursorState::Open(scan) if scan.done))
-        else {
+        let Some(state) = self.state.take() else {
             return Ok(RangeScanBatch::default());
         };
         let (state, result) = tokio::task::spawn_blocking(move || {
@@ -634,11 +630,12 @@ impl RangeScan for RocksRangeScanCursor {
                 CursorState::Open(scan) => scan,
             };
             let result = scan.next_batch(max_items, target_bytes);
-            (scan, result)
+            // A finished scan drops here, so EOF is answered without a trip to the blocking pool.
+            ((!scan.done).then_some(CursorState::Open(scan)), result)
         })
         .await
         .map_err(|e| format!("range scan task failed: {e}"))?;
-        self.state = Some(CursorState::Open(state));
+        self.state = state;
         result.map(|rows| RangeScanBatch {
             rows,
             extra: QueryExtra::default(),
