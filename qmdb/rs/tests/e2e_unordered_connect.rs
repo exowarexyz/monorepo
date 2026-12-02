@@ -1711,6 +1711,9 @@ async fn test_unordered_get_many_at_batches_found_operations() {
     for key in keys.iter_mut().step_by(2) {
         *key = source.alpha;
     }
+    // The 257th found key is in the second frame of the first operation batch, so a lost frame
+    // shows.
+    keys[512] = source.beta;
     keys.push(source.beta);
     let calls = store_calls(&query, async {
         let values = client.get_many_at(tip, &keys, None).await?;

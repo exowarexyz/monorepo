@@ -91,8 +91,9 @@ pub trait RangeScan: Send {
         target_bytes: usize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
 
-    /// Pull up to `max_items` rows with no byte target. Range and Reduce emit
-    /// `extra` with the response frame built from the same batch.
+    /// Pull up to `max_items` rows with no byte target. `Range` forwards each
+    /// batch's `extra` with its frame. `Reduce` attaches the latest scan
+    /// metadata when it emits aggregate results.
     fn next_batch(
         &mut self,
         max_items: usize,

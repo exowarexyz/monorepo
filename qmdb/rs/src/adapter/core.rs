@@ -187,8 +187,10 @@ pub(crate) async fn load_latest_update_row<F: Family>(
 /// Most operations one `GetMany` request fetches. At the maximum encoded operation size that
 /// is about 64 MiB, which bounds the raw operation bytes held at once.
 const OPERATIONS_PER_REQUEST: usize = 1024;
-/// Most operations one `GetMany` frame holds, about 16 MiB at the maximum operation size.
-const OPERATION_FRAME_ROWS: usize = 256;
+/// Most rows one response frame holds, for both reads. The first frame of update rows then
+/// arrives after this many lookups, not at the end, and a frame of operations is about 16 MiB at
+/// the maximum operation size.
+const FRAME_ROWS: usize = 256;
 
 /// Loads each key's latest operation at `tip` and decodes it with `resolver`.
 /// The reads are at or after the sequence that made the watermark visible.
@@ -247,9 +249,8 @@ where
             })
         })
         .collect::<Result<Vec<_>, QmdbError>>()?;
-    // Each range yields one row or one empty report, so one frame of this size holds them all.
     let rows = session
-        .range_many(&ranges, ranges.len())
+        .range_many(&ranges, FRAME_ROWS)
         .await?
         .collect()
         .await?;
@@ -273,7 +274,7 @@ where
             .map(|hit| &hit.operation_key)
             .collect::<Vec<_>>();
         let operations = session
-            .get_many(&operation_keys, OPERATION_FRAME_ROWS)
+            .get_many(&operation_keys, FRAME_ROWS)
             .await?
             .collect()
             .await?;
