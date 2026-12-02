@@ -3766,8 +3766,8 @@ mod tests {
         let connect = QueryConnect::new(QueryState::new(engine));
         let range = |start: &[u8], end: &[u8], limit: Option<u32>, reverse: bool| {
             exoware_proto::query::RangeSpec {
-                start: start.to_vec(),
-                end: end.to_vec(),
+                start: Bytes::copy_from_slice(start),
+                end: Bytes::copy_from_slice(end),
                 limit,
                 mode: if reverse {
                     exoware_proto::query::TraversalMode::TRAVERSAL_MODE_REVERSE

@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn range_many_rejects_bad_ranges_and_batch_size() {
         let oversized = exoware_proto::query::RangeSpec {
-            end: vec![0u8; 255],
+            end: vec![0u8; 255].into(),
             ..Default::default()
         };
         let error = validate_range_many(&range_many_request_bytes(
