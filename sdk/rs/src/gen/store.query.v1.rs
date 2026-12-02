@@ -8257,7 +8257,9 @@ pub struct RangeFrame {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub results: ::buffa::alloc::vec::Vec<super::super::super::common::kv::v1::Entry>,
-    /// Carries the sequence number, the same in every frame.
+    /// The sequence number is the same in every frame. The metadata reflects the
+    /// query after this frame's rows have been read. For a successful stream,
+    /// the last detail observed by the client contains the final metadata summary.
     ///
     /// Field 2: `detail`
     #[serde(
@@ -22121,7 +22123,9 @@ pub mod __buffa {
                     'a,
                 >,
             >,
-            /// Carries the sequence number, the same in every frame.
+            /// The sequence number is the same in every frame. The metadata reflects the
+            /// query after this frame's rows have been read. For a successful stream,
+            /// the last detail observed by the client contains the final metadata summary.
             ///
             /// Field 2: `detail`
             pub detail: ::buffa::MessageFieldView<
@@ -22434,7 +22438,9 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().results
             }
-            /// Carries the sequence number, the same in every frame.
+            /// The sequence number is the same in every frame. The metadata reflects the
+            /// query after this frame's rows have been read. For a successful stream,
+            /// the last detail observed by the client contains the final metadata summary.
             ///
             /// Field 2: `detail`
             #[must_use]

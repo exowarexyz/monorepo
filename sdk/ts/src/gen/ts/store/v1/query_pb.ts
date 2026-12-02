@@ -1174,7 +1174,9 @@ export type RangeFrame = Message<"store.query.v1.RangeFrame"> & {
   results: Entry[];
 
   /**
-   * Carries the sequence number, the same in every frame.
+   * The sequence number is the same in every frame. The metadata reflects the
+   * query after this frame's rows have been read. For a successful stream,
+   * the last detail observed by the client contains the final metadata summary.
    *
    * @generated from field: store.query.v1.Detail detail = 2;
    */
