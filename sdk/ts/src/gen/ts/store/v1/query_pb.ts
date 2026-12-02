@@ -1191,28 +1191,36 @@ export const RangeFrameSchema: GenMessage<RangeFrame> = /*@__PURE__*/
   messageDesc(file_store_v1_query, 17);
 
 /**
- * One range of a RangeMany request. `start`, `end`, `limit` and `mode` mean
- * what they mean in `RangeRequest`, and `limit` applies to this range only.
+ * One range of a RangeMany request. Its fields mean what they mean in
+ * `RangeRequest`.
  *
  * @generated from message store.query.v1.RangeSpec
  */
 export type RangeSpec = Message<"store.query.v1.RangeSpec"> & {
   /**
+   * Lower bound of the range, inclusive.
+   *
    * @generated from field: bytes start = 1;
    */
   start: Uint8Array;
 
   /**
+   * Upper bound of the range, inclusive. Empty means unbounded above.
+   *
    * @generated from field: bytes end = 2;
    */
   end: Uint8Array;
 
   /**
+   * Most rows to return from this range. Unset means no limit.
+   *
    * @generated from field: optional uint32 limit = 3;
    */
   limit?: number;
 
   /**
+   * Order in which the range's rows are returned.
+   *
    * @generated from field: store.query.v1.TraversalMode mode = 4;
    */
   mode: TraversalMode;
@@ -1237,11 +1245,15 @@ export const RangeSpecSchema: GenMessage<RangeSpec> = /*@__PURE__*/
  */
 export type RangeManyRequest = Message<"store.query.v1.RangeManyRequest"> & {
   /**
+   * The ranges to read. Results name them by their index here.
+   *
    * @generated from field: repeated store.query.v1.RangeSpec ranges = 1;
    */
   ranges: RangeSpec[];
 
   /**
+   * Read a state at or after this sequence number.
+   *
    * @generated from field: optional uint64 min_sequence_number = 2;
    */
   minSequenceNumber?: bigint;
@@ -1263,6 +1275,8 @@ export const RangeManyRequestSchema: GenMessage<RangeManyRequest> = /*@__PURE__*
   messageDesc(file_store_v1_query, 19);
 
 /**
+ * Rows read from one range of a RangeMany request.
+ *
  * @generated from message store.query.v1.RangeManyResult
  */
 export type RangeManyResult = Message<"store.query.v1.RangeManyResult"> & {
@@ -1274,6 +1288,8 @@ export type RangeManyResult = Message<"store.query.v1.RangeManyResult"> & {
   range: number;
 
   /**
+   * Rows of the range, in its traversal order.
+   *
    * @generated from field: repeated common.kv.v1.Entry entries = 2;
    */
   entries: Entry[];
@@ -1287,10 +1303,14 @@ export const RangeManyResultSchema: GenMessage<RangeManyResult> = /*@__PURE__*/
   messageDesc(file_store_v1_query, 20);
 
 /**
+ * One frame of a RangeMany response.
+ *
  * @generated from message store.query.v1.RangeManyFrame
  */
 export type RangeManyFrame = Message<"store.query.v1.RangeManyFrame"> & {
   /**
+   * A range can appear in several results and frames.
+   *
    * @generated from field: repeated store.query.v1.RangeManyResult results = 1;
    */
   results: RangeManyResult[];

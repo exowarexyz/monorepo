@@ -43,9 +43,13 @@ pub struct RangeScanResult<S> {
 /// of [`Query::range_scan`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanRange {
+    /// Lower bound, inclusive.
     pub start: Bytes,
+    /// Upper bound, inclusive. Empty means unbounded above.
     pub end: Bytes,
+    /// Most rows the cursor yields.
     pub limit: usize,
+    /// Whether rows come in ascending key order.
     pub forward: bool,
 }
 

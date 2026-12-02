@@ -425,12 +425,16 @@ message RangeFrame {
   Detail detail = 2;
 }
 
-// One range of a RangeMany request. `start`, `end`, `limit` and `mode` mean
-// what they mean in `RangeRequest`, and `limit` applies to this range only.
+// One range of a RangeMany request. Its fields mean what they mean in
+// `RangeRequest`.
 message RangeSpec {
+  // Lower bound of the range, inclusive.
   bytes start = 1 [(buf.validate.field).bytes.max_len = 254];
+  // Upper bound of the range, inclusive. Empty means unbounded above.
   bytes end = 2 [(buf.validate.field).bytes.max_len = 254];
+  // Most rows to return from this range. Unset means no limit.
   optional uint32 limit = 3;
+  // Order in which the range's rows are returned.
   TraversalMode mode = 4 [(buf.validate.field).enum.defined_only = true];
 }
 
@@ -441,20 +445,26 @@ message RangeSpec {
 // at least one result and a caller can check that none was skipped. A range
 // is complete only when the stream ends.
 message RangeManyRequest {
+  // The ranges to read. Results name them by their index here.
   repeated RangeSpec ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 65536}];
+  // Read a state at or after this sequence number.
   optional uint64 min_sequence_number = 2;
   // Maximum rows per frame across all ranges. An empty range's report counts
   // as one row.
   uint32 batch_size = 3 [(buf.validate.field).uint32.gt = 0];
 }
 
+// Rows read from one range of a RangeMany request.
 message RangeManyResult {
   // Index of the range in `RangeManyRequest.ranges`.
   uint32 range = 1;
+  // Rows of the range, in its traversal order.
   repeated common.kv.v1.Entry entries = 2;
 }
 
+// One frame of a RangeMany response.
 message RangeManyFrame {
+  // A range can appear in several results and frames.
   repeated RangeManyResult results = 1;
   // Carries the sequence number, the same in every frame.
   Detail detail = 2;

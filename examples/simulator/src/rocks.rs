@@ -592,10 +592,12 @@ pub struct RocksRangeScanCursor {
     state: Option<CursorState>,
 }
 
+/// A cursor's scan, before and after its first read.
 enum CursorState {
     /// A cursor creates its scan, and so seeks, on its first read. RangeMany cursors that are
     /// waiting their turn hold no iterator, and the seek runs on the blocking pool.
     Deferred(Arc<OwnedRocksSnapshot>, ScanRange),
+    /// The scan, once created.
     Open(RocksRangeScanState),
 }
 

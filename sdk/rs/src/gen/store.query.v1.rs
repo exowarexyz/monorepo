@@ -8426,12 +8426,14 @@ pub const __RANGE_FRAME_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa
     from_json: ::buffa::type_registry::any_from_json::<RangeFrame>,
     is_wkt: false,
 };
-/// One range of a RangeMany request. `start`, `end`, `limit` and `mode` mean
-/// what they mean in `RangeRequest`, and `limit` applies to this range only.
+/// One range of a RangeMany request. Its fields mean what they mean in
+/// `RangeRequest`.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct RangeSpec {
+    /// Lower bound of the range, inclusive.
+    ///
     /// Field 1: `start`
     #[serde(
         rename = "start",
@@ -8439,6 +8441,8 @@ pub struct RangeSpec {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
     )]
     pub start: ::buffa::alloc::vec::Vec<u8>,
+    /// Upper bound of the range, inclusive. Empty means unbounded above.
+    ///
     /// Field 2: `end`
     #[serde(
         rename = "end",
@@ -8446,6 +8450,8 @@ pub struct RangeSpec {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
     )]
     pub end: ::buffa::alloc::vec::Vec<u8>,
+    /// Most rows to return from this range. Unset means no limit.
+    ///
     /// Field 3: `limit`
     #[serde(
         rename = "limit",
@@ -8453,6 +8459,8 @@ pub struct RangeSpec {
         skip_serializing_if = "::core::option::Option::is_none"
     )]
     pub limit: ::core::option::Option<u32>,
+    /// Order in which the range's rows are returned.
+    ///
     /// Field 4: `mode`
     #[serde(
         rename = "mode",
@@ -8647,6 +8655,8 @@ pub const __RANGE_SPEC_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa:
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct RangeManyRequest {
+    /// The ranges to read. Results name them by their index here.
+    ///
     /// Field 1: `ranges`
     #[serde(
         rename = "ranges",
@@ -8654,6 +8664,8 @@ pub struct RangeManyRequest {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub ranges: ::buffa::alloc::vec::Vec<RangeSpec>,
+    /// Read a state at or after this sequence number.
+    ///
     /// Field 2: `min_sequence_number`
     #[serde(
         rename = "minSequenceNumber",
@@ -8844,6 +8856,7 @@ pub const __RANGE_MANY_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = 
     from_json: ::buffa::type_registry::any_from_json::<RangeManyRequest>,
     is_wkt: false,
 };
+/// Rows read from one range of a RangeMany request.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -8857,6 +8870,8 @@ pub struct RangeManyResult {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u32"
     )]
     pub range: u32,
+    /// Rows of the range, in its traversal order.
+    ///
     /// Field 2: `entries`
     #[serde(
         rename = "entries",
@@ -9009,10 +9024,13 @@ pub const __RANGE_MANY_RESULT_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = :
     from_json: ::buffa::type_registry::any_from_json::<RangeManyResult>,
     is_wkt: false,
 };
+/// One frame of a RangeMany response.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct RangeManyFrame {
+    /// A range can appear in several results and frames.
+    ///
     /// Field 1: `results`
     #[serde(
         rename = "results",
@@ -22478,16 +22496,24 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// One range of a RangeMany request. `start`, `end`, `limit` and `mode` mean
-        /// what they mean in `RangeRequest`, and `limit` applies to this range only.
+        /// One range of a RangeMany request. Its fields mean what they mean in
+        /// `RangeRequest`.
         #[derive(Clone, Debug, Default)]
         pub struct RangeSpecView<'a> {
+            /// Lower bound of the range, inclusive.
+            ///
             /// Field 1: `start`
             pub start: &'a [u8],
+            /// Upper bound of the range, inclusive. Empty means unbounded above.
+            ///
             /// Field 2: `end`
             pub end: &'a [u8],
+            /// Most rows to return from this range. Unset means no limit.
+            ///
             /// Field 3: `limit`
             pub limit: ::core::option::Option<u32>,
+            /// Order in which the range's rows are returned.
+            ///
             /// Field 4: `mode`
             pub mode: ::buffa::EnumValue<super::super::TraversalMode>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
@@ -22774,21 +22800,29 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
+            /// Lower bound of the range, inclusive.
+            ///
             /// Field 1: `start`
             #[must_use]
             pub fn start(&self) -> &'_ [u8] {
                 self.0.reborrow().start
             }
+            /// Upper bound of the range, inclusive. Empty means unbounded above.
+            ///
             /// Field 2: `end`
             #[must_use]
             pub fn end(&self) -> &'_ [u8] {
                 self.0.reborrow().end
             }
+            /// Most rows to return from this range. Unset means no limit.
+            ///
             /// Field 3: `limit`
             #[must_use]
             pub fn limit(&self) -> ::core::option::Option<u32> {
                 self.0.reborrow().limit
             }
+            /// Order in which the range's rows are returned.
+            ///
             /// Field 4: `mode`
             #[must_use]
             pub fn mode(&self) -> ::buffa::EnumValue<super::super::TraversalMode> {
@@ -22833,11 +22867,15 @@ pub mod __buffa {
         /// is complete only when the stream ends.
         #[derive(Clone, Debug, Default)]
         pub struct RangeManyRequestView<'a> {
+            /// The ranges to read. Results name them by their index here.
+            ///
             /// Field 1: `ranges`
             pub ranges: ::buffa::RepeatedView<
                 'a,
                 super::super::__buffa::view::RangeSpecView<'a>,
             >,
+            /// Read a state at or after this sequence number.
+            ///
             /// Field 2: `min_sequence_number`
             pub min_sequence_number: ::core::option::Option<u64>,
             /// Maximum rows per frame across all ranges. An empty range's report counts
@@ -23139,6 +23177,8 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
+            /// The ranges to read. Results name them by their index here.
+            ///
             /// Field 1: `ranges`
             #[must_use]
             pub fn ranges(
@@ -23149,6 +23189,8 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().ranges
             }
+            /// Read a state at or after this sequence number.
+            ///
             /// Field 2: `min_sequence_number`
             #[must_use]
             pub fn min_sequence_number(&self) -> ::core::option::Option<u64> {
@@ -23193,12 +23235,15 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
+        /// Rows read from one range of a RangeMany request.
         #[derive(Clone, Debug, Default)]
         pub struct RangeManyResultView<'a> {
             /// Index of the range in `RangeManyRequest.ranges`.
             ///
             /// Field 1: `range`
             pub range: u32,
+            /// Rows of the range, in its traversal order.
+            ///
             /// Field 2: `entries`
             pub entries: ::buffa::RepeatedView<
                 'a,
@@ -23482,6 +23527,8 @@ pub mod __buffa {
             pub fn range(&self) -> u32 {
                 self.0.reborrow().range
             }
+            /// Rows of the range, in its traversal order.
+            ///
             /// Field 2: `entries`
             #[must_use]
             pub fn entries(
@@ -23525,8 +23572,11 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
+        /// One frame of a RangeMany response.
         #[derive(Clone, Debug, Default)]
         pub struct RangeManyFrameView<'a> {
+            /// A range can appear in several results and frames.
+            ///
             /// Field 1: `results`
             pub results: ::buffa::RepeatedView<
                 'a,
@@ -23841,6 +23891,8 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
+            /// A range can appear in several results and frames.
+            ///
             /// Field 1: `results`
             #[must_use]
             pub fn results(

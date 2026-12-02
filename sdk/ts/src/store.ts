@@ -72,18 +72,21 @@ export interface RangeResult {
     results: RangeResultItem[];
 }
 
-/**
- * One range of a `rangeMany` read, with the bounds, limit and mode of `range`. An absent or empty
- * `end` is unbounded above, and an absent `limit` means no limit.
- */
+/** One range of a `rangeMany` read. */
 export interface RangeSpec {
+    /** Lower bound, inclusive. Absent means from the first key. */
     start?: Uint8Array;
+    /** Upper bound, inclusive. Absent or empty means unbounded above. */
     end?: Uint8Array;
+    /** Most rows to return. Absent means no limit. */
     limit?: number;
+    /** Order in which rows are returned. Forward when absent. */
     mode?: RangeMode;
 }
 
+/** The collected rows of a `rangeMany` read. */
 export interface RangeManyResult {
+    /** Sequence number every range was read at. */
     sequenceNumber: bigint;
     /** Each range's rows, indexed like the request. */
     results: RangeResultItem[][];
@@ -661,6 +664,10 @@ async function performRange(
     }
 }
 
+/**
+ * Sends one RangeMany request and collects each range's rows. Rejects a response that names a
+ * range outside the request or ends without reporting every range.
+ */
 async function performRangeMany(
     client: StoreClient,
     ranges: RangeSpec[],
@@ -1014,6 +1021,7 @@ export class ReadSession {
         );
     }
 
+    /** Read several ranges at one sequence number, at or after the session's floor. */
     async rangeMany(
         ranges: RangeSpec[],
         batchSize: number = 4096,
@@ -1171,6 +1179,7 @@ export class PrefixedStoreClient {
         );
     }
 
+    /** Read several ranges at one sequence number in one `RangeMany` request. */
     async rangeMany(
         ranges: RangeSpec[],
         batchSize: number = 4096,

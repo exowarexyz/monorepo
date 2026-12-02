@@ -355,6 +355,7 @@ fn scan_range(start: &[u8], end: &[u8], limit: usize, forward: bool) -> ScanRang
     }
 }
 
+/// Reads a cursor to its end, one row per pull.
 fn drain(mut cursor: impl RangeScan) -> Vec<(Bytes, Bytes)> {
     let mut rows = Vec::new();
     loop {

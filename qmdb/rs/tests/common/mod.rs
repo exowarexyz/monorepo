@@ -340,6 +340,7 @@ pub struct StoreCalls {
     pub get: usize,
     pub get_many: usize,
     pub range: usize,
+    /// `RangeMany` requests, each counted once whatever its number of ranges.
     pub range_many: usize,
 }
 

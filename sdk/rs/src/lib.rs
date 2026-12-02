@@ -567,6 +567,8 @@ impl PrefixedStoreClient {
         Ok(stream)
     }
 
+    /// Opens a `RangeMany` stream over `ranges`, with keys under this client's prefix. Opening
+    /// the stream and reading its first frame are retried.
     pub(crate) async fn range_many_internal(
         &self,
         ranges: &[RangeSpec],
@@ -1418,16 +1420,20 @@ impl GetManyStream {
     }
 }
 
-/// One range of a `range_many` read, with the bounds, limit and mode of `range`. An empty
-/// `end` is unbounded above, and a `limit` of `usize::MAX` means no limit.
+/// One range of a `range_many` read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RangeSpec {
+    /// Lower bound, inclusive.
     pub start: Key,
+    /// Upper bound, inclusive. Empty means unbounded above.
     pub end: Key,
+    /// Most rows to return. `usize::MAX` means no limit.
     pub limit: usize,
+    /// Order in which rows are returned.
     pub mode: RangeMode,
 }
 
+/// The results of one `RangeMany` frame.
 #[derive(Clone, Debug)]
 pub struct RangeManyChunk {
     /// Rows returned in this stream frame, by index into the requested ranges.
@@ -1436,16 +1442,24 @@ pub struct RangeManyChunk {
     pub detail: Option<proto_query::Detail>,
 }
 
+/// The results of a `RangeMany` request, read one frame at a time.
 pub struct RangeManyStream {
+    /// The response being read.
     stream: ConnectServerStream<
         ProtoErasedResponseBody,
         exoware_proto::query::RangeManyFrameView<'static>,
     >,
+    /// The first frame, read while opening the stream and not yet handed out.
     pending_frame: Option<exoware_proto::query::RangeManyFrame>,
+    /// Whether the stream ended or failed.
     finished: bool,
+    /// Whether each requested range has reported, by index.
     reported: Vec<bool>,
+    /// Where a session records each frame's sequence number.
     observed_sequence: Option<Arc<ObservedSequence>>,
+    /// Prefix removed from returned keys.
     key_prefix: StoreKeyPrefix,
+    /// The client's credential, used to explain authentication errors.
     credential: Credential,
 }
 
@@ -1471,6 +1485,7 @@ impl RangeManyStream {
         }
     }
 
+    /// Reads the next frame and records its sequence number.
     async fn read_frame(&mut self) -> Result<Option<proto_query::RangeManyFrame>, ConnectError> {
         let Some(frame) = self.stream.message().await? else {
             return Ok(None);
@@ -2864,6 +2879,7 @@ impl<'a> Query<'a> {
             .await
     }
 
+    /// Like [`Self::range_many`], reading a store state at or after `min_sequence_number`.
     pub async fn range_many_with_min_sequence_number(
         &self,
         ranges: &[RangeSpec],
@@ -3224,6 +3240,7 @@ impl ReadSession {
             .await
     }
 
+    /// Read several ranges at one sequence number, at or after the session's floor.
     pub async fn range_many(
         &self,
         ranges: &[RangeSpec],
@@ -4016,6 +4033,7 @@ mod tests {
     /// Answers each RangeMany request with an optional data frame and clean EOF.
     #[derive(Clone)]
     struct RangeManyFrameTransport {
+        /// The frame every response carries, if any.
         frame: Option<proto_query::RangeManyFrame>,
     }
 
@@ -4053,6 +4071,7 @@ mod tests {
         }
     }
 
+    /// Opens a `range_many` of `range_count` ranges whose response is `frame`, then a clean end.
     async fn range_many_with_frame(
         frame: Option<proto_query::RangeManyFrame>,
         range_count: usize,
@@ -4076,6 +4095,7 @@ mod tests {
             .await
     }
 
+    /// A result for `range` with one entry per key.
     fn range_many_result(range: u32, keys: &[&[u8]]) -> proto_query::RangeManyResult {
         proto_query::RangeManyResult {
             range,
