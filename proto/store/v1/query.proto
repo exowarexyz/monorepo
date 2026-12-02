@@ -429,7 +429,6 @@ message RangeFrame {
 // what they mean in `RangeRequest`, and `limit` applies to this range only.
 message RangeSpec {
   bytes start = 1 [(buf.validate.field).bytes.max_len = 254];
-  // Empty means unbounded above.
   bytes end = 2 [(buf.validate.field).bytes.max_len = 254];
   optional uint32 limit = 3;
   TraversalMode mode = 4 [(buf.validate.field).enum.defined_only = true];
@@ -449,14 +448,12 @@ message RangeManyRequest {
   uint32 batch_size = 3 [(buf.validate.field).uint32.gt = 0];
 }
 
-// Rows read from one range of a RangeMany request.
 message RangeManyResult {
   // Index of the range in `RangeManyRequest.ranges`.
   uint32 range = 1;
   repeated common.kv.v1.Entry entries = 2;
 }
 
-// A batch of RangeMany results.
 message RangeManyFrame {
   repeated RangeManyResult results = 1;
   // Carries the sequence number, the same in every frame.

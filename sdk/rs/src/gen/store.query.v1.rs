@@ -8439,8 +8439,6 @@ pub struct RangeSpec {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
     )]
     pub start: ::buffa::alloc::vec::Vec<u8>,
-    /// Empty means unbounded above.
-    ///
     /// Field 2: `end`
     #[serde(
         rename = "end",
@@ -8846,7 +8844,6 @@ pub const __RANGE_MANY_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = 
     from_json: ::buffa::type_registry::any_from_json::<RangeManyRequest>,
     is_wkt: false,
 };
-/// Rows read from one range of a RangeMany request.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -9012,7 +9009,6 @@ pub const __RANGE_MANY_RESULT_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = :
     from_json: ::buffa::type_registry::any_from_json::<RangeManyResult>,
     is_wkt: false,
 };
-/// A batch of RangeMany results.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -22488,8 +22484,6 @@ pub mod __buffa {
         pub struct RangeSpecView<'a> {
             /// Field 1: `start`
             pub start: &'a [u8],
-            /// Empty means unbounded above.
-            ///
             /// Field 2: `end`
             pub end: &'a [u8],
             /// Field 3: `limit`
@@ -22785,8 +22779,6 @@ pub mod __buffa {
             pub fn start(&self) -> &'_ [u8] {
                 self.0.reborrow().start
             }
-            /// Empty means unbounded above.
-            ///
             /// Field 2: `end`
             #[must_use]
             pub fn end(&self) -> &'_ [u8] {
@@ -23201,7 +23193,6 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// Rows read from one range of a RangeMany request.
         #[derive(Clone, Debug, Default)]
         pub struct RangeManyResultView<'a> {
             /// Index of the range in `RangeManyRequest.ranges`.
@@ -23534,7 +23525,6 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// A batch of RangeMany results.
         #[derive(Clone, Debug, Default)]
         pub struct RangeManyFrameView<'a> {
             /// Field 1: `results`

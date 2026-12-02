@@ -44,7 +44,6 @@ pub struct RangeScanResult<S> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanRange {
     pub start: Bytes,
-    /// Empty means unbounded above.
     pub end: Bytes,
     pub limit: usize,
     pub forward: bool,
@@ -64,8 +63,7 @@ pub struct RangeScanManyResult<S> {
 pub struct RangeScanBatch {
     /// Rows read by this cursor pull.
     pub rows: Vec<(Bytes, Bytes)>,
-    /// Backend-specific query metadata after reading these rows. RangeMany
-    /// does not send it.
+    /// Backend-specific query metadata after reading these rows.
     pub extra: QueryExtra,
 }
 

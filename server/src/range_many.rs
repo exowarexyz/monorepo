@@ -20,7 +20,6 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Most cursor pulls in flight at once.
 const MAX_SCAN_CONCURRENCY: usize = 4;
 
 /// Bytes counted per row beyond its key and value, for tags and length prefixes. An empty
@@ -43,7 +42,6 @@ type Pull<S> = Pin<Box<dyn Future<Output = (u32, S, bool, Result<RangeScanBatch,
 /// Pulls every cursor to its end, a bounded number at a time. A cursor has at most one pull
 /// in flight, so the rows of one range keep their order. A cursor drops when it reports EOF.
 struct Pulls<S> {
-    /// Cursors not yet pulled, with their range index.
     waiting: std::iter::Enumerate<std::vec::IntoIter<S>>,
     /// Cursors that returned rows and wait for their next pull. They go before new cursors.
     ready: VecDeque<(u32, S)>,
@@ -64,7 +62,6 @@ impl<S: RangeScan + 'static> Pulls<S> {
         }));
     }
 
-    /// The next item, or `None` once every cursor has ended.
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Item, String>>> {
         loop {
             let live = self.active.len() + self.ready.len() + self.waiting.len();
@@ -103,7 +100,6 @@ impl<S: RangeScan + 'static> Pulls<S> {
     }
 }
 
-/// The frame stream of one RangeMany response.
 pub(crate) struct RangeManyFrames<S> {
     pulls: Pulls<S>,
     sequence_number: u64,
@@ -209,7 +205,6 @@ impl Frame {
         }
     }
 
-    /// Take the results, leaving an empty frame.
     fn take(&mut self) -> Vec<RangeManyResult> {
         self.rows = 0;
         self.bytes = 0;
@@ -271,7 +266,6 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
-    /// Pending once, then ready.
     struct YieldOnce(bool);
 
     impl std::future::Future for YieldOnce {

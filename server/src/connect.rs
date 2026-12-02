@@ -1437,7 +1437,6 @@ mod tests {
         range_eof_extra: QueryExtra,
         range_next_count: usize,
         range_batch_limit: Option<usize>,
-        /// Makes `range_scan_many` open one cursor fewer than asked.
         range_many_drops_a_scan: bool,
         query_extra: QueryExtra,
         prune_policy_counts: Vec<usize>,
