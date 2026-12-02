@@ -475,11 +475,10 @@ message ReduceRequest {
   optional uint64 min_sequence_number = 4;
 }
 
-// One range of a ReduceMany request. `start` and `end` are inclusive, as in
+// One range of a ReduceMany request. `start` and `end` mean what they mean in
 // `ReduceRequest`.
-message ReduceManyRange {
+message ReduceRangeSpec {
   bytes start = 1 [(buf.validate.field).bytes.max_len = 254];
-  // Empty means unbounded above.
   bytes end = 2 [(buf.validate.field).bytes.max_len = 254];
   // Index of the params in `ReduceManyRequest.params` to reduce this range with.
   uint32 params = 3;
@@ -498,11 +497,10 @@ message ReduceManyRange {
 // the last range reported may be missing groups.
 message ReduceManyRequest {
   repeated ReduceParams params = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
-  repeated ReduceManyRange ranges = 2 [(buf.validate.field).repeated = {min_items: 1, max_items: 65536}];
+  repeated ReduceRangeSpec ranges = 2 [(buf.validate.field).repeated = {min_items: 1, max_items: 65536}];
   optional uint64 min_sequence_number = 3;
 }
 
-// Reduction results for one range of a ReduceMany request.
 message ReduceManyResult {
   // Index of the range in `ReduceManyRequest.ranges`.
   uint32 range = 1;
@@ -513,7 +511,6 @@ message ReduceManyResult {
   repeated RangeReduceGroup groups = 3;
 }
 
-// A batch of ReduceMany results.
 message ReduceManyFrame {
   repeated ReduceManyResult results = 1;
   // Carries the sequence number, the same in every frame.

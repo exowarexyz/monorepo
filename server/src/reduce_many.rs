@@ -187,7 +187,6 @@ fn spawn_reductions() -> bool {
     Handle::try_current().is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread)
 }
 
-/// The frame stream of one ReduceMany response.
 pub(crate) struct ReduceManyFrames {
     items: Pieces,
     sequence_number: u64,
@@ -325,7 +324,6 @@ impl Frame {
         }
     }
 
-    /// Take the results, leaving an empty frame.
     fn take(&mut self) -> Vec<ReduceManyResult> {
         self.items = 0;
         self.bytes = 0;

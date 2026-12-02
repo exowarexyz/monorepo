@@ -9408,12 +9408,12 @@ pub const __REDUCE_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::bu
     from_json: ::buffa::type_registry::any_from_json::<ReduceRequest>,
     is_wkt: false,
 };
-/// One range of a ReduceMany request. `start` and `end` are inclusive, as in
+/// One range of a ReduceMany request. `start` and `end` mean what they mean in
 /// `ReduceRequest`.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
-pub struct ReduceManyRange {
+pub struct ReduceRangeSpec {
     /// Field 1: `start`
     #[serde(
         rename = "start",
@@ -9421,8 +9421,6 @@ pub struct ReduceManyRange {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
     )]
     pub start: ::buffa::alloc::vec::Vec<u8>,
-    /// Empty means unbounded above.
-    ///
     /// Field 2: `end`
     #[serde(
         rename = "end",
@@ -9443,30 +9441,30 @@ pub struct ReduceManyRange {
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
-impl ::core::fmt::Debug for ReduceManyRange {
+impl ::core::fmt::Debug for ReduceRangeSpec {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("ReduceManyRange")
+        f.debug_struct("ReduceRangeSpec")
             .field("start", &self.start)
             .field("end", &self.end)
             .field("params", &self.params)
             .finish()
     }
 }
-impl ReduceManyRange {
+impl ReduceRangeSpec {
     /// Protobuf type URL for this message, for use with `Any::pack` and
     /// `Any::unpack_if`.
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.ReduceManyRange";
+    pub const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.ReduceRangeSpec";
 }
-::buffa::impl_default_instance!(ReduceManyRange);
-impl ::buffa::MessageName for ReduceManyRange {
+::buffa::impl_default_instance!(ReduceRangeSpec);
+impl ::buffa::MessageName for ReduceRangeSpec {
     const PACKAGE: &'static str = "store.query.v1";
-    const NAME: &'static str = "ReduceManyRange";
-    const FULL_NAME: &'static str = "store.query.v1.ReduceManyRange";
-    const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.ReduceManyRange";
+    const NAME: &'static str = "ReduceRangeSpec";
+    const FULL_NAME: &'static str = "store.query.v1.ReduceRangeSpec";
+    const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.ReduceRangeSpec";
 }
-impl ::buffa::Message for ReduceManyRange {
+impl ::buffa::Message for ReduceRangeSpec {
     /// Returns the total encoded size in bytes.
     ///
     /// Accumulates in `u64` (which cannot overflow for in-memory
@@ -9555,8 +9553,8 @@ impl ::buffa::Message for ReduceManyRange {
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for ReduceManyRange {
-    const PROTO_FQN: &'static str = "store.query.v1.ReduceManyRange";
+impl ::buffa::ExtensionSet for ReduceRangeSpec {
+    const PROTO_FQN: &'static str = "store.query.v1.ReduceRangeSpec";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -9564,7 +9562,7 @@ impl ::buffa::ExtensionSet for ReduceManyRange {
         &mut self.__buffa_unknown_fields
     }
 }
-impl ::buffa::json_helpers::ProtoElemJson for ReduceManyRange {
+impl ::buffa::json_helpers::ProtoElemJson for ReduceRangeSpec {
     fn serialize_proto_json<S: ::serde::Serializer>(
         v: &Self,
         s: S,
@@ -9578,10 +9576,10 @@ impl ::buffa::json_helpers::ProtoElemJson for ReduceManyRange {
     }
 }
 #[doc(hidden)]
-pub const __REDUCE_MANY_RANGE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
-    type_url: "type.googleapis.com/store.query.v1.ReduceManyRange",
-    to_json: ::buffa::type_registry::any_to_json::<ReduceManyRange>,
-    from_json: ::buffa::type_registry::any_from_json::<ReduceManyRange>,
+pub const __REDUCE_RANGE_SPEC_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/store.query.v1.ReduceRangeSpec",
+    to_json: ::buffa::type_registry::any_to_json::<ReduceRangeSpec>,
+    from_json: ::buffa::type_registry::any_from_json::<ReduceRangeSpec>,
     is_wkt: false,
 };
 /// ReduceMany runs one reduction per range, all at one sequence number. Several
@@ -9612,7 +9610,7 @@ pub struct ReduceManyRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
-    pub ranges: ::buffa::alloc::vec::Vec<ReduceManyRange>,
+    pub ranges: ::buffa::alloc::vec::Vec<ReduceRangeSpec>,
     /// Field 3: `min_sequence_number`
     #[serde(
         rename = "minSequenceNumber",
@@ -9807,7 +9805,6 @@ pub const __REDUCE_MANY_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry =
     from_json: ::buffa::type_registry::any_from_json::<ReduceManyRequest>,
     is_wkt: false,
 };
-/// Reduction results for one range of a ReduceMany request.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -10015,7 +10012,6 @@ pub const __REDUCE_MANY_RESULT_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = 
     from_json: ::buffa::type_registry::any_from_json::<ReduceManyResult>,
     is_wkt: false,
 };
-/// A batch of ReduceMany results.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -25076,14 +25072,12 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// One range of a ReduceMany request. `start` and `end` are inclusive, as in
+        /// One range of a ReduceMany request. `start` and `end` mean what they mean in
         /// `ReduceRequest`.
         #[derive(Clone, Debug, Default)]
-        pub struct ReduceManyRangeView<'a> {
+        pub struct ReduceRangeSpecView<'a> {
             /// Field 1: `start`
             pub start: &'a [u8],
-            /// Empty means unbounded above.
-            ///
             /// Field 2: `end`
             pub end: &'a [u8],
             /// Index of the params in `ReduceManyRequest.params` to reduce this range with.
@@ -25092,8 +25086,8 @@ pub mod __buffa {
             pub params: u32,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
-        impl<'a> ::buffa::MessageView<'a> for ReduceManyRangeView<'a> {
-            type Owned = super::super::ReduceManyRange;
+        impl<'a> ::buffa::MessageView<'a> for ReduceRangeSpecView<'a> {
+            type Owned = super::super::ReduceRangeSpec;
             fn decode_view(
                 buf: &'a [u8],
             ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
@@ -25157,7 +25151,7 @@ pub mod __buffa {
             fn to_owned_message(
                 &self,
             ) -> ::core::result::Result<
-                super::super::ReduceManyRange,
+                super::super::ReduceRangeSpec,
                 ::buffa::DecodeError,
             > {
                 self.to_owned_from_source(None)
@@ -25167,13 +25161,13 @@ pub mod __buffa {
                 &self,
                 __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
             ) -> ::core::result::Result<
-                super::super::ReduceManyRange,
+                super::super::ReduceRangeSpec,
                 ::buffa::DecodeError,
             > {
                 #[allow(unused_imports)]
                 use ::buffa::alloc::string::ToString as _;
                 let _ = __buffa_src;
-                ::core::result::Result::Ok(super::super::ReduceManyRange {
+                ::core::result::Result::Ok(super::super::ReduceRangeSpec {
                     start: (self.start).to_vec(),
                     end: (self.end).to_vec(),
                     params: self.params,
@@ -25185,7 +25179,7 @@ pub mod __buffa {
                 })
             }
         }
-        impl<'a> ::buffa::ViewEncode<'a> for ReduceManyRangeView<'a> {
+        impl<'a> ::buffa::ViewEncode<'a> for ReduceRangeSpecView<'a> {
             #[allow(clippy::needless_borrow, clippy::let_and_return)]
             fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
                 #[allow(unused_imports)]
@@ -25235,7 +25229,7 @@ pub mod __buffa {
         /// fields depends on default-omission rules; serializers that require
         /// known map lengths (e.g. `bincode`) will return a runtime error.
         /// Use the owned message type for those formats.
-        impl<'__a> ::serde::Serialize for ReduceManyRangeView<'__a> {
+        impl<'__a> ::serde::Serialize for ReduceRangeSpecView<'__a> {
             fn serialize<__S: ::serde::Serializer>(
                 &self,
                 __s: __S,
@@ -25266,24 +25260,24 @@ pub mod __buffa {
                 __map.end()
             }
         }
-        impl<'a> ::buffa::MessageName for ReduceManyRangeView<'a> {
+        impl<'a> ::buffa::MessageName for ReduceRangeSpecView<'a> {
             const PACKAGE: &'static str = "store.query.v1";
-            const NAME: &'static str = "ReduceManyRange";
-            const FULL_NAME: &'static str = "store.query.v1.ReduceManyRange";
-            const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.ReduceManyRange";
+            const NAME: &'static str = "ReduceRangeSpec";
+            const FULL_NAME: &'static str = "store.query.v1.ReduceRangeSpec";
+            const TYPE_URL: &'static str = "type.googleapis.com/store.query.v1.ReduceRangeSpec";
         }
-        ::buffa::impl_default_view_instance!(ReduceManyRangeView);
-        ::buffa::impl_view_reborrow!(ReduceManyRangeView);
-        /** Self-contained, `'static` owned view of a `ReduceManyRange` message.
+        ::buffa::impl_default_view_instance!(ReduceRangeSpecView);
+        ::buffa::impl_view_reborrow!(ReduceRangeSpecView);
+        /** Self-contained, `'static` owned view of a `ReduceRangeSpec` message.
 
- Wraps [`::buffa::OwnedView`]`<`[`ReduceManyRangeView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+ Wraps [`::buffa::OwnedView`]`<`[`ReduceRangeSpecView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
 
- Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`ReduceManyRangeView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`ReduceRangeSpecView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
         #[derive(Clone, Debug)]
-        pub struct ReduceManyRangeOwnedView(
-            ::buffa::OwnedView<ReduceManyRangeView<'static>>,
+        pub struct ReduceRangeSpecOwnedView(
+            ::buffa::OwnedView<ReduceRangeSpecView<'static>>,
         );
-        impl ReduceManyRangeOwnedView {
+        impl ReduceRangeSpecOwnedView {
             /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
             ///
             /// The view borrows directly from the buffer's data; the buffer is
@@ -25297,7 +25291,7 @@ pub mod __buffa {
                 bytes: ::buffa::bytes::Bytes,
             ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
                 ::core::result::Result::Ok(
-                    ReduceManyRangeOwnedView(::buffa::OwnedView::decode(bytes)?),
+                    ReduceRangeSpecOwnedView(::buffa::OwnedView::decode(bytes)?),
                 )
             }
             /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
@@ -25312,7 +25306,7 @@ pub mod __buffa {
                 opts: &::buffa::DecodeOptions,
             ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
                 ::core::result::Result::Ok(
-                    ReduceManyRangeOwnedView(
+                    ReduceRangeSpecOwnedView(
                         ::buffa::OwnedView::decode_with_options(bytes, opts)?,
                     ),
                 )
@@ -25326,15 +25320,15 @@ pub mod __buffa {
             /// another [`::buffa::DecodeError`] if the re-encoded bytes are
             /// somehow invalid (should not happen for well-formed messages).
             pub fn from_owned(
-                msg: &super::super::ReduceManyRange,
+                msg: &super::super::ReduceRangeSpec,
             ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
                 ::core::result::Result::Ok(
-                    ReduceManyRangeOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                    ReduceRangeSpecOwnedView(::buffa::OwnedView::from_owned(msg)?),
                 )
             }
-            /// Borrow the full [`ReduceManyRangeView`] with its lifetime tied to `&self`.
+            /// Borrow the full [`ReduceRangeSpecView`] with its lifetime tied to `&self`.
             #[must_use]
-            pub fn view(&self) -> &ReduceManyRangeView<'_> {
+            pub fn view(&self) -> &ReduceRangeSpecView<'_> {
                 self.0.reborrow()
             }
             /// Convert to the owned message type.
@@ -25345,7 +25339,7 @@ pub mod __buffa {
             /// whose contract also governs handles converted from a raw
             /// [`::buffa::OwnedView`].
             #[must_use]
-            pub fn to_owned_message(&self) -> super::super::ReduceManyRange {
+            pub fn to_owned_message(&self) -> super::super::ReduceRangeSpec {
                 self.0.to_owned_message()
             }
             /// The underlying bytes buffer.
@@ -25363,8 +25357,6 @@ pub mod __buffa {
             pub fn start(&self) -> &'_ [u8] {
                 self.0.reborrow().start
             }
-            /// Empty means unbounded above.
-            ///
             /// Field 2: `end`
             #[must_use]
             pub fn end(&self) -> &'_ [u8] {
@@ -25378,29 +25370,29 @@ pub mod __buffa {
                 self.0.reborrow().params
             }
         }
-        impl ::core::convert::From<::buffa::OwnedView<ReduceManyRangeView<'static>>>
-        for ReduceManyRangeOwnedView {
-            fn from(inner: ::buffa::OwnedView<ReduceManyRangeView<'static>>) -> Self {
-                ReduceManyRangeOwnedView(inner)
+        impl ::core::convert::From<::buffa::OwnedView<ReduceRangeSpecView<'static>>>
+        for ReduceRangeSpecOwnedView {
+            fn from(inner: ::buffa::OwnedView<ReduceRangeSpecView<'static>>) -> Self {
+                ReduceRangeSpecOwnedView(inner)
             }
         }
-        impl ::core::convert::From<ReduceManyRangeOwnedView>
-        for ::buffa::OwnedView<ReduceManyRangeView<'static>> {
-            fn from(wrapper: ReduceManyRangeOwnedView) -> Self {
+        impl ::core::convert::From<ReduceRangeSpecOwnedView>
+        for ::buffa::OwnedView<ReduceRangeSpecView<'static>> {
+            fn from(wrapper: ReduceRangeSpecOwnedView) -> Self {
                 wrapper.0
             }
         }
-        impl ::core::convert::AsRef<::buffa::OwnedView<ReduceManyRangeView<'static>>>
-        for ReduceManyRangeOwnedView {
-            fn as_ref(&self) -> &::buffa::OwnedView<ReduceManyRangeView<'static>> {
+        impl ::core::convert::AsRef<::buffa::OwnedView<ReduceRangeSpecView<'static>>>
+        for ReduceRangeSpecOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<ReduceRangeSpecView<'static>> {
                 &self.0
             }
         }
-        impl ::buffa::HasMessageView for super::super::ReduceManyRange {
-            type View<'a> = ReduceManyRangeView<'a>;
-            type ViewHandle = ReduceManyRangeOwnedView;
+        impl ::buffa::HasMessageView for super::super::ReduceRangeSpec {
+            type View<'a> = ReduceRangeSpecView<'a>;
+            type ViewHandle = ReduceRangeSpecOwnedView;
         }
-        impl ::serde::Serialize for ReduceManyRangeOwnedView {
+        impl ::serde::Serialize for ReduceRangeSpecOwnedView {
             fn serialize<__S: ::serde::Serializer>(
                 &self,
                 __s: __S,
@@ -25429,7 +25421,7 @@ pub mod __buffa {
             /// Field 2: `ranges`
             pub ranges: ::buffa::RepeatedView<
                 'a,
-                super::super::__buffa::view::ReduceManyRangeView<'a>,
+                super::super::__buffa::view::ReduceRangeSpecView<'a>,
             >,
             /// Field 3: `min_sequence_number`
             pub min_sequence_number: ::core::option::Option<u64>,
@@ -25505,12 +25497,12 @@ pub mod __buffa {
                         let sub = ::buffa::types::borrow_bytes(&mut cur)?;
                         ctx.register_element_memory(
                             ::core::mem::size_of::<
-                                super::super::__buffa::view::ReduceManyRangeView,
+                                super::super::__buffa::view::ReduceRangeSpecView,
                             >(),
                         )?;
                         view.ranges
                             .push(
-                                <super::super::__buffa::view::ReduceManyRangeView as ::buffa::MessageView>::decode_view_ctx(
+                                <super::super::__buffa::view::ReduceRangeSpecView as ::buffa::MessageView>::decode_view_ctx(
                                     sub,
                                     __sub_ctx,
                                 )?,
@@ -25764,7 +25756,7 @@ pub mod __buffa {
                 &self,
             ) -> &::buffa::RepeatedView<
                 '_,
-                super::super::__buffa::view::ReduceManyRangeView<'_>,
+                super::super::__buffa::view::ReduceRangeSpecView<'_>,
             > {
                 &self.0.reborrow().ranges
             }
@@ -25804,7 +25796,6 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// Reduction results for one range of a ReduceMany request.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceManyResultView<'a> {
             /// Index of the range in `ReduceManyRequest.ranges`.
@@ -26202,7 +26193,6 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// A batch of ReduceMany results.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceManyFrameView<'a> {
             /// Field 1: `results`
@@ -27807,9 +27797,9 @@ pub use self::__buffa::view::ReduceRequestView;
 #[doc(inline)]
 pub use self::__buffa::view::ReduceRequestOwnedView;
 #[doc(inline)]
-pub use self::__buffa::view::ReduceManyRangeView;
+pub use self::__buffa::view::ReduceRangeSpecView;
 #[doc(inline)]
-pub use self::__buffa::view::ReduceManyRangeOwnedView;
+pub use self::__buffa::view::ReduceRangeSpecOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::ReduceManyRequestView;
 #[doc(inline)]

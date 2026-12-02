@@ -3,7 +3,6 @@ export const MAX_REQUEST_MESSAGE_BYTES = 256 * 1024 * 1024;
 export const MAX_VALUE_LEN = 32 * 1024 * 1024;
 export const MAX_KEY_LEN = 254;
 export const MAX_RANGE_MANY_RANGES = 65_536;
-/** Most ranges one `ReduceMany` request may reduce. */
 export const MAX_REDUCE_MANY_RANGES = 65_536;
 /** Most params entries one `ReduceMany` request may carry. */
 export const MAX_REDUCE_MANY_PARAMS = 4096;

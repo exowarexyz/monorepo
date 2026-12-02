@@ -3822,7 +3822,7 @@ mod tests {
         let connect = QueryConnect::new(
             QueryState::new(engine.clone()).with_reduce_many_concurrency(NonZeroUsize::MAX),
         );
-        let range = |start: &[u8], end: &[u8], params| exoware_proto::query::ReduceManyRange {
+        let range = |start: &[u8], end: &[u8], params| exoware_proto::query::ReduceRangeSpec {
             start: start.to_vec(),
             end: end.to_vec(),
             params,
@@ -3897,7 +3897,7 @@ mod tests {
             params: vec![count_all_params(), sum_without_expr],
             ranges: vec![
                 Default::default(),
-                exoware_proto::query::ReduceManyRange {
+                exoware_proto::query::ReduceRangeSpec {
                     params: 1,
                     ..Default::default()
                 },

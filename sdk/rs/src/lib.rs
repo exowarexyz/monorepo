@@ -55,8 +55,8 @@ use exoware_proto::{
         query::v1::{
             GetManyRequest as ProtoGetManyRequest, GetRequest as ProtoGetRequest,
             RangeManyRequest as ProtoRangeManyRequest, RangeRequest as ProtoRangeRequest,
-            RangeSpec as ProtoRangeSpec, ReduceManyRange as ProtoReduceManyRange,
-            ReduceManyRequest as ProtoReduceManyRequest, ReduceRequest as ProtoWireReduceRequest,
+            RangeSpec as ProtoRangeSpec, ReduceManyRequest as ProtoReduceManyRequest,
+            ReduceRangeSpec as ProtoReduceRangeSpec, ReduceRequest as ProtoWireReduceRequest,
         },
     },
     to_domain_reduce_response as proto_to_domain_reduce_response,
@@ -844,7 +844,7 @@ impl PrefixedStoreClient {
                 .iter()
                 .map(|range| {
                     let (start, end) = self.encode_store_range(&range.start, &range.end)?;
-                    Ok(ProtoReduceManyRange {
+                    Ok(ProtoReduceRangeSpec {
                         start: start.into(),
                         end: end.into(),
                         // `reduce_many_shapes` checked the index against at most
@@ -4412,6 +4412,39 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.rpc_code(), Some(ErrorCode::Unavailable));
         assert_eq!(transport.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_sends_a_given_minimum_sequence_number() {
+        let body = || reduce_body(&[count_many_frame(&[0], 9)], b"{}");
+        let transport = ReduceTransport::reduce_many([body(), body()]);
+        let client = reduce_test_client(transport.clone());
+        let results = client
+            .query()
+            .range_reduce_many_with_min_sequence_number(&[count_request()], &reduce_ranges(&[0]), 5)
+            .await
+            .unwrap();
+        assert_eq!(results, [vec![Some(KvReducedValue::UInt64(3))]]);
+        let frames = client
+            .query()
+            .range_reduce_many_stream_with_min_sequence_number(
+                &[count_request()],
+                &reduce_ranges(&[0]),
+                7,
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(frames.iter().all(Result::is_ok));
+        let floors = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.min_sequence_number)
+            .collect::<Vec<_>>();
+        assert_eq!(floors, [Some(5), Some(7)]);
     }
 
     #[test]
