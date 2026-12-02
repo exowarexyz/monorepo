@@ -38,7 +38,7 @@ use exoware_sql::{
     sql_stack, CellValue, KvSchema, SqlServer, TableColumnConfig,
 };
 use futures::stream::{FuturesUnordered, StreamExt};
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 type Digest = commonware_cryptography::sha256::Digest;
 type QmdbFamily = mmr::Family;
@@ -549,7 +549,12 @@ async fn test_prefixed_qmdb_uploads_handle_concurrent_inflight_batches_per_insta
             let reader = reader_a.clone();
             async move {
                 reader
-                    .operation_range(latest_a, QmdbLocation::new(0), total_a as u32, None)
+                    .operation_range(
+                        latest_a,
+                        QmdbLocation::new(0),
+                        std::num::NonZeroU32::new(total_a as u32).unwrap(),
+                        None,
+                    )
                     .await
             }
         },
@@ -561,7 +566,12 @@ async fn test_prefixed_qmdb_uploads_handle_concurrent_inflight_batches_per_insta
             let reader = reader_b.clone();
             async move {
                 reader
-                    .operation_range(latest_b, QmdbLocation::new(0), total_b as u32, None)
+                    .operation_range(
+                        latest_b,
+                        QmdbLocation::new(0),
+                        std::num::NonZeroU32::new(total_b as u32).unwrap(),
+                        None,
+                    )
                     .await
             }
         },
@@ -683,7 +693,7 @@ async fn test_prepared_sql_and_qmdb_batches_commit_atomically_with_sequence_rece
                     .operation_range(
                         QmdbLocation::new(5),
                         QmdbLocation::new(0),
-                        expected_len,
+                        std::num::NonZeroU32::new(expected_len).unwrap(),
                         None,
                     )
                     .await
@@ -831,7 +841,9 @@ async fn test_prefixed_prune_composes_selector_and_prunes_cleanly() {
                 encoding: OrderEncoding::U64Be,
             }),
         },
-        retain: RetainPolicy::KeepLatest { count: 1 },
+        retain: RetainPolicy::KeepLatest {
+            count: NonZeroUsize::MIN,
+        },
     };
 
     // The prefixed client turns the [0x07] logical selector into the merged

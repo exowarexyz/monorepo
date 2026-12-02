@@ -217,12 +217,6 @@ impl KvSchema {
         options: IndexBackfillOptions,
         progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<IndexBackfillEvent>>,
     ) -> DataFusionResult<IndexBackfillReport> {
-        if options.row_batch_size == 0 {
-            return Err(DataFusionError::Plan(
-                "index backfill row_batch_size must be > 0".to_string(),
-            ));
-        }
-
         let table = self
             .tables
             .iter()
@@ -641,7 +635,7 @@ mod tests {
             async move {
                 let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
                 let options = IndexBackfillOptions {
-                    row_batch_size: page as usize,
+                    row_batch_size: std::num::NonZeroUsize::new(page as usize).unwrap(),
                     start_cursor,
                 };
                 let result = indexed
@@ -679,7 +673,7 @@ mod tests {
             {
                 let (start, end) = spec.prefix.bounds();
                 let mut stream = session
-                    .range_stream(&start, &end, usize::MAX, 1)
+                    .range_stream(&start, &end, usize::MAX, std::num::NonZeroUsize::MIN)
                     .await
                     .unwrap();
                 let mut values = Vec::new();

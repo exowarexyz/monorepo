@@ -16,6 +16,7 @@ use exoware_sdk::{
         PutTooLarge, INGEST_ERROR_DOMAIN, MAX_PUT_ENTRIES, MAX_VALUE_LEN, PUT_TOO_LARGE_REASON,
     },
 };
+use std::num::NonZeroUsize;
 
 /// Limits enforced before ingest requests reach the backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,15 +189,15 @@ pub fn validate_get_request(
     validate_key_field("store.query", || "key".to_string(), request.key)
 }
 
-/// Validate a Range request and return its range mode.
+/// Validate a Range request and return its range mode and batch size.
 pub fn validate_range_request(
     request: &exoware_proto::store::query::v1::RangeRequestView<'_>,
-) -> Result<RangeMode, ConnectError> {
+) -> Result<(RangeMode, NonZeroUsize), ConnectError> {
     // buf.validate: bytes.max_len = 254
     validate_key_field("store.query", || "start".to_string(), request.start)?;
     validate_key_field("store.query", || "end".to_string(), request.end)?;
     // buf.validate: uint32.gt = 0
-    if request.batch_size == 0 {
+    let Some(batch_size) = NonZeroUsize::new(request.batch_size as usize) else {
         return Err(field_error(
             "store.query",
             "batch_size",
@@ -205,9 +206,9 @@ pub fn validate_range_request(
             "range batch_size must be positive",
             [],
         ));
-    }
+    };
     // buf.validate: enum.defined_only = true
-    parse_range_mode(request.mode).map_err(|RangeModeError::UnknownWireValue(v)| {
+    let mode = parse_range_mode(request.mode).map_err(|RangeModeError::UnknownWireValue(v)| {
         field_error(
             "store.query",
             "mode",
@@ -216,13 +217,15 @@ pub fn validate_range_request(
             "range mode must be TRAVERSAL_MODE_FORWARD (0) or TRAVERSAL_MODE_REVERSE (1)",
             [],
         )
-    })
+    })?;
+    Ok((mode, batch_size))
 }
 
-/// Validate GetMany keys and batch size before opening a backend snapshot.
+/// Validate GetMany keys and batch size before opening a backend snapshot, and
+/// return the batch size.
 pub fn validate_get_many_request(
     request: &exoware_proto::store::query::v1::GetManyRequestView<'_>,
-) -> Result<(), ConnectError> {
+) -> Result<NonZeroUsize, ConnectError> {
     if request.keys.is_empty() {
         return Err(field_error(
             "store.query",
@@ -236,17 +239,16 @@ pub fn validate_get_many_request(
     for (index, key) in request.keys.iter().enumerate() {
         validate_key_field("store.query", || format!("keys[{index}]"), key)?;
     }
-    if request.batch_size == 0 {
-        return Err(field_error(
+    NonZeroUsize::new(request.batch_size as usize).ok_or_else(|| {
+        field_error(
             "store.query",
             "batch_size",
             "batch_size must be greater than 0",
             "INVALID_BATCH_SIZE",
             "get_many batch_size must be positive",
             [],
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 pub fn validate_reduce_request(
@@ -473,7 +475,7 @@ mod tests {
             exoware_proto::store::query::v1::RangeRequestView::decode_view(&bytes).expect("parse");
         assert_eq!(
             validate_range_request(&view).expect("should be valid"),
-            RangeMode::Forward
+            (RangeMode::Forward, NonZeroUsize::new(100).unwrap())
         );
 
         let bytes = range_request_bytes(100, TraversalMode::TRAVERSAL_MODE_REVERSE);
@@ -481,7 +483,7 @@ mod tests {
             exoware_proto::store::query::v1::RangeRequestView::decode_view(&bytes).expect("parse");
         assert_eq!(
             validate_range_request(&view).expect("should be valid"),
-            RangeMode::Reverse
+            (RangeMode::Reverse, NonZeroUsize::new(100).unwrap())
         );
     }
 
@@ -582,7 +584,10 @@ mod tests {
         let bytes = get_many_request_bytes(&[b"a", b"b"], 10);
         let view = exoware_proto::store::query::v1::GetManyRequestView::decode_view(&bytes)
             .expect("parse");
-        validate_get_many_request(&view).expect("should be valid");
+        assert_eq!(
+            validate_get_many_request(&view).expect("should be valid"),
+            NonZeroUsize::new(10).unwrap()
+        );
     }
 
     // -- reduce --

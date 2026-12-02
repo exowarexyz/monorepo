@@ -261,11 +261,14 @@ struct Cursor {
 }
 
 impl RangeScan for Cursor {
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+    async fn next_batch(
+        &mut self,
+        max_items: std::num::NonZeroUsize,
+    ) -> Result<RangeScanBatch, String> {
         let rows = self
             .rows
             .by_ref()
-            .take(max_items)
+            .take(max_items.get())
             .map(|(key, value)| {
                 self.traffic.returned(&key, &value);
                 (key, value)

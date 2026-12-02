@@ -7,7 +7,7 @@ use exoware_sdk::{
     stream_filter::StreamFilter,
     PrefixedStoreClient, RetryConfig, StoreClient,
 };
-use std::time::Duration;
+use std::{num::NonZeroU64, time::Duration};
 
 /// Spawns a local simulator and returns a client for it.
 async fn spawn_client() -> PrefixedStoreClient {
@@ -251,7 +251,9 @@ async fn clear_retention_removes_the_rule() {
     }
     let oldest = client
         .retention()
-        .set_retention(RetentionPolicy::KeepLatest { count: 2 })
+        .set_retention(RetentionPolicy::KeepLatest {
+            count: NonZeroU64::new(2).unwrap(),
+        })
         .await
         .expect("set_retention keep_latest");
     assert_eq!(oldest, Some(3));
@@ -291,7 +293,9 @@ async fn replay_miss_after_retention_returns_batch_evicted() {
     // the oldest retained sequence.
     let oldest = client
         .retention()
-        .set_retention(RetentionPolicy::KeepLatest { count: 10 })
+        .set_retention(RetentionPolicy::KeepLatest {
+            count: NonZeroU64::new(10).unwrap(),
+        })
         .await
         .expect("set_retention keep_latest");
     assert_eq!(oldest, Some(11));
@@ -383,7 +387,9 @@ async fn get_batch_after_keep_latest_evicts_old_but_keeps_new() {
     }
     let oldest = client
         .retention()
-        .set_retention(RetentionPolicy::KeepLatest { count: 10 })
+        .set_retention(RetentionPolicy::KeepLatest {
+            count: NonZeroU64::new(10).unwrap(),
+        })
         .await
         .expect("set_retention keep_latest");
     assert_eq!(oldest, Some(*seqs.last().unwrap() - 9));

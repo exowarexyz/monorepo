@@ -2,36 +2,33 @@ use crate::{
     client::is_transient_ingest_error,
     record::{record_refs, Record},
 };
-use anyhow::{anyhow, bail, ensure};
+use anyhow::anyhow;
 use exoware_sdk::{ClientError, PrefixedStoreClient};
 use rand::RngExt;
-use std::time::Duration;
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    time::Duration,
+};
 
 const MAX_INGEST_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Default number of key/value pairs in one ingest request for validation commands.
-pub(crate) const DEFAULT_INGEST_BATCH_SIZE: usize = 100;
+pub(crate) const DEFAULT_INGEST_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 
 /// Shared ingest retry CLI flags for commands that write through the ingest API.
 #[derive(clap::Args, Clone, Copy, Debug)]
 pub struct IngestRetryArgs {
     /// Max attempts per batch when ingest returns a transient error.
-    #[arg(long = "ingest-retry-attempts", default_value_t = 150)]
-    pub attempts: usize,
+    #[arg(long = "ingest-retry-attempts", default_value = "150")]
+    pub attempts: NonZeroUsize,
     /// Backoff in milliseconds between transient ingest retries.
-    #[arg(long = "ingest-retry-backoff-ms", default_value_t = 200)]
-    pub backoff_ms: u64,
+    #[arg(long = "ingest-retry-backoff-ms", default_value = "200")]
+    pub backoff_ms: NonZeroU64,
 }
 
 impl IngestRetryArgs {
-    pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(self.attempts > 0, "--ingest-retry-attempts must be > 0");
-        ensure!(self.backoff_ms > 0, "--ingest-retry-backoff-ms must be > 0");
-        Ok(())
-    }
-
     pub const fn backoff(&self) -> Duration {
-        Duration::from_millis(self.backoff_ms)
+        Duration::from_millis(self.backoff_ms.get())
     }
 }
 
@@ -88,13 +85,13 @@ fn retry_delay_after_hint(hint: Duration, backoff: Duration, retry_number: u64) 
 pub(crate) async fn ingest_with_retry(
     client: &PrefixedStoreClient,
     records: &[Record],
-    attempts: usize,
+    attempts: NonZeroUsize,
     backoff: Duration,
     label: &str,
 ) -> anyhow::Result<IngestOutcome> {
     let refs = record_refs(records);
     let mut transient_retries = 0u64;
-    for attempt in 1..=attempts {
+    for attempt in 1..=attempts.get() {
         match client.ingest().put_many(&refs).await {
             Ok(sequence_number) => {
                 return Ok(IngestOutcome {
@@ -102,7 +99,7 @@ pub(crate) async fn ingest_with_retry(
                     transient_retries,
                 });
             }
-            Err(err) if is_transient_ingest_error(&err) && attempt < attempts => {
+            Err(err) if is_transient_ingest_error(&err) && attempt < attempts.get() => {
                 transient_retries += 1;
                 let delay = retry_delay_for_error(&err, backoff, transient_retries);
                 tracing::warn!(
@@ -122,7 +119,7 @@ pub(crate) async fn ingest_with_retry(
             }
         }
     }
-    bail!("ingest retry attempts must be > 0")
+    unreachable!("the final attempt returns")
 }
 
 #[cfg(test)]

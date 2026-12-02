@@ -38,7 +38,7 @@ const fn default_workload_generator_version() -> u16 {
 // setting. Parse them with the shared command default; replay still rejects
 // their older generator version before execution.
 const fn default_batch_size() -> usize {
-    crate::ingest::DEFAULT_INGEST_BATCH_SIZE
+    crate::ingest::DEFAULT_INGEST_BATCH_SIZE.get()
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -453,6 +453,7 @@ fn temporary_output_path(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::workload::{KeyDistribution, WorkloadMix};
+    use std::num::{NonZeroU64, NonZeroUsize};
 
     #[derive(Debug, Deserialize)]
     struct ParsedBenchReportJson {
@@ -485,15 +486,15 @@ mod tests {
                         write_ratio: 0.3,
                         scan_ratio: 0.0,
                     },
-                    scan_length: 25,
+                    scan_length: NonZeroUsize::new(25).unwrap(),
                     key_dist: KeyDistribution::Uniform,
-                    latest_window: 5_000,
+                    latest_window: NonZeroU64::new(5_000).unwrap(),
                     latest_prob: 0.9,
                     zipf_theta: 0.99,
                 },
                 key_len: 48,
                 value_size: crate::value::DEFAULT_VALUE_SIZE,
-                batch_size: crate::ingest::DEFAULT_INGEST_BATCH_SIZE,
+                batch_size: crate::ingest::DEFAULT_INGEST_BATCH_SIZE.get(),
                 keyspace_layout_version: crate::keyspace::KEYSPACE_LAYOUT_VERSION,
                 value_generator_version: crate::value::VALUE_GENERATOR_VERSION,
                 workload_generator_version: crate::workload::WORKLOAD_GENERATOR_VERSION,
@@ -742,7 +743,7 @@ mod tests {
 
         assert_eq!(
             parsed.config.batch_size,
-            crate::ingest::DEFAULT_INGEST_BATCH_SIZE
+            crate::ingest::DEFAULT_INGEST_BATCH_SIZE.get()
         );
     }
 

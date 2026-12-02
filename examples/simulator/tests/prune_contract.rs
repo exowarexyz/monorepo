@@ -17,7 +17,10 @@ use exoware_sdk::{
 };
 use exoware_server::{Log, Prune, Query, RangeScan, Retention, Sequence};
 use exoware_simulator::RocksStore;
-use std::future::Future;
+use std::{
+    future::Future,
+    num::{NonZeroU64, NonZeroUsize},
+};
 use tempfile::tempdir;
 
 const TEST_PREFIX: u8 = 1;
@@ -169,7 +172,9 @@ fn keys_keep_latest_deletes_old_versions_without_advancing_sequence() {
 
     apply_prune(
         &store,
-        &[version_policy(RetainPolicy::KeepLatest { count: 1 })],
+        &[version_policy(RetainPolicy::KeepLatest {
+            count: NonZeroUsize::MIN,
+        })],
     );
     store.compact_state();
 
@@ -197,7 +202,9 @@ fn key_prune_is_idempotent_when_reapplied() {
             (v3.clone(), Bytes::from_static(b"v3")),
         ],
     );
-    let policy = version_policy(RetainPolicy::KeepLatest { count: 1 });
+    let policy = version_policy(RetainPolicy::KeepLatest {
+        count: NonZeroUsize::MIN,
+    });
     let rows = |store: &RocksStore| [&v1, &v2, &v3].map(|key| get_value(store, key));
     let pruned = [None, None, Some(Bytes::from_static(b"v3"))];
 
@@ -345,7 +352,12 @@ fn retention_keep_latest_tracks_frontier_continuously() {
 
     // Against frontier 3 the rule keeps the newest two batches as soon as the call returns.
     assert_eq!(
-        set_retention(&store, RetentionPolicy::KeepLatest { count: 2 }),
+        set_retention(
+            &store,
+            RetentionPolicy::KeepLatest {
+                count: NonZeroU64::new(2).unwrap()
+            }
+        ),
         Some(2)
     );
     assert!(!has_batch(&store, 1));
@@ -429,7 +441,12 @@ fn retention_clear_stops_the_cutoff_moving() {
     put_one(&store, b"c", b"3");
 
     assert_eq!(
-        set_retention(&store, RetentionPolicy::KeepLatest { count: 2 }),
+        set_retention(
+            &store,
+            RetentionPolicy::KeepLatest {
+                count: NonZeroU64::new(2).unwrap()
+            }
+        ),
         Some(2)
     );
     assert!(!has_batch(&store, 1));
@@ -466,11 +483,18 @@ fn keys_prune_and_retention_compose() {
         // Prune keeps only the newest key version; retention keeps only the newest log batch.
         apply_prune(
             &store,
-            &[version_policy(RetainPolicy::KeepLatest { count: 1 })],
+            &[version_policy(RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            })],
         );
         store.compact_state();
         assert_eq!(
-            set_retention(&store, RetentionPolicy::KeepLatest { count: 1 }),
+            set_retention(
+                &store,
+                RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::MIN
+                }
+            ),
             Some(last)
         );
 
@@ -553,7 +577,9 @@ fn keep_latest_prunes_replayed_versions_after_reopen() {
 
         apply_prune(
             &store,
-            &[version_policy(RetainPolicy::KeepLatest { count: 1 })],
+            &[version_policy(RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            })],
         );
         store.compact_state();
         assert!(get_value(&store, &v1).is_none());
@@ -745,7 +771,9 @@ fn range_cursor_keeps_its_rows_across_a_pruning_compaction() {
     let mut cursor = block_on(store.range_scan(start.clone(), end.clone(), usize::MAX, true))
         .expect("open scan")
         .scan;
-    let first = block_on(cursor.next_batch(1)).expect("first page").rows;
+    let first = block_on(cursor.next_batch(NonZeroUsize::MIN))
+        .expect("first page")
+        .rows;
     assert_eq!(first[0].0, keys[0]);
 
     apply_prune(&store, &[version_policy(RetainPolicy::DropAll)]);
@@ -754,12 +782,12 @@ fn range_cursor_keeps_its_rows_across_a_pruning_compaction() {
     let mut fresh = block_on(store.range_scan(start, end, usize::MAX, true))
         .expect("open scan")
         .scan;
-    assert!(block_on(fresh.next_batch(usize::MAX))
+    assert!(block_on(fresh.next_batch(NonZeroUsize::MAX))
         .expect("fresh scan")
         .rows
         .is_empty());
 
-    let rest = block_on(cursor.next_batch(usize::MAX))
+    let rest = block_on(cursor.next_batch(NonZeroUsize::MAX))
         .expect("later pages")
         .rows;
     let rest: Vec<&Bytes> = rest.iter().map(|(key, _)| key).collect();

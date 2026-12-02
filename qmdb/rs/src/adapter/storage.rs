@@ -13,12 +13,24 @@ use commonware_storage::{
     },
     qmdb::current::{grafting, proof::required_chunks},
 };
-use exoware_sdk::{keys::Key, RangeMode, ReadSession};
+use exoware_sdk::{keys::Key, ClientError, RangeMode, ReadSession};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     marker::PhantomData,
+    num::NonZeroUsize,
     sync::Arc,
 };
+
+/// Collects the present rows for `keys`. An empty slice needs no Store request.
+pub(crate) async fn get_many_rows(
+    session: &ReadSession,
+    keys: &[&Key],
+) -> Result<HashMap<Key, Bytes>, ClientError> {
+    let Some(batch_size) = NonZeroUsize::new(keys.len()) else {
+        return Ok(HashMap::new());
+    };
+    session.get_many(keys, batch_size).await?.collect().await
+}
 
 pub(crate) struct KvMerkleStorage<'a, F: Family, D> {
     pub(crate) session: &'a ReadSession,
@@ -87,19 +99,12 @@ async fn load_node_rows<F: Family>(
     session: &ReadSession,
     positions: &[Position<F>],
 ) -> Result<Vec<Option<Bytes>>, merkle::Error<F>> {
-    if positions.is_empty() {
-        return Ok(Vec::new());
-    }
     let keys = positions
         .iter()
         .map(|&position| encode_node_key(position))
         .collect::<Vec<_>>();
     let refs = keys.iter().collect::<Vec<_>>();
-    let rows = session
-        .get_many(&refs, keys.len())
-        .await
-        .map_err(|error| crate::error::store_read_error(error, "exoware-qmdb node fetch failed"))?
-        .collect()
+    let rows = get_many_rows(session, &refs)
         .await
         .map_err(|error| crate::error::store_read_error(error, "exoware-qmdb node fetch failed"))?;
     Ok(keys.iter().map(|key| rows.get(key).cloned()).collect())

@@ -12,7 +12,9 @@ use crate::{
         core,
         operation_range::root,
         read_cache::{ReadCache, RootContext},
-        storage::{load_proof_nodes, tail_chunk, BitmapTail, ProofBitmap, ProofNodes},
+        storage::{
+            get_many_rows, load_proof_nodes, tail_chunk, BitmapTail, ProofBitmap, ProofNodes,
+        },
     },
     proof::{KeyValueProof, VerifiedKeyValue},
     QmdbError,
@@ -26,6 +28,7 @@ use commonware_storage::{
     qmdb::current::proof::{constant::OperationProof, required_chunks, OpsRootWitness, RangeProof},
 };
 use exoware_sdk::{RangeMode, ReadSession};
+use futures::TryFutureExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -105,7 +108,7 @@ async fn load_current_tip<F: Graftable, H: Hasher, const N: usize>(
         Ok::<_, QmdbError>((index, chunk))
     }));
     let (mut rows, tail) = futures::try_join!(
-        async { Ok::<_, QmdbError>(session.get_many(&keys, keys.len()).await?.collect().await?) },
+        get_many_rows(session, &keys).map_err(QmdbError::from),
         load_tail,
     )?;
 

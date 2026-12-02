@@ -215,7 +215,7 @@ async fn get_many_returns_found_and_missing() {
 
     let stream = client
         .query()
-        .get_many(&[&ka, &kb, &kc], 100)
+        .get_many(&[&ka, &kb, &kc], std::num::NonZeroUsize::new(100).unwrap())
         .await
         .expect("get_many");
     let map = stream.collect().await.expect("collect");
@@ -509,7 +509,12 @@ async fn range_stream_collects_all() {
 
     let stream = client
         .query()
-        .range_stream(&key(b"xa"), &key(b"xd"), 100, 2)
+        .range_stream(
+            &key(b"xa"),
+            &key(b"xd"),
+            100,
+            std::num::NonZeroUsize::new(2).unwrap(),
+        )
         .await
         .expect("range_stream");
     let rows = stream.collect().await.expect("collect");

@@ -3,7 +3,11 @@ use anyhow::{ensure, Context};
 use clap::ValueEnum;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
-use std::{ops::Range, sync::Arc};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    ops::Range,
+    sync::Arc,
+};
 
 /// Default seed used when the caller does not provide one.
 pub const DEFAULT_BENCH_SEED: u64 = 0x5eed_c0de;
@@ -54,11 +58,11 @@ pub struct WorkloadSpec {
     /// Operation mix used by every worker.
     pub mix: WorkloadMix,
     /// Maximum number of physical rows returned by a generated scan.
-    pub scan_length: usize,
+    pub scan_length: NonZeroUsize,
     /// Distribution used when selecting existing-key indexes.
     pub key_dist: KeyDistribution,
     /// Width of the recency window used by latest-biased sampling.
-    pub latest_window: u64,
+    pub latest_window: NonZeroU64,
     /// Probability of sampling from the latest window.
     pub latest_prob: f64,
     /// Skew parameter used by Zipfian sampling.
@@ -143,9 +147,9 @@ impl WorkloadSpec {
     /// Constructs and validates a workload spec from normalized inputs.
     pub fn new(
         mix: WorkloadMix,
-        scan_length: usize,
+        scan_length: NonZeroUsize,
         key_dist: KeyDistribution,
-        latest_window: u64,
+        latest_window: NonZeroU64,
         latest_prob: f64,
         zipf_theta: f64,
     ) -> anyhow::Result<Self> {
@@ -175,7 +179,6 @@ impl WorkloadSpec {
             (0.0..=1.0).contains(&self.mix.scan_ratio),
             "scan_ratio must be in [0, 1]"
         );
-        ensure!(self.scan_length > 0, "scan_length must be > 0");
         ensure!(
             (0.0..=1.0).contains(&self.latest_prob),
             "latest_prob must be in [0, 1]"
@@ -184,7 +187,6 @@ impl WorkloadSpec {
             self.zipf_theta > 0.0 && self.zipf_theta < 1.0,
             "zipf_theta must be in (0, 1)"
         );
-        ensure!(self.latest_window > 0, "latest_window must be > 0");
         ensure!(
             approx_eq(
                 self.mix.read_ratio + self.mix.write_ratio + self.mix.scan_ratio,
@@ -203,8 +205,8 @@ impl WorkerPlan {
         seed: u64,
         worker_id: u64,
         spec: WorkloadSpec,
-        worker_count: usize,
-        write_batch_size: usize,
+        worker_count: NonZeroUsize,
+        write_batch_size: NonZeroUsize,
     ) -> Self {
         Self::with_zipf_sampler(seed, worker_id, spec, None, worker_count, write_batch_size)
     }
@@ -214,16 +216,16 @@ impl WorkerPlan {
         worker_id: u64,
         spec: WorkloadSpec,
         zipf_sampler: Option<Arc<ZipfSampler>>,
-        worker_count: usize,
-        write_batch_size: usize,
+        worker_count: NonZeroUsize,
+        write_batch_size: NonZeroUsize,
     ) -> Self {
         Self {
             rng: worker_rng(seed, worker_id),
             spec,
             zipf_sampler,
             worker_id,
-            worker_count: u64::try_from(worker_count).unwrap_or(u64::MAX).max(1),
-            write_batch_size: u64::try_from(write_batch_size).unwrap_or(u64::MAX).max(1),
+            worker_count: u64::try_from(worker_count.get()).unwrap_or(u64::MAX),
+            write_batch_size: u64::try_from(write_batch_size.get()).unwrap_or(u64::MAX),
             successful_write_batches: Vec::new(),
             next_write_batch: 0,
         }
@@ -277,7 +279,7 @@ impl WorkerPlan {
 
             return Operation::Scan {
                 start,
-                limit: self.spec.scan_length,
+                limit: self.spec.scan_length.get(),
             };
         }
 
@@ -449,7 +451,7 @@ impl WorkerPlan {
                     self.prior_written_key_index(initial_keys, window.last_write_number)
                 })
                 .unwrap_or_else(|| initial_keys.saturating_sub(1));
-            latest_key.saturating_sub(self.spec.latest_window.saturating_sub(1))
+            latest_key.saturating_sub(self.spec.latest_window.get() - 1)
         } else {
             0
         };
@@ -552,7 +554,7 @@ pub fn worker_rng(base_seed: u64, worker_id: u64) -> rand::rngs::StdRng {
 /// Splits a total operation count across workers with deterministic remainder placement.
 pub fn worker_operation_count(
     total_ops: u64,
-    concurrency: usize,
+    concurrency: NonZeroUsize,
     worker_id: usize,
 ) -> anyhow::Result<u64> {
     let range = worker_index_range(total_ops, concurrency, worker_id)?;
@@ -562,16 +564,15 @@ pub fn worker_operation_count(
 /// Splits a logical index range across workers with deterministic remainder placement.
 pub fn worker_index_range(
     total_indices: u64,
-    concurrency: usize,
+    concurrency: NonZeroUsize,
     worker_id: usize,
 ) -> anyhow::Result<Range<u64>> {
-    ensure!(concurrency > 0, "concurrency must be > 0");
     ensure!(
-        worker_id < concurrency,
+        worker_id < concurrency.get(),
         "worker_id must be less than concurrency"
     );
 
-    let concurrency = concurrency as u64;
+    let concurrency = concurrency.get() as u64;
     let base = total_indices / concurrency;
     let remainder = total_indices % concurrency;
     let worker_id = worker_id as u64;
@@ -583,18 +584,17 @@ pub fn worker_index_range(
 /// Returns the concrete key index for one worker's deterministic write sequence.
 pub fn worker_write_index(
     initial_keys: u64,
-    concurrency: usize,
+    concurrency: NonZeroUsize,
     worker_id: usize,
     write_number: u64,
 ) -> anyhow::Result<u64> {
-    ensure!(concurrency > 0, "concurrency must be > 0");
     ensure!(
-        worker_id < concurrency,
+        worker_id < concurrency.get(),
         "worker_id must be less than concurrency"
     );
 
     let offset = write_number
-        .checked_mul(concurrency as u64)
+        .checked_mul(concurrency.get() as u64)
         .and_then(|offset| offset.checked_add(worker_id as u64))
         .context("worker write index overflow")?;
     initial_keys
@@ -612,6 +612,10 @@ mod tests {
     use rand::{RngExt, SeedableRng};
     use std::collections::HashSet;
 
+    fn nz(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).unwrap()
+    }
+
     fn sample_spec() -> WorkloadSpec {
         WorkloadSpec::new(
             WorkloadMix {
@@ -619,9 +623,9 @@ mod tests {
                 write_ratio: 0.1,
                 scan_ratio: 0.5,
             },
-            25,
+            nz(25),
             KeyDistribution::Uniform,
-            5_000,
+            NonZeroU64::new(5_000).unwrap(),
             0.9,
             0.99,
         )
@@ -638,9 +642,15 @@ mod tests {
     ) -> Vec<Vec<Operation>> {
         (0..concurrency)
             .map(|worker| {
-                let worker_ops = worker_operation_count(total_ops, concurrency, worker).unwrap();
-                let mut plan =
-                    WorkerPlan::new(seed, worker as u64, spec, concurrency, write_batch_size);
+                let worker_ops =
+                    worker_operation_count(total_ops, nz(concurrency), worker).unwrap();
+                let mut plan = WorkerPlan::new(
+                    seed,
+                    worker as u64,
+                    spec,
+                    nz(concurrency),
+                    nz(write_batch_size),
+                );
                 let mut write_batch = 0;
                 (0..worker_ops)
                     .map(|_| {
@@ -723,11 +733,11 @@ mod tests {
         let window = 100;
         let spec = WorkloadSpec {
             key_dist: KeyDistribution::Latest,
-            latest_window: window,
+            latest_window: NonZeroU64::new(window).unwrap(),
             latest_prob: 1.0,
             ..sample_spec()
         };
-        let mut plan = WorkerPlan::new(7, 0, spec, 1, 1);
+        let mut plan = WorkerPlan::new(7, 0, spec, nz(1), nz(1));
 
         for _ in 0..1_000 {
             let idx = plan.sample_key_index(max);
@@ -747,7 +757,7 @@ mod tests {
                 key_dist,
                 ..sample_spec()
             };
-            let mut plan = WorkerPlan::new(11, 0, spec, 1, 1);
+            let mut plan = WorkerPlan::new(11, 0, spec, nz(1), nz(1));
 
             for _ in 0..1_000 {
                 let idx = plan.sample_key_index(500);
@@ -780,7 +790,7 @@ mod tests {
             key_dist: KeyDistribution::Zipfian,
             ..sample_spec()
         };
-        let mut plan = WorkerPlan::new(11, 0, spec, 1, 1);
+        let mut plan = WorkerPlan::new(11, 0, spec, nz(1), nz(1));
 
         assert!((0..10_000).any(|_| plan.sample_key_index(2) == 1));
     }
@@ -821,8 +831,8 @@ mod tests {
             ..sample_spec()
         };
         let sampler = Arc::new(ZipfSampler::new(100, spec.zipf_theta));
-        let first = WorkerPlan::with_zipf_sampler(1, 0, spec, Some(sampler.clone()), 2, 1);
-        let second = WorkerPlan::with_zipf_sampler(1, 1, spec, Some(sampler), 2, 1);
+        let first = WorkerPlan::with_zipf_sampler(1, 0, spec, Some(sampler.clone()), nz(2), nz(1));
+        let second = WorkerPlan::with_zipf_sampler(1, 1, spec, Some(sampler), nz(2), nz(1));
 
         assert!(Arc::ptr_eq(
             first.zipf_sampler.as_ref().expect("sampler is set"),
@@ -838,7 +848,7 @@ mod tests {
                 zipf_theta: theta,
                 ..sample_spec()
             };
-            let mut plan = WorkerPlan::new(11, 0, spec, 1, 1);
+            let mut plan = WorkerPlan::new(11, 0, spec, nz(1), nz(1));
             assert!(
                 (0..10_000).any(|_| plan.sample_key_index(4) == 3),
                 "last key was not sampled for theta={theta}"
@@ -849,7 +859,7 @@ mod tests {
     #[test]
     fn worker_operation_count_distributes_remainder_to_first_workers() {
         let counts: Vec<u64> = (0..4)
-            .map(|worker| worker_operation_count(10, 4, worker).unwrap())
+            .map(|worker| worker_operation_count(10, nz(4), worker).unwrap())
             .collect();
         assert_eq!(counts, vec![3, 3, 2, 2]);
     }
@@ -857,7 +867,7 @@ mod tests {
     #[test]
     fn worker_index_ranges_balance_remainder() {
         let ranges: Vec<Range<u64>> = (0..4)
-            .map(|worker| worker_index_range(7, 4, worker).unwrap())
+            .map(|worker| worker_index_range(7, nz(4), worker).unwrap())
             .collect();
         assert_eq!(ranges, vec![0..2, 2..4, 4..6, 6..7]);
     }
@@ -867,7 +877,7 @@ mod tests {
         let indexes: Vec<u64> = (0..4)
             .flat_map(|worker| {
                 (0..3).map(move |write_number| {
-                    worker_write_index(100, 4, worker, write_number).unwrap()
+                    worker_write_index(100, nz(4), worker, write_number).unwrap()
                 })
             })
             .collect();
@@ -883,8 +893,8 @@ mod tests {
             let worker_count = 2;
             let write_batch_size = 3;
             let mut plans = [
-                WorkerPlan::new(42, 0, spec, worker_count, write_batch_size),
-                WorkerPlan::new(42, 1, spec, worker_count, write_batch_size),
+                WorkerPlan::new(42, 0, spec, nz(worker_count), nz(write_batch_size)),
+                WorkerPlan::new(42, 1, spec, nz(worker_count), nz(write_batch_size)),
             ];
             let mut writes = [0u64; 2];
             let mut operations = vec![Vec::new(), Vec::new()];
@@ -895,8 +905,8 @@ mod tests {
                     Operation::Write => {
                         let write_batch = writes[worker];
                         let write_number = write_batch * write_batch_size as u64;
-                        let index =
-                            worker_write_index(100, worker_count, worker, write_number).unwrap();
+                        let index = worker_write_index(100, nz(worker_count), worker, write_number)
+                            .unwrap();
                         plans[worker]
                             .record_write_result(write_batch, true)
                             .unwrap();
@@ -916,9 +926,9 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.0,
             },
-            1,
+            nz(1),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
@@ -938,8 +948,8 @@ mod tests {
     #[test]
     fn worker_plan_is_replayable_for_same_seed_and_worker() {
         let spec = sample_spec();
-        let mut a = WorkerPlan::new(42, 0, spec, 4, 100);
-        let mut b = WorkerPlan::new(42, 0, spec, 4, 100);
+        let mut a = WorkerPlan::new(42, 0, spec, nz(4), nz(100));
+        let mut b = WorkerPlan::new(42, 0, spec, nz(4), nz(100));
         let ops_a: Vec<Operation> = (0..32).map(|_| a.next_operation(1_000)).collect();
         let ops_b: Vec<Operation> = (0..32).map(|_| b.next_operation(1_000)).collect();
         assert_eq!(ops_a, ops_b);
@@ -949,9 +959,9 @@ mod tests {
     fn same_workload_config_and_seed_replays_logical_operations() {
         let spec = WorkloadSpec::new(
             resolve_mix(Scenario::ScanHeavy, None, None, None).unwrap(),
-            32,
+            nz(32),
             KeyDistribution::Latest,
-            1_000,
+            NonZeroU64::new(1_000).unwrap(),
             0.8,
             0.99,
         )
@@ -967,8 +977,8 @@ mod tests {
     #[test]
     fn worker_plan_differs_across_workers() {
         let spec = sample_spec();
-        let mut a = WorkerPlan::new(42, 0, spec, 4, 100);
-        let mut b = WorkerPlan::new(42, 1, spec, 4, 100);
+        let mut a = WorkerPlan::new(42, 0, spec, nz(4), nz(100));
+        let mut b = WorkerPlan::new(42, 1, spec, nz(4), nz(100));
         let ops_a: Vec<Operation> = (0..32).map(|_| a.next_operation(1_000)).collect();
         let ops_b: Vec<Operation> = (0..32).map(|_| b.next_operation(1_000)).collect();
         assert_ne!(ops_a, ops_b);
@@ -982,9 +992,9 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.0,
             },
-            25,
+            nz(25),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
@@ -994,7 +1004,7 @@ mod tests {
 
         // Late reads must target prior appended keys instead of staying at the
         // static fixture boundary.
-        let mut plan = WorkerPlan::with_zipf_sampler(7, 0, spec, None, workers, 1);
+        let mut plan = WorkerPlan::with_zipf_sampler(7, 0, spec, None, nz(workers), nz(1));
         let mut read_indexes = Vec::new();
         let mut write_batch = 0;
         for _ in 0..2_000 {
@@ -1014,8 +1024,8 @@ mod tests {
         );
 
         // Identical execution shapes and seeds must remain replayable.
-        let mut x = WorkerPlan::with_zipf_sampler(7, 0, spec, None, workers, 1);
-        let mut y = WorkerPlan::with_zipf_sampler(7, 0, spec, None, workers, 1);
+        let mut x = WorkerPlan::with_zipf_sampler(7, 0, spec, None, nz(workers), nz(1));
+        let mut y = WorkerPlan::with_zipf_sampler(7, 0, spec, None, nz(workers), nz(1));
         let ops_x: Vec<Operation> = (0..256).map(|_| x.next_operation(initial)).collect();
         let ops_y: Vec<Operation> = (0..256).map(|_| y.next_operation(initial)).collect();
         assert_eq!(ops_x, ops_y);
@@ -1029,9 +1039,9 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.0,
             },
-            25,
+            nz(25),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
@@ -1044,15 +1054,15 @@ mod tests {
         let mut appended_read_count = 0;
 
         for worker in 0..workers {
-            let worker_ops = worker_operation_count(total_ops, workers, worker)
+            let worker_ops = worker_operation_count(total_ops, nz(workers), worker)
                 .expect("worker operation count should be valid");
             let mut plan = WorkerPlan::with_zipf_sampler(
                 42,
                 worker as u64,
                 spec,
                 None,
-                workers,
-                batch_size as usize,
+                nz(workers),
+                nz(batch_size as usize),
             );
             let mut write_batch = 0u64;
             let mut written = HashSet::new();
@@ -1072,8 +1082,9 @@ mod tests {
                     Operation::Write => {
                         for offset in 0..batch_size {
                             let write_number = write_batch * batch_size + offset;
-                            let index = worker_write_index(initial, workers, worker, write_number)
-                                .expect("write index should be valid");
+                            let index =
+                                worker_write_index(initial, nz(workers), worker, write_number)
+                                    .expect("write index should be valid");
                             written.insert(index);
                         }
                         plan.record_write_result(write_batch, true).unwrap();
@@ -1099,15 +1110,15 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.0,
             },
-            25,
+            nz(25),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
         .expect("spec should validate");
         let initial = 1u64;
-        let mut plan = WorkerPlan::new(42, 0, spec, 1, 3);
+        let mut plan = WorkerPlan::new(42, 0, spec, nz(1), nz(3));
         let mut failed_write_attempts = 0;
 
         for _ in 0..256 {
@@ -1132,15 +1143,15 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.5,
             },
-            25,
+            nz(25),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
         .expect("spec should validate");
         let initial = 1u64;
-        let mut plan = WorkerPlan::new(42, 0, spec, 1, 3);
+        let mut plan = WorkerPlan::new(42, 0, spec, nz(1), nz(3));
         let mut failed_write_attempts = 0;
 
         for _ in 0..256 {
@@ -1165,14 +1176,14 @@ mod tests {
                 write_ratio: 0.5,
                 scan_ratio: 0.0,
             },
-            25,
+            nz(25),
             KeyDistribution::Latest,
-            10,
+            NonZeroU64::new(10).unwrap(),
             1.0,
             0.99,
         )
         .expect("spec should validate");
-        let mut plan = WorkerPlan::new(42, 0, spec, 1, 3);
+        let mut plan = WorkerPlan::new(42, 0, spec, nz(1), nz(3));
 
         plan.record_write_result(0, true).unwrap();
         plan.record_write_result(1, false).unwrap();

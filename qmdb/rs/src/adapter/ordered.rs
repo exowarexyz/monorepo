@@ -17,7 +17,7 @@ use crate::{
         VerifiedOperationRange, VerifiedOperations,
     },
     request::{validate_key_range, OperationLocations},
-    ResolvedTip, VersionedValue,
+    ResolvedTip, VersionedValue, MAX_RANGE_LIMIT,
 };
 use commonware_codec::{Codec, Copying, Decode, Encode};
 use commonware_cryptography::Hasher;
@@ -32,10 +32,8 @@ use commonware_storage::{
 };
 use commonware_utils::range::contains_cyclic;
 use exoware_sdk::{keys::Key, PrefixedStoreClient, RangeMode, ReadSession};
-use std::{collections::BTreeSet, marker::PhantomData, sync::Arc};
+use std::{collections::BTreeSet, marker::PhantomData, num::NonZeroU32, sync::Arc};
 
-/// Maximum number of entries in one key range proof request.
-const MAX_RANGE_LIMIT: u32 = 1000;
 /// Update-index rows in a walk's first request. An exclusion walk usually
 /// reads the probed key's own overwritten or deleted versions and stops at
 /// its neighbour's newest one.
@@ -276,7 +274,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> Result<VerifiedOperationRange<H::Digest, ordered::Operation<F, K, E>, F>, QmdbError> {
         let proof = self
@@ -328,7 +326,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
@@ -340,7 +338,7 @@ where
         &self,
         resolved: ResolvedTip<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
     ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = resolved.tip;
@@ -417,7 +415,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> Result<CurrentOperationRangeProof<H::Digest, ordered::Operation<F, K, E>, N, F>, QmdbError>
     {
@@ -458,7 +456,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> Result<
         VerifiedCurrentOperationRange<H::Digest, ordered::Operation<F, K, E>, N, F>,
@@ -614,7 +612,7 @@ where
         tip: Location<F>,
         start_key: K,
         end_key: Option<K>,
-        limit: u32,
+        limit: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> Result<VerifiedKeyRange<H::Digest, K, V, F, E>, QmdbError> {
         let proof = self
@@ -649,7 +647,7 @@ where
         let next_start_key = validate_key_range(
             &start_key,
             end_key.as_ref(),
-            limit,
+            limit.get(),
             &keys,
             start_successor.flatten().as_ref(),
         )
@@ -998,15 +996,12 @@ where
         tip: Location<F>,
         start_key: K,
         end_key: Option<K>,
-        limit: u32,
+        limit: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> Result<KeyRangeProof<H::Digest, K, V, N, F, E>, QmdbError> {
-        if limit == 0 {
-            return Err(QmdbError::InvalidRangeLength);
-        }
-        if limit > MAX_RANGE_LIMIT {
+        if limit.get() > MAX_RANGE_LIMIT {
             return Err(QmdbError::RangeLimitTooLarge {
-                limit,
+                limit: limit.get(),
                 max: MAX_RANGE_LIMIT,
             });
         }
@@ -1033,7 +1028,7 @@ where
             .unwrap_or_else(|| UPDATE_PREFIX.bounds().1);
         let mut active = Vec::new();
         // Settling the `limit`th active key can take a row of the key after it.
-        let first_page_rows = (limit as usize).saturating_add(1);
+        let first_page_rows = (limit.get() as usize).saturating_add(1);
         Self::walk_latest_updates(
             &session,
             &start,
@@ -1051,7 +1046,7 @@ where
                 if value_present && location >= tip.inactivity_floor {
                     active.push((raw_key, location));
                 }
-                Ok(active.len() < limit as usize)
+                Ok(active.len() < limit.get() as usize)
             },
         )
         .await?;

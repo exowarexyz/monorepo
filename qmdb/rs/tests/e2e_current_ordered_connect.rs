@@ -18,7 +18,7 @@ use commonware_storage::{
     },
     translator::TwoCap,
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use connectrpc::{
     client::ClientConfig, Chain, ConnectRpcService, RequestContext as Context, ServiceRequest,
 };
@@ -279,9 +279,12 @@ struct RoutedCursor {
 }
 
 impl RangeScan for RoutedCursor {
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+    async fn next_batch(
+        &mut self,
+        max_items: std::num::NonZeroUsize,
+    ) -> Result<RangeScanBatch, String> {
         Ok(RangeScanBatch {
-            rows: (0..max_items)
+            rows: (0..max_items.get())
                 .map_while(|_| self.rows.pop_front())
                 .collect(),
             extra: QueryExtra::default(),
@@ -536,7 +539,13 @@ async fn range_page(
     let start = start.as_bytes().to_vec();
     let end = end.map(|end| end.as_bytes().to_vec());
     let proof = ordered
-        .get_range_proof(tip.latest_location, start.clone(), end.clone(), limit, None)
+        .get_range_proof(
+            tip.latest_location,
+            start.clone(),
+            end.clone(),
+            NZU32!(limit),
+            None,
+        )
         .await
         .expect("get_range_proof");
     assert_eq!(proof.root, tip.root);
@@ -556,13 +565,26 @@ async fn range_page(
         .collect::<Vec<_>>();
 
     let direct = ordered
-        .get_range(tip.latest_location, start.clone(), end.clone(), limit, None)
+        .get_range(
+            tip.latest_location,
+            start.clone(),
+            end.clone(),
+            NZU32!(limit),
+            None,
+        )
         .await
         .expect("get_range");
     assert_eq!(direct.root, tip.root);
 
     let verified = connect
-        .get_range(tip.latest_location, start, end, limit, None, &tip.root)
+        .get_range(
+            tip.latest_location,
+            start,
+            end,
+            NZU32!(limit),
+            None,
+            &tip.root,
+        )
         .await
         .expect("connect get_range");
     assert_eq!(verified.root, tip.root);
@@ -712,7 +734,7 @@ async fn test_ordered_connect_rejects_malformed_request_keys() {
 }
 
 #[tokio::test]
-async fn test_ordered_connect_rejects_get_range_limit_above_maximum() {
+async fn test_ordered_connect_validates_get_range_limit() {
     let store = StoreClient::new("http://127.0.0.1:1").unprefixed();
     let (server, url) = spawn_qmdb_server(store).await;
     let ranges = range_rpc_client(&url);
@@ -722,6 +744,9 @@ async fn test_ordered_connect_rejects_get_range_limit_above_maximum() {
         tip: 1,
         ..Default::default()
     };
+    let zero = ranges.get_range(request(0)).await.unwrap_err();
+    assert_eq!(zero.code, connectrpc::ErrorCode::InvalidArgument);
+    assert_eq!(zero.message.as_deref(), Some("limit must be in 1..=1000"));
     let too_large = ranges.get_range(request(1001)).await.unwrap_err();
     assert_eq!(too_large.code, connectrpc::ErrorCode::InvalidArgument);
     // The maximum passes validation and fails at the unreachable Store.
@@ -897,7 +922,7 @@ async fn test_ordered_connect_get_range_verifies_complete_empty_and_partial_page
             source.latest_location,
             b"a".to_vec(),
             Some(b"c".to_vec()),
-            10,
+            NZU32!(10),
             None,
             &source.root,
         )
@@ -919,7 +944,7 @@ async fn test_ordered_connect_get_range_verifies_complete_empty_and_partial_page
             source.latest_location,
             b"a".to_vec(),
             Some(b"z".to_vec()),
-            1,
+            NZU32!(1),
             None,
             &source.root,
         )
@@ -933,7 +958,7 @@ async fn test_ordered_connect_get_range_verifies_complete_empty_and_partial_page
             source.latest_location,
             b"aardvark".to_vec(),
             Some(b"alpha".to_vec()),
-            10,
+            NZU32!(10),
             None,
             &source.root,
         )
@@ -1213,7 +1238,7 @@ async fn test_historical_bounded_range_skips_future_suffix() {
             tips[0].latest_location,
             b"a".to_vec(),
             Some(b"b".to_vec()),
-            10,
+            NZU32!(10),
             None,
         )
         .await
@@ -1319,7 +1344,7 @@ async fn test_ordered_connect_get_range_spans_walk_pages() {
             tips[0].latest_location,
             long_run_key(1).into_bytes(),
             None,
-            limit,
+            NZU32!(limit),
             None,
         )
         .await
@@ -1766,7 +1791,7 @@ async fn test_ordered_connect_client_rejects_get_range_boundary_omission() {
             source.latest_location,
             b"a".to_vec(),
             Some(b"c".to_vec()),
-            10,
+            NZU32!(10),
             None,
             &source.root,
         )
@@ -1832,7 +1857,7 @@ async fn test_ordered_connect_client_rejects_empty_unbounded_get_range_before_ne
             source.latest_location,
             b"aardvark".to_vec(),
             None,
-            10,
+            NZU32!(10),
             None,
             &source.root,
         )
@@ -2053,7 +2078,7 @@ async fn test_ordered_connect_client_rejects_get_range_page_shorter_than_limit()
             source.latest_location,
             b"a".to_vec(),
             None,
-            2,
+            NZU32!(2),
             None,
             &source.root,
         )

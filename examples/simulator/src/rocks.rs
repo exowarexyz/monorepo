@@ -216,7 +216,7 @@ use exoware_sdk::{
         decode_policy_document, encode_policy_document, KeysScope, OrderEncoding, PrunePolicy,
         PrunePolicyDocument, RetainPolicy, PRUNE_POLICY_CONTROL_KEY,
     },
-    retention::{self, RetentionPolicy},
+    retention::RetentionPolicy,
     selector::compile_payload_regex,
 };
 use exoware_server::{
@@ -279,7 +279,8 @@ const PRUNE_META_KEY: &[u8] = PRUNE_POLICY_CONTROL_KEY.as_bytes();
 /// Default for [`RocksWritePipelineConfig::max_commit_batch_bytes`]. A larger wave commits
 /// more requests at once and holds more memory while it is queued or staged. The value is a
 /// round number.
-const DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES: NonZeroUsize =
+    NonZeroUsize::new(16 * 1024 * 1024).unwrap();
 
 /// Most entries in one sequence, the protocol's limit for one put. A wave stops coalescing at
 /// the limits of a single put, so every sequence fits in one response.
@@ -303,7 +304,7 @@ const LOG_BATCH_KEY_LEN: usize = 8;
 const LOG_BOTTOM_LEVEL: i32 = 6;
 
 /// Default for [`RocksWritePipelineConfig::log_merge_files`]. The value is a round number.
-const DEFAULT_LOG_MERGE_FILES: usize = 1024;
+const DEFAULT_LOG_MERGE_FILES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 /// Size at which the merge cuts its output files. Larger files leave fewer for every commit
 /// to pay for, and a file keeps its evicted rows on disk until the retention cutoff has passed
@@ -336,7 +337,7 @@ const BOTTOM_POOL_THREADS: i32 = 2;
 
 /// Default for [`RocksEngineConfig::max_background_jobs`]. RocksDB gives six of eight jobs to
 /// compactions and two to flushes. The value is a round number.
-const DEFAULT_BACKGROUND_JOBS: u32 = 8;
+const DEFAULT_BACKGROUND_JOBS: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
 /// Default for [`RocksEngineConfig::compaction_readahead_size`], RocksDB's default.
 const DEFAULT_COMPACTION_READAHEAD_BYTES: usize = 2 * 1024 * 1024;
@@ -348,7 +349,7 @@ pub const WRITER_THREAD_PREFIX: &str = "simulator-rocks-";
 /// Default for [`RocksWritePipelineConfig::stage_workers`] and
 /// [`RocksWritePipelineConfig::max_queued_waves`]. Each added worker or queue slot lets one more
 /// wave stage or wait and holds that wave's payload in memory. The value is a round number.
-const DEFAULT_STAGE_WORKERS: usize = 4;
+const DEFAULT_STAGE_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 /// Flat memory charge for one request, added to the charges that grow with its rows (see
 /// [`writer_growth`]). The value is a round number.
@@ -547,13 +548,13 @@ impl RocksRangeScanState {
     /// Reads one page and stops at the range or item limit. The iterator moves only when another
     /// row is wanted, so a page that fills and a scan that reaches its limit make no step past
     /// their last row. Each row is copied once.
-    fn next_batch(&mut self, max_items: usize) -> Result<Vec<(Bytes, Bytes)>, String> {
-        if max_items == 0 || self.done {
+    fn next_batch(&mut self, max_items: NonZeroUsize) -> Result<Vec<(Bytes, Bytes)>, String> {
+        if self.done {
             return Ok(Vec::new());
         }
 
         let mut batch = Vec::new();
-        while batch.len() < max_items && !self.done {
+        while batch.len() < max_items.get() && !self.done {
             self.advance();
             let iter = &self.iterator.iter;
             let Some((key, value)) = iter.item() else {
@@ -598,7 +599,7 @@ impl RocksRangeScanCursor {
 }
 
 impl RangeScan for RocksRangeScanCursor {
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+    async fn next_batch(&mut self, max_items: NonZeroUsize) -> Result<RangeScanBatch, String> {
         let Some(mut state) = self.state.take() else {
             return Ok(RangeScanBatch::default());
         };
@@ -901,7 +902,7 @@ impl CompactionFilter for PruneFilter {
                     .least
                     .as_ref()
                     .is_some_and(|(least, least_key)| (&order, key) < (least, &**least_key));
-                let removes = below && run.kept >= count;
+                let removes = below && run.kept >= count.get();
                 if !removes {
                     run.kept = run.kept.saturating_add(1);
                     if below || run.least.is_none() {
@@ -2058,9 +2059,7 @@ fn read_floor(db: &DB, key: &[u8]) -> Result<u64, String> {
 }
 
 /// Reads the persisted retention rule. Absence of the row means no rule is installed (a cleared
-/// rule deletes the row). A row that fails to decode or validate is corruption and fails the
-/// open: a rule the RPC layer would reject (`keep_latest` count zero evicts like `drop_all`)
-/// must not take effect just because it round-trips the codec.
+/// rule deletes the row). A row that fails to decode is corruption and fails the open.
 fn read_retention_policy(db: &DB) -> Result<Option<RetentionPolicy>, String> {
     let meta_cf = db
         .cf_handle(META_CF)
@@ -2071,8 +2070,6 @@ fn read_retention_policy(db: &DB) -> Result<Option<RetentionPolicy>, String> {
     {
         Some(bytes) => {
             let policy = RetentionPolicy::decode(Copying(bytes.as_slice()))
-                .map_err(|e| format!("corrupt retention rule meta row: {e}"))?;
-            retention::validate_policy(&policy)
                 .map_err(|e| format!("corrupt retention rule meta row: {e}"))?;
             Ok(Some(policy))
         }
@@ -2101,7 +2098,9 @@ fn read_prune_policies(db: &DB) -> Result<Arc<[CompiledPolicy]>, String> {
 /// larger of this bound and the log floor (see [`Frontiers::retained`]).
 const fn retention_floor(policy: &RetentionPolicy, frontier: u64) -> u64 {
     match policy {
-        RetentionPolicy::KeepLatest { count } => frontier.saturating_sub(*count).saturating_add(1),
+        RetentionPolicy::KeepLatest { count } => {
+            frontier.saturating_sub(count.get()).saturating_add(1)
+        }
         RetentionPolicy::GreaterThan { threshold } => threshold.saturating_add(1),
         RetentionPolicy::GreaterThanOrEqual { threshold } => *threshold,
         RetentionPolicy::DropAll => frontier.saturating_add(1),
@@ -2228,14 +2227,10 @@ pub struct RocksWritePipelineConfig {
 impl Default for RocksWritePipelineConfig {
     fn default() -> Self {
         Self {
-            max_commit_batch_bytes: NonZeroUsize::new(DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES)
-                .expect("default commit batch byte limit must be nonzero"),
-            stage_workers: NonZeroUsize::new(DEFAULT_STAGE_WORKERS)
-                .expect("default stage worker count must be nonzero"),
-            max_queued_waves: NonZeroUsize::new(DEFAULT_STAGE_WORKERS)
-                .expect("default queued wave limit must be nonzero"),
-            log_merge_files: NonZeroUsize::new(DEFAULT_LOG_MERGE_FILES)
-                .expect("default log merge file count must be nonzero"),
+            max_commit_batch_bytes: DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES,
+            stage_workers: DEFAULT_STAGE_WORKERS,
+            max_queued_waves: DEFAULT_STAGE_WORKERS,
+            log_merge_files: DEFAULT_LOG_MERGE_FILES,
         }
     }
 }
@@ -2290,8 +2285,7 @@ impl Default for RocksEngineConfig {
     fn default() -> Self {
         Self {
             max_open_files: None,
-            max_background_jobs: NonZeroU32::new(DEFAULT_BACKGROUND_JOBS)
-                .expect("default background job count must be nonzero"),
+            max_background_jobs: DEFAULT_BACKGROUND_JOBS,
             max_subcompactions: NonZeroU32::MIN,
             bytes_per_sync: 0,
             compaction_readahead_size: DEFAULT_COMPACTION_READAHEAD_BYTES,
@@ -2631,10 +2625,6 @@ impl RocksStore {
     /// Nothing is deleted here. The merge worker drops the files below the cutoff later (see
     /// `evict_log_files`).
     fn replace_retention(&self, policy: Option<RetentionPolicy>) -> Result<Option<u64>, String> {
-        if let Some(policy) = &policy {
-            retention::validate_policy(policy).map_err(|e| e.to_string())?;
-        }
-
         // No group is published and no other setter runs from here to the reply. A reader under
         // the old rule then never sees a cutoff above the log floor stored here, and the log
         // floor row never falls.
@@ -2948,7 +2938,7 @@ mod tests {
     };
     use exoware_server::{Ingest, Log, Sequence};
     use rocksdb::{Direction, IteratorMode};
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, num::NonZeroU64};
     use tempfile::tempdir;
 
     fn wire_request(key: &[u8], value: &[u8]) -> Bytes {
@@ -3966,7 +3956,7 @@ mod tests {
             &receiver,
             write_request_with_kvs(kvs),
             from,
-            DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES,
+            DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES.get(),
         );
         stage_wave(&ingest_dir, &StageOptions::new(), wave)
     }
@@ -4131,8 +4121,12 @@ mod tests {
         drop(sender);
 
         let first = receiver.recv().expect("first request");
-        let (wave, carried) =
-            coalesce_queued_write(&receiver, first, 0, DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES);
+        let (wave, carried) = coalesce_queued_write(
+            &receiver,
+            first,
+            0,
+            DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES.get(),
+        );
         assert_eq!(wave.sequence, 1);
         assert_eq!(wave.requests.len(), 3);
         assert!(carried.is_none());
@@ -4235,7 +4229,12 @@ mod tests {
             drop(sender);
 
             let (waves, prepared) = mpsc::sync_channel(3);
-            run_prepare(0, receiver, waves, DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES);
+            run_prepare(
+                0,
+                receiver,
+                waves,
+                DEFAULT_COMMIT_COALESCE_MAX_BATCH_BYTES.get(),
+            );
             let first = prepared.recv().expect("first wave");
             let second = prepared.recv().expect("second wave");
             assert_eq!((first.sequence, second.sequence), (1, 2));
@@ -4588,7 +4587,9 @@ mod tests {
 
         // Retention evicts batches by number. The merge worker frees the space later.
         store
-            .set_retention(RetentionPolicy::KeepLatest { count: 1 })
+            .set_retention(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::MIN,
+            })
             .expect("set retention");
         assert!(store.get_batch(first).await.expect("get").is_none());
         assert!(store.get_batch(second).await.expect("get").is_some());
@@ -4612,7 +4613,9 @@ mod tests {
             merge_log_rows(&store, first, third);
             assert_eq!(log_files(&store).len(), 1);
             store
-                .set_retention(RetentionPolicy::KeepLatest { count: 1 })
+                .set_retention(RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::MIN,
+                })
                 .expect("set retention");
             (first, second, third)
         };
@@ -4644,22 +4647,19 @@ mod tests {
         {
             let store = RocksStore::open(dir.path(), None).expect("open db");
 
-            // A count of zero evicts like `DropAll`. The setter refuses such a rule, so the row
-            // is written directly.
+            // A `keep_latest` count of zero cannot be built, so write its encoding directly.
+            let mut encoded = vec![0u8];
+            encoded.extend_from_slice(&0u64.to_be_bytes());
             store
                 .db
-                .put_cf(
-                    store.meta_cf(),
-                    RETENTION_META_KEY,
-                    RetentionPolicy::KeepLatest { count: 0 }.encode(),
-                )
+                .put_cf(store.meta_cf(), RETENTION_META_KEY, encoded)
                 .expect("seed rule row");
         }
 
         let Err(error) = RocksStore::open(dir.path(), None) else {
             panic!("invalid rule must fail open");
         };
-        assert!(error.contains("keep_latest count must be > 0"), "{error}");
+        assert!(error.contains("corrupt retention rule meta row"), "{error}");
     }
 
     #[tokio::test]
@@ -4682,7 +4682,9 @@ mod tests {
                 store.put_batch(small_batch(sequence)).await.expect("put");
             }
             store
-                .set_retention(RetentionPolicy::KeepLatest { count: 1 })
+                .set_retention(RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::MIN,
+                })
                 .expect("set retention");
             assert_eq!(
                 store.oldest_retained_sequence().await.expect("oldest"),
@@ -5098,7 +5100,9 @@ mod tests {
         // its order value, since the filter has counted none above it.
         let mut keep_latest = filter(versioned_policy(
             &[1],
-            RetainPolicy::KeepLatest { count: 1 },
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            },
         ));
         assert!(!removes(&mut keep_latest, &key(1)));
     }
@@ -5125,7 +5129,12 @@ mod tests {
     fn keep_latest_keeps_a_key_without_its_group_capture() {
         // The group capture takes no part in the match of a payload that starts with `b`.
         // `KeepLatest` reads the group, so such a key stays, also after a newer one.
-        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        let mut policy = versioned_policy(
+            &[1],
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            },
+        );
         policy.scope.selector.payload_regex =
             Utf8::from("(?s-u)^(?:(?P<group>a)|b)(?P<version>.{8})$");
         let mut filter = filter_of(vec![policy]);
@@ -5181,7 +5190,12 @@ mod tests {
         // group, so its own order value decides.
         let newest = [1, b'a', 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
         let removes_after_newest = |encoding, key: &[u8]| {
-            let mut filter = filter(RetainPolicy::KeepLatest { count: 1 }, Some(encoding));
+            let mut filter = filter(
+                RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::MIN,
+                },
+                Some(encoding),
+            );
             assert!(!removes(&mut filter, &newest));
             removes(&mut filter, key)
         };
@@ -5199,7 +5213,12 @@ mod tests {
 
     #[test]
     fn keep_latest_without_a_group_capture_keeps_every_key() {
-        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        let mut policy = versioned_policy(
+            &[1],
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            },
+        );
         policy.scope.group_by = GroupBy::default();
         let keys: Vec<Vec<u8>> = (1..=3)
             .map(|version| versioned_key(&[1], b"row", version))
@@ -5228,16 +5247,20 @@ mod tests {
         };
         assert!(error.contains("corrupt prune policy meta row"), "{error}");
 
-        // A row that decodes to a document the SDK rejects.
+        // A row that decodes but cannot order the versions it is asked to keep.
         let dir = tempdir().expect("tempdir");
         {
             let store = RocksStore::open(dir.path(), None).expect("open db");
+            let mut policy = versioned_policy(
+                &[1],
+                RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::MIN,
+                },
+            );
+            policy.scope.order_by = None;
             let document = PrunePolicyDocument {
                 version: PRUNE_POLICY_DOCUMENT_VERSION,
-                policies: vec![versioned_policy(
-                    &[1],
-                    RetainPolicy::KeepLatest { count: 0 },
-                )],
+                policies: vec![policy],
             };
             store
                 .db
@@ -5245,9 +5268,9 @@ mod tests {
                 .expect("write row");
         }
         let Err(error) = RocksStore::open(dir.path(), None) else {
-            panic!("an invalid document must fail open");
+            panic!("a keep_latest policy without order_by must fail open");
         };
-        assert!(error.contains("keep_latest count must be > 0"), "{error}");
+        assert!(error.contains("keep_latest requires order_by"), "{error}");
     }
 
     #[test]
@@ -5256,7 +5279,12 @@ mod tests {
         let store = RocksStore::open(dir.path(), None).expect("open db");
 
         // The store accepts a count of `usize::MAX` and stores it as sent.
-        let policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: usize::MAX });
+        let policy = versioned_policy(
+            &[1],
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MAX,
+            },
+        );
         install(&store, vec![policy.clone()]);
         assert_eq!(stored_policies(&store), [policy]);
 
@@ -5295,7 +5323,9 @@ mod tests {
         ] {
             let mut filter = filter_of(vec![versioned_policy(
                 &[1],
-                RetainPolicy::KeepLatest { count },
+                RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::new(count).unwrap(),
+                },
             )]);
             assert_eq!(removed(&mut filter, &keys), expected, "keep latest {count}");
         }
@@ -5304,7 +5334,14 @@ mod tests {
     #[test]
     fn keep_latest_counts_only_the_keys_a_compaction_shows() {
         let key = |version| versioned_key(&[1], b"a", version);
-        let policy = || versioned_policy(&[1], RetainPolicy::KeepLatest { count: 2 });
+        let policy = || {
+            versioned_policy(
+                &[1],
+                RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::new(2).unwrap(),
+                },
+            )
+        };
 
         // Versions 4 and 5 are in a file the compaction did not take. The filter does not count
         // them, so it keeps versions 2 and 3, the latest two it is shown.
@@ -5321,7 +5358,12 @@ mod tests {
     fn keep_latest_breaks_ties_by_key_order() {
         // Two rows of one group share an order value. The later key counts as the newer.
         let policy = |count| {
-            let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count });
+            let mut policy = versioned_policy(
+                &[1],
+                RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::new(count).unwrap(),
+                },
+            );
             policy.scope.selector.payload_regex =
                 Utf8::from("(?s-u)^(?P<group>[a-z])(?P<version>.{8})[xyz]$");
             policy
@@ -5350,8 +5392,18 @@ mod tests {
             .flat_map(|prefix| (1..=3).map(move |version| versioned_key(&[prefix], b"a", version)))
             .collect();
         let mut filter = filter_of(vec![
-            versioned_policy(&[1], RetainPolicy::KeepLatest { count: 2 }),
-            versioned_policy(&[2], RetainPolicy::KeepLatest { count: 1 }),
+            versioned_policy(
+                &[1],
+                RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::new(2).unwrap(),
+                },
+            ),
+            versioned_policy(
+                &[2],
+                RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::MIN,
+                },
+            ),
         ]);
         assert_eq!(
             removed(&mut filter, &keys),
@@ -5361,7 +5413,12 @@ mod tests {
 
     #[test]
     fn keep_latest_compares_i64_order_values_as_signed() {
-        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        let mut policy = versioned_policy(
+            &[1],
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            },
+        );
         policy.scope.order_by = Some(OrderBy {
             capture_group: Utf8::from("version"),
             encoding: OrderEncoding::I64Be,
@@ -5380,7 +5437,12 @@ mod tests {
 
     #[test]
     fn keep_latest_compares_byte_order_values_bytewise() {
-        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        let mut policy = versioned_policy(
+            &[1],
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            },
+        );
         policy.scope.selector.payload_regex =
             Utf8::from("(?s-u)^(?P<group>[a-z])[xyz](?P<version>.*)$");
         policy.scope.order_by = Some(OrderBy {
@@ -5403,7 +5465,12 @@ mod tests {
 
     #[test]
     fn keep_latest_keeps_groups_apart_whose_captures_join_to_the_same_bytes() {
-        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        let mut policy = versioned_policy(
+            &[1],
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            },
+        );
         policy.scope.selector.payload_regex =
             Utf8::from("(?s-u)^(?P<first>[a-z]*)/(?P<second>[a-z]*)(?P<version>.{8})$");
         policy.scope.group_by.capture_groups = vec![Utf8::from("first"), Utf8::from("second")];
@@ -5422,7 +5489,12 @@ mod tests {
     fn keep_latest_keeps_extra_keys_when_a_group_does_not_sort_together() {
         // The version comes first in the key, so the versions of one group are apart. Each key
         // is shown after a key of another group or after none, so nothing is removed.
-        let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count: 1 });
+        let mut policy = versioned_policy(
+            &[1],
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN,
+            },
+        );
         policy.scope.selector.payload_regex =
             Utf8::from("(?s-u)^(?P<version>.{8})(?P<group>[a-z])$");
         let key = |version: u64, group: u8| [&[1][..], &version.to_be_bytes(), &[group]].concat();
@@ -5435,7 +5507,12 @@ mod tests {
     fn keep_latest_keeps_the_newest_when_order_runs_against_key_order() {
         // A tag sorts the keys of a group before their versions do.
         let policy = |count| {
-            let mut policy = versioned_policy(&[1], RetainPolicy::KeepLatest { count });
+            let mut policy = versioned_policy(
+                &[1],
+                RetainPolicy::KeepLatest {
+                    count: NonZeroUsize::new(count).unwrap(),
+                },
+            );
             policy.scope.selector.payload_regex =
                 Utf8::from("(?s-u)^(?P<group>[a-z])[xyz](?P<version>.{8})$");
             policy
@@ -5467,7 +5544,12 @@ mod tests {
             &store,
             vec![
                 versioned_policy(&[1], RetainPolicy::DropAll),
-                versioned_policy(&[2], RetainPolicy::KeepLatest { count: 1 }),
+                versioned_policy(
+                    &[2],
+                    RetainPolicy::KeepLatest {
+                        count: NonZeroUsize::MIN,
+                    },
+                ),
             ],
         );
         let dropped: Vec<Vec<u8>> = (1..=2)
@@ -5530,7 +5612,9 @@ mod tests {
                 &store,
                 vec![versioned_policy(
                     &[1],
-                    RetainPolicy::KeepLatest { count: COUNT },
+                    RetainPolicy::KeepLatest {
+                        count: NonZeroUsize::new(COUNT).unwrap(),
+                    },
                 )],
             );
             let key = |group: usize, version: u64| {
@@ -5706,7 +5790,9 @@ mod tests {
         // Cutoff 3 evicts sequences 1 and 2. The dropped range ends at the tail sentinel of
         // sequence 2, below the head sentinel that starts the file of sequence 3.
         store
-            .set_retention(RetentionPolicy::KeepLatest { count: 1 })
+            .set_retention(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::MIN,
+            })
             .expect("set retention");
         evict(&store, 1).await;
         let after = log_files(&store);
@@ -5742,7 +5828,9 @@ mod tests {
 
         // The cutoff, sequence 11, falls inside the second merged file.
         store
-            .set_retention(RetentionPolicy::KeepLatest { count: 4 })
+            .set_retention(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::new(4).unwrap(),
+            })
             .expect("set retention");
         let rows = log_rows_from(&store, &log_head_sentinel(9));
         assert_eq!(rows.len(), 3 * 6, "six sequences with their sentinels");
@@ -5924,13 +6012,13 @@ mod tests {
             .map(|sequence| log_file(sequence, sequence, 1250))
             .collect();
         assert_eq!(
-            plan_log_merge(&files, DEFAULT_LOG_MERGE_FILES),
+            plan_log_merge(&files, DEFAULT_LOG_MERGE_FILES.get()),
             Some(0..LOG_MERGE_PASS_FILES)
         );
 
         // Drain the backlog the way the merge worker does. Each pass leaves one small output in
         // place of its inputs, and the next plan starts from that output.
-        while let Some(run) = plan_log_merge(&files, DEFAULT_LOG_MERGE_FILES) {
+        while let Some(run) = plan_log_merge(&files, DEFAULT_LOG_MERGE_FILES.get()) {
             assert!(
                 run.len() <= LOG_MERGE_PASS_FILES,
                 "one pass must select at most {LOG_MERGE_PASS_FILES} files, selected {}",
@@ -5944,7 +6032,7 @@ mod tests {
             files.splice(run, [output]);
         }
         assert!(
-            files.len() < DEFAULT_LOG_MERGE_FILES,
+            files.len() < DEFAULT_LOG_MERGE_FILES.get(),
             "the passes must drain the backlog below the trigger, left {} files",
             files.len()
         );
@@ -6117,7 +6205,9 @@ mod tests {
 
             // The cutoff, sequence 8, falls inside that merged file.
             store
-                .set_retention(RetentionPolicy::KeepLatest { count: 5 })
+                .set_retention(RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::new(5).unwrap(),
+                })
                 .expect("set retention");
             assert_window(store.clone(), 8, 12).await;
 
@@ -6495,7 +6585,9 @@ mod tests {
 
         // A setter writes its rows and a group commits while the backlog stands.
         assert_eq!(
-            store.set_retention(RetentionPolicy::KeepLatest { count: 1 }),
+            store.set_retention(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::MIN
+            }),
             Ok(None)
         );
         let group = prepared_write(&store, 0, small_batch(1));
@@ -6543,7 +6635,11 @@ mod tests {
                     .await
                     .expect("scan")
                     .scan;
-                let rows = cursor.next_batch(10).await.expect("page").rows;
+                let rows = cursor
+                    .next_batch(NonZeroUsize::new(10).unwrap())
+                    .await
+                    .expect("page")
+                    .rows;
                 rows.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
             }
         };
@@ -6965,7 +7061,9 @@ mod tests {
         // floor. So only the setter and the Put path can write.
         let store = open_merging(dir.path(), usize::MAX);
         store
-            .set_retention(RetentionPolicy::KeepLatest { count: WINDOW })
+            .set_retention(RetentionPolicy::KeepLatest {
+                count: NonZeroU64::new(WINDOW).unwrap(),
+            })
             .expect("set retention");
         let meta_entries = memtable_entries(&store, store.meta_cf());
 
@@ -7005,8 +7103,12 @@ mod tests {
     async fn concurrent_setters_each_reply_under_their_own_rule() {
         let dir = tempdir().expect("tempdir");
         let store = RocksStore::open(dir.path(), None).expect("open db");
-        let wide = RetentionPolicy::KeepLatest { count: 2 };
-        let narrow = RetentionPolicy::KeepLatest { count: 1 };
+        let wide = RetentionPolicy::KeepLatest {
+            count: NonZeroU64::new(2).unwrap(),
+        };
+        let narrow = RetentionPolicy::KeepLatest {
+            count: NonZeroU64::MIN,
+        };
         let mut frontier = 0;
         for round in 0..200 {
             // With the rule cleared, two more groups leave the cutoff more than one below the
@@ -7091,28 +7193,6 @@ mod tests {
         );
     }
 
-    /// A setter refuses a rule that the SDK's validation rejects, before it writes anything.
-    #[test]
-    fn retention_setter_rejects_an_invalid_rule_and_stores_nothing() {
-        let dir = tempdir().expect("tempdir");
-        let store = RocksStore::open(dir.path(), None).expect("open db");
-        let installed = Some(RetentionPolicy::KeepLatest { count: 2 });
-        assert_eq!(store.replace_retention(installed.clone()), Ok(None));
-        let floor = read_floor(&store.db, LOG_FLOOR_META_KEY);
-
-        // A count of zero would evict like `DropAll` under another name.
-        let error = store
-            .set_retention(RetentionPolicy::KeepLatest { count: 0 })
-            .expect_err("a setter must refuse an invalid rule");
-        assert!(error.contains("keep_latest count must be > 0"), "{error}");
-
-        // The rule row, the log floor row and the copy in memory are as the first setter left
-        // them.
-        assert_eq!(read_retention_policy(&store.db), Ok(installed.clone()));
-        assert_eq!(read_floor(&store.db, LOG_FLOOR_META_KEY), floor);
-        assert_eq!(store.frontiers.retention.lock().rule, installed);
-    }
-
     /// Under each kind of rule, the batches a read finds are exactly those from the rule's floor
     /// to the frontier, right after the setter returns and right after each Put. A threshold
     /// above the frontier evicts each new batch as it is published.
@@ -7121,9 +7201,12 @@ mod tests {
         // Each rule with the lowest sequence it retains at a frontier.
         type Floor = fn(u64) -> u64;
         let rules: [(RetentionPolicy, Floor); 4] = [
-            (RetentionPolicy::KeepLatest { count: 3 }, |frontier| {
-                frontier - 2
-            }),
+            (
+                RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::new(3).unwrap(),
+                },
+                |frontier| frontier - 2,
+            ),
             (RetentionPolicy::GreaterThan { threshold: 6 }, |_| 7),
             (RetentionPolicy::GreaterThanOrEqual { threshold: 6 }, |_| 6),
             (RetentionPolicy::DropAll, |frontier| frontier + 1),
@@ -7202,7 +7285,9 @@ mod tests {
 
             // The rule evicts batches 1 to 4.
             assert_eq!(
-                store.set_retention(RetentionPolicy::KeepLatest { count: 2 }),
+                store.set_retention(RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::new(2).unwrap()
+                }),
                 Ok(Some(5))
             );
 
@@ -7239,7 +7324,9 @@ mod tests {
             (RetentionPolicy::GreaterThanOrEqual { threshold: 6 }, None),
             (
                 RetentionPolicy::GreaterThan { threshold: 5 },
-                Some(RetentionPolicy::KeepLatest { count: 100 }),
+                Some(RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::new(100).unwrap(),
+                }),
             ),
         ];
         for (rule, replacement) in cases {
@@ -7461,7 +7548,12 @@ mod tests {
         let before = seeks();
         assert_eq!(store.oldest_retained_sequence().await, Ok(Some(1)));
         for (rule, oldest) in [
-            (RetentionPolicy::KeepLatest { count: 1 }, Some(2)),
+            (
+                RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::MIN,
+                },
+                Some(2),
+            ),
             (RetentionPolicy::DropAll, None),
         ] {
             assert_eq!(store.set_retention(rule), Ok(oldest));
@@ -7517,7 +7609,9 @@ mod tests {
                 // Pages of two rows, until a page comes back short.
                 let mut keys = Vec::new();
                 loop {
-                    let page = scan.next_batch(2).expect("scan");
+                    let page = scan
+                        .next_batch(NonZeroUsize::new(2).unwrap())
+                        .expect("scan");
                     keys.extend(page.iter().map(|(key, _)| key.clone()));
                     if page.len() < 2 {
                         break;
@@ -7586,7 +7680,10 @@ mod tests {
                 );
                 let read: Vec<(Bytes, Bytes)> = pages
                     .iter()
-                    .flat_map(|page| scan.next_batch(*page).expect("scan"))
+                    .flat_map(|page| {
+                        scan.next_batch(NonZeroUsize::new(*page).unwrap())
+                            .expect("scan")
+                    })
                     .collect();
                 drop(scan);
 
@@ -7752,7 +7849,9 @@ mod tests {
 
             // The rule retains the newest batch alone, so the cutoff is the frontier.
             assert_eq!(
-                store.set_retention(RetentionPolicy::KeepLatest { count: 1 }),
+                store.set_retention(RetentionPolicy::KeepLatest {
+                    count: NonZeroU64::MIN
+                }),
                 Ok(Some(4))
             );
             assert_eq!(store.frontiers.retained(), (4, 4));
@@ -7820,7 +7919,11 @@ mod tests {
                 expected.reverse();
             }
             perf.reset();
-            assert_eq!(scan.next_batch(8).expect("scan"), expected);
+            assert_eq!(
+                scan.next_batch(NonZeroUsize::new(8).unwrap())
+                    .expect("scan"),
+                expected
+            );
             let passed = perf.metric(rocksdb::perf::PerfMetric::InternalDeleteSkippedCount);
             assert_eq!(
                 passed, 0,

@@ -42,7 +42,7 @@ async fn balanced_transport_classifies_response_header_timeouts_consistently() {
         &Key::from(b"a".to_vec()),
         &Key::from(b"z".to_vec()),
         10,
-        1,
+        std::num::NonZeroUsize::MIN,
     ))
     .await;
     let unary_code = timeout_code(client.query().get(&Key::from(b"key".to_vec()))).await;

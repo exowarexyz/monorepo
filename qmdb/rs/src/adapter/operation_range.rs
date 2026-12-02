@@ -6,6 +6,7 @@ use crate::{
         },
         core::load_operation_bytes_range,
         read_cache::{ReadCache, RootContext},
+        storage::get_many_rows,
     },
     decode_digest,
     error::merkle_error,
@@ -335,7 +336,6 @@ pub(crate) async fn fetch_rows<F: Family, D: Digest>(
     mut keys: BTreeSet<Key>,
 ) -> Result<(HashMap<Key, Bytes>, BTreeMap<Position<F>, Option<Bytes>>), QmdbError> {
     let mut nodes = BTreeMap::new();
-    let mut rows = HashMap::new();
     let reservation = cache.reserve(positions);
     nodes.extend(
         reservation
@@ -346,11 +346,8 @@ pub(crate) async fn fetch_rows<F: Family, D: Digest>(
     for &position in &reservation.owned {
         keys.insert(encode_node_key(position));
     }
-    let keys = keys.into_iter().collect::<Vec<_>>();
-    if !keys.is_empty() {
-        let refs = keys.iter().collect::<Vec<_>>();
-        rows.extend(session.get_many(&refs, keys.len()).await?.collect().await?);
-    }
+    let refs = keys.iter().collect::<Vec<_>>();
+    let mut rows = get_many_rows(session, &refs).await?;
     let mut positive = Vec::new();
     for &position in &reservation.owned {
         let bytes = rows.remove(&encode_node_key(position));
@@ -380,7 +377,7 @@ pub(crate) async fn fetch_rows<F: Family, D: Digest>(
             .map(|&position| encode_node_key(position))
             .collect::<Vec<_>>();
         let refs = keys.iter().collect::<Vec<_>>();
-        let mut fetched = session.get_many(&refs, keys.len()).await?.collect().await?;
+        let mut fetched = get_many_rows(session, &refs).await?;
         for (position, key) in remaining.into_iter().zip(keys) {
             nodes.insert(position, fetched.remove(&key));
         }

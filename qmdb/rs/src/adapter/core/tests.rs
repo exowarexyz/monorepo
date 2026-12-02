@@ -522,7 +522,7 @@ async fn publication_lookups_respect_sdk_retry_budget() {
             })
             .retry_config(
                 RetryConfig::disabled()
-                    .with_max_attempts(attempts)
+                    .with_max_attempts(std::num::NonZeroUsize::new(attempts).unwrap())
                     .with_initial_backoff(std::time::Duration::ZERO),
             )
             .build()

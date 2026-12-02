@@ -57,6 +57,7 @@ use futures::{stream as stream_util, Stream, StreamExt};
 use std::sync::atomic::Ordering;
 use std::{
     collections::HashMap,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{atomic::AtomicBool, Arc},
 };
@@ -68,7 +69,7 @@ mod put_tests;
 pub const MAX_CONNECTRPC_BODY_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_MESSAGE_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES: usize = 192 * 1024 * 1024;
-const RANGE_STREAM_MAX_FRAME_ROWS: usize = 4096;
+const RANGE_STREAM_MAX_FRAME_ROWS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 const REDUCE_FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 // Per-subscription bound on concurrent subscribe log reads. Each slot can pin
 // a fully materialized batch (in flight, or completed but held for in-order
@@ -126,7 +127,7 @@ fn ensure_min_sequence_number(
 
 fn range_stream<S>(
     result: RangeScanResult<S>,
-    batch_size: usize,
+    batch_size: NonZeroUsize,
 ) -> Pin<Box<dyn Stream<Item = Result<RangeFrame, ConnectError>> + Send>>
 where
     S: RangeScan + 'static,
@@ -534,7 +535,8 @@ where
         _ctx: Context,
         request: ServiceRequest<'_, exoware_proto::store::query::v1::GetManyRequest>,
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<GetManyFrame>> {
-        validate::validate_get_many_request(request.view())?;
+        let batch_size =
+            validate::validate_get_many_request(request.view())?.min(RANGE_STREAM_MAX_FRAME_ROWS);
         ensure_min_sequence_number(
             request.min_sequence_number,
             self.state.query.current_sequence(),
@@ -550,7 +552,6 @@ where
             .map_err(ConnectError::internal)?;
         ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
         let detail = query_detail(result.sequence_number, result.extra);
-        let batch_size = (request.batch_size as usize).min(RANGE_STREAM_MAX_FRAME_ROWS);
         let mut frames = Vec::new();
         let mut chunk = Vec::new();
         for (key, value) in result.value {
@@ -559,7 +560,7 @@ where
                 value,
                 ..Default::default()
             });
-            if chunk.len() >= batch_size {
+            if chunk.len() >= batch_size.get() {
                 frames.push(Ok(GetManyFrame {
                     results: std::mem::take(&mut chunk),
                     detail: Some(detail.clone()).into(),
@@ -588,7 +589,8 @@ where
         _ctx: Context,
         request: ServiceRequest<'_, exoware_proto::store::query::v1::RangeRequest>,
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeFrame>> {
-        let mode = validate::validate_range_request(request.view())?;
+        let (mode, batch_size) = validate::validate_range_request(request.view())?;
+        let batch_size = batch_size.min(RANGE_STREAM_MAX_FRAME_ROWS);
         ensure_min_sequence_number(
             request.min_sequence_number,
             self.state.query.current_sequence(),
@@ -597,7 +599,6 @@ where
         let start_key: Key = wire.slice_ref(request.start);
         let end_key: Key = wire.slice_ref(request.end);
         let limit = request.limit.map(|v| v as usize).unwrap_or(usize::MAX);
-        let batch_size = (request.batch_size as usize).min(RANGE_STREAM_MAX_FRAME_ROWS);
         let forward = mode == RangeMode::Forward;
         let result = self
             .state
@@ -1338,7 +1339,10 @@ mod tests {
     use exoware_proto::{
         common::kv::v1::Selector as ProtoSelector,
         log::{
-            retention::v1::SetRetentionRequest,
+            retention::v1::{
+                retention_policy, RetentionKeepLatest, RetentionPolicy as ProtoRetentionPolicy,
+                SetRetentionRequest,
+            },
             stream::v1::{GetRequest as StreamGetRequest, SubscribeRequest, SubscribeRequestView},
         },
         store::prune::v1::{
@@ -1363,6 +1367,7 @@ mod tests {
     use futures::StreamExt;
     use std::{
         collections::{BTreeMap, HashMap},
+        num::NonZeroU64,
         sync::{
             atomic::{AtomicU64, AtomicUsize},
             Mutex,
@@ -1410,7 +1415,7 @@ mod tests {
     }
 
     impl RangeScan for IteratorRangeScan {
-        async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+        async fn next_batch(&mut self, max_items: NonZeroUsize) -> Result<RangeScanBatch, String> {
             if let Some(remaining) = &mut self.remaining_batches {
                 if *remaining == 0 {
                     futures::future::pending::<()>().await;
@@ -1418,7 +1423,7 @@ mod tests {
                 *remaining -= 1;
             }
             let mut rows = Vec::new();
-            for row in self.iter.by_ref().take(max_items) {
+            for row in self.iter.by_ref().take(max_items.get()) {
                 rows.push(row?);
             }
             let extra = if rows.is_empty() {
@@ -2293,11 +2298,24 @@ mod tests {
     where
         R: Retention,
     {
-        let bytes = SetRetentionRequest {
-            policy: policy
+        set_retention_proto(
+            connect,
+            policy
                 .as_ref()
-                .map(exoware_proto::to_proto_retention_policy)
-                .into(),
+                .map(exoware_proto::to_proto_retention_policy),
+        )
+        .await
+    }
+
+    async fn set_retention_proto<R>(
+        connect: &RetentionConnect<R>,
+        policy: Option<ProtoRetentionPolicy>,
+    ) -> Result<SetRetentionResponse, ConnectError>
+    where
+        R: Retention,
+    {
+        let bytes = SetRetentionRequest {
+            policy: policy.into(),
             ..Default::default()
         }
         .encode_to_vec();
@@ -2355,7 +2373,7 @@ mod tests {
     async fn prune_rejects_invalid_policy_before_engine_prune() {
         let prune = Arc::new(PruneOnlyEngine::default());
         let connect = PruneConnect::new(PruneState::new(prune.clone()));
-        let request = prune_request(vec![keys_keep_latest_policy(0)]);
+        let request = prune_request(vec![keys_keep_latest_policy(1)]);
 
         let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
         let err = PruneApi::prune(&connect, Context::default(), request)
@@ -2363,6 +2381,10 @@ mod tests {
             .expect_err("invalid prune");
 
         assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
+        assert_eq!(
+            err.message.as_deref(),
+            Some("keep_latest requires order_by to be configured")
+        );
         assert_eq!(prune.applied_count(), 0);
     }
 
@@ -2373,16 +2395,16 @@ mod tests {
         engine.set_retention_floor(Some(4));
         let connect = RetentionConnect::new(RetentionState::new(engine.clone()));
 
-        let response = set_retention(&connect, Some(RetentionPolicy::KeepLatest { count: 2 }))
+        let policy = RetentionPolicy::KeepLatest {
+            count: NonZeroU64::new(2).unwrap(),
+        };
+        let response = set_retention(&connect, Some(policy.clone()))
             .await
             .expect("set_retention");
 
         // The floor is whatever the backend reports after one enforcement.
         assert_eq!(response.oldest_retained_sequence, Some(4));
-        assert_eq!(
-            engine.retention_calls(),
-            vec![Some(RetentionPolicy::KeepLatest { count: 2 })]
-        );
+        assert_eq!(engine.retention_calls(), vec![Some(policy)]);
     }
 
     #[tokio::test]
@@ -2390,12 +2412,21 @@ mod tests {
         let engine = Arc::new(FakeEngine::default());
         let connect = RetentionConnect::new(RetentionState::new(engine.clone()));
 
-        let err = set_retention(&connect, Some(RetentionPolicy::KeepLatest { count: 0 }))
+        let policy = ProtoRetentionPolicy {
+            kind: Some(retention_policy::Kind::KeepLatest(Box::new(
+                RetentionKeepLatest {
+                    count: 0,
+                    ..Default::default()
+                },
+            ))),
+            ..Default::default()
+        };
+        let err = set_retention_proto(&connect, Some(policy))
             .await
             .expect_err("count 0 rejected");
 
         assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
-        // Validation is authoritative, so the backend is never touched.
+        // Parsing is authoritative, so the backend is never touched.
         assert!(engine.retention_calls().is_empty());
     }
 
