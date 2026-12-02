@@ -821,7 +821,7 @@ impl PrefixedStoreClient {
         let (start, end) = self.encode_store_range(start, end)?;
         let params = self.prefix_reduce_params(params)?;
         self.client
-            .range_reduce_stream_internal(&start, &end, &params, options)
+            .range_reduce_stream_internal(&start, &end, params, options)
             .await
     }
 
@@ -2606,12 +2606,12 @@ impl StoreClient {
         &self,
         start: &Key,
         end: &Key,
-        params: &DomainRangeReduceParams,
+        params: DomainRangeReduceParams,
         options: QueryStreamReadOptions,
     ) -> Result<ReduceStream, ClientError> {
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
-        let proto_params = proto_to_proto_reduce_params(params.clone());
+        let proto_params = proto_to_proto_reduce_params(params);
         let min_sequence_number = options.min_sequence_number;
         let (stream, first) = self
             .send_with_retry(|| {
