@@ -40,6 +40,7 @@ use exoware_proto::{
             SubscribeResponse,
         },
     },
+    parse_range_mode,
     prune::{PruneResponse, Service as PruneApi, ServiceServer as PruneServiceServer},
     query::{
         Detail, GetManyEntry, GetManyFrame, GetResponse, RangeFrame, RangeManyFrame,
@@ -638,7 +639,7 @@ where
         _ctx: Context,
         request: ServiceRequest<'_, exoware_proto::store::query::v1::RangeManyRequest>,
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
-        let modes = validate::validate_range_many_request(request.view())?;
+        validate::validate_range_many_request(request.view())?;
         ensure_min_sequence_number(
             request.min_sequence_number,
             self.state.query.current_sequence(),
@@ -647,12 +648,12 @@ where
         let ranges = request
             .ranges
             .iter()
-            .zip(modes)
-            .map(|(range, mode)| ScanRange {
+            .map(|range| ScanRange {
                 start: wire.slice_ref(range.start),
                 end: wire.slice_ref(range.end),
                 limit: range.limit.map(|v| v as usize).unwrap_or(usize::MAX),
-                forward: mode == RangeMode::Forward,
+                // Validation rejected every other mode than forward and reverse.
+                forward: matches!(parse_range_mode(range.mode), Ok(RangeMode::Forward)),
             })
             .collect::<Vec<_>>();
         let count = ranges.len();
@@ -3766,8 +3767,8 @@ mod tests {
         let connect = QueryConnect::new(QueryState::new(engine));
         let range = |start: &[u8], end: &[u8], limit: Option<u32>, reverse: bool| {
             exoware_proto::query::RangeSpec {
-                start: start.to_vec(),
-                end: end.to_vec(),
+                start: Bytes::copy_from_slice(start),
+                end: Bytes::copy_from_slice(end),
                 limit,
                 mode: if reverse {
                     exoware_proto::query::TraversalMode::TRAVERSAL_MODE_REVERSE

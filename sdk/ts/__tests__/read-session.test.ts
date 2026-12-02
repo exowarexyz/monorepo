@@ -85,7 +85,18 @@ test('rangeMany sends the session floor, observes the sequence and checks range 
     expect(floors).toEqual([5n, 11n, 11n]);
 });
 
-test('rangeMany validates against the submitted batch when the caller reuses the array', async () => {
+test('rangeMany rejects frames at different sequence numbers', async () => {
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield create(RangeManyFrameSchema, { results: [{ range: 0, entries: [] }], detail: { sequenceNumber: 11n } });
+            yield create(RangeManyFrameSchema, { results: [], detail: { sequenceNumber: 12n } });
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('sequence number 12');
+});
+
+test('rangeMany is unaffected when the caller changes the array after the call', async () => {
     const client = mockClient({
         rangeMany: async function* () {
             yield create(RangeManyFrameSchema, { results: [{ range: 0, entries: [] }] });
@@ -96,7 +107,12 @@ test('rangeMany validates against the submitted batch when the caller reuses the
     const pending = session.rangeMany(ranges);
     ranges.length = 0;
     await expect(pending).resolves.toMatchObject({ results: [[]] });
-    await expect(session.rangeMany(new Array(4097))).rejects.toThrow('4096');
+});
+
+test('rangeMany rejects no ranges and more than 4,096', async () => {
+    const session = ReadSession.monotonic(new PrefixedStoreClient(mockClient({})));
+    await expect(session.rangeMany([])).rejects.toThrow('got 0');
+    await expect(session.rangeMany(new Array(4097))).rejects.toThrow('got 4097');
 });
 
 test('fixed floors are handle-local while observations are shared across clones and clients', async () => {

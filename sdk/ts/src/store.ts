@@ -710,7 +710,7 @@ async function performRangeMany(
     });
     const results: RangeResultItem[][] = ranges.map(() => []);
     const reported: boolean[] = ranges.map(() => false);
-    let sequenceNumber = 0n;
+    let sequenceNumber: bigint | undefined;
     try {
         const stream = client.query.rangeMany(req, options);
         for await (const frame of stream) {
@@ -726,6 +726,11 @@ async function performRangeMany(
                 }
             }
             if (frame.detail) {
+                if (sequenceNumber !== undefined && frame.detail.sequenceNumber !== sequenceNumber) {
+                    throw new Error(
+                        `rangeMany frame is at sequence number ${frame.detail.sequenceNumber}, but an earlier frame was at ${sequenceNumber}`,
+                    );
+                }
                 sequenceNumber = frame.detail.sequenceNumber;
                 detailObserver?.(frame.detail);
             }
@@ -737,7 +742,7 @@ async function performRangeMany(
     if (missing !== -1) {
         throw new Error(`rangeMany stream ended without reporting range ${missing}`);
     }
-    return { sequenceNumber, results };
+    return { sequenceNumber: sequenceNumber ?? 0n, results };
 }
 
 async function* performReduce(

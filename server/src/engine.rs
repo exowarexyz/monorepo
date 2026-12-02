@@ -41,7 +41,7 @@ pub struct RangeScanResult<S> {
 
 /// One range of [`Query::range_scan_many`], with the bounds, limit and direction
 /// of [`Query::range_scan`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ScanRange {
     /// Lower bound, inclusive.
     pub start: Bytes,
