@@ -560,7 +560,7 @@ impl RocksRangeScanState {
 
         let mut batch = Vec::new();
         let mut bytes = 0;
-        while batch.len() < max_items && bytes < target_bytes.max(1) && !self.done {
+        while batch.len() < max_items && (batch.is_empty() || bytes < target_bytes) && !self.done {
             self.advance();
             let iter = &self.iterator.iter;
             let Some((key, value)) = iter.item() else {
@@ -574,7 +574,7 @@ impl RocksRangeScanState {
             }
 
             let row_bytes = key.len() + value.len();
-            if !batch.is_empty() && row_bytes > target_bytes.saturating_sub(bytes) {
+            if !batch.is_empty() && bytes + row_bytes > target_bytes {
                 self.unread = true;
                 break;
             }
@@ -2841,21 +2841,20 @@ impl Query for RocksStore {
         limit: usize,
         forward: bool,
     ) -> Result<RangeScanResult<Self::RangeScan>, String> {
-        let snapshot = Arc::new(OwnedRocksSnapshot::capture(
-            self.db.clone(),
-            &self.frontiers,
-        ));
-        let sequence_number = snapshot.sequence_number;
+        let RangeScanManyResult {
+            mut scans,
+            sequence_number,
+        } = self
+            .range_scan_many(vec![ScanRange {
+                start,
+                end,
+                limit,
+                forward,
+            }])
+            .await?;
+        let scan = scans.pop().ok_or("range_scan_many opened no cursor")?;
         Ok(RangeScanResult {
-            scan: RocksRangeScanCursor::new(
-                snapshot,
-                ScanRange {
-                    start,
-                    end,
-                    limit,
-                    forward,
-                },
-            ),
+            scan,
             sequence_number,
         })
     }

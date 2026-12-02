@@ -37,7 +37,6 @@ use exoware_proto::{
             SubscribeResponse,
         },
     },
-    parse_range_mode,
     prune::{PruneResponse, Service as PruneApi, ServiceServer as PruneServiceServer},
     query::{
         Detail, GetManyEntry, GetManyFrame, GetResponse, RangeFrame, RangeManyFrame,
@@ -631,8 +630,7 @@ where
                 start: wire.slice_ref(range.start),
                 end: wire.slice_ref(range.end),
                 limit: range.limit.map(|v| v as usize).unwrap_or(usize::MAX),
-                // Validation rejected every other mode than forward and reverse.
-                forward: matches!(parse_range_mode(range.mode), Ok(RangeMode::Forward)),
+                forward: range.mode == exoware_proto::query::TraversalMode::TRAVERSAL_MODE_FORWARD,
             })
             .collect::<Vec<_>>();
         let count = ranges.len();
@@ -1712,10 +1710,7 @@ mod tests {
                         rows.reverse();
                     }
                     rows.truncate(range.limit);
-                    range_scan_from_iter_with_eof_extra(
-                        rows.into_iter().map(Ok),
-                        state.range_eof_extra.clone(),
-                    )
+                    range_scan_from_iter(rows.into_iter().map(Ok))
                 })
                 .collect::<Vec<_>>();
             if state.range_many_drops_a_scan {

@@ -513,6 +513,24 @@ impl exoware_server::Query for CountingQuery {
     }
 }
 
+/// The rows `range` selects from `rows`, in its traversal order and up to its limit.
+#[allow(dead_code)]
+pub fn rows_in_range(
+    rows: &std::collections::BTreeMap<bytes::Bytes, bytes::Bytes>,
+    range: &exoware_server::ScanRange,
+) -> Vec<(bytes::Bytes, bytes::Bytes)> {
+    let mut selected = rows
+        .range(range.start.clone()..)
+        .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    if !range.forward {
+        selected.reverse();
+    }
+    selected.truncate(range.limit);
+    selected
+}
+
 /// A store whose queries go through a [`CountingQuery`].
 #[allow(dead_code)]
 pub async fn counting_store() -> (

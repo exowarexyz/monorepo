@@ -78,13 +78,13 @@ pub struct RangeScanBatch {
 pub trait RangeScan: Send {
     /// Pull up to `max_items` rows whose keys and values total about
     /// `target_bytes`, which can be `usize::MAX`. Stop before the row that would
-    /// pass the target, except that a page always takes its first row. An empty
-    /// `rows` batch always marks EOF, so a page must never be empty because its
+    /// pass the target, except that a batch always takes its first row. An empty
+    /// `rows` batch always marks EOF, so a batch must never be empty because its
     /// first row exceeds the target. EOF may carry non-empty `extra` with final
     /// query metadata.
     ///
     /// RangeMany relies on the target to bound its memory, so a backend that
-    /// cannot see row sizes before reading should still return small pages.
+    /// cannot see row sizes before reading should still return small batches.
     fn next_batch_bounded(
         &mut self,
         max_items: usize,

@@ -186,7 +186,7 @@ pub(crate) async fn load_latest_update_row<F: Family>(
 
 /// Most operations one `GetMany` request fetches. At the maximum encoded operation size that
 /// is about 64 MiB, which bounds the raw operation bytes held at once.
-const OPERATION_READ_BATCH_SIZE: usize = 1024;
+const OPERATIONS_PER_REQUEST: usize = 1024;
 /// Most operations one `GetMany` frame holds, about 16 MiB at the maximum operation size.
 const OPERATION_FRAME_ROWS: usize = 256;
 
@@ -215,11 +215,9 @@ where
 }
 
 /// A requested key whose latest update was found.
-struct Hit<'a, F: Family> {
+struct Hit<F: Family> {
     /// Position of the key in the input.
     index: usize,
-    /// The requested key.
-    key: &'a [u8],
     /// Location of the key's latest operation.
     location: Location<F>,
     /// Store key of that operation's row.
@@ -257,12 +255,11 @@ where
         .await?;
 
     let mut hits = Vec::new();
-    for (index, (key, rows)) in keys.iter().zip(rows).enumerate() {
+    for (index, rows) in rows.iter().enumerate() {
         if let Some((row_key, _)) = rows.first() {
             let location = decode_update_location::<F>(row_key)?;
             hits.push(Hit {
                 index,
-                key: key.as_ref(),
                 location,
                 operation_key: encode_operation_key(location),
             });
@@ -270,13 +267,13 @@ where
     }
     let mut values = Vec::new();
     values.resize_with(keys.len(), || None);
-    for hits in hits.chunks(OPERATION_READ_BATCH_SIZE) {
-        let keys = hits
+    for hits in hits.chunks(OPERATIONS_PER_REQUEST) {
+        let operation_keys = hits
             .iter()
             .map(|hit| &hit.operation_key)
             .collect::<Vec<_>>();
         let operations = session
-            .get_many(&keys, OPERATION_FRAME_ROWS)
+            .get_many(&operation_keys, OPERATION_FRAME_ROWS)
             .await?
             .collect()
             .await?;
@@ -287,8 +284,11 @@ where
                     hit.location
                 ))
             })?;
-            values[hit.index] =
-                Some(resolver.resolve_latest_value(hit.location, hit.key, op_bytes)?);
+            values[hit.index] = Some(resolver.resolve_latest_value(
+                hit.location,
+                keys[hit.index].as_ref(),
+                op_bytes,
+            )?);
         }
     }
     Ok(values)

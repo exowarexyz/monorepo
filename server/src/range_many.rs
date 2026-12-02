@@ -23,7 +23,7 @@ use std::{
 };
 
 /// Most cursor pulls in flight at once. A pull can return one row of up to `MAX_VALUE_LEN`
-/// whatever its byte budget, so this bounds the rows a response holds in memory.
+/// whatever its byte target, so this bounds the rows a response holds in memory.
 const MAX_PULLS_IN_FLIGHT: usize = 4;
 
 /// Bytes counted per row beyond its key and value, for tags and length prefixes. An empty
@@ -41,7 +41,7 @@ enum Item {
     Empty { range: u32 },
 }
 
-/// A finished page pull.
+/// A finished pull.
 struct Pulled<S> {
     /// Index of the cursor's range.
     range: u32,
@@ -49,11 +49,11 @@ struct Pulled<S> {
     scan: S,
     /// Whether an earlier pull of this cursor returned rows.
     had_rows: bool,
-    /// The page, or the cursor's error.
+    /// The batch, or the cursor's error.
     result: Result<RangeScanBatch, String>,
 }
 
-/// One page pull in flight.
+/// One pull in flight.
 type Pull<S> = Pin<Box<dyn Future<Output = Pulled<S>> + Send>>;
 
 /// Pulls every cursor to its end, a bounded number at a time. A cursor has at most one pull
@@ -63,15 +63,15 @@ struct Pulls<S> {
     waiting: std::iter::Enumerate<std::vec::IntoIter<S>>,
     /// The pulls in flight.
     active: FuturesUnordered<Pull<S>>,
-    /// The frame's row budget, shared among the pulls in flight.
+    /// The frame's row limit, shared among the pulls in flight.
     batch_size: usize,
-    /// The frame's byte budget, shared among the pulls in flight.
+    /// The frame's byte target, shared among the pulls in flight.
     target_bytes: usize,
 }
 
 impl<S: RangeScan + 'static> Pulls<S> {
-    /// Start one pull. The frame's row and byte budgets are shared among the cursors in flight,
-    /// and a pull always asks for at least one row.
+    /// Start one pull. The frame's row limit and byte target are shared among the pulls in
+    /// flight, and a pull always asks for at least one row.
     fn launch(&mut self, range: u32, mut scan: S, had_rows: bool, slots: usize) {
         let rows = (self.batch_size / slots).max(1);
         let bytes = self.target_bytes / slots;
@@ -287,22 +287,6 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
-    /// A future that is pending once, then ready. The flag is whether it has yielded.
-    struct YieldOnce(bool);
-
-    impl std::future::Future for YieldOnce {
-        type Output = ();
-
-        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            if self.0 {
-                return Poll::Ready(());
-            }
-            self.0 = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    }
-
     /// Replays scripted batches, then EOF.
     struct Script {
         /// The results of the next pulls, in order.
@@ -320,7 +304,7 @@ mod tests {
             assert!(max_items > 0, "a pull must ask for at least one row");
             let eof = self.batches.is_empty();
             if eof && self.slow_eof {
-                YieldOnce(false).await;
+                tokio::task::yield_now().await;
             }
             self.batches
                 .pop_front()
@@ -503,7 +487,7 @@ mod tests {
         rows_left: usize,
         /// Each permit lets one pull finish.
         release: Arc<tokio::sync::Semaphore>,
-        /// The row and byte budget of every pull started.
+        /// The row limit and byte target of every pull started.
         budgets: Arc<Mutex<Vec<(usize, usize)>>>,
     }
 
@@ -524,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_and_small_pages_keep_four_pulls_in_flight() {
+    fn empty_and_small_batches_keep_every_pull_slot_busy() {
         for rows_left in [0, 1] {
             let release = Arc::new(tokio::sync::Semaphore::new(0));
             let budgets = Arc::new(Mutex::new(Vec::new()));
@@ -535,20 +519,29 @@ mod tests {
                     budgets: budgets.clone(),
                 })
                 .collect();
+            let (batch_size, target_bytes) = (4096, 16 << 20);
             let mut frames = range_many_frames(
                 RangeScanManyResult {
                     scans,
                     sequence_number: 1,
                 },
-                4096,
-                16 << 20,
+                batch_size,
+                target_bytes,
+            );
+            // Each pull gets an equal share of the frame.
+            let share = (
+                batch_size / MAX_PULLS_IN_FLIGHT,
+                target_bytes / MAX_PULLS_IN_FLIGHT,
             );
             assert!(frames.next().now_or_never().is_none());
-            assert_eq!(*budgets.lock().unwrap(), [(1024, 4 << 20); 4]);
+            assert_eq!(*budgets.lock().unwrap(), vec![share; MAX_PULLS_IN_FLIGHT]);
             release.add_permits(1);
             // The frame waits to fill, and one completed pull admits exactly one replacement.
             assert!(frames.next().now_or_never().is_none());
-            assert_eq!(*budgets.lock().unwrap(), [(1024, 4 << 20); 5]);
+            assert_eq!(
+                *budgets.lock().unwrap(),
+                vec![share; MAX_PULLS_IN_FLIGHT + 1]
+            );
         }
     }
 
@@ -574,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn last_live_cursor_gets_the_full_page_budget() {
+    fn last_live_cursor_gets_the_whole_frame() {
         let release = Arc::new(tokio::sync::Semaphore::new(100));
         let tail_budgets = Arc::new(Mutex::new(Vec::new()));
         let scans = (0..64)
@@ -598,6 +591,8 @@ mod tests {
         );
         let frames = futures::executor::block_on(frames.collect::<Vec<_>>());
         assert!(frames.iter().all(Result::is_ok));
+        // The last cursor is pulled four times: three rows, then EOF. Its first pull can start
+        // while other cursors are live, so only the later three must get the whole frame.
         let budgets = tail_budgets.lock().unwrap();
         assert_eq!(budgets.len(), 4);
         assert_eq!(budgets[1..], [(4096, 16 << 20); 3]);

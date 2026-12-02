@@ -451,8 +451,8 @@ message RangeManyRequest {
   // Read a state at or after this sequence number.
   optional uint64 min_sequence_number = 2;
   // Maximum rows per frame across all ranges. An empty range's report counts
-  // as one row. The server caps this at 4,096. A frame waits to fill, so a
-  // smaller value sends rows sooner.
+  // as one row. The server caps this at 4,096. A smaller value sends rows
+  // sooner.
   uint32 batch_size = 3 [(buf.validate.field).uint32.gt = 0];
 }
 
