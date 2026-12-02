@@ -1203,8 +1203,6 @@ export type RangeSpec = Message<"store.query.v1.RangeSpec"> & {
   start: Uint8Array;
 
   /**
-   * Empty means unbounded above.
-   *
    * @generated from field: bytes end = 2;
    */
   end: Uint8Array;
@@ -1265,8 +1263,6 @@ export const RangeManyRequestSchema: GenMessage<RangeManyRequest> = /*@__PURE__*
   messageDesc(file_store_v1_query, 19);
 
 /**
- * Rows read from one range of a RangeMany request.
- *
  * @generated from message store.query.v1.RangeManyResult
  */
 export type RangeManyResult = Message<"store.query.v1.RangeManyResult"> & {
@@ -1291,8 +1287,6 @@ export const RangeManyResultSchema: GenMessage<RangeManyResult> = /*@__PURE__*/
   messageDesc(file_store_v1_query, 20);
 
 /**
- * A batch of RangeMany results.
- *
  * @generated from message store.query.v1.RangeManyFrame
  */
 export type RangeManyFrame = Message<"store.query.v1.RangeManyFrame"> & {

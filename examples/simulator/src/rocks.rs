@@ -427,8 +427,7 @@ impl OwnedRocksSnapshot {
     }
 }
 
-/// The iterator drops before its snapshot, which drops before the database. Several iterators
-/// can share one snapshot.
+/// The iterator drops before its snapshot, which drops before the database.
 struct OwnedRocksIterator {
     iter: DBRawIterator<'static>,
     _snapshot: Arc<OwnedRocksSnapshot>,
@@ -460,8 +459,8 @@ struct RocksRangeScanState {
 }
 
 impl RocksRangeScanState {
-    /// Creates the scan of a range and seeks its iterator to the first row. A cursor creates it
-    /// on the blocking pool, on its first read. A scan with a limit of zero does not seek.
+    /// Creates the scan of a range and seeks its iterator to the first row. A scan with a limit
+    /// of zero does not seek.
     ///
     /// ```text
     ///   stored order         e      d      c      b      a

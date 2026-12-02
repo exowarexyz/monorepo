@@ -1633,7 +1633,6 @@ pub struct RangeManyChunk {
     pub detail: Option<proto_query::Detail>,
 }
 
-/// Iterator-like async stream of `RangeMany` results.
 pub struct RangeManyStream {
     stream: ConnectServerStream<
         ProtoErasedResponseBody,
@@ -3549,7 +3548,6 @@ impl ReadSession {
             .await
     }
 
-    /// Read several ranges at one sequence number in one `RangeMany` request.
     pub async fn range_many(
         &self,
         ranges: &[RangeSpec],

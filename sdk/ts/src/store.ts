@@ -1121,7 +1121,6 @@ export class ReadSession {
         );
     }
 
-    /** Read several ranges at one sequence number in one `RangeMany` request. */
     async rangeMany(
         ranges: RangeSpec[],
         batchSize: number = 4096,
@@ -1301,7 +1300,6 @@ export class PrefixedStoreClient {
         );
     }
 
-    /** Read several ranges at one sequence number in one `RangeMany` request. */
     async rangeMany(
         ranges: RangeSpec[],
         batchSize: number = 4096,
