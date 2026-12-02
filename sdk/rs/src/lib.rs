@@ -1161,6 +1161,7 @@ impl RangeStream {
             } else {
                 let Some(frame) = within_timeout(self.frame_timeout, self.stream.message())
                     .await
+                    .inspect_err(|_| self.finished = true)
                     .map_err(|err| client_error_from_connect(err, self.credential))?
                 else {
                     self.finished = true;
@@ -1289,6 +1290,7 @@ impl GetManyStream {
             } else {
                 let Some(frame) = within_timeout(self.frame_timeout, self.stream.message())
                     .await
+                    .inspect_err(|_| self.finished = true)
                     .map_err(|err| client_error_from_connect(err, self.credential))?
                 else {
                     self.finished = true;
@@ -1663,7 +1665,8 @@ impl StoreClientBuilder {
     ///
     /// A unary call must finish within the timeout. A query stream must open and deliver its
     /// first frame within it. After that each wait for the next frame is bounded by it, so a
-    /// stream that keeps delivering is never cut off. A subscription must return its response
+    /// stream that keeps delivering is never cut off. A stream that fails a wait is finished and
+    /// yields nothing more. A subscription must return its response
     /// headers within it and is unbounded afterwards, because a subscription with nothing to
     /// deliver is healthy.
     ///
@@ -4197,6 +4200,7 @@ mod tests {
             .unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_streaming_deadline(stream.next_chunk()).await;
+        assert!(stream.next_chunk().await.unwrap().is_none());
 
         let frame = proto_query::GetManyFrame {
             detail: range_frame().detail,
@@ -4206,6 +4210,7 @@ mod tests {
         let mut stream = client.query().get_many(&[&key], 1).await.unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_streaming_deadline(stream.next_chunk()).await;
+        assert!(stream.next_chunk().await.unwrap().is_none());
 
         let (client, _body) = client_stalled_after(Some(stream_frame(&count_frame(None))), timeout);
         let mut stream = client
@@ -4215,6 +4220,7 @@ mod tests {
             .unwrap();
         assert!(stream.next().await.unwrap().is_ok());
         assert_streaming_deadline(async { stream.next().await.transpose() }).await;
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]

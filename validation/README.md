@@ -29,10 +29,13 @@ All commands default to `http://localhost:8080`. Use `--store-url` to select ano
 deployment. Requests use zstd compression by default. Pass
 `--request-compression none` to disable it.
 
-Every request is bounded by `--request-timeout-ms`, which defaults to 30
-seconds, so a store that stops answering produces an error instead of a hang.
-`load` retries a request that timed out, `validate` polls again within its
-visibility budget, and `bench` counts it in `errors`.
+Each wait on the store is bounded by `--request-timeout-ms`, which defaults to
+30 seconds, so a store that stops answering produces an error instead of a
+hang. A scan that keeps delivering rows can run longer. `load` retries a
+request that timed out, and `bench` counts it in `errors`. `validate` polls
+again until its visibility budget is spent. It does not cut short a request
+already in flight, so a phase can end after its budget by up to one request
+timeout for each batch still pending.
 
 ## Prepare and measure a workload
 
