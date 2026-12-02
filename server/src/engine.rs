@@ -166,7 +166,8 @@ pub trait Query: Sequence {
 
     /// One cursor per range, all evaluated at one sequence number. Serves
     /// `store.query.v1.RangeMany` and `store.query.v1.ReduceMany`. ReduceMany
-    /// asks for forward ranges with no limit and reads them with `next_batch`.
+    /// asks for forward ranges with no limit and reads them with
+    /// `next_batch_bounded`, against its share of the input budget.
     ///
     /// The server keeps every cursor until it ends but pulls only a bounded
     /// number at once (4 for RangeMany, and for ReduceMany 16 by default on a

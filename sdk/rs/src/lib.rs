@@ -892,24 +892,41 @@ impl PrefixedStoreClient {
         let retry_config = self.client.retry_config;
         let mut attempt = 1usize;
         loop {
-            let frames = match self
+            // Before the first frame, errors retry as for any query. After it, only errors
+            // that say the server went away retry, since a retry reruns every range and an
+            // error such as an exhausted memory pool would likely just happen again.
+            let (err, opened) = match self
                 .client
                 .range_reduce_many_stream_internal(&request, options(), 1)
                 .await
             {
-                Ok(stream) => futures::TryStreamExt::try_collect::<Vec<_>>(stream).await,
-                Err(err) => Err(err),
-            };
-            match frames {
-                Ok(frames) => return Ok(frames),
-                Err(err) => match err.rpc_error() {
-                    Some(rpc) if attempt < retry_config.max_attempts && is_retryable_error(rpc) => {
-                        tokio::time::sleep(retry_delay_for_error(rpc, attempt, retry_config)).await;
-                        attempt += 1;
-                    }
-                    _ => return Err(err),
+                Ok(stream) => match futures::TryStreamExt::try_collect::<Vec<_>>(stream).await {
+                    Ok(frames) => return Ok(frames),
+                    Err(err) => (err, true),
                 },
-            }
+                Err(err) => (err, false),
+            };
+            let retry = err.rpc_error().filter(|rpc| {
+                attempt < retry_config.max_attempts
+                    && if opened {
+                        matches!(rpc.code, ErrorCode::Unavailable | ErrorCode::Aborted)
+                    } else {
+                        is_retryable_error(rpc)
+                    }
+            });
+            let Some(rpc) = retry else {
+                return Err(err);
+            };
+            let delay = retry_delay_for_error(rpc, attempt, retry_config);
+            tracing::debug!(
+                attempt,
+                max_attempts = retry_config.max_attempts,
+                code = rpc.code.as_str(),
+                delay_ms = delay.as_millis() as u64,
+                "store client retrying a scalar ReduceMany request",
+            );
+            tokio::time::sleep(delay).await;
+            attempt += 1;
         }
     }
 
@@ -1399,7 +1416,8 @@ pub struct ReduceRange {
 /// Each frame is checked against that order and against its range's params: a scalar range
 /// reports once with one result per reducer, and a grouped range reports groups only. A
 /// stream that ends before its last range reports is an error. Only opening the stream and
-/// receiving its first frame may be retried.
+/// receiving its first frame may be retried. Each later frame must arrive within the client's
+/// request timeout, or the stream ends with `DeadlineExceeded`, which is not retried.
 pub type ReduceManyStream = BoxStream<
     'static,
     Result<connectrpc::StreamMessage<proto_query::ReduceManyFrame>, ClientError>,
@@ -2148,9 +2166,10 @@ impl StoreClientBuilder {
     }
 
     /// Bounds unary calls and the opening of streaming calls across RPC transports.
-    /// `ReduceMany` streams also bound the wait for each later frame, since a range's result
-    /// only arrives once its reduction ends, as a separate `Reduce` call's first frame did.
-    /// Overrides the timeout supplied by [`Self::balanced_http2_transport`].
+    /// `ReduceMany` streams also bound the gap between frames. A range reports only once its
+    /// reduction ends, so this roughly bounds how long one range can hold up the stream.
+    /// Overrides the timeout supplied by [`Self::balanced_http2_transport`], which applies
+    /// the same way when this is not set.
     pub const fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
         self
@@ -3489,6 +3508,19 @@ impl<'a> Query<'a> {
             .await?;
         scalar_reduce_many_values(&frames, ranges.len())
     }
+
+    /// Every frame of a scalar-only `ReduceMany` request, checked like
+    /// [`Self::range_reduce_many_stream`] and held in memory until the response ends. Retried
+    /// like [`Self::range_reduce_many`].
+    pub async fn range_reduce_many_frames(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceRange],
+    ) -> Result<Vec<connectrpc::StreamMessage<proto_query::ReduceManyFrame>>, ClientError> {
+        self.c
+            .range_reduce_many_frames_internal(params, ranges, QueryStreamReadOptions::default)
+            .await
+    }
 }
 
 impl<'a> Prune<'a> {
@@ -4536,34 +4568,61 @@ mod tests {
         assert_eq!(transport.requests.lock().unwrap().len(), 2);
     }
 
-    #[tokio::test]
-    async fn reduce_many_bounds_the_wait_for_each_frame() {
+    fn frame_bytes(ranges: &[u32]) -> Bytes {
+        use buffa::Message;
+        connectrpc::envelope::Envelope::data(count_many_frame(ranges, 1).encode_to_bytes()).encode()
+    }
+
+    fn pending_reduce_client(
+        timeout: Duration,
+        retry: RetryConfig,
+    ) -> (
+        PrefixedStoreClient,
+        futures::channel::mpsc::UnboundedSender<
+            Result<http_body::Frame<Bytes>, std::convert::Infallible>,
+        >,
+    ) {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
+        // A second request would find no receiver and panic.
         let transport = PendingReduceTransport {
             receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
         };
         let client = StoreClient::builder()
             .url("http://query.internal")
-            .retry_config(RetryConfig::disabled())
-            .request_timeout(Duration::from_millis(50))
+            .retry_config(retry)
+            .request_timeout(timeout)
             .client_transport(transport)
             .build()
             .unwrap()
             .prefixed(StoreKeyPrefix::new("tenant/").unwrap());
-        use buffa::Message;
-        let first =
-            connectrpc::envelope::Envelope::data(count_many_frame(&[0], 1).encode_to_bytes())
-                .encode();
+        (client, sender)
+    }
+
+    #[tokio::test]
+    async fn reduce_many_bounds_the_wait_for_each_frame() {
+        let (client, sender) =
+            pending_reduce_client(Duration::from_millis(100), RetryConfig::disabled());
         sender
-            .unbounded_send(Ok(http_body::Frame::data(first)))
+            .unbounded_send(Ok(http_body::Frame::data(frame_bytes(&[0]))))
             .unwrap();
         let mut stream = client
             .query()
-            .range_reduce_many_stream(&[count_request()], &reduce_ranges(&[0, 0]))
+            .range_reduce_many_stream(&[count_request()], &reduce_ranges(&[0, 0, 0, 0]))
             .await
             .unwrap();
-        assert!(stream.next().await.unwrap().is_ok());
-        // Range 1 never arrives.
+        // Ranges 1 and 2 each take 60 ms, 120 ms in all: the timeout restarts per frame.
+        let slow = sender.clone();
+        tokio::spawn(async move {
+            for range in [1, 2] {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                slow.unbounded_send(Ok(http_body::Frame::data(frame_bytes(&[range]))))
+                    .unwrap();
+            }
+        });
+        for _ in 0..3 {
+            assert!(stream.next().await.unwrap().is_ok());
+        }
+        // Range 3 never arrives.
         let error = tokio::time::timeout(Duration::from_secs(10), stream.next())
             .await
             .expect("the frame wait is bounded")
@@ -4571,6 +4630,62 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.rpc_code(), Some(ErrorCode::DeadlineExceeded));
         drop(sender);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_scalar_reads_do_not_retry_a_frame_timeout() {
+        let (client, sender) = pending_reduce_client(
+            Duration::from_millis(50),
+            RetryConfig {
+                max_attempts: 3,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+            },
+        );
+        sender
+            .unbounded_send(Ok(http_body::Frame::data(frame_bytes(&[0]))))
+            .unwrap();
+        let error = client
+            .query()
+            .range_reduce_many(&[count_request()], &reduce_ranges(&[0, 0]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.rpc_code(), Some(ErrorCode::DeadlineExceeded));
+        drop(sender);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_errors_after_results_reach_the_caller() {
+        let unavailable = br#"{"error":{"code":"unavailable","message":"after results"}}"#;
+        let exhausted = br#"{"error":{"code":"resource_exhausted","message":"pool exhausted"}}"#;
+        // A stream hands its error to the caller and sends no second request.
+        let transport =
+            ReduceTransport::reduce_many([reduce_body(&[count_many_frame(&[0], 1)], unavailable)]);
+        let items = reduce_test_client(transport.clone())
+            .query()
+            .range_reduce_many_stream(&[count_request()], &reduce_ranges(&[0, 0]))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(items[0].is_ok());
+        assert_eq!(
+            items[1].as_ref().unwrap_err().rpc_code(),
+            Some(ErrorCode::Unavailable)
+        );
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+
+        // A scalar read reruns the whole request only when the server went away, so an
+        // exhausted pool after results is returned at once.
+        let transport =
+            ReduceTransport::reduce_many([reduce_body(&[count_many_frame(&[0], 1)], exhausted)]);
+        let error = reduce_test_client(transport.clone())
+            .query()
+            .range_reduce_many(&[count_request()], &reduce_ranges(&[0, 0]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.rpc_code(), Some(ErrorCode::ResourceExhausted));
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
     }
 
     #[test]

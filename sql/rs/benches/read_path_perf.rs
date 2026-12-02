@@ -411,6 +411,8 @@ struct Fixture {
 
 /// Worker threads of the multi-thread fixture, fixed so runs on different machines compare.
 const MULTI_THREAD_WORKERS: usize = 8;
+/// DataFusion partitions of the SQL session, fixed so runs on different machines compare.
+const TARGET_PARTITIONS: usize = 16;
 
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -531,6 +533,24 @@ impl Fixture {
         });
         let sql_server = Arc::new(exoware_sql::SqlServer::new(schema).unwrap());
         let ctx = sql_server.context().clone();
+        // Fixed so runs compare across machines. Before ReduceMany, SQL kept this many Reduce
+        // requests in flight per aggregate, and it matches the Store's default ReduceMany
+        // concurrency.
+        runtime.block_on(async {
+            ctx.datafusion()
+                .sql(&format!(
+                    "SET datafusion.execution.target_partitions = {TARGET_PARTITIONS}"
+                ))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            ctx.datafusion().state().config().target_partitions(),
+            TARGET_PARTITIONS
+        );
         let app = Router::new()
             .fallback_service(exoware_sql::sql_stack(sql_server))
             .layer(axum::middleware::from_fn_with_state(

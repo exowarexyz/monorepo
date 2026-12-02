@@ -421,13 +421,17 @@ pub(crate) fn plan_reduce(
 }
 
 /// Run `plan` over `scan`. Each input batch read records its `extra` in `extra`, if given.
-/// `share` is how many reductions run at once against the context's memory pool. Input
-/// batches stay outside the pool, so each one's byte budget is divided by it.
+///
+/// `share` is `None` for a Reduce, which pulls cursor pages with no byte target. A ReduceMany
+/// reduction passes how many reductions can run at once. Input stays outside the memory
+/// pool, so with a finite pool its input budget is divided by that number, and it pulls
+/// cursor pages against that budget too, so raw and extracted input together stay near what
+/// one Reduce uses.
 pub(crate) fn run_reduce<S: RangeScan + 'static>(
     plan: &Arc<ReducePlan>,
     scan: S,
     extra: Option<Arc<ExtraSlot>>,
-    share: usize,
+    share: Option<usize>,
     context: Arc<TaskContext>,
 ) -> Result<SendableRecordBatchStream, RangeError> {
     let partition = ReducePartition {
@@ -463,7 +467,7 @@ pub(crate) async fn execute_reduce<Q: Query>(
         .await
         .map_err(RangeError::Backend)?;
     let extra = Arc::new(ExtraSlot::default());
-    let batches = run_reduce(&plan, scan, Some(extra.clone()), 1, context)?;
+    let batches = run_reduce(&plan, scan, Some(extra.clone()), None, context)?;
     Ok(ReduceExecution {
         batches,
         extra,
@@ -477,7 +481,7 @@ struct ReducePartition<S> {
     scan: Mutex<Option<S>>,
     plan: Arc<ReducePlan>,
     extra: Option<Arc<ExtraSlot>>,
-    share: usize,
+    share: Option<usize>,
 }
 
 impl<S> fmt::Debug for ReducePartition<S> {
@@ -493,6 +497,8 @@ struct InputState<S> {
     pending: VecDeque<(Key, Bytes)>,
     extracted: Option<ExtractedReductionRow>,
     batch_bytes: usize,
+    /// Whether cursor pulls target `batch_bytes`.
+    bounded_pulls: bool,
 }
 
 impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
@@ -514,19 +520,24 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
             extracted: None,
             batch_bytes: match context.memory_pool().memory_limit() {
                 MemoryLimit::Finite(limit) => {
-                    (limit / 8 / self.share.max(1)).clamp(1, REDUCE_BATCH_BYTES)
+                    (limit / 8 / self.share.unwrap_or(1).max(1)).clamp(1, REDUCE_BATCH_BYTES)
                 }
                 MemoryLimit::Infinite => REDUCE_BATCH_BYTES,
                 _ => REDUCE_BATCH_BYTES,
             },
+            bounded_pulls: self.share.is_some(),
         };
         let stream = futures::stream::try_unfold(state, |mut state| async move {
             if state.pending.is_empty() && state.extracted.is_none() {
-                let batch = state
-                    .scan
-                    .next_batch(REDUCE_BATCH_ROWS)
-                    .await
-                    .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
+                let batch = if state.bounded_pulls {
+                    state
+                        .scan
+                        .next_batch_bounded(REDUCE_BATCH_ROWS, state.batch_bytes)
+                        .await
+                } else {
+                    state.scan.next_batch(REDUCE_BATCH_ROWS).await
+                }
+                .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
                 if let Some(extra) = &state.extra {
                     if !batch.extra.is_empty() || !batch.rows.is_empty() {
                         extra.set(batch.extra);
@@ -1887,7 +1898,7 @@ mod tests {
                 literal_bytes * outputs,
                 REDUCE_BATCH_BYTES,
                 context.clone(),
-                1,
+                None,
             ));
         }
         let budget = 8 * 1024;
@@ -1909,8 +1920,14 @@ mod tests {
                 filter: None,
             };
             // Reductions that run together split the input budget.
-            cases.push((params.clone(), count / 8, budget / 4, context.clone(), 4));
-            cases.push((params, count / 8, budget, context.clone(), 1));
+            cases.push((
+                params.clone(),
+                count / 8,
+                budget / 4,
+                context.clone(),
+                Some(4),
+            ));
+            cases.push((params, count / 8, budget, context.clone(), None));
         }
         for (params, bytes_per_row, budget, context, share) in cases {
             let plan = Arc::new(ReducePlan::new(Arc::new(params), &context).unwrap());

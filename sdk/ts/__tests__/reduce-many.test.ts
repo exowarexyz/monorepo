@@ -10,7 +10,8 @@ import {
     type ReduceManyFrame,
     type ReduceManyRequest,
 } from '../src/gen/ts/store/v1/query_pb';
-import { Code } from '@connectrpc/connect';
+import { Code, createContextValues } from '@connectrpc/connect';
+import { CALLER_RETRIES } from '../src/retry';
 import { HttpError } from '../src/error';
 import { MAX_REDUCE_MANY_PARAMS, MAX_REDUCE_MANY_RANGES } from '../src/limits';
 import { PrefixedStoreClient, ReadSession, StoreKeyPrefix, type ReduceRangeSpec } from '../src/store';
@@ -216,4 +217,81 @@ test('rangeReduceManyResults rejects grouped params', async () => {
         new PrefixedStoreClient(clientWithReduceMany(reduceMany)).rangeReduceManyResults([countByKey], [{ params: 0 }]),
     ).rejects.toThrow('grouped reductions');
     expect(reduceMany).not.toHaveBeenCalled();
+});
+
+test('rangeReduceManyResults leaves the caller\'s context values unchanged', async () => {
+    const { restore } = fetchResponses([response([frame([scalar(0)])])]);
+    try {
+        const contextValues = createContextValues();
+        await new PrefixedStoreClient(retryingClient(3)).rangeReduceManyResults([count], [{ params: 0 }], undefined, {
+            contextValues,
+        });
+        // Otherwise every later call made with these values would skip retries.
+        expect(contextValues.get(CALLER_RETRIES)).toBe(false);
+    } finally {
+        restore();
+    }
+});
+
+test('rangeReduceManyResults does not rerun every range after results on an exhausted pool', async () => {
+    const { requests, restore } = fetchResponses([response([frame([scalar(0)])], 'resource_exhausted')]);
+    try {
+        const call = new PrefixedStoreClient(retryingClient(3)).rangeReduceManyResults(
+            [count],
+            [{ params: 0 }, { params: 0 }],
+        );
+        await expect(call).rejects.toThrow(expect.objectContaining({ connectCode: Code.ResourceExhausted }));
+        expect(requests).toHaveLength(1);
+    } finally {
+        restore();
+    }
+});
+
+test('rangeReduceManyResults stops waiting to retry once aborted', async () => {
+    const { restore } = fetchResponses([response([], 'unavailable')]);
+    try {
+        const client = new StoreClient('http://reduce-many.test', {
+            token: '',
+            useBinaryFormat: true,
+            retry: { maxAttempts: 3, initialBackoffMs: 60_000, maxBackoffMs: 60_000 },
+        });
+        const controller = new AbortController();
+        const started = performance.now();
+        const call = new PrefixedStoreClient(client).rangeReduceManyResults([count], [{ params: 0 }], undefined, {
+            signal: controller.signal,
+        });
+        setTimeout(() => controller.abort(), 20);
+        await expect(call).rejects.toThrow(expect.objectContaining({ connectCode: Code.Canceled }));
+        expect(performance.now() - started).toBeLessThan(5_000);
+    } finally {
+        restore();
+    }
+});
+
+test('rangeReduceManyResults applies timeoutMs to the whole call', async () => {
+    const requests: unknown[] = [];
+    // Each attempt fails with a retryable error after 60 ms.
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        requests.push(init?.body);
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 60);
+            init?.signal?.addEventListener('abort', () => {
+                clearTimeout(timer);
+                reject(init.signal?.reason);
+            });
+        });
+        return response([], 'unavailable');
+    });
+    try {
+        const started = performance.now();
+        const call = new PrefixedStoreClient(retryingClient(5)).rangeReduceManyResults([count], [{ params: 0 }], undefined, {
+            timeoutMs: 100,
+        });
+        await expect(call).rejects.toBeInstanceOf(HttpError);
+        // Five attempts would take 300 ms if each had its own 100 ms.
+        expect(performance.now() - started).toBeLessThan(250);
+        expect(requests.length).toBeLessThanOrEqual(2);
+    } finally {
+        fetch.mockRestore();
+    }
 });

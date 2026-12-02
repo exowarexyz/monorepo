@@ -230,7 +230,8 @@ pub(crate) struct AggregateReduceJob {
 }
 
 impl AggregateReduceJob {
-    /// Whether one job (one params entry per range) can carry the reducers of both. The jobs must read
+    /// Whether one job, which sends one params entry for all its ranges, can carry the
+    /// reducers of both. The jobs must read
     /// the same ranges and send the Store the same group keys and row filter, compared in
     /// their wire form so that float literals and bounds match bit for bit.
     fn shares_request(&self, other: &Self) -> bool {
@@ -284,7 +285,7 @@ pub(crate) struct CombinedAggregateJob {
 ///
 /// Each job has its own access path and ranges. The same group can therefore appear in several
 /// rows, and DataFusion merges those rows in its final aggregate. `seed_job`, when present, goes
-/// first in the same request. Every job reads one Store sequence unless the aggregate passes a
+/// first in the same request. Every job reads one Store sequence unless the aggregate exceeds a
 /// request's caps.
 #[derive(Debug, Clone)]
 pub(crate) struct AggregatePushdownSpec {
@@ -941,7 +942,7 @@ pub(crate) fn cast_scalar_value(
 
 /// One ReduceMany request: the jobs whose params it sends and its ranges, each naming the
 /// index of its job.
-struct ReduceManyRequest {
+struct PlannedReduceMany {
     jobs: Vec<Arc<CombinedAggregateJob>>,
     ranges: Vec<ReduceRange>,
 }
@@ -949,7 +950,11 @@ struct ReduceManyRequest {
 /// Splits every job's ranges, in job and then range order, into ReduceMany requests. Only a
 /// statement past a request's caps (65,536 ranges or 4096 jobs) needs more than one, and
 /// each request then reads its own Store sequence. A job without ranges sends nothing.
-fn reduce_many_requests(jobs: &[Arc<CombinedAggregateJob>]) -> Vec<ReduceManyRequest> {
+fn reduce_many_requests(jobs: &[Arc<CombinedAggregateJob>]) -> Vec<PlannedReduceMany> {
+    #[cfg(test)]
+    if let Some((max_ranges, max_params)) = tests::REDUCE_MANY_CAPS.get() {
+        return split_reduce_many(jobs, max_ranges, max_params);
+    }
     split_reduce_many(jobs, MAX_REDUCE_MANY_RANGES, MAX_REDUCE_MANY_PARAMS)
 }
 
@@ -958,9 +963,9 @@ fn split_reduce_many(
     jobs: &[Arc<CombinedAggregateJob>],
     max_ranges: usize,
     max_params: usize,
-) -> Vec<ReduceManyRequest> {
+) -> Vec<PlannedReduceMany> {
     let mut requests = Vec::new();
-    let mut current = ReduceManyRequest {
+    let mut current = PlannedReduceMany {
         jobs: Vec::new(),
         ranges: Vec::new(),
     };
@@ -972,7 +977,7 @@ fn split_reduce_many(
             {
                 requests.push(std::mem::replace(
                     &mut current,
-                    ReduceManyRequest {
+                    PlannedReduceMany {
                         jobs: Vec::new(),
                         ranges: Vec::new(),
                     },
@@ -998,7 +1003,7 @@ fn split_reduce_many(
 
 async fn execute_reduce_many(
     session: ReadSession,
-    request: ReduceManyRequest,
+    request: PlannedReduceMany,
     source: Arc<KvAggregateExec>,
     decode_time: Time,
 ) -> DataFusionResult<BoxStream<'static, DataFusionResult<RecordBatch>>> {
@@ -1021,9 +1026,10 @@ async fn execute_reduce_many(
         let results = frame.results.iter().collect::<Vec<_>>();
         let job_of = |result: &&query::ReduceManyResultView<'_>| range_jobs[result.range as usize];
         // Consecutive grouped results of one job become one batch, since the grouped final
-        // aggregate merges rows one at a time in order. A scalar result stays its own batch:
-        // the scalar final aggregate sums a batch with lane-parallel kernels, so merging would
-        // tie float SUM and AVG to where frames happen to split.
+        // aggregate merges rows one at a time in order, so batching cannot change a result. A
+        // scalar result stays its own batch: the scalar final aggregate sums each batch with
+        // lane-parallel kernels, so one batch per job would round float SUM and AVG
+        // differently from adding ranges in request order, as separate Reduces did.
         let runs: Vec<&[&query::ReduceManyResultView<'_>]> = if scalar {
             results.chunks(1).collect()
         } else {
@@ -1084,7 +1090,6 @@ fn reduced_count(value: Option<&query::KvReducedValueView<'_>>) -> DataFusionRes
 }
 
 impl KvAggregateExec {
-    /// Partial states from one range's ReduceMany result.
     /// One batch of partial states from `responses`, which all belong to `job`. Each scalar
     /// response is one row, and each group of a grouped response is one row.
     fn decode_reduce_batch(
@@ -2375,6 +2380,13 @@ pub(crate) fn kv_field_kind(kind: ColumnKind) -> Option<KvFieldKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Request caps for `reduce_many_requests` on this thread, so a test can split a
+        /// small aggregate into several requests.
+        pub(super) static REDUCE_MANY_CAPS: std::cell::Cell<Option<(usize, usize)>> =
+            const { std::cell::Cell::new(None) };
+    }
     use axum::{
         extract::Request,
         middleware::Next,
@@ -2437,7 +2449,7 @@ mod tests {
                 expr_plans: Vec::new(),
             })
         };
-        let summary = |requests: &[ReduceManyRequest]| {
+        let summary = |requests: &[PlannedReduceMany]| {
             requests
                 .iter()
                 .map(|request| {
@@ -2483,12 +2495,95 @@ mod tests {
         assert_eq!(reduce_many_requests(&[job(3), job(0), job(2)]).len(), 1);
     }
 
+    #[tokio::test]
+    async fn an_aggregate_past_the_caps_sends_requests_in_turn() {
+        let fixture = Fixture::new().await;
+        fixture
+            .install_float_ranges(
+                &(1..=5)
+                    .map(|bucket| (bucket, 1, Some(bucket % 2), 1, Some(bucket as f64 / 4.0)))
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+        REDUCE_MANY_CAPS.set(Some((2, MAX_REDUCE_MANY_PARAMS)));
+        for sql in [
+            "SELECT COUNT(*), SUM(value), AVG(value) FROM float_ranges WHERE bucket IN (1, 2, 3, 4, 5)",
+            "SELECT category, COUNT(*), SUM(value) FROM float_ranges WHERE bucket IN (1, 2, 3, 4, 5) GROUP BY category ORDER BY category",
+        ] {
+            let expected = values(&fixture.native, sql).await.unwrap();
+            fixture.rows.paths.lock().unwrap().clear();
+            fixture.rows.reductions.lock().unwrap().clear();
+            let initial_floor = fixture.context.read_session().min_sequence_number();
+            let actual = values(fixture.context.datafusion(), sql).await.unwrap();
+            assert_eq!(actual, expected, "{sql}");
+            // Five ranges at two per request.
+            assert_eq!(fixture.rows.paths.lock().unwrap().len(), 3, "{sql}");
+            let floors = fixture
+                .rows
+                .reductions
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.min_sequence_number)
+                .collect::<Vec<_>>();
+            // Later requests carry the sequence the first one observed.
+            assert_eq!(
+                floors,
+                [initial_floor, initial_floor, Some(7), Some(7), Some(7)],
+                "{sql}"
+            );
+        }
+        REDUCE_MANY_CAPS.set(None);
+    }
+
+    #[tokio::test]
+    async fn scalar_float_sums_add_ranges_in_request_order() {
+        let fixture = Fixture::new().await;
+        // Large values cancel only when added in order. 1e16 + 1 rounds back to 1e16.
+        let pattern = [1e16, 1.0, -1e16, 1.0];
+        let values_in_order = (0..32).map(|i| pattern[i % 4]).collect::<Vec<f64>>();
+        fixture
+            .install_float_ranges(
+                &values_in_order
+                    .iter()
+                    .enumerate()
+                    .map(|(bucket, value)| (bucket as i64, 1, Some(1), 1, Some(*value)))
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+        let in_order = values_in_order.iter().fold(0.0, |sum, value| sum + value);
+        let one_batch =
+            datafusion::arrow::compute::sum(&Float64Array::from(values_in_order.clone())).unwrap();
+        assert_ne!(
+            in_order, one_batch,
+            "the test must tell the two orders apart"
+        );
+        let buckets = (0..32)
+            .map(|bucket| bucket.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT SUM(value) FROM float_ranges WHERE bucket IN ({buckets})");
+        let actual = values(fixture.context.datafusion(), &sql).await.unwrap();
+        assert_eq!(actual, vec![vec![ScalarValue::Float64(Some(in_order))]]);
+        assert_eq!(
+            fixture
+                .rows
+                .paths
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.ends_with("/ReduceMany"))
+                .count(),
+            1
+        );
+    }
+
     #[derive(Default)]
     struct Rows {
         values: Mutex<BTreeMap<Bytes, Bytes>>,
         paths: Mutex<Vec<String>>,
         reductions: Mutex<Vec<exoware_sdk::query::ReduceRequest>>,
-        scanned_rows: AtomicUsize,
+        scanned_rows: Arc<AtomicUsize>,
     }
 
     impl Sequence for Rows {
@@ -2499,6 +2594,9 @@ mod tests {
 
     struct Cursor {
         rows: std::vec::IntoIter<(Bytes, Bytes)>,
+        /// For a `range_scan_many` cursor, the scan counter its rows join on the first pull,
+        /// as a real backend reads a range only when pulled.
+        uncounted: Option<Arc<AtomicUsize>>,
     }
 
     impl RangeScan for Cursor {
@@ -2507,6 +2605,9 @@ mod tests {
             max_items: usize,
             _target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
+            if let Some(scanned) = self.uncounted.take() {
+                scanned.fetch_add(self.rows.len(), AtomicOrdering::Relaxed);
+            }
             Ok(RangeScanBatch {
                 rows: self.rows.by_ref().take(max_items).collect(),
                 extra: QueryExtra::new(),
@@ -2550,15 +2651,16 @@ mod tests {
             ranges: Vec<exoware_server::ScanRange>,
         ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
             // Test data only changes between queries, so each range's own scan reads the
-            // same state. ReduceMany reaches this through the server.
+            // same state. ReduceMany reaches this through the server. A range counts as
+            // scanned once its cursor is pulled.
             let sequence_number = self.current_sequence();
             let mut scans = Vec::with_capacity(ranges.len());
             for range in ranges {
-                scans.push(
-                    self.range_scan(range.start, range.end, range.limit, range.forward)
-                        .await?
-                        .scan,
-                );
+                let rows = self.range_rows(range.start, range.end, range.limit, range.forward);
+                scans.push(Cursor {
+                    rows: rows.into_iter(),
+                    uncounted: Some(self.scanned_rows.clone()),
+                });
             }
             Ok(exoware_server::RangeScanManyResult {
                 scans,
@@ -2574,6 +2676,27 @@ mod tests {
             forward: bool,
         ) -> Result<RangeScanResult<Cursor>, String> {
             let sequence_number = self.current_sequence();
+            let rows = self.range_rows(start, end, limit, forward);
+            self.scanned_rows
+                .fetch_add(rows.len(), AtomicOrdering::Relaxed);
+            Ok(RangeScanResult {
+                scan: Cursor {
+                    rows: rows.into_iter(),
+                    uncounted: None,
+                },
+                sequence_number,
+            })
+        }
+    }
+
+    impl Rows {
+        fn range_rows(
+            &self,
+            start: Bytes,
+            end: Bytes,
+            limit: usize,
+            forward: bool,
+        ) -> Vec<(Bytes, Bytes)> {
             let mut rows = self
                 .values
                 .lock()
@@ -2586,14 +2709,7 @@ mod tests {
                 rows.reverse();
             }
             rows.truncate(limit);
-            self.scanned_rows
-                .fetch_add(rows.len(), AtomicOrdering::Relaxed);
-            Ok(RangeScanResult {
-                scan: Cursor {
-                    rows: rows.into_iter(),
-                },
-                sequence_number,
-            })
+            rows
         }
     }
 
@@ -5367,9 +5483,8 @@ mod tests {
         found.expect("Final aggregation must consume the Store REDUCE source")
     }
 
-    /// A session over `fixture` with a `limit`-byte query pool. `target_partitions` sets
-    /// DataFusion's partitions for the final aggregate, not how many ranges the Store reduces
-    /// at once.
+    /// A session over `fixture` with a `limit`-byte query pool. `target_partitions` shapes
+    /// DataFusion's plan. It does not limit how many ranges the Store reduces at once.
     fn aggregate_session_with_pool(
         fixture: &Fixture,
         limit: usize,
@@ -5819,9 +5934,8 @@ mod tests {
         assert_eq!(pool.reserved(), 0, "query state must be released on error");
         assert!(output.next().await.is_none());
         drop(output);
-        // One request carries all three ranges. This test backend opens every range when the
-        // request arrives, so it scans the third range's row too.
-        fixture.assert_range_jobs(3, 1, 3);
+        // One request carries all three ranges. The second fails before the third is read.
+        fixture.assert_range_jobs(3, 1, 2);
         let paths = fixture.rows.paths.lock().unwrap();
         assert_eq!(paths.len(), 1, "{paths:?}");
         assert!(

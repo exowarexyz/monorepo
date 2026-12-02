@@ -125,14 +125,15 @@ To bound that state, use [QueryState::with_runtime_env](src/connect.rs) to suppl
 a `RuntimeEnv` with a bounded memory pool and spill storage. The pool excludes
 backend, transient input, transport, and client buffers.
 
-One ReduceMany request runs up to 16 reductions at once, so it can use that many
-times the CPU and group-state memory of one Reduce request. All of them share the
-memory pool, and with a finite pool their input batches split the budget one
-Reduce would get, so input memory stays the same. A limit on concurrent requests
-does not bound CPU or group state by itself. Change the number with
-[QueryState::with_reduce_many_concurrency](src/connect.rs). On a multi-thread
-tokio runtime each reduction runs in its own task. Elsewhere they run one after
-another on the request's task.
+On a multi-thread tokio runtime, one ReduceMany request runs up to 16 reductions
+at once, each in its own task, so it can use up to 16 times the CPU and
+group-state memory of one Reduce request. A cap on concurrent requests therefore
+no longer caps either. Input stays outside the pool: with a finite pool, the
+running reductions split one Reduce's input budget and pull cursor pages against
+it, so raw and extracted input together stay near one Reduce's. Change the number
+with [QueryState::with_reduce_many_concurrency](src/connect.rs). On other
+runtimes, and for a request with one range, reductions run one after another on
+the request's task.
 
 ## Status
 

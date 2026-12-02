@@ -336,12 +336,19 @@ impl<Q> QueryState<Q> {
         }
     }
 
-    /// Sets how many reductions of one ReduceMany request run at once (default 16). Each
-    /// holds its own input batch and group state, so one request can use this many times
-    /// the CPU and group-state memory of one Reduce request. With a finite memory pool the
-    /// input batch budget is split across them.
+    /// Sets how many reductions of one ReduceMany request run at once (default 16), on a
+    /// multi-thread runtime. Each holds its own group state, so one request can use this
+    /// many times the CPU and group-state memory of one Reduce request. With a finite memory
+    /// pool they split one Reduce's input budget. Values above the 65,536-range cap of a
+    /// request act as the cap.
     pub const fn with_reduce_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
-        self.reduce_many_concurrency = concurrency;
+        // A larger semaphore would only waste memory, and tokio panics above usize::MAX >> 3.
+        self.reduce_many_concurrency =
+            if concurrency.get() > exoware_sdk::limits::MAX_REDUCE_MANY_RANGES {
+                NonZeroUsize::new(exoware_sdk::limits::MAX_REDUCE_MANY_RANGES).unwrap()
+            } else {
+                concurrency
+            };
         self
     }
 
@@ -3808,7 +3815,10 @@ mod tests {
                 .map(|key| (Bytes::from_static(key), Bytes::from_static(b"v")))
                 .collect(),
         );
-        let connect = QueryConnect::new(QueryState::new(engine.clone()));
+        // The setting is capped, so even the largest value works.
+        let connect = QueryConnect::new(
+            QueryState::new(engine.clone()).with_reduce_many_concurrency(NonZeroUsize::MAX),
+        );
         let range = |start: &[u8], end: &[u8], params| exoware_proto::query::ReduceManyRange {
             start: start.to_vec(),
             end: end.to_vec(),

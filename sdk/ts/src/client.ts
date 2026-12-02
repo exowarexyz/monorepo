@@ -4,15 +4,15 @@ import { CookieJar, fetchWithCookieJar } from './cookies.js';
 import { environmentApiKey, resolveCredential, type Credential } from './credential.js';
 import { PrefixedStoreClient, type StoreKeyPrefix } from './store.js';
 import { normalizePutLimits, type PutLimits } from './limits.js';
-import { CALLER_RETRIES, RETRYABLE_CODES, retryBackoffDelay, type RetryConfig } from './retry.js';
-
-export type { RetryConfig } from './retry.js';
+import { CALLER_RETRIES, RETRYABLE_CODES, retryBackoffDelay, sleep, type RetryConfig } from './retry.js';
 import { Service as IngestService } from './gen/ts/log/v1/ingest_pb.js';
 import { Service as PruneService } from './gen/ts/store/v1/prune_pb.js';
 import { Service as QueryService } from './gen/ts/store/v1/query_pb.js';
 import { Service as RetentionService } from './gen/ts/log/v1/retention_pb.js';
 import { Service as StreamService } from './gen/ts/log/v1/stream_pb.js';
 import { ErrorInfoSchema, RetryInfoSchema } from './gen/ts/google/rpc/error_details_pb.js';
+
+export type { RetryConfig } from './retry.js';
 
 const DEFAULT_RETRY_CONFIG: RetryConfig = {
     maxAttempts: 3,
@@ -181,8 +181,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                     err instanceof ConnectError &&
                     RETRYABLE_CODES.has(err.code)
                 ) {
-                    const delay = retryBackoffDelay(attempt, config);
-                    await new Promise((resolve) => setTimeout(resolve, delay));
+                    await sleep(retryBackoffDelay(attempt, config), req.signal);
                     attempt++;
                     continue;
                 }

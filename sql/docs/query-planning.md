@@ -181,27 +181,28 @@ job and range by range, and merge in that order. Only an aggregate past a reques
 caps (65,536 ranges or 4096 jobs) sends several requests, one after another. Each of
 those reads its own sequence, so such an aggregate can mix Store states.
 
-The Store decides how many ranges it reduces at once (16 by default, set with
-`QueryState::with_reduce_many_concurrency` in
-[`exoware-server`](../../server/README.md)), so `target_partitions` no longer limits
+The Store decides how many ranges it reduces at once (16 by default on a multi-thread
+runtime, set with `QueryState::with_reduce_many_concurrency` in
+[`exoware-server`](../../server/README.md)), so `target_partitions` does not limit
 pushed reductions, and one aggregate runs on one Store server. Opening the request and
-reading its first result are retried on transient errors. A scalar aggregate collects
-every result before using any, so it retries the whole request on a transient error at
-any point. A grouped aggregate hands groups to the final aggregate as they arrive, so it
-fails on an error after the first result. If one range fails, the Store stops the
-others and the query fails.
+reading its first frame are retried on transient errors. A scalar aggregate collects
+every result before using any, so it can retry the whole request after that too, but
+only when the Store became unavailable or aborted. A grouped aggregate hands groups to
+the final aggregate as they arrive, so it fails on an error after the first frame. When
+a range fails, the Store stops starting new ranges, and the query fails once the ranges
+before it have been sent.
 
 Workers stream completed groups in batches, and the coordinator's final aggregate uses
-the query's memory pool and spill configuration. Both stages keep groups in memory by default. Workers
-configure their own memory pool and spilling through `QueryState::with_runtime_env` in
-[`exoware-server`](../../server/README.md).
+the query's memory pool and spill configuration. Both stages keep groups in memory by
+default. Workers configure their own memory pool and spilling through
+`QueryState::with_runtime_env` in [`exoware-server`](../../server/README.md).
 
 `EXPLAIN ANALYZE` reports metrics on each `KvAggregateExec`. Its `output_rows` counts the
 partial-state rows it hands to the final aggregate: one per scalar range, and one per
 group of each grouped range, so the count can exceed the number of result rows.
 `store_requests` counts the `ReduceMany` requests it sent and `store_ranges` the ranges
-those requests carried. `elapsed_compute` covers
-decoding their responses and excludes time spent waiting for the Store.
+those requests carried. `elapsed_compute` covers decoding their responses and excludes
+time spent waiting for the Store.
 
 In `EXPLAIN FORMAT TREE`, a `jobs` line in the `KvAggregateExec` box names its
 jobs. When there are several, each field lists one value per job in that order,

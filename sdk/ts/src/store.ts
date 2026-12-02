@@ -1,10 +1,10 @@
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { Code, ConnectError } from '@connectrpc/connect';
-import { createContextValues, type CallOptions } from '@connectrpc/connect';
+import type { CallOptions } from '@connectrpc/connect';
 import type { StoreClient } from './client.js';
 import { credentialRemedy, withoutHtmlBody, type Credential } from './credential.js';
 import { HttpError } from './error.js';
-import { CALLER_RETRIES, RETRYABLE_CODES, retryBackoffDelay } from './retry.js';
+import { RETRYABLE_CODES, retryBackoffDelay, sleep, withCallerRetries } from './retry.js';
 import { PruneRequestSchema } from './gen/ts/store/v1/prune_pb.js';
 import type { Policy } from './gen/ts/store/v1/prune_pb.js';
 import {
@@ -881,10 +881,11 @@ async function* performReduceMany(
 
 /**
  * Every scalar range's results, indexed like `ranges`, from one ReduceMany request. Scalar results
- * are small and nothing is handed out before the response ends, so the whole request is retried on
- * a retryable error at any point, as each one-frame scalar Reduce would be. One attempt budget
- * covers opening and reading, and `minSequenceNumber` runs before each attempt so a retry sends a
- * session's latest floor.
+ * are small and nothing is handed out before the response ends, so the whole request is retried,
+ * as each one-frame scalar Reduce would be. Before the first frame the usual retryable errors
+ * count. After it only `Unavailable` and `Aborted` do, since a retry reruns every range. One
+ * attempt budget covers opening and reading, `options.timeoutMs` bounds the whole call, and
+ * `minSequenceNumber` runs before each attempt so a retry sends a session's latest floor.
  */
 async function performScalarReduceMany(
     client: StoreClient,
@@ -900,8 +901,16 @@ async function performScalarReduceMany(
     }
     const config = client.retryConfig;
     const maxAttempts = Math.max(config.maxAttempts, 1);
-    const contextValues = (options?.contextValues ?? createContextValues()).set(CALLER_RETRIES, true);
+    // The retry interceptor sends each attempt once, and the caller's values stay unchanged.
+    const contextValues = withCallerRetries(options?.contextValues);
+    const deadline = options?.timeoutMs !== undefined && options.timeoutMs > 0
+        ? performance.now() + options.timeoutMs
+        : undefined;
     for (let attempt = 1; ; attempt++) {
+        const timeoutMs = deadline === undefined
+            ? options?.timeoutMs
+            : Math.max(1, Math.ceil(deadline - performance.now()));
+        let opened = false;
         try {
             const results: RangeReduceResult[][] = [];
             for await (const frame of performReduceMany(
@@ -911,22 +920,31 @@ async function performScalarReduceMany(
                 minSequenceNumber(),
                 detailObserver,
                 prefix,
-                { ...options, contextValues },
+                { ...options, contextValues, timeoutMs },
             )) {
+                opened = true;
                 // The stream checked that each range reports once, in order.
                 for (const result of frame.results) results.push(result.results);
             }
             return results;
         } catch (err) {
+            const delay = retryBackoffDelay(attempt, config);
+            const retryable = err instanceof HttpError && (opened
+                ? err.connectCode === Code.Unavailable || err.connectCode === Code.Aborted
+                : RETRYABLE_CODES.has(err.connectCode));
             if (
+                !retryable ||
                 attempt >= maxAttempts ||
                 options?.signal?.aborted ||
-                !(err instanceof HttpError) ||
-                !RETRYABLE_CODES.has(err.connectCode)
+                (deadline !== undefined && performance.now() + delay >= deadline)
             ) {
                 throw err;
             }
-            await new Promise((resolve) => setTimeout(resolve, retryBackoffDelay(attempt, config)));
+            try {
+                await sleep(delay, options?.signal);
+            } catch (aborted) {
+                mapConnectToHttpError(aborted, client.credential);
+            }
         }
     }
 }
@@ -1219,7 +1237,9 @@ export class ReadSession {
 
     /**
      * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
-     * range names its entry of `params`, and results arrive in request order.
+     * range names its entry of `params`, and results arrive in request order. Opening the stream
+     * and its first frame are retried, later frames are not. `timeoutMs` bounds the whole stream.
+     * (The Rust SDK instead bounds each frame by its request timeout.)
      */
     async *rangeReduceMany(
         params: ReduceParams[],
@@ -1437,7 +1457,9 @@ export class PrefixedStoreClient {
 
     /**
      * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
-     * range names its entry of `params`, and results arrive in request order.
+     * range names its entry of `params`, and results arrive in request order. Opening the stream
+     * and its first frame are retried, later frames are not. `timeoutMs` bounds the whole stream.
+     * (The Rust SDK instead bounds each frame by its request timeout.)
      */
     rangeReduceMany(
         params: ReduceParams[],
