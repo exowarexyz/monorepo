@@ -397,11 +397,22 @@ pub(crate) enum Input {
     /// A Reduce. Its pages have no byte target, and the `extra` of the last page read is kept
     /// here for the response frames.
     Reduce(Arc<Mutex<QueryExtra>>),
-    /// One of this many ReduceMany reductions that can run at once. Input stays outside the
-    /// memory pool, so with a finite pool they split one Reduce's input budget, and each pulls
-    /// pages against its share. Raw and extracted input together then stay near what one
-    /// Reduce uses.
+    /// One of this many ReduceMany reductions that can run at once. Each pulls pages against
+    /// its input budget (see [`input_batch_bytes`]). Pages cut by bytes can batch a range's
+    /// rows differently than a Reduce would, which can change the last digits of a float sum.
     Shared(usize),
+}
+
+/// The byte target of one reduction's input batches, of which `share` reductions can be in
+/// memory at once. Input stays outside the memory pool. A bounded pool gives an eighth of
+/// itself to input, split among the reductions. The target never passes
+/// [`REDUCE_BATCH_BYTES`], so with a large or unbounded pool every reduction gets that much,
+/// as one Reduce does.
+fn input_batch_bytes(limit: MemoryLimit, share: usize) -> usize {
+    match limit {
+        MemoryLimit::Finite(limit) => (limit / 8 / share.max(1)).clamp(1, REDUCE_BATCH_BYTES),
+        _ => REDUCE_BATCH_BYTES,
+    }
 }
 
 pub(crate) struct ReduceExecution {
@@ -500,7 +511,7 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
     fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
         let share = match self.input {
             Input::Reduce(_) => 1,
-            Input::Shared(share) => share.max(1),
+            Input::Shared(share) => share,
         };
         let state = InputState {
             plan: self.plan.clone(),
@@ -513,11 +524,7 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
                 .expect("partition executes once"),
             pending: VecDeque::new(),
             extracted: None,
-            batch_bytes: match context.memory_pool().memory_limit() {
-                MemoryLimit::Finite(limit) => (limit / 8 / share).clamp(1, REDUCE_BATCH_BYTES),
-                MemoryLimit::Infinite => REDUCE_BATCH_BYTES,
-                _ => REDUCE_BATCH_BYTES,
-            },
+            batch_bytes: input_batch_bytes(context.memory_pool().memory_limit(), share),
         };
         let stream = futures::stream::try_unfold(state, |mut state| async move {
             if state.pending.is_empty() && state.extracted.is_none() {
@@ -1952,6 +1959,26 @@ mod tests {
             }
             assert_eq!(total_rows, REDUCE_BATCH_ROWS);
         }
+    }
+
+    #[test]
+    fn a_small_pool_is_shared_and_a_large_one_gives_each_reduction_the_cap() {
+        let kib = 1024;
+        // An eighth of the pool, split four ways.
+        assert_eq!(input_batch_bytes(MemoryLimit::Finite(64 * kib), 1), 8 * kib);
+        assert_eq!(input_batch_bytes(MemoryLimit::Finite(64 * kib), 4), 2 * kib);
+        // Past the cap the split no longer shows: 16 reductions each get what one would.
+        let large = 16 * 8 * REDUCE_BATCH_BYTES;
+        assert_eq!(
+            input_batch_bytes(MemoryLimit::Finite(large), 16),
+            REDUCE_BATCH_BYTES
+        );
+        assert_eq!(
+            input_batch_bytes(MemoryLimit::Infinite, 16),
+            REDUCE_BATCH_BYTES
+        );
+        // A pool smaller than its shares still makes progress.
+        assert_eq!(input_batch_bytes(MemoryLimit::Finite(4), 16), 1);
     }
 
     #[test]

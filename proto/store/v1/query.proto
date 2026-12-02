@@ -510,7 +510,7 @@ message ReduceRangeSpec {
 // the last range reported may be missing groups.
 message ReduceManyRequest {
   // What to compute. Ranges name an entry by its index here.
-  repeated ReduceParams params = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
+  repeated ReduceParams params = 1 [(buf.validate.field).repeated.min_items = 1];
   // The ranges to reduce. Results name them by their index here.
   repeated ReduceRangeSpec ranges = 2 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
   // Read a state at or after this sequence number.

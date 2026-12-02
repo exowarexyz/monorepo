@@ -128,17 +128,23 @@ backend, transient input, transport, and client buffers.
 On a multi-thread tokio runtime, one ReduceMany request runs up to 16 reductions
 at once, each in its own task, so it can use up to 16 times the CPU and
 group-state memory of one Reduce request. A cap on concurrent requests therefore
-no longer caps either. Input stays outside the pool: with a finite pool, the
-running reductions split one Reduce's input budget and pull cursor pages against
-it, so raw and extracted input together stay near one Reduce's. Change the number
-with [QueryState::with_reduce_many_concurrency](src/connect.rs). On other
-runtimes, and for a request with one range, reductions run one after another on
-the request's task.
+no longer caps either. Change the number with
+[QueryState::with_reduce_many_concurrency](src/connect.rs). On other runtimes,
+and for a request with one range, reductions run one after another on the
+request's task.
 
-ReduceMany results go out in request order. As for RangeMany, a frame is sent
-when it holds 4096 results or groups or about 16 MiB, or when the last range
-ends, so results that fit one frame arrive together when the request is done. A
-client timeout on the first frame therefore has to cover that whole request.
+Input stays outside the pool. Each running reduction reads cursor pages and
+builds input batches of at most 16 MiB each, as one Reduce does, so a
+ReduceMany request can hold up to 16 times the input of one Reduce. A bounded
+pool lowers that: an eighth of the pool is split among the running reductions
+when that comes to less than 16 MiB each. Pages cut by bytes can batch a
+range's rows differently than Reduce does, which can change the last digits of
+a float `SUM` or `AVG`.
+
+ReduceMany results go out in request order. A frame is sent when it holds 4096
+results or groups or about 16 MiB, or when the last range ends, so results that
+fit one frame arrive together when the request is done. A client timeout on the
+first frame therefore has to cover that whole request.
 
 ## Status
 

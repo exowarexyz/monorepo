@@ -84,9 +84,8 @@ const SUBSCRIBE_GET_BATCH_LOOKAHEAD: usize = 8;
 /// Default for [`QueryState::with_reduce_many_concurrency`]. It is higher than RangeMany's
 /// four live pulls because each slot does a whole reduction (reading, extracting and
 /// aggregating a range), not one cursor pull, so it sets the request's CPU parallelism. It is
-/// a fixed number, not the core count, because a reduction also waits on its backend. Before
-/// ReduceMany, SQL kept one Reduce request per core of its own host in flight, and 16 is in
-/// that range.
+/// a fixed number, not the core count, because a reduction also waits on its backend. At 16
+/// a request gets about the parallelism SQL had from one Reduce request per range.
 const REDUCE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 pub(crate) fn query_detail(sequence_number: u64, extra: QueryExtra) -> Detail {
@@ -343,7 +342,8 @@ impl<Q> QueryState<Q> {
     /// Sets how many ranges of one ReduceMany request are started and not yet sent (default
     /// 16). On a multi-thread runtime that many reductions run at once. Each holds its own
     /// group state, so one request can use this many times the CPU and group-state memory of
-    /// one Reduce request. With a finite memory pool they split one Reduce's input budget.
+    /// one Reduce request. Each also reads input batches of up to 16 MiB, or less when a
+    /// bounded memory pool is small.
     pub const fn with_reduce_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
         self.reduce_many_concurrency = concurrency;
         self
@@ -773,7 +773,7 @@ where
             reductions,
             result.sequence_number,
             self.state.context.clone(),
-            self.state.reduce_many_concurrency.get(),
+            self.state.reduce_many_concurrency,
             FRAME_TARGET_BYTES,
         )))
     }
@@ -3815,7 +3815,8 @@ mod tests {
         assert_eq!(rows[3], [b"c", b"d"]);
     }
 
-    #[tokio::test]
+    // Several ranges on a multi-thread runtime, so each reduction runs in its own task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn reduce_many_reduces_every_range_at_one_sequence() {
         let engine = Arc::new(FakeEngine::default());
         engine.set_current_sequence(9);
@@ -3825,7 +3826,7 @@ mod tests {
                 .map(|key| (Bytes::from_static(key), Bytes::from_static(b"v")))
                 .collect(),
         );
-        // More than the request has ranges, which starts them all at once.
+        // The largest setting works too.
         let connect = QueryConnect::new(
             QueryState::new(engine.clone()).with_reduce_many_concurrency(NonZeroUsize::MAX),
         );
@@ -3931,6 +3932,22 @@ mod tests {
         engine.state.lock().unwrap().range_many_drops_a_scan = true;
         let connect = QueryConnect::new(QueryState::new(engine));
         let error = send_range_many(&connect, range_many_request_bytes(None, None))
+            .await
+            .expect_err("a missing scan is an internal error");
+        assert_eq!(error.code, connectrpc::ErrorCode::Internal);
+        assert!(error
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("0 range scans for 1 ranges"));
+    }
+
+    #[tokio::test]
+    async fn reduce_many_rejects_a_backend_that_opens_the_wrong_number_of_scans() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.state.lock().unwrap().range_many_drops_a_scan = true;
+        let connect = QueryConnect::new(QueryState::new(engine));
+        let error = send_reduce_many(&connect, reduce_many_request_bytes(None))
             .await
             .expect_err("a missing scan is an internal error");
         assert_eq!(error.code, connectrpc::ErrorCode::Internal);

@@ -11,7 +11,7 @@ import {
     type ReduceManyRequest,
 } from '../src/gen/ts/store/v1/query_pb';
 import { Code } from '@connectrpc/connect';
-import { MAX_REDUCE_MANY_PARAMS, MAX_REDUCE_MANY_RANGES } from '../src/limits';
+import { MAX_REDUCE_MANY_RANGES } from '../src/limits';
 import { PrefixedStoreClient, ReadSession, StoreKeyPrefix, type ReduceRangeSpec } from '../src/store';
 
 const count = create(ReduceParamsSchema, { reducers: [{ op: RangeReduceOp.COUNT_ALL }] });
@@ -28,6 +28,15 @@ type ResultInit = MessageInitShape<typeof ReduceManyResultSchema>;
 
 function scalar(range: number): ResultInit {
     return { range, results: [{ value: { value: { case: 'uint64Value' as const, value: 3n } } }] };
+}
+
+/** A result with the right scalar results, and groups it must not have. */
+function scalarWithGroups(range: number): ResultInit {
+    return {
+        range,
+        results: [{ value: { value: { case: 'uint64Value' as const, value: 3n } } }],
+        groups: [{ groupValuesPresent: [false], results: [{}] }],
+    };
 }
 
 function grouped(range: number): ResultInit {
@@ -81,6 +90,7 @@ test.each([
     ['a repeated scalar range', [scalar(0), scalar(0)], 'more than once'],
     ['a range outside the request', [scalar(0), grouped(2)], 'names range 2'],
     ['groups on a scalar range', [grouped(0)], 'invalid result shape'],
+    ['groups beside the results of a scalar range', [scalarWithGroups(0)], 'invalid result shape'],
     ['scalar results on a grouped range', [scalar(0), scalar(1)], 'returned scalar results'],
     ['a missing range', [scalar(0)], 'after 1 of 2 ranges'],
 ])('rangeReduceMany rejects %s', async (_name, results, message) => {
@@ -94,8 +104,7 @@ test.each([
 
 test.each([
     ['a range naming missing params', [count], [{ params: 1 }], 'names params 1'],
-    ['no params', [], [{ params: 0 }], 'between 1 and 4096 params'],
-    ['too many params', new Array(MAX_REDUCE_MANY_PARAMS + 1).fill(count), [{ params: 0 }], 'got 4097'],
+    ['no params', [], [{ params: 0 }], 'names params 0, but only 0 were given'],
     ['no ranges', [count], [], 'between 1 and 4096 ranges'],
     ['too many ranges', [count], new Array(MAX_REDUCE_MANY_RANGES + 1).fill({ params: 0 }), 'got 4097'],
 ])('rangeReduceMany rejects %s before sending', async (_name, params, specs, message) => {
@@ -105,6 +114,45 @@ test.each([
     await expect(call).rejects.toThrow(RangeError);
     await expect(call).rejects.toThrow(message);
     expect(reduceMany).not.toHaveBeenCalled();
+});
+
+test('rangeReduceMany rejects a frame read at another sequence number', async () => {
+    const client = clientWithReduceMany(async function* () {
+        yield frame([scalar(0)], 8n);
+        yield frame([grouped(1)], 9n);
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(drain(session.rangeReduceMany([count, countByKey], ranges))).rejects.toThrow(
+        'read at sequence 9, but the first frame at 8',
+    );
+    expect(session.evaluatedSequence()).toBe(8n);
+});
+
+test('rangeReduceMany checks against the ranges it sent when the caller changes the array', async () => {
+    const good = clientWithReduceMany(async function* () {
+        yield frame([scalar(0)]);
+        yield frame([grouped(1)]);
+    });
+    const sent = [...ranges];
+    const frames = [];
+    for await (const result of new PrefixedStoreClient(good).rangeReduceMany([count, countByKey], sent)) {
+        frames.push(result);
+        // The request is already sent. Shrinking the array must not reject the second range.
+        sent.length = 1;
+    }
+    expect(frames).toHaveLength(2);
+
+    // A range that really is missing is still caught.
+    const short = clientWithReduceMany(async function* () {
+        yield frame([scalar(0)]);
+    });
+    const shrunk = [...ranges];
+    const call = (async () => {
+        for await (const _ of new PrefixedStoreClient(short).rangeReduceMany([count, countByKey], shrunk)) {
+            shrunk.length = 1;
+        }
+    })();
+    await expect(call).rejects.toThrow('after 1 of 2 ranges');
 });
 
 test('rangeReduceMany checks a frame before observing its sequence', async () => {

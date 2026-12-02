@@ -14,7 +14,7 @@ use exoware_sdk::{
     keys::{validate_key_size, MAX_KEY_LEN},
     limits::{
         PutTooLarge, INGEST_ERROR_DOMAIN, MAX_PUT_ENTRIES, MAX_RANGE_MANY_RANGES,
-        MAX_REDUCE_MANY_PARAMS, MAX_REDUCE_MANY_RANGES, MAX_VALUE_LEN, PUT_TOO_LARGE_REASON,
+        MAX_REDUCE_MANY_RANGES, MAX_VALUE_LEN, PUT_TOO_LARGE_REASON,
     },
 };
 
@@ -328,22 +328,6 @@ pub fn validate_reduce_many_request(
     request: &exoware_proto::store::query::v1::ReduceManyRequestView<'_>,
 ) -> Result<(), ConnectError> {
     // buf.validate: repeated.min_items = 1, max_items = 4096
-    if request.params.is_empty() || request.params.len() > MAX_REDUCE_MANY_PARAMS {
-        return Err(field_error(
-            "store.query",
-            "params",
-            format!(
-                "between 1 and {MAX_REDUCE_MANY_PARAMS} params are required, got {}",
-                request.params.len()
-            ),
-            "INVALID_BATCH",
-            format!(
-                "reduce_many request must contain between 1 and {MAX_REDUCE_MANY_PARAMS} params"
-            ),
-            [("max_params".to_string(), MAX_REDUCE_MANY_PARAMS.to_string())],
-        ));
-    }
-    // buf.validate: repeated.min_items = 1, max_items = 4096
     if request.ranges.is_empty() || request.ranges.len() > MAX_REDUCE_MANY_RANGES {
         return Err(field_error(
             "store.query",
@@ -389,7 +373,8 @@ pub fn validate_reduce_many_request(
             ));
         }
     }
-    // Every params entry must be used, so the server plans nothing it will not run.
+    // Every params entry must be used, so the server plans nothing it will not run. With the
+    // cap on ranges, this also caps the params.
     let mut used = vec![false; request.params.len()];
     for range in request.ranges.iter() {
         used[range.params as usize] = true;
@@ -857,25 +842,27 @@ mod tests {
 
     #[test]
     fn reduce_many_rejects_empty_and_over_cap_lists() {
+        // Without params, the range's index has nothing to name.
         let range = exoware_proto::query::ReduceRangeSpec::default();
         let error = validate_reduce_many(vec![], vec![range]).unwrap_err();
-        assert_eq!(reason(&error), "INVALID_BATCH");
+        assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
         let error = validate_reduce_many(vec![count_params()], vec![]).unwrap_err();
         assert_eq!(reason(&error), "INVALID_BATCH");
 
-        let params = vec![count_params(); MAX_REDUCE_MANY_PARAMS];
-        // Every params entry must be used.
+        // The most a request can hold: one params entry for each of the most ranges.
+        let params = vec![count_params(); MAX_REDUCE_MANY_RANGES];
         let ranges = (0..MAX_REDUCE_MANY_RANGES)
             .map(|index| exoware_proto::query::ReduceRangeSpec {
-                params: (index % MAX_REDUCE_MANY_PARAMS) as u32,
+                params: index as u32,
                 ..Default::default()
             })
             .collect::<Vec<_>>();
-        validate_reduce_many(params.clone(), ranges.clone()).expect("both caps are allowed");
+        validate_reduce_many(params.clone(), ranges.clone()).expect("the cap is allowed");
+        // One more params entry than ranges can use.
         let mut over = params.clone();
         over.push(count_params());
         let error = validate_reduce_many(over, ranges.clone()).unwrap_err();
-        assert_eq!(reason(&error), "INVALID_BATCH");
+        assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
         let mut over = ranges;
         over.push(Default::default());
         let error = validate_reduce_many(params, over).unwrap_err();

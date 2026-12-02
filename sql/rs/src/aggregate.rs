@@ -1010,38 +1010,53 @@ async fn execute_reduce_many(
     );
     let jobs = Arc::new(request.jobs);
     let scalar = source.spec.group_count == 0;
-    let decode = move |frame: &query::ReduceManyFrameView<'_>| {
-        let _timer = decode_time.timer();
-        let results = frame.results.iter().collect::<Vec<_>>();
-        let job_of = |result: &&query::ReduceManyResultView<'_>| range_jobs[result.range as usize];
-        // Consecutive grouped results of one job become one batch, since the grouped final
-        // aggregate merges rows one at a time in order, so batching cannot change a result. A
-        // scalar result stays its own batch: the scalar final aggregate sums each batch with
-        // lane-parallel kernels, so one batch per job would round float SUM and AVG
-        // differently from adding ranges in request order, as separate Reduces did.
-        let runs: Vec<&[&query::ReduceManyResultView<'_>]> = if scalar {
-            results.chunks(1).collect()
-        } else {
-            results
-                .chunk_by(|left, right| job_of(left) == job_of(right))
-                .collect()
-        };
-        runs.into_iter()
-            .map(|run| source.decode_reduce_batch(&jobs[job_of(&run[0])], run))
-            .filter(|batch| !matches!(batch, Ok(batch) if batch.num_rows() == 0))
-            .collect::<Vec<_>>()
-    };
     let frames = session
         .range_reduce_many_stream(&params, &request.ranges)
         .await
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     Ok(frames
-        .flat_map(move |frame| {
-            futures::stream::iter(match frame {
-                Ok(frame) => decode(frame.view()),
-                Err(error) => vec![Err(DataFusionError::External(Box::new(error)))],
+        .map(move |frame| {
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(error) => {
+                    let error = DataFusionError::External(Box::new(error));
+                    return futures::stream::once(futures::future::ready(Err(error))).left_stream();
+                }
+            };
+            let (source, jobs, range_jobs, decode_time) = (
+                source.clone(),
+                jobs.clone(),
+                range_jobs.clone(),
+                decode_time.clone(),
+            );
+            // One batch is decoded per poll, so a frame's batches are never all held at once.
+            futures::stream::unfold(0, move |start| {
+                let _timer = decode_time.timer();
+                let results: &[query::ReduceManyResultView<'_>] = &frame.view().results;
+                let job_of = |index: usize| range_jobs[results[index].range as usize];
+                // Consecutive grouped results of one job become one batch, since the grouped
+                // final aggregate merges rows one at a time in order, so batching cannot change
+                // a result. A scalar result stays its own batch: the scalar final aggregate
+                // sums each batch with lane-parallel kernels, so one batch per job would round
+                // float SUM and AVG differently from adding ranges in request order.
+                let step = (start < results.len()).then(|| {
+                    let end = if scalar {
+                        start + 1
+                    } else {
+                        (start + 1..results.len())
+                            .find(|&index| job_of(index) != job_of(start))
+                            .unwrap_or(results.len())
+                    };
+                    let batch =
+                        source.decode_reduce_batch(&jobs[job_of(start)], &results[start..end]);
+                    (batch, end)
+                });
+                futures::future::ready(step)
             })
+            .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
+            .right_stream()
         })
+        .flatten()
         .boxed())
 }
 
@@ -1071,7 +1086,7 @@ impl KvAggregateExec {
     fn decode_reduce_batch(
         &self,
         job: &CombinedAggregateJob,
-        responses: &[&query::ReduceManyResultView<'_>],
+        responses: &[query::ReduceManyResultView<'_>],
     ) -> DataFusionResult<RecordBatch> {
         let scalar = self.spec.group_count == 0;
         for response in responses {
@@ -2457,6 +2472,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_aggregate_with_more_ranges_than_a_request_holds_sends_two() {
+        let fixture = Fixture::new().await;
+        let buckets = MAX_REDUCE_MANY_RANGES as i64 + 1;
+        fixture
+            .install_float_ranges(
+                &(0..buckets)
+                    .map(|bucket| (bucket, 1, Some(bucket % 2), 1, Some(1.0)))
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+        let list = (0..buckets)
+            .map(|bucket| bucket.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT COUNT(*) FROM float_ranges WHERE bucket IN ({list})");
+        fixture.rows.paths.lock().unwrap().clear();
+        fixture.rows.reductions.lock().unwrap().clear();
+        let initial_floor = fixture.context.read_session().min_sequence_number();
+        let actual = values(fixture.context.datafusion(), &sql).await.unwrap();
+        assert_eq!(actual, vec![vec![ScalarValue::Int64(Some(buckets))]]);
+        let paths = fixture.rows.paths.lock().unwrap();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths.iter().all(|path| path.ends_with("/ReduceMany")));
+        // The second request holds the one range left over, and carries the sequence the
+        // first one read at.
+        let floors = fixture
+            .rows
+            .reductions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|range| range.min_sequence_number)
+            .collect::<Vec<_>>();
+        assert_eq!(floors.len(), buckets as usize);
+        let (first, second) = floors.split_at(MAX_REDUCE_MANY_RANGES);
+        assert!(first.iter().all(|floor| *floor == initial_floor));
+        assert_eq!(second, [Some(7)]);
+    }
+
+    #[tokio::test]
     async fn scalar_float_sums_add_ranges_in_request_order() {
         let fixture = Fixture::new().await;
         // Large values cancel only when added in order. 1e16 + 1 rounds back to 1e16.
@@ -2969,12 +3024,6 @@ mod tests {
             assert_eq!(paths.len(), usize::from(reductions > 0), "{sql}: {paths:?}");
             assert!(
                 paths.iter().all(|p| p.ends_with("/ReduceMany")),
-                "{sql}: {paths:?}"
-            );
-            assert!(
-                !paths.iter().any(|p| p.ends_with("/Range")
-                    || p.ends_with("/GetMany")
-                    || p.ends_with("/Get")),
                 "{sql}: {paths:?}"
             );
         }
@@ -4841,7 +4890,7 @@ mod tests {
                 groups,
                 ..Default::default()
             });
-            let actual = source.decode_reduce_batch(job, &[result.view()]);
+            let actual = source.decode_reduce_batch(job, std::slice::from_ref(result.view()));
             match value {
                 Some(KvReducedValue::UInt64(count)) => {
                     let native = ScalarValue::UInt64(Some(count)).cast_to(&DataType::Int64);
@@ -4884,7 +4933,9 @@ mod tests {
                 ..Default::default()
             });
             assert!(
-                source.decode_reduce_batch(job, &[result.view()]).is_err(),
+                source
+                    .decode_reduce_batch(job, std::slice::from_ref(result.view()))
+                    .is_err(),
                 "{malformed}"
             );
         }
@@ -5853,7 +5904,8 @@ mod tests {
         assert_eq!(pool.reserved(), 0, "query state must be released on error");
         assert!(output.next().await.is_none());
         drop(output);
-        // One request carries all three ranges. The second fails before the third is read.
+        // One request carries all three ranges. On this test's single-thread runtime the Store
+        // reduces them one after another, so the second fails before the third is read.
         fixture.assert_range_jobs(3, 1, groups as usize + 1);
         let paths = fixture.rows.paths.lock().unwrap();
         assert_eq!(paths.len(), 1, "{paths:?}");

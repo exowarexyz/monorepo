@@ -366,7 +366,8 @@ async fn range_many_reads_each_range_through_a_prefix() {
 
 // -- reduce_many --
 
-#[tokio::test]
+// A multi-thread runtime, so the server runs each reduction in its own task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reduce_many_reduces_each_range_through_a_prefix() {
     let (_task, url) = exoware_simulator::open_temp().await.expect("open_temp");
     let store = StoreClient::builder()

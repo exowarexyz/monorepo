@@ -17,7 +17,6 @@ import { PutRequestSchema } from './gen/ts/log/v1/ingest_pb.js';
 import {
     MAX_KEY_LEN,
     MAX_RANGE_MANY_RANGES,
-    MAX_REDUCE_MANY_PARAMS,
     MAX_REDUCE_MANY_RANGES,
     normalizePutLimits,
     putEncodedLen,
@@ -797,11 +796,6 @@ async function* performReduceMany(
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
 ): AsyncIterable<ReduceManyFrame> {
-    if (params.length === 0 || params.length > MAX_REDUCE_MANY_PARAMS) {
-        throw new RangeError(
-            `rangeReduceMany needs between 1 and ${MAX_REDUCE_MANY_PARAMS} params, got ${params.length}`,
-        );
-    }
     if (ranges.length === 0 || ranges.length > MAX_REDUCE_MANY_RANGES) {
         throw new RangeError(
             `rangeReduceMany needs between 1 and ${MAX_REDUCE_MANY_RANGES} ranges, got ${ranges.length}`,
@@ -836,13 +830,24 @@ async function* performReduceMany(
         callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
     }
     let last = -1;
+    // The sequence number of the first frame. Every later frame must carry the same one.
+    let sequence: bigint | undefined;
     try {
         for await (const frame of client.query.reduceMany(req, { ...options, signal: controller.signal })) {
+            if (frame.detail) {
+                sequence ??= frame.detail.sequenceNumber;
+                if (frame.detail.sequenceNumber !== sequence) {
+                    throw new Error(
+                        `rangeReduceMany frame was read at sequence ${frame.detail.sequenceNumber}, but the first frame at ${sequence}`,
+                    );
+                }
+            }
+            // `shapes` is the request as sent. The caller may have changed `ranges` since.
             for (const result of frame.results) {
                 const range = result.range;
-                if (range >= ranges.length) {
+                if (range >= shapes.length) {
                     throw new Error(
-                        `rangeReduceMany result names range ${range}, but the request has ${ranges.length} ranges`,
+                        `rangeReduceMany result names range ${range}, but the request has ${shapes.length} ranges`,
                     );
                 }
                 const repeat = range === last;
@@ -872,8 +877,8 @@ async function* performReduceMany(
         callerSignal?.removeEventListener('abort', abortFromCaller);
         controller.abort();
     }
-    if (last !== ranges.length - 1) {
-        throw new Error(`rangeReduceMany stream ended after ${last + 1} of ${ranges.length} ranges`);
+    if (last !== shapes.length - 1) {
+        throw new Error(`rangeReduceMany stream ended after ${last + 1} of ${shapes.length} ranges`);
     }
 }
 

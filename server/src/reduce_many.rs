@@ -19,11 +19,14 @@ use crate::{
 };
 use buffa::Message;
 use connectrpc::ConnectError;
-use datafusion::{common::runtime::SpawnedTask, execution::context::TaskContext};
+use datafusion::{
+    arrow::record_batch::RecordBatch, common::runtime::SpawnedTask, execution::context::TaskContext,
+};
 use exoware_sdk::query::{RangeReduceGroup, RangeReduceResult, ReduceManyFrame, ReduceManyResult};
 use futures::{future, ready, stream, Stream, StreamExt, TryStreamExt};
 use std::{
     collections::VecDeque,
+    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -65,14 +68,49 @@ pub(crate) struct Reduction<S> {
     pub(crate) scan: S,
 }
 
+/// The groups of one output batch, decoded a piece at a time. A piece ends once it holds
+/// about `target_bytes`, so a reduction never holds much more than one frame of decoded
+/// groups, however large its batches are.
+fn group_pieces(
+    range: u32,
+    batch: RecordBatch,
+    plan: Arc<ReducePlan>,
+    target_bytes: usize,
+) -> impl Stream<Item = Result<Item, RangeError>> {
+    stream::unfold(0, move |mut row| {
+        let mut groups = VecDeque::new();
+        let mut bytes = 0;
+        let mut error = None;
+        while row < batch.num_rows() && bytes < target_bytes && groups.len() < REDUCE_BATCH_ROWS {
+            match decode_group(&batch, row, plan.group_count(), plan.result_kinds()) {
+                Ok(group) => {
+                    bytes += group.encoded_len() as usize + RESULT_OVERHEAD_BYTES;
+                    groups.push_back(group);
+                    row += 1;
+                }
+                Err(decode) => {
+                    error = Some(RangeError::from(decode));
+                    row = batch.num_rows();
+                }
+            }
+        }
+        future::ready(match error {
+            Some(error) => Some((Err(error), row)),
+            None if groups.is_empty() => None,
+            None => Some((Ok((range, Piece::Groups(groups))), row)),
+        })
+    })
+}
+
 /// Decoded results of one reduction: one [`Piece::Results`] for a scalar reduction, or
 /// [`Piece::Groups`] then [`Piece::End`] for a grouped one. `share` is how many reductions
-/// can run at once, which splits each one's input budget.
+/// can run at once, and `target_bytes` is the size of a frame.
 fn range_pieces<S: RangeScan + 'static>(
     range: u32,
     reduction: Reduction<S>,
     context: Arc<TaskContext>,
     share: usize,
+    target_bytes: usize,
 ) -> Pieces {
     let Reduction { plan, scan } = reduction;
     let batches = match run_reduce(&plan, scan, Input::Shared(share), context) {
@@ -95,20 +133,12 @@ fn range_pieces<S: RangeScan + 'static>(
             Ok((range, Piece::Results(results)))
         }));
     }
-    let groups = batches.filter_map(move |batch| {
-        let plan = plan.clone();
-        future::ready(match batch {
-            Err(error) => Some(Err(RangeError::from(error))),
-            Ok(batch) if batch.num_rows() == 0 => None,
-            Ok(batch) => Some(
-                (0..batch.num_rows())
-                    .map(|row| decode_group(&batch, row, plan.group_count(), plan.result_kinds()))
-                    .collect::<Result<VecDeque<_>, _>>()
-                    .map(|groups| (range, Piece::Groups(groups)))
-                    .map_err(RangeError::from),
-            ),
+    let groups = batches
+        .map(move |batch| match batch {
+            Ok(batch) => group_pieces(range, batch, plan.clone(), target_bytes).left_stream(),
+            Err(error) => stream::once(future::ready(Err(RangeError::from(error)))).right_stream(),
         })
-    });
+        .flatten();
     Box::pin(groups.chain(stream::once(future::ready(Ok((range, Piece::End))))))
 }
 
@@ -207,23 +237,22 @@ pub(crate) struct ReduceManyFrames {
 }
 
 /// Frames for the reductions of one request, one per range, at `sequence_number`. At most
-/// `concurrency` ranges are started and not yet sent, and it must be positive.
+/// `concurrency` ranges are started and not yet sent.
 pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
     reductions: Vec<Reduction<S>>,
     sequence_number: u64,
     context: Arc<TaskContext>,
-    concurrency: usize,
+    concurrency: NonZeroUsize,
     target_bytes: usize,
 ) -> ReduceManyFrames {
     // One range gains nothing from its own task, and the handoff costs a one-point
-    // aggregate about 10% on a multi-thread runtime.
+    // aggregate about 20 µs on a multi-thread runtime.
     let spawn = reductions.len() > 1 && spawn_reductions();
-    // How many reductions can run at once, which splits the input budget.
-    let share = if spawn {
-        concurrency.min(reductions.len())
-    } else {
-        1
-    };
+    // Without tasks only the front range makes progress, so starting more ahead of it would
+    // only build reductions that sit idle and register with the memory pool.
+    let concurrency = if spawn { concurrency.get() } else { 1 };
+    // How many reductions can run at once.
+    let share = concurrency.min(reductions.len());
     let waiting = reductions
         .into_iter()
         .enumerate()
@@ -231,7 +260,7 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
             // The server validates at most MAX_REDUCE_MANY_RANGES ranges, so indexes fit.
             let range = range as u32;
             let context = context.clone();
-            let pieces = move || range_pieces(range, reduction, context, share);
+            let pieces = move || range_pieces(range, reduction, context, share, target_bytes);
             if spawn {
                 spawn_pieces(pieces)
             } else {
@@ -437,6 +466,10 @@ mod tests {
         delay: usize,
         /// Panics on its first pull.
         panic: bool,
+        /// Returns an error on its first pull.
+        fail: bool,
+        /// Yields on its first pull until this many cursors are active.
+        wait_for_active: usize,
         /// Where the cursor reports its pulls and its drop.
         probe: Arc<Probe>,
         /// Whether the cursor has been pulled.
@@ -461,7 +494,15 @@ mod tests {
             for _ in 0..std::mem::take(&mut self.delay) {
                 tokio::task::yield_now().await;
             }
-            assert!(!self.panic, "cursor failed");
+            // Only the first pull waits. By a later pull the other cursors may be gone.
+            let wait_for_active = std::mem::take(&mut self.wait_for_active);
+            while self.probe.active.load(Ordering::SeqCst) < wait_for_active {
+                tokio::task::yield_now().await;
+            }
+            assert!(!self.panic, "cursor panicked");
+            if self.fail {
+                return Err("cursor failed".to_string());
+            }
             let rows = self
                 .rows
                 .drain(..max_items.min(self.rows.len()))
@@ -536,6 +577,10 @@ mod tests {
         delay: usize,
         /// Whether the cursor panics on its first pull.
         panic: bool,
+        /// Whether the cursor returns an error on its first pull.
+        fail: bool,
+        /// How many cursors must be active before this one returns its first batch.
+        wait_for_active: usize,
     }
 
     /// A range whose cursor returns `rows` at once.
@@ -545,6 +590,8 @@ mod tests {
             rows,
             delay: 0,
             panic: false,
+            fail: false,
+            wait_for_active: 0,
         }
     }
 
@@ -558,6 +605,8 @@ mod tests {
                     rows: spec.rows.into(),
                     delay: spec.delay,
                     panic: spec.panic,
+                    fail: spec.fail,
+                    wait_for_active: spec.wait_for_active,
                     probe: probe.clone(),
                     started: false,
                 },
@@ -576,7 +625,7 @@ mod tests {
             reductions(specs, probe),
             SEQUENCE,
             Arc::new(TaskContext::default()),
-            concurrency,
+            NonZeroUsize::new(concurrency).unwrap(),
             target_bytes,
         )
     }
@@ -827,24 +876,141 @@ mod tests {
     }
 
     #[test]
-    fn at_most_the_concurrency_limit_runs_at_once() {
+    fn exactly_the_concurrency_limit_runs_at_once() {
         on_both_runtimes(|spawned| async move {
             let probe = Arc::new(Probe::default());
+            // In tasks, the first three cursors each wait until three are active, so the request
+            // only finishes if three reductions really overlap. Inline, one runs at a time.
+            let limit = if spawned { 3 } else { 1 };
             let specs = (0..12)
                 .map(|key| Spec {
-                    delay: 50,
+                    wait_for_active: if key < 3 { limit } else { 0 },
                     ..spec(count_all(), vec![row(key, "a")])
                 })
                 .collect();
-            let frames = reduce(specs, &probe, 3, 16 << 20).collect::<Vec<_>>().await;
+            let frames = tokio::time::timeout(
+                Duration::from_secs(30),
+                reduce(specs, &probe, 3, 16 << 20).collect::<Vec<_>>(),
+            )
+            .await
+            .expect("the limit is reached");
             assert!(frames.iter().all(Result::is_ok));
-            let max = probe.max_active.load(Ordering::SeqCst);
-            assert!(max <= 3, "{max} reductions ran at once");
-            if !spawned {
-                assert_eq!(max, 1, "inline reductions run one after another");
-            }
+            assert_eq!(probe.max_active.load(Ordering::SeqCst), limit);
             assert_eq!(probe.dropped.load(Ordering::SeqCst), 12);
         });
+    }
+
+    #[test]
+    fn a_cursor_error_ends_the_stream_with_an_internal_error() {
+        on_both_runtimes(|_| async {
+            let probe = Arc::new(Probe::default());
+            let specs = vec![
+                spec(count_all(), vec![row(1, "a")]),
+                Spec {
+                    fail: true,
+                    ..spec(count_all(), vec![row(1, "a")])
+                },
+            ];
+            let frames = reduce(specs, &probe, 4, 16 << 20).collect::<Vec<_>>().await;
+            let [Err(error)] = &frames[..] else {
+                panic!("expected only an error, got {frames:?}");
+            };
+            assert_eq!(error.code, connectrpc::ErrorCode::Internal);
+            assert!(error.message.as_deref().unwrap().contains("cursor failed"));
+        });
+    }
+
+    #[test]
+    fn an_error_after_a_full_frame_drops_the_frame_being_built() {
+        on_both_runtimes(|_| async {
+            let probe = Arc::new(Probe::default());
+            let groups = (0..5000)
+                .map(|key| row(key, &format!("{key:05}")))
+                .collect();
+            let specs = vec![
+                spec(count_by_group(), groups),
+                Spec {
+                    fail: true,
+                    ..spec(count_all(), vec![row(1, "a")])
+                },
+            ];
+            let frames = reduce(specs, &probe, 4, 16 << 20).collect::<Vec<_>>().await;
+            // The first frame filled and went out. The rest of range 0's groups were in the
+            // frame being built when range 1 failed, so the client sees range 0 short.
+            let [Ok(first), Err(_)] = &frames[..] else {
+                panic!(
+                    "expected one frame and an error, got {} items",
+                    frames.len()
+                );
+            };
+            assert_eq!(first.results.len(), 1);
+            assert_eq!(first.results[0].range, 0);
+            assert_eq!(first.results[0].groups.len(), REDUCE_BATCH_ROWS);
+        });
+    }
+
+    #[test]
+    fn an_item_larger_than_the_byte_target_gets_a_frame_of_its_own() {
+        on_both_runtimes(|_| async {
+            let probe = Arc::new(Probe::default());
+            let specs = (0..3)
+                .map(|key| spec(count_all(), vec![row(key, "a")]))
+                .collect();
+            let frames = reduce(specs, &probe, 4, 1).collect::<Vec<_>>().await;
+            let ranges = frames
+                .iter()
+                .map(|frame| {
+                    let results = &frame.as_ref().unwrap().results;
+                    assert_eq!(results.len(), 1);
+                    results[0].range
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ranges, [0, 1, 2]);
+        });
+    }
+
+    #[tokio::test]
+    async fn a_reduction_hands_over_groups_in_pieces_of_about_one_frame() {
+        let probe = Arc::new(Probe::default());
+        // 200 groups of about 1 KiB each, far more than one 4 KiB piece.
+        let rows = (0..200)
+            .map(|key| row(key, &format!("{key:04}{}", "x".repeat(1000))))
+            .collect();
+        let reduction = reductions(vec![spec(count_by_group(), rows)], &probe)
+            .pop()
+            .unwrap();
+        let target_bytes = 4096;
+        let pieces = range_pieces(
+            0,
+            reduction,
+            Arc::new(TaskContext::default()),
+            1,
+            target_bytes,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let mut total = 0;
+        let mut group_pieces = 0;
+        for (_, piece) in &pieces {
+            if let Piece::Groups(groups) = piece {
+                let bytes = groups
+                    .iter()
+                    .map(|group| group.encoded_len() as usize + RESULT_OVERHEAD_BYTES)
+                    .collect::<Vec<_>>();
+                // A piece stops at the first group that reaches the target.
+                let before_last = bytes.iter().sum::<usize>() - bytes.last().unwrap();
+                assert!(
+                    before_last < target_bytes,
+                    "{before_last} bytes before the last group"
+                );
+                total += groups.len();
+                group_pieces += 1;
+            }
+        }
+        assert_eq!(total, 200);
+        assert!(group_pieces > 40, "{group_pieces} pieces");
+        assert!(matches!(pieces.last(), Some((0, Piece::End))));
     }
 
     #[test]

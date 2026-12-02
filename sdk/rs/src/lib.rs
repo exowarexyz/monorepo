@@ -834,8 +834,8 @@ impl PrefixedStoreClient {
                     Ok(ProtoReduceRangeSpec {
                         start: start.into(),
                         end: end.into(),
-                        // `reduce_many_shapes` checked the index against at most
-                        // MAX_REDUCE_MANY_PARAMS params.
+                        // `reduce_many_shapes` checked the index. The server allows no more
+                        // params than ranges.
                         params: range.params as u32,
                         ..Default::default()
                     })
@@ -1347,18 +1347,11 @@ pub type ReduceManyStream = BoxStream<
 /// params, `None` for grouped params.
 type ReduceManyShape = Option<usize>;
 
-/// Checks a request's caps and params indexes, and returns the shape of each range.
+/// Checks a request's range count and params indexes, and returns the shape of each range.
 fn reduce_many_shapes(
     params: &[DomainRangeReduceParams],
     ranges: &[ReduceRangeSpec],
 ) -> Result<Arc<[ReduceManyShape]>, ClientError> {
-    if !(1..=limits::MAX_REDUCE_MANY_PARAMS).contains(&params.len()) {
-        return Err(ClientError::WireFormat(format!(
-            "range_reduce_many needs between 1 and {} params, got {}",
-            limits::MAX_REDUCE_MANY_PARAMS,
-            params.len()
-        )));
-    }
     if !(1..=limits::MAX_REDUCE_MANY_RANGES).contains(&ranges.len()) {
         return Err(ClientError::WireFormat(format!(
             "range_reduce_many needs between 1 and {} ranges, got {}",
@@ -1387,11 +1380,22 @@ struct ReduceManyOrder {
     shapes: Arc<[ReduceManyShape]>,
     /// The range that reported last.
     last: Option<usize>,
+    /// The sequence number of the first frame. Every later frame must carry the same one.
+    sequence: Option<u64>,
 }
 
 impl ReduceManyOrder {
-    /// Checks the results of one frame.
+    /// Checks the sequence number and results of one frame.
     fn check(&mut self, frame: &proto_query::ReduceManyFrameView<'_>) -> Result<(), ClientError> {
+        if let Some(detail) = frame.detail.as_option() {
+            let first = *self.sequence.get_or_insert(detail.sequence_number);
+            if detail.sequence_number != first {
+                return Err(ClientError::WireFormat(format!(
+                    "range_reduce_many frame was read at sequence {}, but the first frame at {first}",
+                    detail.sequence_number
+                )));
+            }
+        }
         for result in frame.results.iter() {
             let range = result.range as usize;
             let shape = *self.shapes.get(range).ok_or_else(|| {
@@ -2897,7 +2901,11 @@ impl StoreClient {
                 })
             })
             .await?;
-        let mut order = ReduceManyOrder { shapes, last: None };
+        let mut order = ReduceManyOrder {
+            shapes,
+            last: None,
+            sequence: None,
+        };
         // Check a frame before its sequence moves a session's floor.
         order.check(first.view())?;
         let observed_sequence = options.observed_sequence;
@@ -4341,6 +4349,26 @@ mod tests {
                 }])],
                 "invalid result shape",
             ),
+            // The right number of results, but groups as well.
+            (
+                vec![frame(vec![proto_query::ReduceManyResult {
+                    range: 0,
+                    results: count_many_frame(&[0], 1).results[0].results.clone(),
+                    ..group.clone()
+                }])],
+                "invalid result shape",
+            ),
+            // The second frame names another sequence number.
+            (
+                vec![
+                    count_many_frame(&[0], 1),
+                    proto_query::ReduceManyFrame {
+                        results: vec![group.clone()],
+                        ..count_many_frame(&[], 2)
+                    },
+                ],
+                "read at sequence 2, but the first frame at 1",
+            ),
             (
                 vec![frame(count_many_frame(&[0, 1], 1).results)],
                 "returned scalar results",
@@ -4460,7 +4488,7 @@ mod tests {
     }
 
     #[test]
-    fn reduce_many_checks_caps_and_params_indexes() {
+    fn reduce_many_checks_the_range_count_and_params_indexes() {
         let range = |params| ReduceRangeSpec {
             start: Bytes::new(),
             end: Bytes::new(),
@@ -4472,8 +4500,6 @@ mod tests {
         };
         assert!(message(reduce_many_shapes(&[], &[range(0)])).contains("params"));
         assert!(message(reduce_many_shapes(&[count_request()], &[])).contains("ranges"));
-        let params = vec![count_request(); limits::MAX_REDUCE_MANY_PARAMS + 1];
-        assert!(message(reduce_many_shapes(&params, &[range(0)])).contains("params"));
         let ranges = vec![range(0); limits::MAX_REDUCE_MANY_RANGES + 1];
         assert!(message(reduce_many_shapes(&[count_request()], &ranges)).contains("ranges"));
         assert!(message(reduce_many_shapes(&[count_request()], &[range(1)])).contains("params 1"));
