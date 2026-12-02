@@ -592,37 +592,32 @@ impl PrefixedStoreClient {
             .client
             .streaming_client_config(self.client.query_uri.clone());
         let client = QueryServiceClient::new(self.client.connect_http.clone(), config);
-        let range_count = ranges.len();
-        let max_attempts = self.client.retry_config.max_attempts;
-        let mut attempt = 1usize;
-        loop {
-            let mut physical = Vec::with_capacity(ranges.len());
-            for range in ranges {
-                let (start, end) = self.encode_store_range(&range.start, &range.end)?;
-                physical.push(ProtoRangeSpec {
-                    start: start.into(),
-                    end: end.into(),
-                    limit: (range.limit != usize::MAX)
-                        .then(|| u32::try_from(range.limit).unwrap_or(u32::MAX)),
-                    mode: range.mode.to_proto().into(),
-                    ..Default::default()
-                });
-            }
-            // As for range: retry opening the stream and its first frame only.
-            let result = self
-                .client
-                .with_streaming_timeout(async {
-                    let response = client
-                        .range_many(ProtoRangeManyRequest {
-                            ranges: physical,
-                            min_sequence_number: options.min_sequence_number,
-                            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
-                            ..Default::default()
-                        })
-                        .await?;
+        let mut physical = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let (start, end) = self.encode_store_range(&range.start, &range.end)?;
+            physical.push(ProtoRangeSpec {
+                start: start.into(),
+                end: end.into(),
+                limit: (range.limit != usize::MAX)
+                    .then(|| u32::try_from(range.limit).unwrap_or(u32::MAX)),
+                mode: range.mode.to_proto().into(),
+                ..Default::default()
+            });
+        }
+        let request = ProtoRangeManyRequest {
+            ranges: physical,
+            min_sequence_number: options.min_sequence_number,
+            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
+        // As for range: retry opening the stream and its first frame only.
+        self.client
+            .send_with_retry(|| {
+                self.client.with_streaming_timeout(async {
+                    let response = client.range_many(request.clone()).await?;
                     let mut stream = RangeManyStream::from_connect_stream(
                         response,
-                        range_count,
+                        ranges.len(),
                         options.observed_sequence.clone(),
                         self.prefix.clone(),
                         self.client.credential,
@@ -630,20 +625,8 @@ impl PrefixedStoreClient {
                     stream.pending_frame = stream.read_frame().await?;
                     Ok(stream)
                 })
-                .await;
-            match result {
-                Ok(stream) => return Ok(stream),
-                Err(err) => {
-                    if attempt < max_attempts && is_retryable_error(&err) {
-                        let delay = retry_delay_for_error(&err, attempt, self.client.retry_config);
-                        tokio::time::sleep(delay).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(client_error_from_connect(err, self.client.credential));
-                }
-            }
-        }
+            })
+            .await
     }
 
     pub(crate) async fn range(
@@ -822,7 +805,7 @@ impl PrefixedStoreClient {
         let (start, end) = self.encode_store_range(start, end)?;
         let params = self.prefix_reduce_params(params)?;
         self.client
-            .range_reduce_stream_internal(&start, &end, &params, options)
+            .range_reduce_stream_internal(&start, &end, params, options)
             .await
     }
 
@@ -2812,12 +2795,12 @@ impl StoreClient {
         &self,
         start: &Key,
         end: &Key,
-        params: &DomainRangeReduceParams,
+        params: DomainRangeReduceParams,
         options: QueryStreamReadOptions,
     ) -> Result<ReduceStream, ClientError> {
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
-        let proto_params = proto_to_proto_reduce_params(params.clone());
+        let proto_params = proto_to_proto_reduce_params(params);
         let min_sequence_number = options.min_sequence_number;
         let (stream, first) = self
             .send_with_retry(|| {

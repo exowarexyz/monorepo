@@ -9,7 +9,7 @@ export {
     RangeMode,
     type GetResult,
     type GetManyResultItem,
-    type RangeManyResult,
+    type RangeManyResponse,
     type RangeResult,
     type RangeResultItem,
     type RangeSpec,

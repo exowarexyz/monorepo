@@ -140,6 +140,7 @@ async fn get_many_at_rejects_a_key_too_long_to_read_before_reading() {
             ((0..=MAX_OPERATION_SIZE).into(), ()),
         ),
     );
+    // Alone, that key fails on its missing operation.
     let err = client
         .get_many_at(tip, &[b"a".to_vec()], None)
         .await
