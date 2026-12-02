@@ -23,7 +23,6 @@ use exoware_sdk::{
     keys::Key, limits::MAX_RANGE_MANY_RANGES, PrefixedStoreClient, RangeMode, RangeSpec,
     ReadSession,
 };
-use futures::{stream, StreamExt};
 use std::sync::Mutex;
 
 pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
@@ -185,16 +184,17 @@ pub(crate) async fn load_latest_update_row<F: Family>(
         .map(|(key, value)| (key, value.to_vec())))
 }
 
-// At the maximum encoded operation size, one GetMany holds at most 16 MiB of operations.
-const OPERATION_READ_BATCH_SIZE: usize = 256;
-// Operation GetMany requests in flight at once, holding up to about 64 MiB.
-const OPERATION_READS_IN_FLIGHT: usize = 4;
+/// Most operations one `GetMany` request fetches. At the maximum encoded operation size that
+/// is about 64 MiB, which bounds the raw operation bytes held at once.
+const OPERATION_READ_BATCH_SIZE: usize = 1024;
+/// Most operations one `GetMany` frame holds, about 16 MiB at the maximum operation size.
+const OPERATION_FRAME_ROWS: usize = 256;
 
 /// Loads each key's latest operation at `tip` and decodes it with `resolver`.
 /// The reads use the sequence that made the watermark visible.
 ///
-/// RangeMany locates the latest updates. Smaller GetMany requests, a few at a
-/// time, bound the raw operation bytes held while constructing the result.
+/// RangeMany locates the latest updates. GetMany requests of bounded size then
+/// fetch the operations, one request after another.
 pub(crate) async fn get_many_at<F, K, V, Q, R>(
     store: &PrefixedStoreClient,
     keys: &[Q],
@@ -249,6 +249,7 @@ where
             })
         })
         .collect::<Result<Vec<_>, QmdbError>>()?;
+    // Each range yields one row or one empty report, so one frame of this size holds them all.
     let rows = session
         .range_many(&ranges, ranges.len())
         .await?
@@ -267,19 +268,18 @@ where
             });
         }
     }
-    let mut values: Vec<_> = keys.iter().map(|_| None).collect();
-    let mut batches = stream::iter(hits.chunks(OPERATION_READ_BATCH_SIZE))
-        .map(|hits| async move {
-            let keys = hits
-                .iter()
-                .map(|hit| &hit.operation_key)
-                .collect::<Vec<_>>();
-            let operations = session.get_many(&keys, keys.len()).await?.collect().await?;
-            Ok::<_, QmdbError>((hits, operations))
-        })
-        .buffered(OPERATION_READS_IN_FLIGHT);
-    while let Some(batch) = batches.next().await {
-        let (hits, operations) = batch?;
+    let mut values = Vec::new();
+    values.resize_with(keys.len(), || None);
+    for hits in hits.chunks(OPERATION_READ_BATCH_SIZE) {
+        let keys = hits
+            .iter()
+            .map(|hit| &hit.operation_key)
+            .collect::<Vec<_>>();
+        let operations = session
+            .get_many(&keys, OPERATION_FRAME_ROWS)
+            .await?
+            .collect()
+            .await?;
         for hit in hits {
             let op_bytes = operations.get(&hit.operation_key).ok_or_else(|| {
                 QmdbError::CorruptData(format!(
