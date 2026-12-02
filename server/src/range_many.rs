@@ -37,8 +37,6 @@ enum Item {
     Empty { range: u32 },
 }
 
-type Items = Pin<Box<dyn Stream<Item = Result<Item, String>> + Send>>;
-
 /// One page pull, which hands its cursor back with the result.
 type Pull<S> = Pin<Box<dyn Future<Output = (u32, S, bool, Result<RangeScanBatch, String>)> + Send>>;
 
@@ -54,40 +52,34 @@ struct Pulls<S> {
     target_bytes: usize,
 }
 
-// No `Pin<&mut S>` is ever made: cursors move into boxed pull futures by value.
-impl<S> Unpin for Pulls<S> {}
-
 impl<S: RangeScan + 'static> Pulls<S> {
-    /// Start one pull. The frame's row and byte budgets are shared among the cursors in flight.
+    /// Start one pull. The frame's row and byte budgets are shared among the cursors in flight,
+    /// and a pull always asks for at least one row.
     fn launch(&mut self, range: u32, mut scan: S, had_rows: bool, slots: usize) {
         let rows = (self.batch_size / slots).max(1);
-        let bytes = (self.target_bytes / slots).max(1);
+        let bytes = self.target_bytes / slots;
         self.active.push(Box::pin(async move {
             let result = scan.next_batch_bounded(rows, bytes).await;
             (range, scan, had_rows, result)
         }));
     }
-}
 
-impl<S: RangeScan + 'static> Stream for Pulls<S> {
-    type Item = Result<Item, String>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
+    /// The next item, or `None` once every cursor has ended.
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Item, String>>> {
         loop {
-            let live = this.active.len() + this.ready.len() + this.waiting.len();
-            let slots = MAX_SCAN_CONCURRENCY.min(this.batch_size).min(live);
-            while this.active.len() < slots {
-                if let Some((range, scan)) = this.ready.pop_front() {
-                    this.launch(range, scan, true, slots);
-                } else if let Some((index, scan)) = this.waiting.next() {
+            let live = self.active.len() + self.ready.len() + self.waiting.len();
+            let slots = MAX_SCAN_CONCURRENCY.min(live);
+            while self.active.len() < slots {
+                if let Some((range, scan)) = self.ready.pop_front() {
+                    self.launch(range, scan, true, slots);
+                } else if let Some((index, scan)) = self.waiting.next() {
                     // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
-                    this.launch(index as u32, scan, false, slots);
+                    self.launch(index as u32, scan, false, slots);
                 } else {
                     break;
                 }
             }
-            let Some((range, scan, had_rows, result)) = ready!(this.active.poll_next_unpin(cx))
+            let Some((range, scan, had_rows, result)) = ready!(self.active.poll_next_unpin(cx))
             else {
                 return Poll::Ready(None);
             };
@@ -102,7 +94,7 @@ impl<S: RangeScan + 'static> Stream for Pulls<S> {
                 }
                 return Poll::Ready(Some(Ok(Item::Empty { range })));
             }
-            this.ready.push_back((range, scan));
+            self.ready.push_back((range, scan));
             return Poll::Ready(Some(Ok(Item::Rows {
                 range,
                 rows: batch.rows.into(),
@@ -112,11 +104,9 @@ impl<S: RangeScan + 'static> Stream for Pulls<S> {
 }
 
 /// The frame stream of one RangeMany response.
-pub(crate) struct RangeManyFrames {
-    items: Items,
+pub(crate) struct RangeManyFrames<S> {
+    pulls: Pulls<S>,
     sequence_number: u64,
-    batch_size: usize,
-    target_bytes: usize,
     /// Rows a full frame could not take, or an empty range's report that did not fit.
     carry: Option<Item>,
     /// The frame being built, kept while every pull is pending so frames fill up.
@@ -124,25 +114,30 @@ pub(crate) struct RangeManyFrames {
     done: bool,
 }
 
+// No `Pin<&mut S>` is ever made: cursors move into boxed pull futures by value.
+impl<S> Unpin for RangeManyFrames<S> {}
+
 /// Frames for the cursors of one `range_scan_many` call. `batch_size` must be positive.
 pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     result: RangeScanManyResult<S>,
     batch_size: usize,
     target_bytes: usize,
-) -> RangeManyFrames {
+) -> RangeManyFrames<S> {
     RangeManyFrames {
-        items: Box::pin(Pulls {
+        pulls: Pulls {
             waiting: result.scans.into_iter().enumerate(),
             ready: VecDeque::new(),
             active: FuturesUnordered::new(),
             batch_size,
             target_bytes,
-        }),
+        },
         sequence_number: result.sequence_number,
-        batch_size,
-        target_bytes,
         carry: None,
-        frame: Frame::default(),
+        frame: Frame {
+            batch_size,
+            target_bytes,
+            ..Default::default()
+        },
         done: false,
     }
 }
@@ -152,12 +147,18 @@ struct Frame {
     results: Vec<RangeManyResult>,
     rows: usize,
     bytes: usize,
+    batch_size: usize,
+    target_bytes: usize,
 }
 
 impl Frame {
     /// A frame always takes its first row, so one large row still gets sent.
-    const fn fits(&self, bytes: usize, batch_size: usize, target_bytes: usize) -> bool {
-        self.rows == 0 || (self.rows < batch_size && self.bytes + bytes <= target_bytes)
+    const fn fits(&self, bytes: usize) -> bool {
+        self.rows == 0 || (self.rows < self.batch_size && self.bytes + bytes <= self.target_bytes)
+    }
+
+    const fn is_full(&self) -> bool {
+        self.rows >= self.batch_size || self.bytes >= self.target_bytes
     }
 
     fn push(&mut self, range: u32, entry: Option<Entry>, bytes: usize) {
@@ -175,27 +176,25 @@ impl Frame {
         };
         result.entries.extend(entry);
     }
-}
 
-impl RangeManyFrames {
-    /// Move what fits of `item` into `frame`. Returns what is left.
-    fn fold(&mut self, frame: &mut Frame, item: Item) -> Option<Item> {
+    /// Move what fits of `item` into the frame. Returns what is left.
+    fn fold(&mut self, item: Item) -> Option<Item> {
         match item {
             Item::Empty { range } => {
-                if !frame.fits(ROW_OVERHEAD_BYTES, self.batch_size, self.target_bytes) {
+                if !self.fits(ROW_OVERHEAD_BYTES) {
                     return Some(Item::Empty { range });
                 }
-                frame.push(range, None, ROW_OVERHEAD_BYTES);
+                self.push(range, None, ROW_OVERHEAD_BYTES);
                 None
             }
             Item::Rows { range, mut rows } => {
                 while let Some((key, value)) = rows.front() {
                     let bytes = key.len() + value.len() + ROW_OVERHEAD_BYTES;
-                    if !frame.fits(bytes, self.batch_size, self.target_bytes) {
+                    if !self.fits(bytes) {
                         break;
                     }
                     let (key, value) = rows.pop_front().expect("front exists");
-                    frame.push(
+                    self.push(
                         range,
                         Some(Entry {
                             key: key.into(),
@@ -209,9 +208,16 @@ impl RangeManyFrames {
             }
         }
     }
+
+    /// Take the results, leaving an empty frame.
+    fn take(&mut self) -> Vec<RangeManyResult> {
+        self.rows = 0;
+        self.bytes = 0;
+        std::mem::take(&mut self.results)
+    }
 }
 
-impl Stream for RangeManyFrames {
+impl<S: RangeScan + 'static> Stream for RangeManyFrames<S> {
     type Item = Result<RangeManyFrame, ConnectError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -219,37 +225,37 @@ impl Stream for RangeManyFrames {
         if this.done {
             return Poll::Ready(None);
         }
-        let mut frame = std::mem::take(&mut this.frame);
         loop {
             let item = match this.carry.take() {
                 Some(item) => item,
-                None => match this.items.poll_next_unpin(cx) {
-                    Poll::Ready(Some(Ok(item))) => item,
+                None => match ready!(this.pulls.poll_next(cx)) {
+                    Some(Ok(item)) => item,
                     // The frame being built is dropped: a client discards it anyway.
-                    Poll::Ready(Some(Err(error))) => {
+                    Some(Err(error)) => {
                         this.done = true;
                         return Poll::Ready(Some(Err(ConnectError::internal(error))));
                     }
-                    Poll::Ready(None) => {
+                    None => {
                         this.done = true;
                         break;
                     }
-                    Poll::Pending => {
-                        this.frame = frame;
-                        return Poll::Pending;
-                    }
                 },
             };
-            if let Some(rest) = this.fold(&mut frame, item) {
+            if let Some(rest) = this.frame.fold(item) {
                 this.carry = Some(rest);
                 break;
             }
+            // A full frame goes out now, not when the next pull returns.
+            if this.frame.is_full() {
+                break;
+            }
         }
-        if frame.results.is_empty() {
+        let results = this.frame.take();
+        if results.is_empty() {
             return Poll::Ready(None);
         }
         Poll::Ready(Some(Ok(RangeManyFrame {
-            results: frame.results,
+            results,
             detail: Some(query_detail(this.sequence_number, Default::default())).into(),
             ..Default::default()
         })))
@@ -503,6 +509,27 @@ mod tests {
             assert!(frames.next().now_or_never().is_none());
             assert_eq!(*budgets.lock().unwrap(), [(1024, 4 << 20); 5]);
         }
+    }
+
+    #[test]
+    fn full_frame_is_sent_before_the_next_pull_returns() {
+        let scans = vec![Gated {
+            rows_left: 2,
+            release: Arc::new(tokio::sync::Semaphore::new(1)),
+            budgets: Arc::default(),
+        }];
+        let mut frames = range_many_frames(
+            RangeScanManyResult {
+                scans,
+                sequence_number: 1,
+            },
+            1,
+            16 << 20,
+        );
+        // The one permit lets the first pull return a row, which fills the frame. The second
+        // pull blocks.
+        let frame = frames.next().now_or_never().expect("frame is sent at once");
+        assert_eq!(frame.unwrap().unwrap().results.len(), 1);
     }
 
     #[test]

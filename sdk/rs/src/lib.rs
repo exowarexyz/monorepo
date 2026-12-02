@@ -1485,59 +1485,53 @@ impl RangeManyStream {
     }
 
     /// The next frame's results. Rows of one range arrive in that range's order, and a range
-    /// with no rows is reported once with no rows.
+    /// with no rows is reported once with no rows. An error ends the stream.
     pub async fn next_chunk(&mut self) -> Result<Option<RangeManyChunk>, ClientError> {
-        loop {
-            if self.finished {
-                return Ok(None);
-            }
-            let frame = if let Some(frame) = self.pending_frame.take() {
-                frame
-            } else {
-                match self.read_frame().await {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => {
-                        self.finished = true;
-                        if let Some(range) = self.reported.iter().position(|seen| !seen) {
-                            return Err(ClientError::WireFormat(format!(
-                                "range_many stream ended without reporting range {range}"
-                            )));
-                        }
-                        return Ok(None);
-                    }
-                    Err(err) => {
-                        self.finished = true;
-                        return Err(client_error_from_connect(err, self.credential));
-                    }
-                }
-            };
-
-            let detail = frame.detail.as_option().cloned();
-
-            // Hide default/empty wire frames from the SDK's semantic chunk stream.
-            if frame.results.is_empty() && detail.is_none() {
-                continue;
-            }
-
-            let mut results = Vec::with_capacity(frame.results.len());
-            for result in frame.results {
-                let range = result.range as usize;
-                if range >= self.reported.len() {
-                    return Err(ClientError::WireFormat(format!(
-                        "range_many result names range {range}, but the request has {} ranges",
-                        self.reported.len()
-                    )));
-                }
-                let mut rows = Vec::with_capacity(result.entries.len());
-                for entry in result.entries {
-                    let key = self.key_prefix.decode_key(&Bytes::from(entry.key))?;
-                    rows.push((key, entry.value));
-                }
-                self.reported[range] = true;
-                results.push((range, rows));
-            }
-            return Ok(Some(RangeManyChunk { results, detail }));
+        if self.finished {
+            return Ok(None);
         }
+        let frame = if let Some(frame) = self.pending_frame.take() {
+            Some(frame)
+        } else {
+            self.read_frame()
+                .await
+                .map_err(|err| client_error_from_connect(err, self.credential))
+                .inspect_err(|_| self.finished = true)?
+        };
+        let chunk = match frame {
+            Some(frame) => self.chunk(frame).map(Some),
+            None => match self.reported.iter().position(|seen| !seen) {
+                Some(range) => Err(ClientError::WireFormat(format!(
+                    "range_many stream ended without reporting range {range}"
+                ))),
+                None => Ok(None),
+            },
+        };
+        self.finished = !matches!(chunk, Ok(Some(_)));
+        chunk
+    }
+
+    /// Decode one frame and record which ranges it reports.
+    fn chunk(&mut self, frame: proto_query::RangeManyFrame) -> Result<RangeManyChunk, ClientError> {
+        let detail = frame.detail.as_option().cloned();
+        let mut results = Vec::with_capacity(frame.results.len());
+        for result in frame.results {
+            let range = result.range as usize;
+            if range >= self.reported.len() {
+                return Err(ClientError::WireFormat(format!(
+                    "range_many result names range {range}, but the request has {} ranges",
+                    self.reported.len()
+                )));
+            }
+            let mut rows = Vec::with_capacity(result.entries.len());
+            for entry in result.entries {
+                let key = self.key_prefix.decode_key(&Bytes::from(entry.key))?;
+                rows.push((key, entry.value));
+            }
+            self.reported[range] = true;
+            results.push((range, rows));
+        }
+        Ok(RangeManyChunk { results, detail })
     }
 
     /// Each range's remaining rows, indexed like the request. Fails if the stream ends without
@@ -4129,13 +4123,10 @@ mod tests {
             results: vec![range_many_result(0, &[]), range_many_result(1, &[])],
             ..Default::default()
         };
-        let error = range_many_with_frame(Some(frame), 1)
-            .await
-            .unwrap()
-            .next_chunk()
-            .await
-            .unwrap_err();
+        let mut stream = range_many_with_frame(Some(frame), 1).await.unwrap();
+        let error = stream.next_chunk().await.unwrap_err();
         assert!(matches!(error, ClientError::WireFormat(message) if message.contains("range 1")));
+        assert!(stream.next_chunk().await.unwrap().is_none());
     }
 
     #[tokio::test]
