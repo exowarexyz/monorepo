@@ -263,7 +263,7 @@ pub fn validate_get_many_request(
 pub fn validate_range_many_request(
     request: &exoware_proto::store::query::v1::RangeManyRequestView<'_>,
 ) -> Result<Vec<RangeMode>, ConnectError> {
-    // buf.validate: repeated.min_items = 1, max_items = 65536
+    // buf.validate: repeated.min_items = 1, max_items = 4096
     if request.ranges.is_empty() || request.ranges.len() > MAX_RANGE_MANY_RANGES {
         return Err(field_error(
             "store.query",

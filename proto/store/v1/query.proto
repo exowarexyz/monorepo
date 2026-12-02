@@ -451,7 +451,7 @@ message RangeSpec {
 // is complete only when the stream ends.
 message RangeManyRequest {
   // The ranges to read. Results name them by their index here.
-  repeated RangeSpec ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 65536}];
+  repeated RangeSpec ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
   // Read a state at or after this sequence number.
   optional uint64 min_sequence_number = 2;
   // Maximum rows per frame across all ranges. An empty range's report counts
