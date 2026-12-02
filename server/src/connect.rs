@@ -2665,7 +2665,7 @@ mod tests {
 
     fn range_many_request_bytes(limit: Option<u32>, min_sequence_number: Option<u64>) -> Vec<u8> {
         exoware_proto::query::RangeManyRequest {
-            ranges: vec![exoware_proto::query::RangeManyRange {
+            ranges: vec![exoware_proto::query::RangeSpec {
                 limit,
                 ..Default::default()
             }],
@@ -3753,7 +3753,7 @@ mod tests {
         );
         let connect = QueryConnect::new(QueryState::new(engine));
         let range = |start: &[u8], end: &[u8], limit: Option<u32>, reverse: bool| {
-            exoware_proto::query::RangeManyRange {
+            exoware_proto::query::RangeSpec {
                 start: start.to_vec(),
                 end: end.to_vec(),
                 limit,

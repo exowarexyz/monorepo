@@ -25,31 +25,23 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Cursors pulled at once before any page has come back.
-const INITIAL_SCAN_CONCURRENCY: usize = 4;
-/// Most cursors pulled at once.
-const MAX_SCAN_CONCURRENCY: usize = 64;
-/// A page may pass its byte target by one row. Once pages come back, cursors run only while
-/// the largest row seen so far, once per cursor in flight, fits in four rows of the default
-/// maximum size (about 128 MiB). Rows that large keep four cursors, larger ones allowed by a
-/// raised value limit keep fewer, and small rows, such as QMDB's update-index rows, let all
-/// 64 run. A large row that first appears after small ones can still meet up to 64 pages.
-const OVERSHOOT_BUDGET_BYTES: usize = INITIAL_SCAN_CONCURRENCY * (MAX_KEY_LEN + MAX_VALUE_LEN);
+/// Each page may admit one oversized first row, regardless of preceding row sizes.
+const MAX_SCAN_CONCURRENCY: usize = 4;
+/// Reduce concurrency further when a backend returns rows above the default size limit.
+const OVERSHOOT_BUDGET_BYTES: usize = MAX_SCAN_CONCURRENCY * (MAX_KEY_LEN + MAX_VALUE_LEN);
 
 /// Bytes counted per row beyond its key and value, for tags and length prefixes. An empty
 /// range's report counts this much.
 const ROW_OVERHEAD_BYTES: usize = 16;
 
-/// One step of one range's cursor.
+/// What one cursor pull adds to the response.
 enum Item {
     Rows {
         range: u32,
         rows: VecDeque<(Bytes, Bytes)>,
     },
-    End {
-        range: u32,
-        had_rows: bool,
-    },
+    /// The range ended without rows, so it reports once with no entries.
+    Empty { range: u32 },
 }
 
 type Items = Pin<Box<dyn Stream<Item = Result<Item, String>> + Send>>;
@@ -57,15 +49,11 @@ type Items = Pin<Box<dyn Stream<Item = Result<Item, String>> + Send>>;
 /// One page pull, which hands its cursor back with the result.
 type Pull<S> = Pin<Box<dyn Future<Output = (u32, S, bool, Result<RangeScanBatch, String>)> + Send>>;
 
-/// Cursors to pull at once: four until a page comes back, then as many as the largest row
-/// seen so far allows within [`OVERSHOOT_BUDGET_BYTES`], and never more than there are ranges.
-fn scan_concurrency(pulled: bool, max_row_bytes: usize, ranges: usize) -> usize {
-    let slots = if pulled {
-        (OVERSHOOT_BUDGET_BYTES / max_row_bytes.max(1)).clamp(1, MAX_SCAN_CONCURRENCY)
-    } else {
-        INITIAL_SCAN_CONCURRENCY
-    };
-    slots.min(ranges).max(1)
+fn scan_concurrency(live: usize, batch_size: usize, max_row_bytes: usize) -> usize {
+    (OVERSHOOT_BUDGET_BYTES / max_row_bytes.max(1))
+        .clamp(1, MAX_SCAN_CONCURRENCY)
+        .min(batch_size)
+        .min(live)
 }
 
 /// Pulls every cursor to its end, a bounded number at a time. A cursor has at most one pull
@@ -76,10 +64,8 @@ struct Pulls<S> {
     /// Cursors that returned rows and wait for their next pull. They go before new cursors.
     ready: VecDeque<(u32, S)>,
     active: FuturesUnordered<Pull<S>>,
-    ranges: usize,
     batch_size: usize,
     target_bytes: usize,
-    pulled: bool,
     max_row_bytes: usize,
 }
 
@@ -103,37 +89,45 @@ impl<S: RangeScan + 'static> Stream for Pulls<S> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let slots = scan_concurrency(this.pulled, this.max_row_bytes, this.ranges);
-        while this.active.len() < slots {
-            if let Some((range, scan)) = this.ready.pop_front() {
-                this.launch(range, scan, true, slots);
-            } else if let Some((index, scan)) = this.waiting.next() {
-                // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
-                this.launch(index as u32, scan, false, slots);
-            } else {
-                break;
+        loop {
+            let live = this.active.len() + this.ready.len() + this.waiting.len();
+            let slots = scan_concurrency(live, this.batch_size, this.max_row_bytes);
+            while this.active.len() < slots {
+                if let Some((range, scan)) = this.ready.pop_front() {
+                    this.launch(range, scan, true, slots);
+                } else if let Some((index, scan)) = this.waiting.next() {
+                    // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
+                    this.launch(index as u32, scan, false, slots);
+                } else {
+                    break;
+                }
             }
+            let Some((range, scan, had_rows, result)) = ready!(this.active.poll_next_unpin(cx))
+            else {
+                return Poll::Ready(None);
+            };
+            let batch = match result {
+                Ok(batch) => batch,
+                Err(error) => return Poll::Ready(Some(Err(error))),
+            };
+            if batch.rows.is_empty() {
+                // A range that sent rows ends silently.
+                if had_rows {
+                    continue;
+                }
+                return Poll::Ready(Some(Ok(Item::Empty { range })));
+            }
+            let largest = batch
+                .rows
+                .iter()
+                .map(|(key, value)| key.len() + value.len());
+            this.max_row_bytes = this.max_row_bytes.max(largest.max().unwrap_or(0));
+            this.ready.push_back((range, scan));
+            return Poll::Ready(Some(Ok(Item::Rows {
+                range,
+                rows: batch.rows.into(),
+            })));
         }
-        let Some((range, scan, had_rows, result)) = ready!(this.active.poll_next_unpin(cx)) else {
-            return Poll::Ready(None);
-        };
-        this.pulled = true;
-        Poll::Ready(Some(match result {
-            Err(error) => Err(error),
-            Ok(batch) if batch.rows.is_empty() => Ok(Item::End { range, had_rows }),
-            Ok(batch) => {
-                let largest = batch
-                    .rows
-                    .iter()
-                    .map(|(key, value)| key.len() + value.len());
-                this.max_row_bytes = this.max_row_bytes.max(largest.max().unwrap_or(0));
-                this.ready.push_back((range, scan));
-                Ok(Item::Rows {
-                    range,
-                    rows: batch.rows.into(),
-                })
-            }
-        }))
     }
 }
 
@@ -158,16 +152,13 @@ pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     batch_size: usize,
     target_bytes: usize,
 ) -> RangeManyFrames {
-    let ranges = result.scans.len();
     RangeManyFrames {
         items: Box::pin(Pulls {
             waiting: result.scans.into_iter().enumerate(),
             ready: VecDeque::new(),
             active: FuturesUnordered::new(),
-            ranges,
             batch_size,
             target_bytes,
-            pulled: false,
             max_row_bytes: 0,
         }),
         sequence_number: result.sequence_number,
@@ -232,13 +223,11 @@ impl RangeManyFrames {
     /// Move what fits of `item` into `frame`. Returns what is left.
     fn fold(&mut self, frame: &mut Frame, item: Item) -> Option<Item> {
         match item {
-            Item::End { range, had_rows } => {
-                if !had_rows {
-                    if !frame.fits(ROW_OVERHEAD_BYTES, self.batch_size, self.target_bytes) {
-                        return Some(Item::End { range, had_rows });
-                    }
-                    frame.push(range, None, ROW_OVERHEAD_BYTES);
+            Item::Empty { range } => {
+                if !frame.fits(ROW_OVERHEAD_BYTES, self.batch_size, self.target_bytes) {
+                    return Some(Item::Empty { range });
                 }
+                frame.push(range, None, ROW_OVERHEAD_BYTES);
                 None
             }
             Item::Rows { range, mut rows } => {
@@ -311,13 +300,8 @@ impl Stream for RangeManyFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        collections::HashMap,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
-    };
+    use futures::FutureExt;
+    use std::{collections::HashMap, sync::Mutex};
 
     /// Pending once, then ready.
     struct YieldOnce(bool);
@@ -608,15 +592,10 @@ mod tests {
         assert!(frames[..frames.len() - 1].iter().all(Result::is_ok));
     }
 
-    /// Blocks its first pull until released, counting pulls in flight, then returns `row` if
-    /// set, then EOF.
     struct Gated {
-        in_flight: Arc<AtomicUsize>,
-        max_in_flight: Arc<AtomicUsize>,
+        rows_left: usize,
         release: Arc<tokio::sync::Semaphore>,
-        budgets: Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
-        row: Option<(Bytes, Bytes)>,
-        pulled: bool,
+        budgets: Arc<Mutex<Vec<(usize, usize)>>>,
     }
 
     impl RangeScan for Gated {
@@ -629,132 +608,90 @@ mod tests {
             max_items: usize,
             target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
-            if std::mem::replace(&mut self.pulled, true) {
+            self.budgets.lock().unwrap().push((max_items, target_bytes));
+            self.release.acquire().await.unwrap().forget();
+            if self.rows_left == 0 {
                 return Ok(RangeScanBatch::default());
             }
-            self.budgets.lock().unwrap().push((max_items, target_bytes));
-            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
-            self.release.acquire().await.unwrap().forget();
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            Ok(RangeScanBatch {
-                rows: self.row.take().into_iter().collect(),
-                extra: QueryExtra::default(),
-            })
+            self.rows_left -= 1;
+            batch(vec![row("k", 1)])
         }
     }
 
-    struct GatedRun {
-        in_flight: Arc<AtomicUsize>,
-        max_in_flight: Arc<AtomicUsize>,
-        release: Arc<tokio::sync::Semaphore>,
-        budgets: Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
-        frames: tokio::task::JoinHandle<Vec<Result<RangeManyFrame, ConnectError>>>,
+    #[test]
+    fn oversized_rows_reduce_concurrency_below_four() {
+        let max_row = MAX_KEY_LEN + MAX_VALUE_LEN;
+        assert_eq!(scan_concurrency(100, 4096, max_row), 4);
+        assert_eq!(scan_concurrency(100, 4096, 2 * max_row), 2);
+        assert_eq!(scan_concurrency(100, 4096, 10 * max_row), 1);
+        assert_eq!(scan_concurrency(100, 1, 0), 1);
     }
 
-    impl GatedRun {
-        fn start(ranges: usize, row: (Bytes, Bytes)) -> Self {
-            let in_flight = Arc::new(AtomicUsize::new(0));
-            let max_in_flight = Arc::new(AtomicUsize::new(0));
+    #[test]
+    fn empty_and_small_pages_keep_four_pulls_in_flight() {
+        for rows_left in [0, 1] {
             let release = Arc::new(tokio::sync::Semaphore::new(0));
-            let budgets = Arc::default();
-            let scans = (0..ranges)
+            let budgets = Arc::new(Mutex::new(Vec::new()));
+            let scans = (0..100)
                 .map(|_| Gated {
-                    in_flight: in_flight.clone(),
-                    max_in_flight: max_in_flight.clone(),
+                    rows_left,
                     release: release.clone(),
-                    budgets: Arc::clone(&budgets),
-                    row: Some(row.clone()),
-                    pulled: false,
+                    budgets: budgets.clone(),
                 })
                 .collect();
-            let frames = range_many_frames(
+            let mut frames = range_many_frames(
                 RangeScanManyResult {
-                    stats: None,
                     scans,
+                    stats: None,
                     sequence_number: 1,
                 },
                 4096,
                 16 << 20,
             );
-            Self {
-                in_flight,
-                max_in_flight,
-                release,
-                budgets,
-                frames: tokio::spawn(frames.collect()),
-            }
-        }
-
-        /// Wait until `count` pulls are blocked, then give extra pulls a chance to start.
-        async fn settle_at(&self, count: usize) {
-            while self.in_flight.load(Ordering::SeqCst) < count {
-                tokio::task::yield_now().await;
-            }
-            for _ in 0..100 {
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(self.in_flight.load(Ordering::SeqCst), count);
-        }
-
-        async fn finish(self, ranges: usize) -> usize {
-            self.release.add_permits(ranges);
-            let frames = self.frames.await.unwrap();
-            let reported = frames
-                .iter()
-                .flat_map(|frame| &frame.as_ref().unwrap().results)
-                .map(|result| result.range)
-                .collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(reported.len(), ranges, "every range reports");
-            self.max_in_flight.load(Ordering::SeqCst)
+            assert!(frames.next().now_or_never().is_none());
+            assert_eq!(*budgets.lock().unwrap(), [(1024, 4 << 20); 4]);
+            release.add_permits(1);
+            let frame = frames
+                .next()
+                .now_or_never()
+                .expect("first page should be ready")
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.results[0].entries.len(), rows_left);
+            assert!(frames.next().now_or_never().is_none());
+            // One completed pull admits exactly one replacement.
+            assert_eq!(*budgets.lock().unwrap(), [(1024, 4 << 20); 5]);
         }
     }
 
     #[test]
-    fn concurrency_follows_the_largest_row_seen() {
-        let max_row = MAX_KEY_LEN + MAX_VALUE_LEN;
-        assert_eq!(scan_concurrency(false, 0, 1000), INITIAL_SCAN_CONCURRENCY);
-        assert_eq!(scan_concurrency(true, 0, 1000), MAX_SCAN_CONCURRENCY);
-        assert_eq!(scan_concurrency(true, 100, 1000), MAX_SCAN_CONCURRENCY);
-        assert_eq!(scan_concurrency(true, 4 << 20, 1000), 32);
-        assert_eq!(
-            scan_concurrency(true, max_row, 1000),
-            INITIAL_SCAN_CONCURRENCY
+    fn last_live_cursor_gets_the_full_page_budget() {
+        let release = Arc::new(tokio::sync::Semaphore::new(100));
+        let tail_budgets = Arc::new(Mutex::new(Vec::new()));
+        let scans = (0..64)
+            .map(|index| Gated {
+                rows_left: if index == 63 { 3 } else { 0 },
+                release: release.clone(),
+                budgets: if index == 63 {
+                    tail_budgets.clone()
+                } else {
+                    Arc::default()
+                },
+            })
+            .collect();
+        let frames = range_many_frames(
+            RangeScanManyResult {
+                scans,
+                stats: None,
+                sequence_number: 1,
+            },
+            4096,
+            16 << 20,
         );
-        // Values above the default limit, if a server allows them, leave fewer cursors.
-        assert_eq!(scan_concurrency(true, 2 * max_row, 1000), 2);
-        assert_eq!(scan_concurrency(true, 10 * max_row, 1000), 1);
-        assert_eq!(scan_concurrency(true, 0, 3), 3);
-        assert_eq!(scan_concurrency(false, 0, 1), 1);
-    }
-
-    #[tokio::test]
-    async fn small_rows_raise_concurrency_from_four_to_the_maximum() {
-        let ranges = 200;
-        let run = GatedRun::start(ranges, row("k", 1));
-        run.settle_at(INITIAL_SCAN_CONCURRENCY).await;
-        // One small page lets the rest of the slots fill.
-        run.release.add_permits(1);
-        run.settle_at(MAX_SCAN_CONCURRENCY).await;
-        let budgets = run.budgets.lock().unwrap().clone();
-        assert!(budgets[..INITIAL_SCAN_CONCURRENCY]
-            .iter()
-            .all(|&budget| budget == (4096 / 4, (16 << 20) / 4)));
-        assert_eq!(budgets.last(), Some(&(4096 / 64, (16 << 20) / 64)));
-        assert_eq!(run.finish(ranges).await, MAX_SCAN_CONCURRENCY);
-    }
-
-    #[tokio::test]
-    async fn large_rows_keep_four_cursors() {
-        let ranges = 20;
-        let large = (
-            Bytes::from_static(b"k"),
-            Bytes::from(vec![0u8; MAX_VALUE_LEN]),
-        );
-        let run = GatedRun::start(ranges, large);
-        run.settle_at(INITIAL_SCAN_CONCURRENCY).await;
-        run.release.add_permits(1);
-        run.settle_at(INITIAL_SCAN_CONCURRENCY).await;
-        assert_eq!(run.finish(ranges).await, INITIAL_SCAN_CONCURRENCY);
+        let frames = futures::executor::block_on(frames.collect::<Vec<_>>());
+        assert!(frames.iter().all(Result::is_ok));
+        let budgets = tail_budgets.lock().unwrap();
+        assert_eq!(budgets.len(), 4);
+        assert_eq!(budgets[1..], [(4096, 16 << 20); 3]);
     }
 }

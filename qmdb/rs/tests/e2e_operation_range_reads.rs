@@ -243,23 +243,13 @@ impl Service for Store {
             let mut state = self.state.lock().unwrap();
             state.calls.push(Call::Range(request.clone()));
             self.changed.notify_one();
-            let mut rows = state
-                .rows
-                .iter()
-                .filter(|(key, _)| {
-                    key.as_slice() >= request.start.as_slice()
-                        && (request.end.is_empty() || key.as_slice() <= request.end.as_slice())
-                })
-                .map(|(key, value)| Entry {
-                    key: key.clone(),
-                    value: value.clone(),
-                    ..Default::default()
-                })
-                .collect::<Vec<_>>();
-            if request.mode == TraversalMode::Reverse {
-                rows.reverse();
-            }
-            rows.truncate(request.limit.unwrap_or(u32::MAX) as usize);
+            let rows = rows_in(
+                &state.rows,
+                &request.start,
+                &request.end,
+                request.limit,
+                request.mode == TraversalMode::Reverse,
+            );
             let (gate, sequence) = if request.mode == TraversalMode::Reverse {
                 (None, state.publication_sequence)
             } else {
@@ -304,29 +294,16 @@ impl Service for Store {
                 .ranges
                 .iter()
                 .enumerate()
-                .map(|(index, range)| {
-                    let mut entries = state
-                        .rows
-                        .iter()
-                        .filter(|(key, _)| {
-                            key.as_slice() >= range.start.as_slice()
-                                && (range.end.is_empty() || key.as_slice() <= range.end.as_slice())
-                        })
-                        .map(|(key, value)| Entry {
-                            key: key.clone(),
-                            value: value.clone(),
-                            ..Default::default()
-                        })
-                        .collect::<Vec<_>>();
-                    if range.mode == TraversalMode::Reverse {
-                        entries.reverse();
-                    }
-                    entries.truncate(range.limit.unwrap_or(u32::MAX) as usize);
-                    RangeManyResult {
-                        range: index as u32,
-                        entries,
-                        ..Default::default()
-                    }
+                .map(|(index, range)| RangeManyResult {
+                    range: index as u32,
+                    entries: rows_in(
+                        &state.rows,
+                        &range.start,
+                        &range.end,
+                        range.limit,
+                        range.mode == TraversalMode::Reverse,
+                    ),
+                    ..Default::default()
                 })
                 .collect();
             (results, state.publication_sequence)
@@ -348,6 +325,30 @@ impl Service for Store {
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
         Err(ConnectError::unimplemented("qmdb never sends ReduceMany"))
     }
+}
+
+/// Rows in `[start, end]`, an empty `end` being unbounded, in traversal order.
+fn rows_in(
+    rows: &BTreeMap<Vec<u8>, Bytes>,
+    start: &[u8],
+    end: &[u8],
+    limit: Option<u32>,
+    reverse: bool,
+) -> Vec<Entry> {
+    let mut entries = rows
+        .iter()
+        .filter(|(key, _)| key.as_slice() >= start && (end.is_empty() || key.as_slice() <= end))
+        .map(|(key, value)| Entry {
+            key: key.clone(),
+            value: value.clone(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    if reverse {
+        entries.reverse();
+    }
+    entries.truncate(limit.unwrap_or(u32::MAX) as usize);
+    entries
 }
 
 fn detail(sequence_number: u64) -> Detail {

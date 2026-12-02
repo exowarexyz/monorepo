@@ -331,7 +331,7 @@ pub struct CountingQuery {
     pub calls: std::sync::Mutex<StoreCalls>,
     overlap: std::sync::Mutex<Option<OverlapGate>>,
     /// Makes each `GetMany` wait until this many are in flight at once.
-    pub concurrent_get_many: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Barrier>>>,
+    concurrent_get_many: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Barrier>>>,
 }
 
 /// Store requests served by a [`CountingQuery`], by kind.
