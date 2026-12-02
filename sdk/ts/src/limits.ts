@@ -3,7 +3,7 @@ export const MAX_REQUEST_MESSAGE_BYTES = 256 * 1024 * 1024;
 export const MAX_VALUE_LEN = 32 * 1024 * 1024;
 export const MAX_KEY_LEN = 254;
 /** Most ranges one `RangeMany` request may read. */
-export const MAX_RANGE_MANY_RANGES = 65_536;
+export const MAX_RANGE_MANY_RANGES = 4096;
 
 export interface PutLimits {
     maxEntries?: number;

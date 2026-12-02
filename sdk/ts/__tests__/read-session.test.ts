@@ -96,7 +96,7 @@ test('rangeMany validates against the submitted batch when the caller reuses the
     const pending = session.rangeMany(ranges);
     ranges.length = 0;
     await expect(pending).resolves.toMatchObject({ results: [[]] });
-    await expect(session.rangeMany(new Array(65_537))).rejects.toThrow('65536');
+    await expect(session.rangeMany(new Array(4097))).rejects.toThrow('4096');
 });
 
 test('fixed floors are handle-local while observations are shared across clones and clients', async () => {

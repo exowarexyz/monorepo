@@ -4185,7 +4185,7 @@ mod tests {
     async fn range_many_rejects_too_many_ranges_before_opening_stream() {
         assert!(matches!(
             range_many_with_frame(None, limits::MAX_RANGE_MANY_RANGES + 1).await,
-            Err(ClientError::WireFormat(message)) if message.contains("65536")
+            Err(ClientError::WireFormat(message)) if message.contains("4096")
         ));
     }
 
