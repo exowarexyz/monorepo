@@ -673,7 +673,9 @@ function requireUint32(name: string, value: number, min: number): void {
 
 /**
  * Sends one RangeMany request and collects each range's rows. Rejects a response that names a
- * range outside the request, carries two sequence numbers, or ends without reporting every range.
+ * range outside the request, ends without reporting every range, or has a frame whose sequence
+ * number is missing, below the requested minimum, or different from an earlier frame's. A
+ * rejected response is cancelled.
  */
 async function performRangeMany(
     client: StoreClient,
@@ -708,9 +710,24 @@ async function performRangeMany(
     const results: RangeResultItem[][] = ranges.map(() => []);
     const reported: boolean[] = ranges.map(() => false);
     let sequenceNumber: bigint | undefined;
+    // Ends the RPC when a frame is rejected, so the server stops reading for it.
+    const call = linkedAbort(options?.signal);
     try {
-        const stream = client.query.rangeMany(req, options);
-        for await (const frame of stream) {
+        for await (const frame of client.query.rangeMany(req, { ...options, signal: call.signal })) {
+            const frameSequence = frame.detail?.sequenceNumber;
+            if (frameSequence === undefined) {
+                throw new Error('rangeMany frame carries no sequence number');
+            }
+            if (effective !== undefined && frameSequence < effective) {
+                throw new Error(
+                    `rangeMany frame is at sequence number ${frameSequence}, below the requested minimum ${effective}`,
+                );
+            }
+            if (sequenceNumber !== undefined && frameSequence !== sequenceNumber) {
+                throw new Error(
+                    `rangeMany frame is at sequence number ${frameSequence}, but an earlier frame was at ${sequenceNumber}`,
+                );
+            }
             for (const result of frame.results) {
                 if (result.range >= results.length) {
                     throw new Error(
@@ -722,24 +739,41 @@ async function performRangeMany(
                     results[result.range].push({ key: decodeStoreKey(prefix, row.key), value: row.value });
                 }
             }
-            if (frame.detail) {
-                if (sequenceNumber !== undefined && frame.detail.sequenceNumber !== sequenceNumber) {
-                    throw new Error(
-                        `rangeMany frame is at sequence number ${frame.detail.sequenceNumber}, but an earlier frame was at ${sequenceNumber}`,
-                    );
-                }
-                sequenceNumber = frame.detail.sequenceNumber;
-                detailObserver?.(frame.detail);
-            }
+            sequenceNumber = frameSequence;
+            if (frame.detail) detailObserver?.(frame.detail);
         }
     } catch (e) {
         mapConnectToHttpError(e, client.credential);
+    } finally {
+        call.abort();
     }
     const missing = reported.indexOf(false);
-    if (missing !== -1) {
+    // A response with no frames reports no range, so `missing` covers it.
+    if (missing !== -1 || sequenceNumber === undefined) {
         throw new Error(`rangeMany stream ended without reporting range ${missing}`);
     }
-    return { sequenceNumber: sequenceNumber ?? 0n, results };
+    return { sequenceNumber, results };
+}
+
+/**
+ * A signal for one call that aborts when the caller's does, and a function that aborts it and
+ * stops listening. Ending a call this way cancels a response nobody is reading any more.
+ */
+function linkedAbort(caller?: AbortSignal): { signal: AbortSignal; abort: () => void } {
+    const controller = new AbortController();
+    const forward = () => controller.abort(caller?.reason);
+    if (caller?.aborted) {
+        forward();
+    } else {
+        caller?.addEventListener('abort', forward, { once: true });
+    }
+    return {
+        signal: controller.signal,
+        abort: () => {
+            caller?.removeEventListener('abort', forward);
+            controller.abort();
+        },
+    };
 }
 
 async function* performReduce(
@@ -761,18 +795,10 @@ async function* performReduce(
         ...(effective !== undefined ? { minSequenceNumber: effective } : {}),
     });
 
-    // The local controller ends the RPC when the consumer stops iterating, and a
-    // caller-supplied signal aborts it as well.
-    const controller = new AbortController();
-    const callerSignal = options?.signal;
-    const abortFromCaller = () => controller.abort(callerSignal?.reason);
-    if (callerSignal?.aborted) {
-        abortFromCaller();
-    } else {
-        callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
-    }
+    // Ends the RPC when the consumer stops iterating or the caller's signal aborts.
+    const call = linkedAbort(options?.signal);
     try {
-        for await (const frame of client.query.reduce(req, { ...options, signal: controller.signal })) {
+        for await (const frame of client.query.reduce(req, { ...options, signal: call.signal })) {
             if (frame.detail) {
                 detailObserver?.(frame.detail);
             }
@@ -781,8 +807,7 @@ async function* performReduce(
     } catch (e) {
         mapConnectToHttpError(e, client.credential);
     } finally {
-        callerSignal?.removeEventListener('abort', abortFromCaller);
-        controller.abort();
+        call.abort();
     }
 }
 
