@@ -371,7 +371,8 @@ impl CountingQuery {
     }
 
     /// Require `count` `GetMany` requests to be in flight at once; a test fails by
-    /// timing out if they are not.
+    /// timing out if they are not. The requirement stays for every later `GetMany`
+    /// on this store, so a test sets it only for its last `GetMany` step.
     #[allow(dead_code)]
     pub fn require_concurrent_get_many(&self, count: usize) {
         *self.concurrent_get_many.lock().unwrap() =
@@ -431,17 +432,6 @@ pub struct CountingScan {
 }
 
 impl exoware_server::RangeScan for CountingScan {
-    async fn next_batch(
-        &mut self,
-        max_items: usize,
-    ) -> Result<exoware_server::RangeScanBatch, String> {
-        let batch = self.inner.next_batch(max_items).await?;
-        if let Some(rows) = &self.update_rows {
-            rows.fetch_add(batch.rows.len(), std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(batch)
-    }
-
     async fn next_batch_bounded(
         &mut self,
         max_items: usize,
@@ -526,7 +516,6 @@ impl exoware_server::Query for CountingQuery {
             .collect::<Vec<_>>();
         let result = exoware_server::Query::range_scan_many(self.store.as_ref(), ranges).await?;
         Ok(exoware_server::RangeScanManyResult {
-            stats: result.stats,
             scans: result
                 .scans
                 .into_iter()

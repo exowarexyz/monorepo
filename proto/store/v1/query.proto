@@ -419,9 +419,7 @@ message RangeRequest {
 // single frame with empty `results` and populated `detail`.
 message RangeFrame {
   repeated common.kv.v1.Entry results = 1;
-  // The sequence number is the same in every frame. The metadata reflects the
-  // query after this frame's rows have been read. For a successful stream,
-  // the last detail observed by the client contains the final metadata summary.
+  // Carries the sequence number, the same in every frame.
   Detail detail = 2;
 }
 
@@ -438,9 +436,9 @@ message RangeSpec {
 // RangeMany reads several ranges at one sequence number. Results stream back
 // as frames. Each result names its range by index, so ranges may finish in
 // any order. The rows of one range keep that range's order. A range with no
-// rows reports exactly once with empty `entries`, so a caller can tell an
-// empty range from one still pending. Every range is complete when the stream
-// ends.
+// rows reports exactly once with empty `entries`, so every range appears in
+// at least one result and a caller can check that none was skipped. A range
+// is complete only when the stream ends.
 message RangeManyRequest {
   repeated RangeSpec ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 65536}];
   optional uint64 min_sequence_number = 2;
@@ -459,9 +457,7 @@ message RangeManyResult {
 // A batch of RangeMany results.
 message RangeManyFrame {
   repeated RangeManyResult results = 1;
-  // The sequence number is the same in every frame. The metadata reflects the
-  // query after this frame's rows have been read. For a successful stream,
-  // the last detail observed by the client contains the final metadata summary.
+  // Carries the sequence number, the same in every frame.
   Detail detail = 2;
 }
 

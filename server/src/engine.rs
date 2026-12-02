@@ -15,7 +15,7 @@ use exoware_sdk::{
     prune_policy::PrunePolicyDocument,
     retention::RetentionPolicy,
 };
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{collections::HashMap, future::Future};
 
 /// Backend-defined query metadata.
 ///
@@ -50,21 +50,11 @@ pub struct ScanRange {
     pub forward: bool,
 }
 
-/// Live counters shared by all cursors in one RangeMany request.
-pub trait RangeManyStats: std::fmt::Debug + Send + Sync {
-    /// Snapshot the request after the cursor pulls completed so far.
-    fn snapshot(&self) -> QueryExtra;
-}
-
 /// Range cursors opened at one sequence number.
 #[derive(Debug)]
 pub struct RangeScanManyResult<S> {
     /// One cursor per requested range, in request order.
     pub scans: Vec<S>,
-    /// Source of frame metadata, sampled again after every cursor reaches EOF.
-    /// RangeMany ignores each cursor's [`RangeScanBatch::extra`], so when this
-    /// is absent its frames carry no metadata.
-    pub stats: Option<Arc<dyn RangeManyStats>>,
     /// Store sequence at which every cursor is evaluated. It must remain fixed
     /// for the cursors' lifetime.
     pub sequence_number: u64,
@@ -75,7 +65,7 @@ pub struct RangeScanBatch {
     /// Rows read by this cursor pull.
     pub rows: Vec<(Bytes, Bytes)>,
     /// Backend-specific query metadata after reading these rows. RangeMany
-    /// reports [`RangeScanManyResult::stats`] instead.
+    /// does not send it.
     pub extra: QueryExtra,
 }
 
@@ -84,26 +74,28 @@ pub struct RangeScanBatch {
 /// Implementations own any state needed to produce batches, allowing query
 /// handlers to pull rows lazily without borrowing the engine.
 pub trait RangeScan: Send {
-    /// Pull up to `max_items` rows. Returning an empty `rows` batch marks EOF.
+    /// Pull up to `max_items` rows whose keys and values total about
+    /// `target_bytes`. Stop before the row that would pass the target, except
+    /// that a page always takes its first row, so a cursor makes progress when
+    /// one row exceeds the target. Returning an empty `rows` batch marks EOF.
     /// EOF may carry non-empty `extra` with final query metadata.
-    /// `extra` is emitted with the response frame built from the same batch.
-    fn next_batch(
-        &mut self,
-        max_items: usize,
-    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
-
-    /// Pull a RangeMany page of up to `max_items` rows whose keys and values
-    /// total about `target_bytes`. Stop before the row that would pass the
-    /// target, except that a page always takes its first row, so a cursor makes
-    /// progress when one row exceeds the target. EOF works as in `next_batch`.
     ///
-    /// The target is what bounds RangeMany's memory, so a backend that cannot
-    /// see row sizes before reading should still return small pages.
+    /// RangeMany relies on the target to bound its memory, so a backend that
+    /// cannot see row sizes before reading should still return small pages.
     fn next_batch_bounded(
         &mut self,
         max_items: usize,
         target_bytes: usize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
+
+    /// Pull up to `max_items` rows with no byte target. Range and Reduce emit
+    /// `extra` with the response frame built from the same batch.
+    fn next_batch(
+        &mut self,
+        max_items: usize,
+    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send {
+        self.next_batch_bounded(max_items, usize::MAX)
+    }
 }
 
 /// Local sequence frontier visible to this process.
@@ -177,8 +169,7 @@ pub trait Query: Sequence {
     ///
     /// The server keeps every cursor until it ends but pulls only a bounded
     /// number at once, so defer expensive per-cursor work to the first
-    /// pull. Backends that report metadata update the shared
-    /// [`RangeScanManyResult::stats`] as they read.
+    /// pull. RangeMany frames carry the sequence number but no `extra`.
     fn range_scan_many(
         &self,
         ranges: Vec<ScanRange>,

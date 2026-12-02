@@ -259,7 +259,7 @@ where
     let mut values: Vec<_> = keys.iter().map(|_| None).collect();
     let mut batches = stream::iter(hits.chunks(OPERATION_READ_BATCH_SIZE))
         .map(|hits| async move {
-            let keys = hits.iter().map(|hit| &hit.3).collect::<Vec<_>>();
+            let keys = hits.iter().map(|(_, _, _, key)| key).collect::<Vec<_>>();
             let operations = session.get_many(&keys, keys.len()).await?.collect().await?;
             Ok::<_, QmdbError>((hits, operations))
         })

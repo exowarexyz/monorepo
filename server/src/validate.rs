@@ -208,10 +208,17 @@ pub fn validate_range_request(
         ));
     }
     // buf.validate: enum.defined_only = true
-    parse_range_mode(request.mode).map_err(|RangeModeError::UnknownWireValue(v)| {
+    validate_traversal_mode("mode", request.mode)
+}
+
+fn validate_traversal_mode(
+    field: impl Into<String>,
+    mode: buffa::EnumValue<exoware_proto::query::TraversalMode>,
+) -> Result<RangeMode, ConnectError> {
+    parse_range_mode(mode).map_err(|RangeModeError::UnknownWireValue(v)| {
         field_error(
             "store.query",
-            "mode",
+            field,
             format!("unknown TraversalMode enum value {v}"),
             "INVALID_TRAVERSAL_MODE",
             "range mode must be TRAVERSAL_MODE_FORWARD (0) or TRAVERSAL_MODE_REVERSE (1)",
@@ -277,18 +284,10 @@ pub fn validate_range_many_request(
             range.start,
         )?;
         validate_key_field("store.query", || format!("ranges[{index}].end"), range.end)?;
-        let mode =
-            parse_range_mode(range.mode).map_err(|RangeModeError::UnknownWireValue(v)| {
-                field_error(
-                    "store.query",
-                    format!("ranges[{index}].mode"),
-                    format!("unknown TraversalMode enum value {v}"),
-                    "INVALID_TRAVERSAL_MODE",
-                    "range mode must be TRAVERSAL_MODE_FORWARD (0) or TRAVERSAL_MODE_REVERSE (1)",
-                    [],
-                )
-            })?;
-        modes.push(mode);
+        modes.push(validate_traversal_mode(
+            format!("ranges[{index}].mode"),
+            range.mode,
+        )?);
     }
     if request.batch_size == 0 {
         return Err(field_error(

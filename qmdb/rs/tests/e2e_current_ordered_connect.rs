@@ -280,16 +280,11 @@ struct RoutedCursor {
 }
 
 impl RangeScan for RoutedCursor {
-    // A test double: its pages ignore the byte target.
     async fn next_batch_bounded(
         &mut self,
         max_items: usize,
         _target_bytes: usize,
     ) -> Result<RangeScanBatch, String> {
-        self.next_batch(max_items).await
-    }
-
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
         Ok(RangeScanBatch {
             rows: (0..max_items)
                 .map_while(|_| self.rows.pop_front())
@@ -395,7 +390,6 @@ impl Query for RoutedCurrentQuery {
         // One routing decision covers every range, as one snapshot must.
         let scans = ranges.iter().map(|range| self.cursor(range)).collect();
         Ok(RangeScanManyResult {
-            stats: None,
             scans,
             sequence_number: self.route(),
         })
