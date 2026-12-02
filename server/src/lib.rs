@@ -25,8 +25,8 @@ pub use connect::{
 };
 pub use engine::{
     FilteredBatch, Ingest, IngestError, Log, LogBatch, Prune, Query, QueryExtra, QueryResult,
-    RangeManyStats, RangeScan, RangeScanBatch, RangeScanManyResult, RangeScanResult, Retention,
-    ScanRange, Sequence, StoreEngine,
+    RangeScan, RangeScanBatch, RangeScanManyResult, RangeScanResult, Retention, ScanRange,
+    Sequence, StoreEngine,
 };
 /// Types used by filtered-batch and matcher APIs, re-exported so backends can
 /// use the server API without a version-matched direct SDK dependency.

@@ -292,16 +292,11 @@ fn range_rows(
 }
 
 impl RangeScan for Cursor {
-    // A test double: its pages ignore the byte target.
     async fn next_batch_bounded(
         &mut self,
         max_items: usize,
         _target_bytes: usize,
     ) -> Result<RangeScanBatch, String> {
-        self.next_batch(max_items).await
-    }
-
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
         if let Some((kv, range)) = self.pending.take() {
             let kv = kv.lock().unwrap();
             self.rows =
@@ -381,7 +376,6 @@ impl Query for Backend {
             .collect();
         Ok(exoware_server::RangeScanManyResult {
             scans,
-            stats: None,
             sequence_number,
         })
     }

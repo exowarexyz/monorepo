@@ -768,7 +768,6 @@ where
         Ok(connectrpc::Response::stream(reduce_many_frames(
             reductions,
             result.sequence_number,
-            result.stats,
             self.state.context.clone(),
             self.state.reduce_many_concurrency.get(),
             REDUCE_FRAME_TARGET_BYTES,
@@ -1541,16 +1540,11 @@ mod tests {
     }
 
     impl RangeScan for IteratorRangeScan {
-        // A test double: its pages ignore the byte target.
         async fn next_batch_bounded(
             &mut self,
             max_items: usize,
             _target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
-            self.next_batch(max_items).await
-        }
-
-        async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
             if let Some(remaining) = &mut self.remaining_batches {
                 if *remaining == 0 {
                     futures::future::pending::<()>().await;
@@ -1806,7 +1800,6 @@ mod tests {
                 })
                 .collect();
             Ok(RangeScanManyResult {
-                stats: None,
                 scans,
                 sequence_number: state.query_sequence.unwrap_or(state.current_sequence),
             })
@@ -2233,7 +2226,6 @@ mod tests {
             ranges: Vec<ScanRange>,
         ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
             Ok(RangeScanManyResult {
-                stats: None,
                 scans: ranges
                     .iter()
                     .map(|_| range_scan_from_iter(std::iter::empty()))

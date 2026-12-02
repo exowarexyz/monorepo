@@ -460,9 +460,8 @@ struct RocksRangeScanState {
 }
 
 impl RocksRangeScanState {
-    /// Creates the scan of a range and seeks its iterator to the first row. The seek runs on the
-    /// caller's thread, as the lookup of a point read does. A scan with a limit of zero does not
-    /// seek.
+    /// Creates the scan of a range and seeks its iterator to the first row. A cursor creates it
+    /// on the blocking pool, on its first read. A scan with a limit of zero does not seek.
     ///
     /// ```text
     ///   stored order         e      d      c      b      a
@@ -595,59 +594,22 @@ pub struct RocksRangeScanCursor {
 }
 
 enum CursorState {
-    /// A RangeMany cursor creates its scan, and so seeks, on its first read. Cursors that are
+    /// A cursor creates its scan, and so seeks, on its first read. RangeMany cursors that are
     /// waiting their turn hold no iterator, and the seek runs on the blocking pool.
-    Deferred {
-        snapshot: Arc<OwnedRocksSnapshot>,
-        start: Bytes,
-        end: Bytes,
-        limit: usize,
-        forward: bool,
-    },
+    Deferred(Arc<OwnedRocksSnapshot>, ScanRange),
     Open(RocksRangeScanState),
 }
 
 impl RocksRangeScanCursor {
     /// Stores scan state in an `Option` so it can be moved into `spawn_blocking` per page.
-    fn new(
-        snapshot: Arc<OwnedRocksSnapshot>,
-        start: Bytes,
-        end: Bytes,
-        limit: usize,
-        forward: bool,
-    ) -> Self {
+    const fn new(snapshot: Arc<OwnedRocksSnapshot>, range: ScanRange) -> Self {
         Self {
-            state: Some(CursorState::Open(RocksRangeScanState::new(
-                snapshot, start, end, limit, forward,
-            ))),
-        }
-    }
-
-    /// A cursor that creates its scan on its first read.
-    const fn deferred(
-        snapshot: Arc<OwnedRocksSnapshot>,
-        start: Bytes,
-        end: Bytes,
-        limit: usize,
-        forward: bool,
-    ) -> Self {
-        Self {
-            state: Some(CursorState::Deferred {
-                snapshot,
-                start,
-                end,
-                limit,
-                forward,
-            }),
+            state: Some(CursorState::Deferred(snapshot, range)),
         }
     }
 }
 
 impl RangeScan for RocksRangeScanCursor {
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
-        self.next_batch_bounded(max_items, usize::MAX).await
-    }
-
     async fn next_batch_bounded(
         &mut self,
         max_items: usize,
@@ -662,13 +624,13 @@ impl RangeScan for RocksRangeScanCursor {
         };
         let (state, result) = tokio::task::spawn_blocking(move || {
             let mut scan = match state {
-                CursorState::Deferred {
+                CursorState::Deferred(snapshot, range) => RocksRangeScanState::new(
                     snapshot,
-                    start,
-                    end,
-                    limit,
-                    forward,
-                } => RocksRangeScanState::new(snapshot, start, end, limit, forward),
+                    range.start,
+                    range.end,
+                    range.limit,
+                    range.forward,
+                ),
                 CursorState::Open(scan) => scan,
             };
             let result = scan.next_batch(max_items, target_bytes);
@@ -2890,7 +2852,15 @@ impl Query for RocksStore {
         ));
         let sequence_number = snapshot.sequence_number;
         Ok(RangeScanResult {
-            scan: RocksRangeScanCursor::new(snapshot, start, end, limit, forward),
+            scan: RocksRangeScanCursor::new(
+                snapshot,
+                ScanRange {
+                    start,
+                    end,
+                    limit,
+                    forward,
+                },
+            ),
             sequence_number,
         })
     }
@@ -2906,18 +2876,9 @@ impl Query for RocksStore {
         let sequence_number = snapshot.sequence_number;
         let scans = ranges
             .into_iter()
-            .map(|range| {
-                RocksRangeScanCursor::deferred(
-                    snapshot.clone(),
-                    range.start,
-                    range.end,
-                    range.limit,
-                    range.forward,
-                )
-            })
+            .map(|range| RocksRangeScanCursor::new(snapshot.clone(), range))
             .collect();
         Ok(RangeScanManyResult {
-            stats: None,
             scans,
             sequence_number,
         })
@@ -4164,10 +4125,12 @@ mod tests {
                 store.db.clone(),
                 &store.frontiers,
             )),
-            Bytes::new(),
-            Bytes::new(),
-            usize::MAX,
-            true,
+            ScanRange {
+                start: Bytes::new(),
+                end: Bytes::new(),
+                limit: usize::MAX,
+                forward: true,
+            },
         );
         drop(store);
         assert!(

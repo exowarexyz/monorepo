@@ -8257,9 +8257,7 @@ pub struct RangeFrame {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub results: ::buffa::alloc::vec::Vec<super::super::super::common::kv::v1::Entry>,
-    /// The sequence number is the same in every frame. The metadata reflects the
-    /// query after this frame's rows have been read. For a successful stream,
-    /// the last detail observed by the client contains the final metadata summary.
+    /// Carries the sequence number, the same in every frame.
     ///
     /// Field 2: `detail`
     #[serde(
@@ -8642,9 +8640,9 @@ pub const __RANGE_SPEC_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa:
 /// RangeMany reads several ranges at one sequence number. Results stream back
 /// as frames. Each result names its range by index, so ranges may finish in
 /// any order. The rows of one range keep that range's order. A range with no
-/// rows reports exactly once with empty `entries`, so a caller can tell an
-/// empty range from one still pending. Every range is complete when the stream
-/// ends.
+/// rows reports exactly once with empty `entries`, so every range appears in
+/// at least one result and a caller can check that none was skipped. A range
+/// is complete only when the stream ends.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -9024,9 +9022,7 @@ pub struct RangeManyFrame {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub results: ::buffa::alloc::vec::Vec<RangeManyResult>,
-    /// The sequence number is the same in every frame. The metadata reflects the
-    /// query after this frame's rows have been read. For a successful stream,
-    /// the last detail observed by the client contains the final metadata summary.
+    /// Carries the sequence number, the same in every frame.
     ///
     /// Field 2: `detail`
     #[serde(
@@ -10033,11 +10029,7 @@ pub struct ReduceManyFrame {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub results: ::buffa::alloc::vec::Vec<ReduceManyResult>,
-    /// The sequence number is the same in every frame. The metadata covers the
-    /// request's reads so far, which can include ranges after this frame's, since
-    /// several reductions run at once. For a successful stream, the last detail
-    /// observed by the client contains the final metadata summary. The metadata
-    /// can be empty.
+    /// Carries the sequence number, the same in every frame.
     ///
     /// Field 2: `detail`
     #[serde(
@@ -22915,9 +22907,7 @@ pub mod __buffa {
                     'a,
                 >,
             >,
-            /// The sequence number is the same in every frame. The metadata reflects the
-            /// query after this frame's rows have been read. For a successful stream,
-            /// the last detail observed by the client contains the final metadata summary.
+            /// Carries the sequence number, the same in every frame.
             ///
             /// Field 2: `detail`
             pub detail: ::buffa::MessageFieldView<
@@ -23230,9 +23220,7 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().results
             }
-            /// The sequence number is the same in every frame. The metadata reflects the
-            /// query after this frame's rows have been read. For a successful stream,
-            /// the last detail observed by the client contains the final metadata summary.
+            /// Carries the sequence number, the same in every frame.
             ///
             /// Field 2: `detail`
             #[must_use]
@@ -23628,9 +23616,9 @@ pub mod __buffa {
         /// RangeMany reads several ranges at one sequence number. Results stream back
         /// as frames. Each result names its range by index, so ranges may finish in
         /// any order. The rows of one range keep that range's order. A range with no
-        /// rows reports exactly once with empty `entries`, so a caller can tell an
-        /// empty range from one still pending. Every range is complete when the stream
-        /// ends.
+        /// rows reports exactly once with empty `entries`, so every range appears in
+        /// at least one result and a caller can check that none was skipped. A range
+        /// is complete only when the stream ends.
         #[derive(Clone, Debug, Default)]
         pub struct RangeManyRequestView<'a> {
             /// Field 1: `ranges`
@@ -24334,9 +24322,7 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::RangeManyResultView<'a>,
             >,
-            /// The sequence number is the same in every frame. The metadata reflects the
-            /// query after this frame's rows have been read. For a successful stream,
-            /// the last detail observed by the client contains the final metadata summary.
+            /// Carries the sequence number, the same in every frame.
             ///
             /// Field 2: `detail`
             pub detail: ::buffa::MessageFieldView<
@@ -24655,9 +24641,7 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().results
             }
-            /// The sequence number is the same in every frame. The metadata reflects the
-            /// query after this frame's rows have been read. For a successful stream,
-            /// the last detail observed by the client contains the final metadata summary.
+            /// Carries the sequence number, the same in every frame.
             ///
             /// Field 2: `detail`
             #[must_use]
@@ -26230,11 +26214,7 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::ReduceManyResultView<'a>,
             >,
-            /// The sequence number is the same in every frame. The metadata covers the
-            /// request's reads so far, which can include ranges after this frame's, since
-            /// several reductions run at once. For a successful stream, the last detail
-            /// observed by the client contains the final metadata summary. The metadata
-            /// can be empty.
+            /// Carries the sequence number, the same in every frame.
             ///
             /// Field 2: `detail`
             pub detail: ::buffa::MessageFieldView<
@@ -26553,11 +26533,7 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().results
             }
-            /// The sequence number is the same in every frame. The metadata covers the
-            /// request's reads so far, which can include ranges after this frame's, since
-            /// several reductions run at once. For a successful stream, the last detail
-            /// observed by the client contains the final metadata summary. The metadata
-            /// can be empty.
+            /// Carries the sequence number, the same in every frame.
             ///
             /// Field 2: `detail`
             #[must_use]

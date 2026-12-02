@@ -1174,9 +1174,7 @@ export type RangeFrame = Message<"store.query.v1.RangeFrame"> & {
   results: Entry[];
 
   /**
-   * The sequence number is the same in every frame. The metadata reflects the
-   * query after this frame's rows have been read. For a successful stream,
-   * the last detail observed by the client contains the final metadata summary.
+   * Carries the sequence number, the same in every frame.
    *
    * @generated from field: store.query.v1.Detail detail = 2;
    */
@@ -1231,9 +1229,9 @@ export const RangeSpecSchema: GenMessage<RangeSpec> = /*@__PURE__*/
  * RangeMany reads several ranges at one sequence number. Results stream back
  * as frames. Each result names its range by index, so ranges may finish in
  * any order. The rows of one range keep that range's order. A range with no
- * rows reports exactly once with empty `entries`, so a caller can tell an
- * empty range from one still pending. Every range is complete when the stream
- * ends.
+ * rows reports exactly once with empty `entries`, so every range appears in
+ * at least one result and a caller can check that none was skipped. A range
+ * is complete only when the stream ends.
  *
  * @generated from message store.query.v1.RangeManyRequest
  */
@@ -1302,9 +1300,7 @@ export type RangeManyFrame = Message<"store.query.v1.RangeManyFrame"> & {
   results: RangeManyResult[];
 
   /**
-   * The sequence number is the same in every frame. The metadata reflects the
-   * query after this frame's rows have been read. For a successful stream,
-   * the last detail observed by the client contains the final metadata summary.
+   * Carries the sequence number, the same in every frame.
    *
    * @generated from field: store.query.v1.Detail detail = 2;
    */
@@ -1476,11 +1472,7 @@ export type ReduceManyFrame = Message<"store.query.v1.ReduceManyFrame"> & {
   results: ReduceManyResult[];
 
   /**
-   * The sequence number is the same in every frame. The metadata covers the
-   * request's reads so far, which can include ranges after this frame's, since
-   * several reductions run at once. For a successful stream, the last detail
-   * observed by the client contains the final metadata summary. The metadata
-   * can be empty.
+   * Carries the sequence number, the same in every frame.
    *
    * @generated from field: store.query.v1.Detail detail = 2;
    */

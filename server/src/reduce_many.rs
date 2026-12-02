@@ -15,7 +15,7 @@
 use crate::{
     connect::{query_detail, reduce_error},
     reduce::{decode_group, run_reduce, RangeError, ReducePlan, REDUCE_BATCH_ROWS},
-    RangeManyStats, RangeScan,
+    RangeScan,
 };
 use buffa::Message;
 use connectrpc::ConnectError;
@@ -71,8 +71,8 @@ fn range_pieces<S: RangeScan + 'static>(
     share: usize,
 ) -> Pieces {
     let Reduction { plan, scan } = reduction;
-    // Frame metadata comes from the request-wide stats, as for RangeMany, so each
-    // cursor's own batch metadata is not kept.
+    // Frames carry the sequence number only, as RangeMany's do, so each cursor's batch
+    // metadata is not kept.
     let batches = match run_reduce(&plan, scan, None, share, context) {
         Ok(batches) => batches,
         Err(error) => return Box::pin(stream::once(future::ready(Err(error)))),
@@ -228,9 +228,6 @@ pub(crate) struct ReduceManyFrames {
     items: Pieces,
     sequence_number: u64,
     target_bytes: usize,
-    /// Source of every frame's `extra`. Every range reports after its whole input is read,
-    /// so the last frame carries the final metadata.
-    stats: Option<Arc<dyn RangeManyStats>>,
     /// Groups a full frame could not take.
     carry: Option<Item>,
     /// The range whose results were sent or folded last.
@@ -245,7 +242,6 @@ pub(crate) struct ReduceManyFrames {
 pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
     reductions: Vec<Reduction<S>>,
     sequence_number: u64,
-    stats: Option<Arc<dyn RangeManyStats>>,
     context: Arc<TaskContext>,
     concurrency: usize,
     target_bytes: usize,
@@ -287,7 +283,6 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
         items: Box::pin(items),
         sequence_number,
         target_bytes,
-        stats,
         carry: None,
         last_reported: None,
         error: None,
@@ -330,14 +325,7 @@ impl ReduceManyFrames {
     fn frame(&self, results: Vec<ReduceManyResult>) -> ReduceManyFrame {
         ReduceManyFrame {
             results,
-            detail: Some(query_detail(
-                self.sequence_number,
-                self.stats
-                    .as_ref()
-                    .map(|stats| stats.snapshot())
-                    .unwrap_or_default(),
-            ))
-            .into(),
+            detail: Some(query_detail(self.sequence_number, Default::default())).into(),
             ..Default::default()
         }
     }
@@ -419,8 +407,6 @@ impl Stream for ReduceManyFrames {
                         this.error = Some(error);
                         break;
                     }
-                    // Every range reports after its whole input is read, so the last
-                    // frame already carried the final stats.
                     Poll::Ready(None) => {
                         this.done = true;
                         if frame.results.is_empty() {
@@ -467,16 +453,6 @@ mod tests {
         max_active: AtomicUsize,
         dropped: AtomicUsize,
         pulls: AtomicUsize,
-    }
-
-    /// Request-wide stats that report the pulls of every cursor so far.
-    impl RangeManyStats for Probe {
-        fn snapshot(&self) -> QueryExtra {
-            QueryExtra::from([(
-                "pulls".to_string(),
-                buffa_types::google::protobuf::Value::from(self.pulls.load(Ordering::SeqCst) as f64),
-            )])
-        }
     }
 
     struct Cursor {
@@ -617,7 +593,6 @@ mod tests {
         reduce_many_frames(
             reductions(specs, probe),
             SEQUENCE,
-            Some(probe.clone()),
             Arc::new(TaskContext::default()),
             concurrency,
             target_bytes,
@@ -710,22 +685,15 @@ mod tests {
             range_1.sort();
             assert_eq!(range_1, [1, 2]);
             assert!(groups.iter().all(|(range, _)| *range == 1));
-            // The last frame carries the request-wide stats after every pull, and no
-            // frame carries a cursor's own metadata.
-            let last = frames.last().unwrap().as_ref().unwrap();
-            let pulls = probe.pulls.load(Ordering::SeqCst) as f64;
-            assert_eq!(
-                last.detail.as_option().unwrap().extra["pulls"].as_number(),
-                Some(pulls)
-            );
-            assert!(frames.iter().all(|frame| !frame
+            // No frame carries a cursor's own metadata.
+            assert!(frames.iter().all(|frame| frame
                 .as_ref()
                 .unwrap()
                 .detail
                 .as_option()
                 .unwrap()
                 .extra
-                .contains_key("cursor")));
+                .is_empty()));
             assert_eq!(probe.dropped.load(Ordering::SeqCst), 5);
         });
     }
