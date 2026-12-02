@@ -96,8 +96,8 @@ test.each([
     ['a range naming missing params', [count], [{ params: 1 }], 'names params 1'],
     ['no params', [], [{ params: 0 }], 'between 1 and 4096 params'],
     ['too many params', new Array(MAX_REDUCE_MANY_PARAMS + 1).fill(count), [{ params: 0 }], 'got 4097'],
-    ['no ranges', [count], [], 'between 1 and 65536 ranges'],
-    ['too many ranges', [count], new Array(MAX_REDUCE_MANY_RANGES + 1).fill({ params: 0 }), 'got 65537'],
+    ['no ranges', [count], [], 'between 1 and 4096 ranges'],
+    ['too many ranges', [count], new Array(MAX_REDUCE_MANY_RANGES + 1).fill({ params: 0 }), 'got 4097'],
 ])('rangeReduceMany rejects %s before sending', async (_name, params, specs, message) => {
     const reduceMany = jest.fn();
     const client = clientWithReduceMany(reduceMany);

@@ -343,7 +343,7 @@ pub fn validate_reduce_many_request(
             [("max_params".to_string(), MAX_REDUCE_MANY_PARAMS.to_string())],
         ));
     }
-    // buf.validate: repeated.min_items = 1, max_items = 65536
+    // buf.validate: repeated.min_items = 1, max_items = 4096
     if request.ranges.is_empty() || request.ranges.len() > MAX_REDUCE_MANY_RANGES {
         return Err(field_error(
             "store.query",
