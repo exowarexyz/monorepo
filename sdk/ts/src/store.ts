@@ -1177,7 +1177,8 @@ export class ReadSession {
      * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
      * range names its entry of `params`, and results arrive in request order. Opening the stream
      * and its first frame are retried, later frames are not. The server sends a frame when it is
-     * full or the response ends, so a response that fits one frame is retried as a whole.
+     * full or the response ends, so every reduction of a one-frame response has finished by the
+     * time that frame arrives. Only a failure while the stream then closes is left without a retry.
      */
     async *rangeReduceMany(
         params: ReduceParams[],
@@ -1376,7 +1377,8 @@ export class PrefixedStoreClient {
      * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
      * range names its entry of `params`, and results arrive in request order. Opening the stream
      * and its first frame are retried, later frames are not. The server sends a frame when it is
-     * full or the response ends, so a response that fits one frame is retried as a whole.
+     * full or the response ends, so every reduction of a one-frame response has finished by the
+     * time that frame arrives. Only a failure while the stream then closes is left without a retry.
      */
     rangeReduceMany(
         params: ReduceParams[],

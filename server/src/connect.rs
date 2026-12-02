@@ -3832,8 +3832,8 @@ mod tests {
             QueryState::new(engine.clone()).with_reduce_many_concurrency(NonZeroUsize::MAX),
         );
         let range = |start: &[u8], end: &[u8], params| exoware_proto::query::ReduceRangeSpec {
-            start: start.to_vec(),
-            end: end.to_vec(),
+            start: Bytes::copy_from_slice(start),
+            end: Bytes::copy_from_slice(end),
             params,
             ..Default::default()
         };

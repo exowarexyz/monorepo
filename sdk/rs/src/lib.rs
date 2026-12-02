@@ -838,8 +838,8 @@ impl PrefixedStoreClient {
                 .map(|range| {
                     let (start, end) = self.encode_store_range(&range.start, &range.end)?;
                     Ok(ProtoReduceRangeSpec {
-                        start: start.into(),
-                        end: end.into(),
+                        start,
+                        end,
                         // `reduce_many_shapes` checked the index. The server allows no more
                         // params than ranges.
                         params: range.params as u32,
@@ -1343,7 +1343,8 @@ pub struct ReduceRangeSpec {
 /// reports once with one result per reducer, and a grouped range reports groups only. A
 /// stream that ends before its last range reports is an error. Only opening the stream and
 /// receiving its first frame may be retried. `exoware-server` sends a frame when it is full
-/// or the response ends, so a response that fits one frame is retried as a whole.
+/// or the response ends, so every reduction of a one-frame response has finished by the time
+/// that frame arrives. Only a failure while the stream then closes is left without a retry.
 pub type ReduceManyStream = BoxStream<
     'static,
     Result<connectrpc::StreamMessage<proto_query::ReduceManyFrame>, ClientError>,
@@ -4321,7 +4322,7 @@ mod tests {
             requests[1]
                 .ranges
                 .iter()
-                .map(|range| (range.start.as_slice(), range.end.as_slice(), range.params))
+                .map(|range| (&range.start[..], &range.end[..], range.params))
                 .collect::<Vec<_>>(),
             [
                 (&b"tenant/a"[..], &b"tenant/z"[..], 0),

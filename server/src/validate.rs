@@ -873,7 +873,7 @@ mod tests {
         assert_eq!(violation.description, "no range uses these params");
 
         let oversized = exoware_proto::query::ReduceRangeSpec {
-            start: vec![0u8; 255],
+            start: vec![0u8; 255].into(),
             ..Default::default()
         };
         let error = validate_reduce_many(vec![count_params()], vec![oversized]).unwrap_err();

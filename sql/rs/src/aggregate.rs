@@ -1029,29 +1029,43 @@ async fn execute_reduce_many(
                 range_jobs.clone(),
                 decode_time.clone(),
             );
-            // One batch is decoded per poll, so a frame's batches are never all held at once.
-            futures::stream::unfold(0, move |start| {
+            // `start` is the next result to decode. `rows` is a decoded scalar batch and the
+            // next of its rows to hand out.
+            futures::stream::unfold((0, None::<(RecordBatch, usize)>), move |(start, rows)| {
                 let _timer = decode_time.timer();
+                // A scalar result is handed on as its own one-row batch: the scalar final
+                // aggregate sums each batch with lane-parallel kernels, so one batch per job
+                // would round float SUM and AVG differently from adding ranges in request
+                // order. The rows are decoded together and sliced apart, which costs less
+                // than building a batch per row.
+                if let Some((batch, row)) = rows {
+                    if row < batch.num_rows() {
+                        let one = batch.slice(row, 1);
+                        return futures::future::ready(Some((
+                            Ok(one),
+                            (start, Some((batch, row + 1))),
+                        )));
+                    }
+                }
                 let results: &[query::ReduceManyResultView<'_>] = &frame.view().results;
+                if start == results.len() {
+                    return futures::future::ready(None);
+                }
+                // Consecutive results of one job are decoded as one batch. For a grouped job
+                // that batch is handed on whole, since the grouped final aggregate merges rows
+                // one at a time in order, so batching cannot change a result.
                 let job_of = |index: usize| range_jobs[results[index].range as usize];
-                // Consecutive grouped results of one job become one batch, since the grouped
-                // final aggregate merges rows one at a time in order, so batching cannot change
-                // a result. A scalar result stays its own batch: the scalar final aggregate
-                // sums each batch with lane-parallel kernels, so one batch per job would round
-                // float SUM and AVG differently from adding ranges in request order.
-                let step = (start < results.len()).then(|| {
-                    let end = if scalar {
-                        start + 1
-                    } else {
-                        (start + 1..results.len())
-                            .find(|&index| job_of(index) != job_of(start))
-                            .unwrap_or(results.len())
+                let end = (start + 1..results.len())
+                    .find(|&index| job_of(index) != job_of(start))
+                    .unwrap_or(results.len());
+                let step =
+                    match source.decode_reduce_batch(&jobs[job_of(start)], &results[start..end]) {
+                        Ok(batch) if scalar && batch.num_rows() > 0 => {
+                            (Ok(batch.slice(0, 1)), (end, Some((batch, 1))))
+                        }
+                        batch => (batch, (end, None)),
                     };
-                    let batch =
-                        source.decode_reduce_batch(&jobs[job_of(start)], &results[start..end]);
-                    (batch, end)
-                });
-                futures::future::ready(step)
+                futures::future::ready(Some(step))
             })
             .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
             .right_stream()
@@ -5785,8 +5799,11 @@ mod tests {
             assert_eq!(requests[0].min_sequence_number, None);
             let ranges = &requests[0].ranges;
             assert_eq!(
-                ranges.iter().map(|range| &range.start).collect::<Vec<_>>(),
-                starts.iter().collect::<Vec<_>>()
+                ranges
+                    .iter()
+                    .map(|range| &range.start[..])
+                    .collect::<Vec<_>>(),
+                starts.iter().map(|start| &start[..]).collect::<Vec<_>>()
             );
             assert!(ranges.iter().all(|range| range.params == 0));
         }
@@ -5839,9 +5856,13 @@ mod tests {
                 requests[0]
                     .ranges
                     .iter()
-                    .map(|range| (&range.start, range.params))
+                    .map(|range| (&range.start[..], range.params))
                     .collect::<Vec<_>>(),
-                [(&starts[0], 0), (&starts[1], 1), (&starts[2], 2)]
+                [
+                    (&starts[0][..], 0),
+                    (&starts[1][..], 1),
+                    (&starts[2][..], 2)
+                ]
             );
         }
 

@@ -308,8 +308,8 @@ mod tests {
             .ranges
             .into_iter()
             .map(|range| exoware_sdk::query::ReduceRequest {
-                start: range.start,
-                end: range.end,
+                start: range.start.to_vec(),
+                end: range.end.to_vec(),
                 params: Some(request.params[range.params as usize].clone()).into(),
                 min_sequence_number: request.min_sequence_number,
                 ..Default::default()

@@ -187,10 +187,12 @@ runtime, set with `QueryState::with_reduce_many_concurrency` in
 pushed reductions, and one aggregate runs on one Store server. The Store sends a
 response frame when it holds 4096 results or groups or about 16 MiB, or when the last
 range ends. Opening the request and reading its first frame are retried on transient
-errors, so an aggregate whose results fit one frame is retried as a whole. A larger one
-fails on an error after its first frame. The Store client's request timeout covers the
-wait for the first frame, which for a one-frame aggregate is the whole aggregate. When a
-range fails, the query fails once the ranges before it have finished.
+errors. When an aggregate's results fit one frame, every range has been reduced by the
+time that frame arrives, so only a failure while the response then closes is left without
+a retry. A larger aggregate fails on an error after its first frame. The Store client's
+request timeout covers the wait for the first frame, which for a one-frame aggregate is
+the whole aggregate. When a range fails, the query fails once the ranges before it have
+finished.
 
 Workers stream completed groups in batches, and the coordinator's final aggregate uses
 the query's memory pool and spill configuration. Both stages keep groups in memory by
