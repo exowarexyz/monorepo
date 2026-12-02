@@ -619,6 +619,7 @@ impl PrefixedStoreClient {
                     let mut stream = RangeManyStream::from_connect_stream(
                         response,
                         ranges.len(),
+                        options.min_sequence_number,
                         options.observed_sequence.clone(),
                         self.prefix.clone(),
                         self.client.credential,
@@ -1666,6 +1667,8 @@ pub struct RangeManyStream {
     pending: Option<RangeManyChunk>,
     /// The sequence number of the frames so far. Every frame must carry the same one.
     sequence_number: Option<u64>,
+    /// The lowest sequence number the request accepts, if it named one.
+    min_sequence_number: Option<u64>,
     /// Whether the stream ended or failed.
     finished: bool,
     /// Whether each requested range has reported, by index.
@@ -1685,6 +1688,7 @@ impl RangeManyStream {
             exoware_proto::query::RangeManyFrameView<'static>,
         >,
         range_count: usize,
+        min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: StoreKeyPrefix,
         credential: Credential,
@@ -1693,6 +1697,7 @@ impl RangeManyStream {
             stream,
             pending: None,
             sequence_number: None,
+            min_sequence_number,
             finished: false,
             reported: vec![false; range_count],
             observed_sequence,
@@ -1736,15 +1741,25 @@ impl RangeManyStream {
         &mut self,
         frame: proto_query::RangeManyFrame,
     ) -> Result<RangeManyChunk, ClientError> {
-        let detail = frame.detail.as_option().cloned();
-        if let Some(detail) = &detail {
-            let first = *self.sequence_number.get_or_insert(detail.sequence_number);
-            if detail.sequence_number != first {
-                return Err(ClientError::WireFormat(format!(
-                    "range_many frame is at sequence number {}, but an earlier frame was at {first}",
-                    detail.sequence_number
-                )));
-            }
+        let Some(detail) = frame.detail.as_option().cloned() else {
+            return Err(ClientError::WireFormat(
+                "range_many frame carries no sequence number".to_string(),
+            ));
+        };
+        let sequence_number = detail.sequence_number;
+        if let Some(min) = self
+            .min_sequence_number
+            .filter(|min| sequence_number < *min)
+        {
+            return Err(ClientError::WireFormat(format!(
+                "range_many frame is at sequence number {sequence_number}, below the requested minimum {min}"
+            )));
+        }
+        let first = *self.sequence_number.get_or_insert(sequence_number);
+        if sequence_number != first {
+            return Err(ClientError::WireFormat(format!(
+                "range_many frame is at sequence number {sequence_number}, but an earlier frame was at {first}"
+            )));
         }
         let mut results = Vec::with_capacity(frame.results.len());
         for result in frame.results {
@@ -1763,10 +1778,13 @@ impl RangeManyStream {
             self.reported[range] = true;
             results.push((range, rows));
         }
-        if let (Some(observed), Some(detail)) = (&self.observed_sequence, &detail) {
-            observed.observe(detail.sequence_number);
+        if let Some(observed) = &self.observed_sequence {
+            observed.observe(sequence_number);
         }
-        Ok(RangeManyChunk { results, detail })
+        Ok(RangeManyChunk {
+            results,
+            detail: Some(detail),
+        })
     }
 
     /// Each range's remaining rows, indexed like the request. Fails if the stream ends without
@@ -4776,6 +4794,14 @@ mod tests {
             .await
     }
 
+    /// A frame at sequence number 7 holding `results`.
+    fn range_many_frame(results: Vec<proto_query::RangeManyResult>) -> proto_query::RangeManyFrame {
+        proto_query::RangeManyFrame {
+            results,
+            ..range_many_frame_at(7)
+        }
+    }
+
     /// A frame at `sequence_number` with one row for range 0.
     fn range_many_frame_at(sequence_number: u64) -> proto_query::RangeManyFrame {
         proto_query::RangeManyFrame {
@@ -4807,14 +4833,11 @@ mod tests {
 
     #[tokio::test]
     async fn range_many_collects_rows_by_range_and_strips_the_prefix() {
-        let frame = proto_query::RangeManyFrame {
-            results: vec![
-                range_many_result(1, &[b"p/c"]),
-                range_many_result(0, &[]),
-                range_many_result(1, &[b"p/d"]),
-            ],
-            ..Default::default()
-        };
+        let frame = range_many_frame(vec![
+            range_many_result(1, &[b"p/c"]),
+            range_many_result(0, &[]),
+            range_many_result(1, &[b"p/d"]),
+        ]);
         let ranges = range_many_with_frames(vec![frame], 2)
             .await
             .unwrap()
@@ -4827,6 +4850,31 @@ mod tests {
             .map(|(key, _)| key.as_ref())
             .collect::<Vec<_>>();
         assert_eq!(keys, [b"c".as_slice(), b"d"]);
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_a_frame_without_the_sequence_number_it_needs() {
+        let unnumbered = proto_query::RangeManyFrame {
+            results: vec![range_many_result(0, &[])],
+            ..Default::default()
+        };
+        let error = range_many_with_frames(vec![unnumbered], 1)
+            .await
+            .err()
+            .expect("a frame must carry a sequence number");
+        assert!(
+            matches!(error, ClientError::WireFormat(message) if message.contains("no sequence number"))
+        );
+
+        let error = range_many_client(&[range_many_frame_at(4)], "{}")
+            .query()
+            .range_many_with_min_sequence_number(&range_specs(1), 10, 10)
+            .await
+            .err()
+            .expect("a frame must meet the requested minimum");
+        assert!(
+            matches!(error, ClientError::WireFormat(message) if message.contains("below the requested minimum 10"))
+        );
     }
 
     #[tokio::test]
@@ -4863,10 +4911,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_many_rejects_a_stream_that_skips_a_range() {
-        let frame = proto_query::RangeManyFrame {
-            results: vec![range_many_result(0, &[b"p/a"])],
-            ..Default::default()
-        };
+        let frame = range_many_frame(vec![range_many_result(0, &[b"p/a"])]);
         let mut stream = range_many_with_frames(vec![frame], 2).await.unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         let error = stream.next_chunk().await.unwrap_err();
@@ -4877,10 +4922,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_many_collect_after_next_chunk_keeps_coverage() {
-        let frame = proto_query::RangeManyFrame {
-            results: vec![range_many_result(0, &[])],
-            ..Default::default()
-        };
+        let frame = range_many_frame(vec![range_many_result(0, &[])]);
         let mut stream = range_many_with_frames(vec![frame], 1).await.unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_eq!(stream.collect().await.unwrap(), [Vec::new()]);

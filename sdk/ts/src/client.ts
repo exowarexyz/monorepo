@@ -122,10 +122,14 @@ function waitForPutRetry(delay: number, signal: AbortSignal, deadline: number | 
     });
 }
 
-// Reduce and ReduceMany retry until their first frame. Later frames are not retried, so a
-// retry cannot duplicate results already handed out.
-function isReduce(method: unknown): boolean {
-    return method === QueryService.method.reduce || method === QueryService.method.reduceMany;
+// Reduce, RangeMany and ReduceMany retry until their first frame arrives. Later frames are not
+// retried, so a retry cannot repeat results already handed out.
+function retriesUntilFirstFrame(method: unknown): boolean {
+    return (
+        method === QueryService.method.reduce ||
+        method === QueryService.method.rangeMany ||
+        method === QueryService.method.reduceMany
+    );
 }
 
 function makeRetryInterceptor(config: RetryConfig): Interceptor {
@@ -133,7 +137,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
     return (next) => async (req) => {
         const isPut = req.service.typeName === IngestService.typeName && req.method.name === IngestService.method.put.name;
         const deadline = isPut ? putDeadline(req.header) : undefined;
-        if (req.stream && isReduce(req.method)) {
+        if (req.stream && retriesUntilFirstFrame(req.method)) {
             // Each retry must serialize the same input after Connect consumes its request iterator.
             const input = await req.message[Symbol.asyncIterator]().next();
             req = {
@@ -158,11 +162,11 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
             if (req.signal.aborted) throw ConnectError.from(req.signal.reason, Code.Canceled);
             try {
                 const response = await next(req);
-                if (response.stream && isReduce(response.method)) {
+                if (response.stream && retriesUntilFirstFrame(response.method)) {
                     // Before any result is exposed, a retry cannot duplicate delivered groups.
                     const iterator = response.message[Symbol.asyncIterator]();
                     const first = await iterator.next();
-                    if (first.done) throw new ConnectError('reduction stream returned no frames', Code.Internal);
+                    if (first.done) throw new ConnectError('stream returned no frames', Code.Internal);
                     return {
                         ...response,
                         message: (async function* () {
