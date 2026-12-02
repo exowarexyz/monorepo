@@ -216,9 +216,11 @@ async fn measure_traffic(
     )
 }
 
+type Rows = Arc<Mutex<BTreeMap<Bytes, Bytes>>>;
+
 #[derive(Default)]
 struct Backend {
-    kv: Arc<Mutex<BTreeMap<Bytes, Bytes>>>,
+    kv: Rows,
     sequence: AtomicU64,
     traffic: Arc<Traffic>,
 }
@@ -257,7 +259,36 @@ impl Ingest for Backend {
 
 struct Cursor {
     rows: std::vec::IntoIter<(Bytes, Bytes)>,
+    /// A range not read yet. `range_scan_many` cursors read on their first pull, as real
+    /// backends do, so opening many ranges costs nothing up front.
+    pending: Option<(Rows, exoware_server::ScanRange)>,
     traffic: Arc<Traffic>,
+}
+
+/// The rows of one range, copied out of the map.
+fn range_rows(
+    kv: &BTreeMap<Bytes, Bytes>,
+    start: &Bytes,
+    end: &Bytes,
+    limit: usize,
+    forward: bool,
+) -> Vec<(Bytes, Bytes)> {
+    let bounds = (
+        Included(start),
+        if end.is_empty() {
+            Unbounded
+        } else {
+            Included(end)
+        },
+    );
+    let rows = kv
+        .range::<Bytes, _>(bounds)
+        .map(|(key, value)| (key.clone(), value.clone()));
+    if forward {
+        rows.take(limit).collect()
+    } else {
+        rows.rev().take(limit).collect()
+    }
 }
 
 impl RangeScan for Cursor {
@@ -271,6 +302,11 @@ impl RangeScan for Cursor {
     }
 
     async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+        if let Some((kv, range)) = self.pending.take() {
+            let kv = kv.lock().unwrap();
+            self.rows =
+                range_rows(&kv, &range.start, &range.end, range.limit, range.forward).into_iter();
+        }
         let rows = self
             .rows
             .by_ref()
@@ -332,17 +368,17 @@ impl Query for Backend {
         &self,
         ranges: Vec<exoware_server::ScanRange>,
     ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
-        // Test data only changes between queries, so each range's own scan reads the
-        // same state. ReduceMany reaches this through the server.
+        // Test data only changes between queries, so each cursor reads the same state when
+        // it first pulls. ReduceMany reaches this through the server.
         let sequence_number = self.current_sequence();
-        let mut scans = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            scans.push(
-                self.range_scan(range.start, range.end, range.limit, range.forward)
-                    .await?
-                    .scan,
-            );
-        }
+        let scans = ranges
+            .into_iter()
+            .map(|range| Cursor {
+                rows: Vec::new().into_iter(),
+                pending: Some((self.kv.clone(), range)),
+                traffic: self.traffic.clone(),
+            })
+            .collect();
         Ok(exoware_server::RangeScanManyResult {
             scans,
             stats: None,
@@ -359,29 +395,11 @@ impl Query for Backend {
     ) -> Result<RangeScanResult<Cursor>, String> {
         let kv = self.kv.lock().unwrap();
         let sequence_number = self.current_sequence();
-        let bounds = (
-            Included(&start),
-            if end.is_empty() {
-                Unbounded
-            } else {
-                Included(&end)
-            },
-        );
-        let rows: Vec<_> = if forward {
-            kv.range::<Bytes, _>(bounds)
-                .take(limit)
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        } else {
-            kv.range::<Bytes, _>(bounds)
-                .rev()
-                .take(limit)
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        };
+        let rows = range_rows(&kv, &start, &end, limit, forward);
         Ok(RangeScanResult {
             scan: Cursor {
                 rows: rows.into_iter(),
+                pending: None,
                 traffic: self.traffic.clone(),
             },
             sequence_number,
