@@ -96,6 +96,17 @@ test('rangeMany rejects frames at different sequence numbers', async () => {
     await expect(session.rangeMany([{ start: key }])).rejects.toThrow('sequence number 12');
 });
 
+test('rangeMany fails when the stream fails after a frame', async () => {
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield create(RangeManyFrameSchema, { results: [{ range: 0, entries: [] }], detail: { sequenceNumber: 11n } });
+            throw new ConnectError('cursor failed', Code.Internal);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('cursor failed');
+});
+
 test('rangeMany is unaffected when the caller changes the array after the call', async () => {
     const client = mockClient({
         rangeMany: async function* () {

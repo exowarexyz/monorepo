@@ -4033,11 +4033,13 @@ mod tests {
         );
     }
 
-    /// Answers each RangeMany request with the same data frames and a clean EOF.
+    /// Answers each RangeMany request with the same data frames and the same end of stream.
     #[derive(Clone)]
     struct RangeManyFrameTransport {
         /// The frames every response carries, in order.
         frames: Vec<proto_query::RangeManyFrame>,
+        /// The JSON of the end-of-stream message. `{}` is a clean end.
+        end: &'static str,
     }
 
     impl connectrpc::client::ClientTransport for RangeManyFrameTransport {
@@ -4058,6 +4060,7 @@ mod tests {
                 .iter()
                 .map(|frame| frame.encode_to_bytes())
                 .collect::<Vec<_>>();
+            let end = self.end;
             Box::pin(async move {
                 let mut envelope = Vec::new();
                 for payload in payloads {
@@ -4066,7 +4069,9 @@ mod tests {
                         .extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
                     envelope.extend_from_slice(&payload);
                 }
-                envelope.extend_from_slice(&[2, 0, 0, 0, 2, b'{', b'}']);
+                envelope.push(2);
+                envelope.extend_from_slice(&u32::try_from(end.len()).unwrap().to_be_bytes());
+                envelope.extend_from_slice(end.as_bytes());
                 let body = http_body_util::BodyExt::boxed_unsync(http_body_util::Full::new(
                     Bytes::from(envelope),
                 ));
@@ -4080,10 +4085,18 @@ mod tests {
 
     /// A client under prefix `p/` whose every RangeMany response is `frames`, then a clean end.
     fn range_many_client(frames: Vec<proto_query::RangeManyFrame>) -> PrefixedStoreClient {
+        range_many_client_ending(frames, "{}")
+    }
+
+    /// Like [`range_many_client`], with `end` as the JSON of the end-of-stream message.
+    fn range_many_client_ending(
+        frames: Vec<proto_query::RangeManyFrame>,
+        end: &'static str,
+    ) -> PrefixedStoreClient {
         StoreClient::builder()
             .url("http://query.internal")
             .retry_config(RetryConfig::disabled())
-            .client_transport(RangeManyFrameTransport { frames })
+            .client_transport(RangeManyFrameTransport { frames, end })
             .build()
             .unwrap()
             .prefixed(StoreKeyPrefix::new("p/").unwrap())
@@ -4239,11 +4252,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn range_many_rejects_too_many_ranges_before_opening_stream() {
+    async fn range_many_rejects_bad_requests_before_opening_stream() {
+        for range_count in [0, limits::MAX_RANGE_MANY_RANGES + 1] {
+            assert!(matches!(
+                range_many_with_frames(Vec::new(), range_count).await,
+                Err(ClientError::WireFormat(message)) if message.contains("between 1 and 4096")
+            ));
+        }
+        let zero_batch = range_many_client(Vec::new())
+            .query()
+            .range_many(&range_specs(1), 0)
+            .await;
         assert!(matches!(
-            range_many_with_frames(Vec::new(), limits::MAX_RANGE_MANY_RANGES + 1).await,
-            Err(ClientError::WireFormat(message)) if message.contains("4096")
+            zero_batch,
+            Err(ClientError::WireFormat(message)) if message.contains("batch_size")
         ));
+    }
+
+    #[tokio::test]
+    async fn range_many_collect_returns_an_error_that_follows_a_frame() {
+        let end = r#"{"error":{"code":"internal","message":"cursor failed"}}"#;
+        let stream = range_many_client_ending(vec![range_many_frame_at(7)], end)
+            .query()
+            .range_many(&range_specs(1), 10)
+            .await
+            .unwrap();
+        // The first frame held every range's rows, and the error still wins.
+        let error = stream.collect().await.unwrap_err();
+        assert_eq!(error.rpc_code(), Some(ErrorCode::Internal));
     }
 
     #[test]

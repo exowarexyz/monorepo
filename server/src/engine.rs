@@ -77,10 +77,11 @@ pub struct RangeScanBatch {
 /// handlers to pull rows lazily without borrowing the engine.
 pub trait RangeScan: Send {
     /// Pull up to `max_items` rows whose keys and values total about
-    /// `target_bytes`. Stop before the row that would pass the target, except
-    /// that a page always takes its first row, so a cursor makes progress when
-    /// one row exceeds the target. Returning an empty `rows` batch marks EOF.
-    /// EOF may carry non-empty `extra` with final query metadata.
+    /// `target_bytes`, which can be `usize::MAX`. Stop before the row that would
+    /// pass the target, except that a page always takes its first row. An empty
+    /// `rows` batch always marks EOF, so a page must never be empty because its
+    /// first row exceeds the target. EOF may carry non-empty `extra` with final
+    /// query metadata.
     ///
     /// RangeMany relies on the target to bound its memory, so a backend that
     /// cannot see row sizes before reading should still return small pages.
@@ -171,7 +172,9 @@ pub trait Query: Sequence {
     ///
     /// The server keeps every cursor until it ends but pulls only a bounded
     /// number at once, so defer expensive per-cursor work to the first
-    /// pull. RangeMany frames carry the sequence number but no `extra`.
+    /// pull. Cursors live until the client has read the response. When it
+    /// fails or the client leaves, they are dropped, some never pulled.
+    /// RangeMany frames carry the sequence number but no `extra`.
     fn range_scan_many(
         &self,
         ranges: Vec<ScanRange>,

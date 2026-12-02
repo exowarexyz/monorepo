@@ -191,7 +191,7 @@ const OPERATION_READ_BATCH_SIZE: usize = 1024;
 const OPERATION_FRAME_ROWS: usize = 256;
 
 /// Loads each key's latest operation at `tip` and decodes it with `resolver`.
-/// The reads use the sequence that made the watermark visible.
+/// The reads are at or after the sequence that made the watermark visible.
 ///
 /// RangeMany locates the latest updates. GetMany requests of bounded size then
 /// fetch the operations, one request after another.

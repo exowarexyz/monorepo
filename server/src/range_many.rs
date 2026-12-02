@@ -5,7 +5,9 @@
 //! it reaches `batch_size` rows or a byte target, or when the last cursor ends. Every frame
 //! carries the fixed sequence number.
 
-use crate::{connect::query_detail, RangeScan, RangeScanBatch, RangeScanManyResult};
+use crate::{
+    connect::query_detail, frame::FrameBudget, RangeScan, RangeScanBatch, RangeScanManyResult,
+};
 use bytes::Bytes;
 use connectrpc::ConnectError;
 use exoware_sdk::{
@@ -160,44 +162,26 @@ pub(crate) fn range_many_frames<S: RangeScan + 'static>(
         sequence_number: result.sequence_number,
         carry: None,
         frame: Frame {
-            batch_size,
-            target_bytes,
-            ..Default::default()
+            results: Vec::new(),
+            budget: FrameBudget::new(batch_size, target_bytes),
         },
         done: false,
     }
 }
 
-/// A frame being filled, with its limits.
-#[derive(Default)]
+/// A frame being filled.
 struct Frame {
     /// The frame's contents so far.
     results: Vec<RangeManyResult>,
-    /// Rows and empty-range reports in `results`.
-    rows: usize,
-    /// Counted bytes of `results`.
-    bytes: usize,
-    /// Most rows the frame holds.
-    batch_size: usize,
-    /// Bytes the frame aims to stay under.
-    target_bytes: usize,
+    /// How full the frame is. A row and an empty-range report each count as one item.
+    budget: FrameBudget,
 }
 
 impl Frame {
-    /// A frame always takes its first row, so one large row still gets sent.
-    const fn fits(&self, bytes: usize) -> bool {
-        self.rows == 0 || (self.rows < self.batch_size && self.bytes + bytes <= self.target_bytes)
-    }
-
-    const fn is_full(&self) -> bool {
-        self.rows >= self.batch_size || self.bytes >= self.target_bytes
-    }
-
     /// Add a row of `range`, or its empty report when `entry` is `None`. Consecutive rows of
     /// one range share a result.
     fn push(&mut self, range: u32, entry: Option<Entry>, bytes: usize) {
-        self.rows += 1;
-        self.bytes += bytes;
+        self.budget.add(bytes);
         let result = match self.results.last_mut() {
             Some(result) if result.range == range => result,
             _ => {
@@ -215,7 +199,7 @@ impl Frame {
     fn fold(&mut self, item: Item) -> Option<Item> {
         match item {
             Item::Empty { range } => {
-                if !self.fits(ROW_OVERHEAD_BYTES) {
+                if !self.budget.fits(ROW_OVERHEAD_BYTES) {
                     return Some(Item::Empty { range });
                 }
                 self.push(range, None, ROW_OVERHEAD_BYTES);
@@ -224,7 +208,7 @@ impl Frame {
             Item::Rows { range, mut rows } => {
                 while let Some((key, value)) = rows.front() {
                     let bytes = key.len() + value.len() + ROW_OVERHEAD_BYTES;
-                    if !self.fits(bytes) {
+                    if !self.budget.fits(bytes) {
                         break;
                     }
                     let (key, value) = rows.pop_front().expect("front exists");
@@ -244,8 +228,7 @@ impl Frame {
     }
 
     fn take(&mut self) -> Vec<RangeManyResult> {
-        self.rows = 0;
-        self.bytes = 0;
+        self.budget.reset();
         std::mem::take(&mut self.results)
     }
 }
@@ -263,7 +246,7 @@ impl<S: RangeScan + 'static> Stream for RangeManyFrames<S> {
                 Some(item) => item,
                 None => match ready!(this.pulls.poll_next(cx)) {
                     Some(Ok(item)) => item,
-                    // The frame being built is dropped: a client discards it anyway.
+                    // The response has failed, so the frame being built is dropped.
                     Some(Err(error)) => {
                         this.done = true;
                         return Poll::Ready(Some(Err(ConnectError::internal(error))));
@@ -279,7 +262,7 @@ impl<S: RangeScan + 'static> Stream for RangeManyFrames<S> {
                 break;
             }
             // A full frame goes out now, not when the next pull returns.
-            if this.frame.is_full() {
+            if this.frame.budget.is_full() {
                 break;
             }
         }

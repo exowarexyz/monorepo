@@ -1355,12 +1355,17 @@ async fn cold_root_and_value_reads_send_floor_to_watermark_lookup() {
             );
             if published {
                 result.unwrap_or_else(|error| panic!("{name} must succeed: {error}"));
-                // Batched update lookups require the sequence that made the publication visible.
-                for call in &calls {
-                    if let Call::RangeMany(range_many) = call {
-                        assert_eq!(range_many.min_sequence_number, Some(23), "{name}");
-                    }
-                }
+                // Only the multi-key reads batch their update lookups, and those require the
+                // sequence that made the publication visible.
+                let floors = calls
+                    .iter()
+                    .filter_map(|call| match call {
+                        Call::RangeMany(range_many) => Some(range_many.min_sequence_number),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(!floors.is_empty(), name.ends_with("get_many_at"), "{name}");
+                assert!(floors.iter().all(|floor| *floor == Some(23)), "{name}");
             } else {
                 assert!(
                     matches!(
