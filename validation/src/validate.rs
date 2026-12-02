@@ -2403,8 +2403,8 @@ mod tests {
         };
         let url = serve_range_harness(RangeHarness::Stalled).await;
         let config = ClientConfig::new(url, NonZeroUsize::MIN)
-            .and_then(|config| config.with_request_timeout(Duration::from_millis(50)))
-            .expect("client config");
+            .expect("client config")
+            .with_request_timeout(Duration::from_millis(50));
         let client = build_client(&config).expect("client");
 
         let ctx = ValidationCtx::new(

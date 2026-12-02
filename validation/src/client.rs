@@ -51,16 +51,20 @@ pub struct ClientArgs {
     ///
     /// Bounds each point read and write attempt as a whole, and each wait for the next frame
     /// of a range or multi-get.
-    #[arg(long, default_value_t = DEFAULT_REQUEST_TIMEOUT_MS)]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_REQUEST_TIMEOUT_MS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
     pub request_timeout_ms: u64,
 }
 
 impl ClientArgs {
     pub fn into_config(self) -> anyhow::Result<ClientConfig> {
         let request_timeout = self.request_timeout();
-        ClientConfig::new(self.store_url, self.read_retry_attempts)?
+        Ok(ClientConfig::new(self.store_url, self.read_retry_attempts)?
             .with_request_compression(self.request_compression)
-            .with_request_timeout(request_timeout)
+            .with_request_timeout(request_timeout))
     }
 
     pub const fn request_timeout(&self) -> Duration {
@@ -100,10 +104,9 @@ impl ClientConfig {
     }
 
     /// Overrides how long one request may wait on the store.
-    pub fn with_request_timeout(mut self, timeout: Duration) -> anyhow::Result<Self> {
+    pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
-        validate_config(&self)?;
-        Ok(self)
+        self
     }
 
     /// Returns the normalized Store URL passed to the SDK client.
@@ -171,8 +174,7 @@ pub(crate) fn is_transient_ingest_error(err: &ClientError) -> bool {
 /// Query error codes worth re-polling; anything else fails validation fast so
 /// store bugs are not retried into a timeout.
 ///
-/// A request that ran out of time reports an outage and never a wrong answer, so it is
-/// re-polled like one.
+/// A request that ran out of time returned no answer to compare, so it is re-polled.
 pub(crate) const fn is_transient_query_code(code: ErrorCode) -> bool {
     matches!(
         code,
@@ -188,15 +190,6 @@ pub(crate) fn is_transient_query_error(err: &ClientError) -> bool {
         ClientError::Http(_) => true,
         _ => err.rpc_code().is_some_and(is_transient_query_code),
     }
-}
-
-fn validate_config(config: &ClientConfig) -> anyhow::Result<()> {
-    ensure!(
-        !config.request_timeout.is_zero(),
-        "request_timeout_ms must be > 0"
-    );
-    validate_store_url(&config.store_url)?;
-    Ok(())
 }
 
 fn validate_store_url(store_url: &str) -> anyhow::Result<()> {
@@ -266,10 +259,7 @@ mod tests {
         let config = parsed.client.into_config().unwrap();
         assert_eq!(config.request_timeout(), Duration::from_millis(250));
 
-        let parsed =
-            ClientCli::try_parse_from(["validation", "--request-timeout-ms", "0"]).unwrap();
-        let err = parsed.client.into_config().unwrap_err();
-        assert!(err.to_string().contains("request_timeout_ms must be > 0"));
+        assert!(ClientCli::try_parse_from(["validation", "--request-timeout-ms", "0"]).is_err());
     }
 
     #[test]
