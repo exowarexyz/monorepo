@@ -827,6 +827,7 @@ mod tests {
 
     // -- reduce_many --
 
+    /// Reduce params that count every row.
     fn count_params() -> exoware_proto::query::ReduceParams {
         exoware_proto::query::ReduceParams {
             reducers: vec![exoware_proto::query::RangeReducerSpec {
@@ -837,6 +838,7 @@ mod tests {
         }
     }
 
+    /// Validates a ReduceMany request with these params and ranges.
     fn validate_reduce_many(
         params: Vec<exoware_proto::query::ReduceParams>,
         ranges: Vec<exoware_proto::query::ReduceRangeSpec>,

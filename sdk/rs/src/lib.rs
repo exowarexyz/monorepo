@@ -826,6 +826,8 @@ impl PrefixedStoreClient {
             .await
     }
 
+    /// Opens a `ReduceMany` stream over `ranges`, with keys and params under this client's
+    /// prefix.
     pub(crate) async fn range_reduce_many_stream_internal(
         &self,
         params: &[DomainRangeReduceParams],
@@ -1334,12 +1336,14 @@ impl RangeStream {
 pub type ReduceStream =
     BoxStream<'static, Result<connectrpc::StreamMessage<proto_query::ReduceResponse>, ClientError>>;
 
-/// One range of a `ReduceMany` read. `start` and `end` are inclusive, and an empty `end` is
-/// unbounded above. `params` indexes the params sent with the ranges.
+/// One range of a `ReduceMany` read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReduceRangeSpec {
+    /// Lower bound, inclusive.
     pub start: Key,
+    /// Upper bound, inclusive. Empty means unbounded above.
     pub end: Key,
+    /// Index of the params to reduce this range with.
     pub params: usize,
 }
 
@@ -1360,6 +1364,7 @@ pub type ReduceManyStream = BoxStream<
 /// params, `None` for grouped params.
 type ReduceManyShape = Option<usize>;
 
+/// Checks a request's caps and params indexes, and returns the shape of each range.
 fn reduce_many_shapes(
     params: &[DomainRangeReduceParams],
     ranges: &[ReduceRangeSpec],
@@ -1395,12 +1400,14 @@ fn reduce_many_shapes(
 
 /// Checks that `ReduceMany` results follow request order and each range's shape.
 struct ReduceManyOrder {
+    /// The shape of each requested range, by index.
     shapes: Arc<[ReduceManyShape]>,
     /// The range that reported last.
     last: Option<usize>,
 }
 
 impl ReduceManyOrder {
+    /// Checks the results of one frame.
     fn check(&mut self, frame: &proto_query::ReduceManyFrameView<'_>) -> Result<(), ClientError> {
         for result in frame.results.iter() {
             let range = result.range as usize;
@@ -1440,6 +1447,7 @@ impl ReduceManyOrder {
         Ok(())
     }
 
+    /// Checks that every range reported, once the stream has ended.
     fn finish(&self) -> Result<(), ClientError> {
         let reported = self.last.map_or(0, |last| last + 1);
         if reported != self.shapes.len() {
@@ -1452,6 +1460,7 @@ impl ReduceManyOrder {
     }
 }
 
+/// Records a frame's sequence number in a session, if there is one.
 fn observe_reduce_many_sequence(
     observed: Option<&ObservedSequence>,
     frame: &connectrpc::StreamMessage<proto_query::ReduceManyFrame>,
@@ -3665,6 +3674,7 @@ impl ReadSession {
             .await
     }
 
+    /// Options for a read in this session: its floor, and where to record sequence numbers.
     fn read_options(&self) -> QueryStreamReadOptions {
         QueryStreamReadOptions {
             min_sequence_number: self.min_sequence_number(),
@@ -3888,6 +3898,7 @@ mod tests {
     /// Answers each request to `path` with the next scripted body and records the
     /// decoded requests.
     struct ReduceTransport<R = proto_query::ReduceRequest> {
+        /// The RPC path every request must have.
         path: &'static str,
         bodies: Arc<std::sync::Mutex<std::collections::VecDeque<Bytes>>>,
         requests: Arc<std::sync::Mutex<Vec<R>>>,
@@ -4240,6 +4251,7 @@ mod tests {
         }
     }
 
+    /// One range from `a` to `z` for each params index given.
     fn reduce_ranges(params: &[usize]) -> Vec<ReduceRangeSpec> {
         params
             .iter()

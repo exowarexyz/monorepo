@@ -216,6 +216,7 @@ async fn measure_traffic(
     )
 }
 
+/// The fixture's rows, shared with the cursors that read them.
 type Rows = Arc<Mutex<BTreeMap<Bytes, Bytes>>>;
 
 #[derive(Default)]
@@ -445,6 +446,7 @@ impl Fixture {
         )
     }
 
+    /// A fixture whose client and in-process server run on `runtime`.
     fn on(runtime: tokio::runtime::Runtime) -> Self {
         let backend = Arc::new(Backend::default());
         let traffic = backend.traffic.clone();

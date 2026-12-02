@@ -312,6 +312,7 @@ pub struct QueryState<Q> {
     /// Backend used for point and range reads.
     pub query: Arc<Q>,
     context: Arc<TaskContext>,
+    /// Most ranges of one ReduceMany request started and not yet sent.
     reduce_many_concurrency: NonZeroUsize,
 }
 
@@ -2699,6 +2700,7 @@ mod tests {
         Ok(frames.collect().await)
     }
 
+    /// Reduce params that count every row.
     fn count_all_params() -> exoware_proto::query::ReduceParams {
         exoware_proto::query::ReduceParams {
             reducers: vec![exoware_proto::query::RangeReducerSpec {
@@ -2709,6 +2711,7 @@ mod tests {
         }
     }
 
+    /// An encoded ReduceMany request that counts one unbounded range.
     fn reduce_many_request_bytes(min_sequence_number: Option<u64>) -> Vec<u8> {
         exoware_proto::query::ReduceManyRequest {
             params: vec![count_all_params()],
@@ -2719,6 +2722,7 @@ mod tests {
         .encode_to_vec()
     }
 
+    /// Calls the ReduceMany handler with an encoded request and collects its frames.
     async fn send_reduce_many<Q: Query>(
         connect: &QueryConnect<Q>,
         bytes: Vec<u8>,

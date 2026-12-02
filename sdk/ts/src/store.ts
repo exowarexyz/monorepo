@@ -88,13 +88,13 @@ export interface RangeSpec {
     mode?: RangeMode;
 }
 
-/**
- * One range of a `rangeReduceMany` read. `start` and `end` are inclusive, and an absent or empty
- * `end` is unbounded above. `params` indexes the params sent with the ranges.
- */
+/** One range of a `rangeReduceMany` read. */
 export interface ReduceRangeSpec {
+    /** Lower bound, inclusive. Absent means from the first key. */
     start?: Uint8Array;
+    /** Upper bound, inclusive. Absent or empty means unbounded above. */
     end?: Uint8Array;
+    /** Index of the params to reduce this range with. */
     params: number;
 }
 

@@ -945,7 +945,9 @@ pub(crate) fn cast_scalar_value(
 /// One ReduceMany request: the jobs whose params it sends and its ranges, each naming the
 /// index of its job.
 struct PlannedReduceMany {
+    /// The jobs whose params the request sends, in that order.
     jobs: Vec<Arc<CombinedAggregateJob>>,
+    /// The request's ranges. Each one's `params` indexes `jobs`.
     ranges: Vec<ReduceRangeSpec>,
 }
 
@@ -986,6 +988,8 @@ fn reduce_many_requests(
     requests
 }
 
+/// Sends one ReduceMany request and decodes its frames into batches of partial states, in
+/// request order.
 async fn execute_reduce_many(
     session: ReadSession,
     request: PlannedReduceMany,
@@ -2606,6 +2610,7 @@ mod tests {
     }
 
     impl Rows {
+        /// The rows a scan of this range returns.
         fn range_rows(
             &self,
             start: Bytes,

@@ -289,10 +289,12 @@ impl ReducePlan {
         })
     }
 
+    /// How many group-by expressions the params have. Zero for a scalar reduction.
     pub(crate) fn group_count(&self) -> usize {
         self.params.group_by.len()
     }
 
+    /// The kind of each reducer's result, for decoding output batches.
     pub(crate) fn result_kinds(&self) -> &[ResultKind] {
         &self.result_kinds
     }
@@ -470,6 +472,7 @@ pub(crate) async fn execute_reduce<Q: Query>(
 struct ReducePartition<S> {
     scan: Mutex<Option<S>>,
     plan: Arc<ReducePlan>,
+    /// How the reduction reads `scan`.
     input: Input,
 }
 
@@ -481,6 +484,7 @@ impl<S> fmt::Debug for ReducePartition<S> {
 
 struct InputState<S> {
     plan: Arc<ReducePlan>,
+    /// How the reduction reads `scan`.
     input: Input,
     scan: S,
     pending: VecDeque<(Key, Bytes)>,

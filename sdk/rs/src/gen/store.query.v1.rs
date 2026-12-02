@@ -9432,6 +9432,8 @@ pub const __REDUCE_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::bu
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct ReduceRangeSpec {
+    /// Lower bound of the range, inclusive.
+    ///
     /// Field 1: `start`
     #[serde(
         rename = "start",
@@ -9439,6 +9441,8 @@ pub struct ReduceRangeSpec {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
     )]
     pub start: ::buffa::alloc::vec::Vec<u8>,
+    /// Upper bound of the range, inclusive. Empty means unbounded above.
+    ///
     /// Field 2: `end`
     #[serde(
         rename = "end",
@@ -9615,6 +9619,8 @@ pub const __REDUCE_RANGE_SPEC_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = :
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct ReduceManyRequest {
+    /// What to compute. Ranges name an entry by its index here.
+    ///
     /// Field 1: `params`
     #[serde(
         rename = "params",
@@ -9622,6 +9628,8 @@ pub struct ReduceManyRequest {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub params: ::buffa::alloc::vec::Vec<ReduceParams>,
+    /// The ranges to reduce. Results name them by their index here.
+    ///
     /// Field 2: `ranges`
     #[serde(
         rename = "ranges",
@@ -9629,6 +9637,8 @@ pub struct ReduceManyRequest {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub ranges: ::buffa::alloc::vec::Vec<ReduceRangeSpec>,
+    /// Read a state at or after this sequence number.
+    ///
     /// Field 3: `min_sequence_number`
     #[serde(
         rename = "minSequenceNumber",
@@ -9823,6 +9833,7 @@ pub const __REDUCE_MANY_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry =
     from_json: ::buffa::type_registry::any_from_json::<ReduceManyRequest>,
     is_wkt: false,
 };
+/// Results of one range of a ReduceMany request.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -10030,10 +10041,14 @@ pub const __REDUCE_MANY_RESULT_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = 
     from_json: ::buffa::type_registry::any_from_json::<ReduceManyResult>,
     is_wkt: false,
 };
+/// One frame of a ReduceMany response.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct ReduceManyFrame {
+    /// Results in request order. A grouped range can appear in several results
+    /// and frames.
+    ///
     /// Field 1: `results`
     #[serde(
         rename = "results",
@@ -25128,8 +25143,12 @@ pub mod __buffa {
         /// `ReduceRequest`.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceRangeSpecView<'a> {
+            /// Lower bound of the range, inclusive.
+            ///
             /// Field 1: `start`
             pub start: &'a [u8],
+            /// Upper bound of the range, inclusive. Empty means unbounded above.
+            ///
             /// Field 2: `end`
             pub end: &'a [u8],
             /// Index of the params in `ReduceManyRequest.params` to reduce this range with.
@@ -25404,11 +25423,15 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
+            /// Lower bound of the range, inclusive.
+            ///
             /// Field 1: `start`
             #[must_use]
             pub fn start(&self) -> &'_ [u8] {
                 self.0.reborrow().start
             }
+            /// Upper bound of the range, inclusive. Empty means unbounded above.
+            ///
             /// Field 2: `end`
             #[must_use]
             pub fn end(&self) -> &'_ [u8] {
@@ -25465,16 +25488,22 @@ pub mod __buffa {
         /// the last range reported may be missing groups.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceManyRequestView<'a> {
+            /// What to compute. Ranges name an entry by its index here.
+            ///
             /// Field 1: `params`
             pub params: ::buffa::RepeatedView<
                 'a,
                 super::super::__buffa::view::ReduceParamsView<'a>,
             >,
+            /// The ranges to reduce. Results name them by their index here.
+            ///
             /// Field 2: `ranges`
             pub ranges: ::buffa::RepeatedView<
                 'a,
                 super::super::__buffa::view::ReduceRangeSpecView<'a>,
             >,
+            /// Read a state at or after this sequence number.
+            ///
             /// Field 3: `min_sequence_number`
             pub min_sequence_number: ::core::option::Option<u64>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
@@ -25792,6 +25821,8 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
+            /// What to compute. Ranges name an entry by its index here.
+            ///
             /// Field 1: `params`
             #[must_use]
             pub fn params(
@@ -25802,6 +25833,8 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().params
             }
+            /// The ranges to reduce. Results name them by their index here.
+            ///
             /// Field 2: `ranges`
             #[must_use]
             pub fn ranges(
@@ -25812,6 +25845,8 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().ranges
             }
+            /// Read a state at or after this sequence number.
+            ///
             /// Field 3: `min_sequence_number`
             #[must_use]
             pub fn min_sequence_number(&self) -> ::core::option::Option<u64> {
@@ -25848,6 +25883,7 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
+        /// Results of one range of a ReduceMany request.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceManyResultView<'a> {
             /// Index of the range in `ReduceManyRequest.ranges`.
@@ -26245,8 +26281,12 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
+        /// One frame of a ReduceMany response.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceManyFrameView<'a> {
+            /// Results in request order. A grouped range can appear in several results
+            /// and frames.
+            ///
             /// Field 1: `results`
             pub results: ::buffa::RepeatedView<
                 'a,
@@ -26561,6 +26601,9 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
+            /// Results in request order. A grouped range can appear in several results
+            /// and frames.
+            ///
             /// Field 1: `results`
             #[must_use]
             pub fn results(

@@ -1375,11 +1375,15 @@ export const ReduceRequestSchema: GenMessage<ReduceRequest> = /*@__PURE__*/
  */
 export type ReduceRangeSpec = Message<"store.query.v1.ReduceRangeSpec"> & {
   /**
+   * Lower bound of the range, inclusive.
+   *
    * @generated from field: bytes start = 1;
    */
   start: Uint8Array;
 
   /**
+   * Upper bound of the range, inclusive. Empty means unbounded above.
+   *
    * @generated from field: bytes end = 2;
    */
   end: Uint8Array;
@@ -1416,16 +1420,22 @@ export const ReduceRangeSpecSchema: GenMessage<ReduceRangeSpec> = /*@__PURE__*/
  */
 export type ReduceManyRequest = Message<"store.query.v1.ReduceManyRequest"> & {
   /**
+   * What to compute. Ranges name an entry by its index here.
+   *
    * @generated from field: repeated store.query.v1.ReduceParams params = 1;
    */
   params: ReduceParams[];
 
   /**
+   * The ranges to reduce. Results name them by their index here.
+   *
    * @generated from field: repeated store.query.v1.ReduceRangeSpec ranges = 2;
    */
   ranges: ReduceRangeSpec[];
 
   /**
+   * Read a state at or after this sequence number.
+   *
    * @generated from field: optional uint64 min_sequence_number = 3;
    */
   minSequenceNumber?: bigint;
@@ -1439,6 +1449,8 @@ export const ReduceManyRequestSchema: GenMessage<ReduceManyRequest> = /*@__PURE_
   messageDesc(file_store_v1_query, 24);
 
 /**
+ * Results of one range of a ReduceMany request.
+ *
  * @generated from message store.query.v1.ReduceManyResult
  */
 export type ReduceManyResult = Message<"store.query.v1.ReduceManyResult"> & {
@@ -1473,10 +1485,15 @@ export const ReduceManyResultSchema: GenMessage<ReduceManyResult> = /*@__PURE__*
   messageDesc(file_store_v1_query, 25);
 
 /**
+ * One frame of a ReduceMany response.
+ *
  * @generated from message store.query.v1.ReduceManyFrame
  */
 export type ReduceManyFrame = Message<"store.query.v1.ReduceManyFrame"> & {
   /**
+   * Results in request order. A grouped range can appear in several results
+   * and frames.
+   *
    * @generated from field: repeated store.query.v1.ReduceManyResult results = 1;
    */
   results: ReduceManyResult[];

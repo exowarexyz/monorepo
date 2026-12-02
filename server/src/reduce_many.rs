@@ -47,7 +47,9 @@ enum Piece {
     End,
 }
 
+/// A piece with the index of its range.
 type Item = (u32, Piece);
+/// The pieces of one range, or of every range in request order.
 type Pieces = Pin<Box<dyn Stream<Item = Result<Item, RangeError>> + Send>>;
 
 /// Whether `item` is the last a reduction sends.
@@ -57,7 +59,9 @@ const fn ends_range(item: &Result<Item, RangeError>) -> bool {
 
 /// One range of a ReduceMany request with the plan of its params.
 pub(crate) struct Reduction<S> {
+    /// The plan of the range's params.
     pub(crate) plan: Arc<ReducePlan>,
+    /// The cursor over the range's rows.
     pub(crate) scan: S,
 }
 
@@ -155,6 +159,7 @@ struct InOrder {
     waiting: Box<dyn Iterator<Item = Pieces> + Send>,
     /// Started ranges in order. The front one is the next to send.
     started: VecDeque<Pieces>,
+    /// Most ranges started and not yet fully sent.
     concurrency: usize,
 }
 
@@ -187,13 +192,17 @@ fn spawn_reductions() -> bool {
     Handle::try_current().is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread)
 }
 
+/// The frame stream of one ReduceMany response.
 pub(crate) struct ReduceManyFrames {
+    /// The pieces of every range, in request order.
     items: Pieces,
+    /// The sequence number every frame carries.
     sequence_number: u64,
     /// What a full frame could not take.
     carry: Option<Item>,
     /// The frame being built, kept while the next result is pending so frames fill up.
     frame: Frame,
+    /// Whether the last frame or an error has been sent.
     done: bool,
 }
 
@@ -246,11 +255,16 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
     }
 }
 
+/// A frame being filled, with its byte limit.
 #[derive(Default)]
 struct Frame {
+    /// The frame's contents so far.
     results: Vec<ReduceManyResult>,
+    /// Scalar results, groups and empty-range reports in `results`.
     items: usize,
+    /// Counted bytes of `results`.
     bytes: usize,
+    /// Bytes the frame aims to stay under.
     target_bytes: usize,
     /// The range folded last, into this frame or an earlier one.
     last_reported: Option<u32>,
@@ -263,6 +277,7 @@ impl Frame {
             || (self.items < REDUCE_BATCH_ROWS && self.bytes + bytes <= self.target_bytes)
     }
 
+    /// Whether the frame has reached a limit and should be sent.
     const fn is_full(&self) -> bool {
         self.items >= REDUCE_BATCH_ROWS || self.bytes >= self.target_bytes
     }
@@ -324,6 +339,7 @@ impl Frame {
         }
     }
 
+    /// Take the results, leaving an empty frame.
     fn take(&mut self) -> Vec<ReduceManyResult> {
         self.items = 0;
         self.bytes = 0;
@@ -395,25 +411,35 @@ mod tests {
         time::Duration,
     };
 
+    /// The sequence number of every test response.
     const SEQUENCE: u64 = 7;
 
-    /// Counts cursors that have started and not yet dropped, all drops, and every pull.
+    /// What the cursors of one test request did.
     #[derive(Debug, Default)]
     struct Probe {
+        /// Cursors pulled at least once and not yet dropped.
         active: AtomicUsize,
+        /// The most `active` has been.
         max_active: AtomicUsize,
+        /// Cursors dropped.
         dropped: AtomicUsize,
+        /// Pulls made.
         pulls: AtomicUsize,
         /// Pulls made with no byte target.
         unbounded_pulls: AtomicUsize,
     }
 
+    /// A cursor over fixed rows that reports to a [`Probe`].
     struct Cursor {
+        /// Rows not yet returned.
         rows: VecDeque<(Bytes, Bytes)>,
         /// Yields before the first batch, so later ranges can finish first.
         delay: usize,
+        /// Panics on its first pull.
         panic: bool,
+        /// Where the cursor reports its pulls and its drop.
         probe: Arc<Probe>,
+        /// Whether the cursor has been pulled.
         started: bool,
     }
 
@@ -458,6 +484,7 @@ mod tests {
         }
     }
 
+    /// A row whose value holds the text `group`, which the grouped plan groups by.
     fn row(key: u32, group: &str) -> (Bytes, Bytes) {
         (
             Bytes::copy_from_slice(&key.to_be_bytes()),
@@ -468,10 +495,12 @@ mod tests {
         )
     }
 
+    /// A plan that counts a range's rows.
     fn count_all() -> Arc<ReducePlan> {
         plan(Vec::new())
     }
 
+    /// A plan that counts a range's rows per text value.
     fn count_by_group() -> Arc<ReducePlan> {
         plan(vec![KvExpr::Field(KvFieldRef::Value {
             index: 0,
@@ -480,6 +509,7 @@ mod tests {
         })])
     }
 
+    /// A plan that counts rows, grouped by `group_by`.
     fn plan(group_by: Vec<KvExpr>) -> Arc<ReducePlan> {
         plan_reduce(
             RangeReduceParams {
@@ -496,13 +526,19 @@ mod tests {
         .unwrap()
     }
 
+    /// One range of a test request.
     struct Spec {
+        /// What to compute over the range.
         plan: Arc<ReducePlan>,
+        /// The range's rows.
         rows: Vec<(Bytes, Bytes)>,
+        /// Yields before the cursor's first batch.
         delay: usize,
+        /// Whether the cursor panics on its first pull.
         panic: bool,
     }
 
+    /// A range whose cursor returns `rows` at once.
     fn spec(plan: Arc<ReducePlan>, rows: Vec<(Bytes, Bytes)>) -> Spec {
         Spec {
             plan,
@@ -512,6 +548,7 @@ mod tests {
         }
     }
 
+    /// The reductions of `specs`, with cursors that report to `probe`.
     fn reductions(specs: Vec<Spec>, probe: &Arc<Probe>) -> Vec<Reduction<Cursor>> {
         specs
             .into_iter()
@@ -528,6 +565,7 @@ mod tests {
             .collect()
     }
 
+    /// The frame stream of a request for `specs`.
     fn reduce(
         specs: Vec<Spec>,
         probe: &Arc<Probe>,
@@ -569,6 +607,7 @@ mod tests {
         });
     }
 
+    /// The count a result holds.
     fn count(result: &RangeReduceResult) -> u64 {
         let value = result.value.as_option().expect("count value");
         let bytes = value.encode_to_vec();
