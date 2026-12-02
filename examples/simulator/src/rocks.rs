@@ -589,6 +589,8 @@ impl RocksRangeScanState {
 }
 
 pub struct RocksRangeScanCursor {
+    /// `None` once the scan has returned its last row, and while a read holds the scan on the
+    /// blocking pool.
     state: Option<CursorState>,
 }
 

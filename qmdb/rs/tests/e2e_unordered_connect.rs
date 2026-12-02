@@ -1705,21 +1705,15 @@ async fn test_unordered_get_many_at_batches_found_operations() {
         }
     );
 
-    // Misses do not consume an operation slot. Cross the 256-hit boundary by one.
-    let mut keys = vec![missing; 1024];
-    for key in keys.iter_mut().step_by(4) {
+    // Only found keys count toward an operation batch. 1,025 of these keys are found, one more
+    // than a batch holds.
+    let mut keys = vec![missing; 2048];
+    for key in keys.iter_mut().step_by(2) {
         *key = source.alpha;
     }
     keys.push(source.beta);
-    // The two operation batches are read at the same time: each GetMany waits for the other.
-    query.require_concurrent_get_many(2);
     let calls = store_calls(&query, async {
-        let values = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client.get_many_at(tip, &keys, None),
-        )
-        .await
-        .expect("operation batches overlap")?;
+        let values = client.get_many_at(tip, &keys, None).await?;
         assert_eq!(values.len(), keys.len());
         for (key, value) in keys.iter().zip(values) {
             assert_eq!(

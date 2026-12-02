@@ -22,7 +22,7 @@ use std::{
 
 /// Most cursor pulls in flight at once. A pull can return one row of up to `MAX_VALUE_LEN`
 /// whatever its byte budget, so this bounds the rows a response holds in memory.
-const MAX_SCAN_CONCURRENCY: usize = 4;
+const MAX_PULLS_IN_FLIGHT: usize = 4;
 
 /// Bytes counted per row beyond its key and value, for tags and length prefixes. An empty
 /// range's report counts this much.
@@ -84,12 +84,12 @@ impl<S: RangeScan + 'static> Pulls<S> {
         }));
     }
 
-    /// Keep up to [`MAX_SCAN_CONCURRENCY`] pulls in flight and return the next one's item,
+    /// Keep up to [`MAX_PULLS_IN_FLIGHT`] pulls in flight and return the next one's item,
     /// or `None` once every cursor has ended.
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Item, String>>> {
         loop {
             let live = self.active.len() + self.waiting.len();
-            let slots = MAX_SCAN_CONCURRENCY.min(live);
+            let slots = MAX_PULLS_IN_FLIGHT.min(live);
             while self.active.len() < slots {
                 let Some((index, scan)) = self.waiting.next() else {
                     break;

@@ -1261,7 +1261,8 @@ export type RangeManyRequest = Message<"store.query.v1.RangeManyRequest"> & {
 
   /**
    * Maximum rows per frame across all ranges. An empty range's report counts
-   * as one row. The server caps this at 4,096.
+   * as one row. The server caps this at 4,096. A frame waits to fill, so a
+   * smaller value sends rows sooner.
    *
    * @generated from field: uint32 batch_size = 3;
    */
