@@ -34,7 +34,7 @@ use crate::proto::{
         BalancedHttp2Config as ProtoBalancedHttp2Config,
         BalancedHttp2Transport as ProtoBalancedHttp2Transport,
         ErasedClientTransport as ProtoErasedClientTransport,
-        ErasedResponseBody as ProtoErasedResponseBody,
+        ErasedResponseBody as ProtoErasedResponseBody, DEFAULT_REQUEST_TIMEOUT,
     },
     zstd_codec::ZstdCodec,
 };
@@ -1092,7 +1092,7 @@ pub struct RangeStream {
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
-    frame_timeout: Option<Duration>,
+    frame_timeout: Duration,
 }
 
 impl RangeStream {
@@ -1104,7 +1104,7 @@ impl RangeStream {
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: Option<StoreKeyPrefix>,
         credential: Credential,
-        frame_timeout: Option<Duration>,
+        frame_timeout: Duration,
     ) -> Self {
         Self {
             stream,
@@ -1228,7 +1228,7 @@ pub struct GetManyStream {
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
-    frame_timeout: Option<Duration>,
+    frame_timeout: Duration,
 }
 
 impl GetManyStream {
@@ -1240,7 +1240,7 @@ impl GetManyStream {
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: Option<StoreKeyPrefix>,
         credential: Credential,
-        frame_timeout: Option<Duration>,
+        frame_timeout: Duration,
     ) -> Self {
         Self {
             stream,
@@ -1667,9 +1667,8 @@ impl StoreClientBuilder {
     /// headers within it and is unbounded afterwards, because a subscription with nothing to
     /// deliver is healthy.
     ///
-    /// The default and custom transports have no timeout unless this is called, so a call on a
-    /// dead connection can wait forever. Overrides the timeout supplied by
-    /// [`Self::balanced_http2_transport`].
+    /// Defaults to 30 seconds on every transport, so a call on a dead connection fails instead of
+    /// waiting forever. Overrides the timeout supplied by [`Self::balanced_http2_transport`].
     pub const fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
         self
@@ -1746,6 +1745,7 @@ impl StoreClientBuilder {
         let resolved =
             credential::resolve(self.api_key.map(|key| key.0), env_api_key, unusable_env_key)?;
         let credential = resolved.credential;
+        let request_timeout = self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
         let (connect_http, rpc_timeout) = match self.rpc_transport {
             None => {
                 let connect_http = if uses_tls {
@@ -1761,13 +1761,12 @@ impl StoreClientBuilder {
                 };
                 (
                     ProtoErasedClientTransport::new(connect_http),
-                    self.request_timeout,
+                    request_timeout,
                 )
             }
-            Some(RpcTransportChoice::Custom(transport)) => (
-                transport.with_metadata(resolved.header),
-                self.request_timeout,
-            ),
+            Some(RpcTransportChoice::Custom(transport)) => {
+                (transport.with_metadata(resolved.header), request_timeout)
+            }
             Some(RpcTransportChoice::BalancedHttp2(mut config)) => {
                 if let Some(timeout) = self.request_timeout {
                     config.request_timeout = timeout;
@@ -1783,7 +1782,7 @@ impl StoreClientBuilder {
                     ProtoBalancedHttp2Transport::new(rpc_uris.into_iter().cloned(), config);
                 (
                     ProtoErasedClientTransport::new(transport).with_metadata(resolved.header),
-                    Some(rpc_timeout),
+                    rpc_timeout,
                 )
             }
         };
@@ -1816,7 +1815,7 @@ pub struct StoreClient {
     stream_uri: http::Uri,
     health_http: reqwest::Client,
     connect_http: ProtoErasedClientTransport,
-    rpc_timeout: Option<Duration>,
+    rpc_timeout: Duration,
     retry_config: RetryConfig,
     connect_request_compression: ConnectRequestCompression,
     credential: Credential,
@@ -1890,8 +1889,6 @@ impl StoreClient {
         StoreClientBuilder::default()
     }
 
-    /// Builds a client with the standard retry policy and no request timeout. Use
-    /// [`Self::builder`] to set one.
     pub fn new(url: &str) -> Self {
         Self::with_retry_config(url, RetryConfig::standard())
     }
@@ -1925,7 +1922,11 @@ impl StoreClient {
     }
 
     fn unary_client_config(&self, base_uri: http::Uri) -> ClientConfig {
-        store_connect_client_config(base_uri, self.connect_request_compression, self.rpc_timeout)
+        store_connect_client_config(
+            base_uri,
+            self.connect_request_compression,
+            Some(self.rpc_timeout),
+        )
     }
 
     // A connectrpc timeout is a deadline for the whole call, which would end a healthy stream
@@ -1988,10 +1989,8 @@ impl StoreClient {
         };
         let operation = async {
             for attempt in 1..=self.retry_config.max_attempts {
-                let remaining = self
-                    .rpc_timeout
-                    .map(|timeout| timeout.saturating_sub(started.elapsed()));
-                if remaining.is_some_and(|timeout| timeout.is_zero()) {
+                let remaining = self.rpc_timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
                     return Err(ConnectError::deadline_exceeded(
                         "client-side deadline exceeded",
                     ));
@@ -2000,7 +1999,7 @@ impl StoreClient {
                 let config = store_connect_client_config(
                     self.ingest_uri.clone(),
                     self.connect_request_compression,
-                    remaining,
+                    Some(remaining),
                 );
                 let client = IngestServiceClient::new(self.connect_http.clone(), config);
 
@@ -2029,17 +2028,14 @@ impl StoreClient {
             unreachable!("retry configuration always permits one attempt")
         };
         // A relative timeout saturates, where adding a very large one to an instant would panic.
-        let result = match self.rpc_timeout {
-            Some(timeout) => tokio::time::timeout(timeout, operation)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(ConnectError::deadline_exceeded(
-                        "client-side deadline exceeded",
-                    ))
-                }),
-            None => operation.await,
-        };
-        result.map_err(|err| client_error_from_connect(err, self.credential))
+        tokio::time::timeout(self.rpc_timeout, operation)
+            .await
+            .unwrap_or_else(|_| {
+                Err(ConnectError::deadline_exceeded(
+                    "client-side deadline exceeded",
+                ))
+            })
+            .map_err(|err| client_error_from_connect(err, self.credential))
     }
 
     pub(crate) async fn get(&self, key: &Key) -> Result<Option<Bytes>, ClientError> {
@@ -3080,20 +3076,17 @@ impl ReadSession {
     }
 }
 
-/// Bounds one wait on the server by the request timeout, when one is set.
+/// Bounds one wait on the server by the request timeout.
 ///
 /// A stream calls this once per frame, so the timeout ends a stalled stream without limiting how
 /// long a delivering stream may run.
 async fn within_timeout<T>(
-    timeout: Option<Duration>,
+    timeout: Duration,
     future: impl std::future::Future<Output = Result<T, ConnectError>>,
 ) -> Result<T, ConnectError> {
-    match timeout {
-        Some(timeout) => tokio::time::timeout(timeout, future)
-            .await
-            .map_err(|_| ConnectError::deadline_exceeded("client-side deadline exceeded"))?,
-        None => future.await,
-    }
+    tokio::time::timeout(timeout, future)
+        .await
+        .map_err(|_| ConnectError::deadline_exceeded("client-side deadline exceeded"))?
 }
 
 fn put_retry_delay_for_error(
@@ -4021,7 +4014,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn custom_transport_request_timeout_controls_unary_header() {
-        for timeout in [None, Some(Duration::from_millis(1234))] {
+        for (timeout, header) in [(None, "30000"), (Some(Duration::from_millis(1234)), "1234")] {
             let transport = RecordingTransport::default();
             let builder = StoreClient::builder()
                 .url("http://ingest.internal")
@@ -4037,13 +4030,7 @@ mod tests {
 
             let requests = transport.requests();
             assert_eq!(requests.len(), 1);
-            assert_eq!(
-                requests[0]
-                    .1
-                    .get("connect-timeout-ms")
-                    .map(|value| value.to_str().unwrap()),
-                timeout.map(|_| "1234"),
-            );
+            assert_eq!(requests[0].1.get("connect-timeout-ms").unwrap(), header);
         }
     }
 
@@ -4801,13 +4788,16 @@ mod tests {
 
         assert_eq!(client.ingest_uri.scheme_str(), Some("http"));
         assert_eq!(client.query_uri.scheme_str(), Some("https"));
-        assert_eq!(client.rpc_timeout, Some(timeout));
+        assert_eq!(client.rpc_timeout, timeout);
     }
 
     #[test]
-    fn default_transport_request_timeout_is_optional() {
+    fn default_transport_request_timeout_defaults_to_thirty_seconds() {
         let builder = StoreClient::builder().url("http://ingest.internal");
-        assert_eq!(builder.build().unwrap().rpc_timeout, None);
+        assert_eq!(
+            builder.build().unwrap().rpc_timeout,
+            Duration::from_secs(30)
+        );
 
         let timeout = Duration::from_millis(456);
         let client = StoreClient::builder()
@@ -4815,7 +4805,7 @@ mod tests {
             .request_timeout(timeout)
             .build()
             .unwrap();
-        assert_eq!(client.rpc_timeout, Some(timeout));
+        assert_eq!(client.rpc_timeout, timeout);
     }
 
     #[test]
@@ -4836,7 +4826,7 @@ mod tests {
                     .request_timeout(builder_timeout)
             };
 
-            assert_eq!(builder.build().unwrap().rpc_timeout, Some(builder_timeout));
+            assert_eq!(builder.build().unwrap().rpc_timeout, builder_timeout);
         }
     }
 

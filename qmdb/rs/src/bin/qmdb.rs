@@ -37,13 +37,9 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU64,
     path::PathBuf,
-    time::Duration,
 };
 use tower_http::cors::CorsLayer;
 use tracing::info;
-
-// Without a request timeout a Store call on a dead connection never returns.
-const STORE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const N: usize = 32;
 type Family = mmb::Family;
@@ -111,17 +107,6 @@ async fn health() -> &'static str {
     "ok"
 }
 
-fn store_client(
-    store_url: &str,
-    store_prefix: String,
-) -> Result<PrefixedStoreClient, Box<dyn std::error::Error + Send + Sync>> {
-    let client = StoreClient::builder()
-        .url(store_url)
-        .request_timeout(STORE_REQUEST_TIMEOUT)
-        .build()?;
-    Ok(client.prefixed(StoreKeyPrefix::new(store_prefix)?))
-}
-
 /// Upload a publication of the source database and publish its final location as the watermark.
 async fn upload(
     store: &PrefixedStoreClient,
@@ -159,7 +144,7 @@ async fn run(
     host: IpAddr,
     port: u16,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let store = store_client(store_url, store_prefix)?;
+    let store = StoreClient::new(store_url).prefixed(StoreKeyPrefix::new(store_prefix)?);
     let app = Router::new()
         .route("/health", get(health))
         .fallback_service(exoware_qmdb::service::server::ordered_stack::<
@@ -195,7 +180,7 @@ async fn seed(
         "starting seed"
     );
 
-    let store = store_client(store_url, store_prefix)?;
+    let store = StoreClient::new(store_url).prefixed(StoreKeyPrefix::new(store_prefix)?);
 
     tokio::task::spawn_blocking(move || {
         let runner_cfg = cw_tokio::Config::new().with_storage_directory(directory);

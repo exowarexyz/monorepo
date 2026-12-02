@@ -14,14 +14,11 @@
 
 use bytes::Bytes;
 use exoware_sdk::{Key, StoreClient, StoreKeyPrefix};
-use std::{process::ExitCode, time::Duration};
+use std::process::ExitCode;
 
 /// Everything written here lives under one prefix, so the demo stays separable
 /// from other keys in a shared store.
 const NAMESPACE: &[u8] = b"example/remote/";
-
-/// The client waits forever on an endpoint that stops answering unless it is given a timeout.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -52,7 +49,6 @@ async fn round_trip(url: &str, write_url: &str) -> Result<(), Box<dyn std::error
         .ingest_url(write_url)
         .prune_url(write_url)
         .retention_url(write_url)
-        .request_timeout(REQUEST_TIMEOUT)
         .build()?;
     let store = client.prefixed(StoreKeyPrefix::new(Bytes::from_static(NAMESPACE))?);
 
