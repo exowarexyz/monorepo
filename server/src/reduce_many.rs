@@ -44,8 +44,8 @@ const RESULT_OVERHEAD_BYTES: usize = 16;
 enum Piece {
     /// The one result set of a scalar reduction. Nothing follows it.
     Results(Vec<RangeReduceResult>),
-    /// Some groups of a grouped reduction, in emission order.
-    Groups(VecDeque<RangeReduceGroup>),
+    /// Some groups of a grouped reduction, in emission order, each with its counted bytes.
+    Groups(VecDeque<(RangeReduceGroup, usize)>),
     /// A grouped reduction finished.
     End,
 }
@@ -84,8 +84,9 @@ fn group_pieces(
         while row < batch.num_rows() && bytes < target_bytes && groups.len() < REDUCE_BATCH_ROWS {
             match decode_group(&batch, row, plan.group_count(), plan.result_kinds()) {
                 Ok(group) => {
-                    bytes += group.encoded_len() as usize + RESULT_OVERHEAD_BYTES;
-                    groups.push_back(group);
+                    let counted = group.encoded_len() as usize + RESULT_OVERHEAD_BYTES;
+                    bytes += counted;
+                    groups.push_back((group, counted));
                     row += 1;
                 }
                 Err(decode) => {
@@ -355,12 +356,11 @@ impl Frame {
                 None
             }
             Piece::Groups(mut groups) => {
-                while let Some(group) = groups.front() {
-                    let bytes = group.encoded_len() as usize + RESULT_OVERHEAD_BYTES;
+                while let Some(&(_, bytes)) = groups.front() {
                     if !self.fits(bytes) {
                         break;
                     }
-                    let group = groups.pop_front().expect("front exists");
+                    let (group, _) = groups.pop_front().expect("front exists");
                     self.result(range, bytes).groups.push(group);
                 }
                 (!groups.is_empty()).then_some((range, Piece::Groups(groups)))
@@ -994,10 +994,7 @@ mod tests {
         let mut group_pieces = 0;
         for (_, piece) in &pieces {
             if let Piece::Groups(groups) = piece {
-                let bytes = groups
-                    .iter()
-                    .map(|group| group.encoded_len() as usize + RESULT_OVERHEAD_BYTES)
-                    .collect::<Vec<_>>();
+                let bytes = groups.iter().map(|(_, bytes)| *bytes).collect::<Vec<_>>();
                 // A piece stops at the first group that reaches the target.
                 let before_last = bytes.iter().sum::<usize>() - bytes.last().unwrap();
                 assert!(
