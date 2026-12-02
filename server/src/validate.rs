@@ -211,6 +211,7 @@ pub fn validate_range_request(
     validate_traversal_mode(|| "mode".to_string(), request.mode)
 }
 
+/// Parse a traversal mode. The error for an unknown value names `field`.
 fn validate_traversal_mode(
     field: impl FnOnce() -> String,
     mode: buffa::EnumValue<exoware_proto::query::TraversalMode>,
@@ -752,6 +753,7 @@ mod tests {
         validate_range_many_request(&view)
     }
 
+    /// The `ErrorInfo` reason carried by a validation error.
     fn reason(error: &ConnectError) -> String {
         exoware_proto::decode_connect_error(error)
             .expect("decode error details")

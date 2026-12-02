@@ -559,7 +559,7 @@ impl RocksRangeScanState {
 
         let mut batch = Vec::new();
         let mut bytes = 0;
-        while batch.len() < max_items && !self.done {
+        while batch.len() < max_items && bytes < target_bytes.max(1) && !self.done {
             self.advance();
             let iter = &self.iterator.iter;
             let Some((key, value)) = iter.item() else {
@@ -592,10 +592,12 @@ pub struct RocksRangeScanCursor {
     state: Option<CursorState>,
 }
 
+/// A cursor's scan, before and after its first read.
 enum CursorState {
     /// A cursor creates its scan, and so seeks, on its first read. RangeMany cursors that are
     /// waiting their turn hold no iterator, and the seek runs on the blocking pool.
     Deferred(Arc<OwnedRocksSnapshot>, ScanRange),
+    /// The scan, once created.
     Open(RocksRangeScanState),
 }
 
@@ -7599,7 +7601,7 @@ mod tests {
     }
 
     /// A scan moves its iterator only when another row is wanted. A scan that reaches its limit,
-    /// and a page that fills below it, make no step past their last row.
+    /// and a page that fills below it by rows or by bytes, make no step past their last row.
     #[tokio::test]
     async fn scan_steps_only_when_another_row_is_wanted() {
         let dir = tempdir().expect("tempdir");
@@ -7626,15 +7628,18 @@ mod tests {
             .map(|ticker| statistics.get_ticker_count(ticker))
         };
 
-        // Each case has the limit of a scan, the sizes of the pages read from it, and the steps
-        // it takes, one for each row it looks for after its first.
-        let cases: [(usize, &[usize], u64); 4] = [
-            (1, &[8], 0),
-            (usize::MAX, &[2], 1),
-            (3, &[2, 2], 2),
-            (usize::MAX, &[2, 2, 2], 5),
+        // Each case has the limit of a scan, the byte target and sizes of the pages read from
+        // it, and the steps it takes, one for each row it looks for after its first. A row is
+        // four bytes.
+        let cases: [(usize, usize, &[usize], u64); 6] = [
+            (1, usize::MAX, &[8], 0),
+            (usize::MAX, usize::MAX, &[2], 1),
+            (3, usize::MAX, &[2, 2], 2),
+            (usize::MAX, usize::MAX, &[2, 2, 2], 5),
+            (usize::MAX, 3, &[8], 0),
+            (usize::MAX, 8, &[8], 1),
         ];
-        for (limit, pages, steps) in cases {
+        for (limit, target_bytes, pages, steps) in cases {
             for forward in [true, false] {
                 let before = moves();
                 let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
@@ -7647,7 +7652,7 @@ mod tests {
                 );
                 let read: Vec<(Bytes, Bytes)> = pages
                     .iter()
-                    .flat_map(|page| scan.next_batch(*page, usize::MAX).expect("scan"))
+                    .flat_map(|page| scan.next_batch(*page, target_bytes).expect("scan"))
                     .collect();
                 drop(scan);
 

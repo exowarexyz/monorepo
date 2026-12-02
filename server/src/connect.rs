@@ -1527,6 +1527,7 @@ mod tests {
         range_eof_extra: QueryExtra,
         range_next_count: usize,
         range_batch_limit: Option<usize>,
+        /// Makes `range_scan_many` open one cursor fewer than asked.
         range_many_drops_a_scan: bool,
         query_extra: QueryExtra,
         prune_policy_counts: Vec<usize>,
@@ -2668,6 +2669,7 @@ mod tests {
         );
     }
 
+    /// An encoded RangeMany request for one unbounded range.
     fn range_many_request_bytes(limit: Option<u32>, min_sequence_number: Option<u64>) -> Vec<u8> {
         exoware_proto::query::RangeManyRequest {
             ranges: vec![exoware_proto::query::RangeSpec {
@@ -2681,6 +2683,7 @@ mod tests {
         .encode_to_vec()
     }
 
+    /// Calls the RangeMany handler with an encoded request and collects its frames.
     async fn send_range_many<Q: Query>(
         connect: &QueryConnect<Q>,
         bytes: Vec<u8>,

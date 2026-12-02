@@ -20,6 +20,7 @@ use std::{
     task::{Context, Poll},
 };
 
+/// Most cursor pulls in flight at once.
 const MAX_SCAN_CONCURRENCY: usize = 4;
 
 /// Bytes counted per row beyond its key and value, for tags and length prefixes. An empty
@@ -28,6 +29,7 @@ const ROW_OVERHEAD_BYTES: usize = 16;
 
 /// What one cursor pull adds to the response.
 enum Item {
+    /// Rows of one range, in that range's order.
     Rows {
         range: u32,
         rows: VecDeque<(Bytes, Bytes)>,
@@ -42,11 +44,13 @@ type Pull<S> = Pin<Box<dyn Future<Output = (u32, S, bool, Result<RangeScanBatch,
 /// Pulls every cursor to its end, a bounded number at a time. A cursor has at most one pull
 /// in flight, so the rows of one range keep their order. A cursor drops when it reports EOF.
 struct Pulls<S> {
+    /// Cursors not yet pulled, with their range index.
     waiting: std::iter::Enumerate<std::vec::IntoIter<S>>,
-    /// Cursors that returned rows and wait for their next pull. They go before new cursors.
-    ready: VecDeque<(u32, S)>,
+    /// The pulls in flight.
     active: FuturesUnordered<Pull<S>>,
+    /// The frame's row budget, shared among the pulls in flight.
     batch_size: usize,
+    /// The frame's byte budget, shared among the pulls in flight.
     target_bytes: usize,
 }
 
@@ -62,19 +66,18 @@ impl<S: RangeScan + 'static> Pulls<S> {
         }));
     }
 
+    /// Keep up to [`MAX_SCAN_CONCURRENCY`] pulls in flight and return the next one's item,
+    /// or `None` once every cursor has ended.
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Item, String>>> {
         loop {
-            let live = self.active.len() + self.ready.len() + self.waiting.len();
+            let live = self.active.len() + self.waiting.len();
             let slots = MAX_SCAN_CONCURRENCY.min(live);
             while self.active.len() < slots {
-                if let Some((range, scan)) = self.ready.pop_front() {
-                    self.launch(range, scan, true, slots);
-                } else if let Some((index, scan)) = self.waiting.next() {
-                    // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
-                    self.launch(index as u32, scan, false, slots);
-                } else {
+                let Some((index, scan)) = self.waiting.next() else {
                     break;
-                }
+                };
+                // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
+                self.launch(index as u32, scan, false, slots);
             }
             let Some((range, scan, had_rows, result)) = ready!(self.active.poll_next_unpin(cx))
             else {
@@ -91,7 +94,8 @@ impl<S: RangeScan + 'static> Pulls<S> {
                 }
                 return Poll::Ready(Some(Ok(Item::Empty { range })));
             }
-            self.ready.push_back((range, scan));
+            // The cursor takes back the slot its pull just freed, ahead of waiting cursors.
+            self.launch(range, scan, true, slots);
             return Poll::Ready(Some(Ok(Item::Rows {
                 range,
                 rows: batch.rows.into(),
@@ -100,13 +104,17 @@ impl<S: RangeScan + 'static> Pulls<S> {
     }
 }
 
+/// The frame stream of one RangeMany response.
 pub(crate) struct RangeManyFrames<S> {
+    /// Source of the rows and empty-range reports that fill frames.
     pulls: Pulls<S>,
+    /// The sequence number every frame carries.
     sequence_number: u64,
     /// Rows a full frame could not take, or an empty range's report that did not fit.
     carry: Option<Item>,
     /// The frame being built, kept while every pull is pending so frames fill up.
     frame: Frame,
+    /// Whether the last frame or an error has been sent.
     done: bool,
 }
 
@@ -122,7 +130,6 @@ pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     RangeManyFrames {
         pulls: Pulls {
             waiting: result.scans.into_iter().enumerate(),
-            ready: VecDeque::new(),
             active: FuturesUnordered::new(),
             batch_size,
             target_bytes,
@@ -138,12 +145,18 @@ pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     }
 }
 
+/// A frame being filled, with its limits.
 #[derive(Default)]
 struct Frame {
+    /// The frame's contents so far.
     results: Vec<RangeManyResult>,
+    /// Rows and empty-range reports in `results`.
     rows: usize,
+    /// Counted bytes of `results`.
     bytes: usize,
+    /// Most rows the frame holds.
     batch_size: usize,
+    /// Bytes the frame aims to stay under.
     target_bytes: usize,
 }
 
@@ -157,6 +170,8 @@ impl Frame {
         self.rows >= self.batch_size || self.bytes >= self.target_bytes
     }
 
+    /// Add a row of `range`, or its empty report when `entry` is `None`. Consecutive rows of
+    /// one range share a result.
     fn push(&mut self, range: u32, entry: Option<Entry>, bytes: usize) {
         self.rows += 1;
         self.bytes += bytes;
@@ -266,6 +281,7 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
+    /// A future that is pending once, then ready. The flag is whether it has yielded.
     struct YieldOnce(bool);
 
     impl std::future::Future for YieldOnce {
@@ -283,6 +299,7 @@ mod tests {
 
     /// Replays scripted batches, then EOF.
     struct Script {
+        /// The results of the next pulls, in order.
         batches: VecDeque<Result<RangeScanBatch, String>>,
         /// Whether EOF waits one poll, so it arrives while the frame is still open.
         slow_eof: bool,
@@ -326,6 +343,7 @@ mod tests {
         }
     }
 
+    /// Every frame of a RangeMany response over `scans`.
     fn collect(
         scans: Vec<Script>,
         batch_size: usize,
@@ -454,9 +472,13 @@ mod tests {
         assert_eq!(error.code, connectrpc::ErrorCode::Internal);
     }
 
+    /// A cursor whose every pull waits for a permit, then returns one row or EOF.
     struct Gated {
+        /// Rows the cursor still has.
         rows_left: usize,
+        /// Each permit lets one pull finish.
         release: Arc<tokio::sync::Semaphore>,
+        /// The row and byte budget of every pull started.
         budgets: Arc<Mutex<Vec<(usize, usize)>>>,
     }
 
