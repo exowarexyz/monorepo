@@ -2,10 +2,13 @@
 mod tests;
 
 use crate::{
-    adapter::codec::{
-        decode_operation_location_key, decode_update_location, decode_watermark_location,
-        encode_node_key, encode_operation_key, encode_update_key, ensure_encoded_value_size,
-        merkle_size_for_tip, op_count_for_tip, WATERMARK_PREFIX,
+    adapter::{
+        codec::{
+            decode_operation_location_key, decode_update_location, decode_watermark_location,
+            encode_node_key, encode_operation_key, encode_update_key, ensure_encoded_value_size,
+            merkle_size_for_tip, op_count_for_tip, WATERMARK_PREFIX,
+        },
+        storage::get_many_rows,
     },
     decode_digest,
     error::QmdbError,
@@ -220,26 +223,15 @@ pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(
     let size = merkle_size_for_tip(tip)?;
     let leaves = op_count_for_tip(tip)?;
     let peak_positions: Vec<(Position<F>, u32)> = F::peaks(size).collect();
-    let fetched = if peak_positions.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        let peak_keys: Vec<Key> = peak_positions
-            .iter()
-            .map(|(pos, _)| encode_node_key(*pos))
-            .collect();
-        let peak_key_refs: Vec<&Key> = peak_keys.iter().collect();
-        session
-            .get_many(
-                &peak_key_refs,
-                crate::adapter::storage::get_many_batch_size(peak_key_refs.len()),
-            )
-            .await?
-            .collect()
-            .await?
-    };
+    let peak_keys: Vec<Key> = peak_positions
+        .iter()
+        .map(|(pos, _)| encode_node_key(*pos))
+        .collect();
+    let refs: Vec<&Key> = peak_keys.iter().collect();
+    let fetched = get_many_rows(session, &refs).await?;
     let mut peaks = Vec::with_capacity(peak_positions.len());
-    for (peak_pos, _) in &peak_positions {
-        let Some(bytes) = fetched.get(&encode_node_key(*peak_pos)) else {
+    for ((peak_pos, _), key) in peak_positions.iter().zip(&peak_keys) {
+        let Some(bytes) = fetched.get(key) else {
             return Err(QmdbError::CorruptData(format!(
                 "missing Merkle peak node at position {peak_pos}"
             )));
