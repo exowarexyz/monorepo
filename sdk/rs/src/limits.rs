@@ -6,7 +6,6 @@ use buffa::{encoding::varint_len, types::bytes_encoded_len};
 pub const MAX_PUT_ENTRIES: usize = 2_000_000;
 pub const MAX_REQUEST_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_VALUE_LEN: usize = 32 * 1024 * 1024;
-/// Most ranges one `RangeMany` request may read.
 pub const MAX_RANGE_MANY_RANGES: usize = 65_536;
 /// Most ranges one `ReduceMany` request may reduce.
 pub const MAX_REDUCE_MANY_RANGES: usize = 65_536;
