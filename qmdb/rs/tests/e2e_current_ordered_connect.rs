@@ -332,17 +332,9 @@ impl RoutedCurrentQuery {
         if range.start <= self.publication_key && self.publication_key <= range.end {
             *self.publication_reads.lock().unwrap() += 1;
         }
-        let mut rows = self
-            .rows
-            .range(range.start.clone()..)
-            .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<Vec<_>>();
-        if !range.forward {
-            rows.reverse();
+        RoutedCursor {
+            rows: common::rows_in_range(&self.rows, range).into(),
         }
-        rows.truncate(range.limit);
-        RoutedCursor { rows: rows.into() }
     }
 }
 

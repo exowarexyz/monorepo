@@ -630,7 +630,7 @@ impl PrefixedStoreClient {
             .await?;
         // Check the first frame before a session records its sequence number.
         if let Some(frame) = first {
-            stream.pending = Some(stream.chunk(frame)?);
+            stream.pending = Some(stream.accept_frame(frame)?);
         }
         Ok(stream)
     }
@@ -1716,19 +1716,15 @@ impl RangeManyStream {
         if let Some(chunk) = self.pending.take() {
             return Ok(Some(chunk));
         }
-        let frame = self
-            .read_frame()
-            .await
-            .map_err(|err| client_error_from_connect(err, self.credential))
-            .inspect_err(|_| self.finished = true)?;
-        let chunk = match frame {
-            Some(frame) => self.chunk(frame).map(Some),
-            None => match self.reported.iter().position(|seen| !seen) {
+        let chunk = match self.read_frame().await {
+            Ok(Some(frame)) => self.accept_frame(frame).map(Some),
+            Ok(None) => match self.reported.iter().position(|seen| !seen) {
                 Some(range) => Err(ClientError::WireFormat(format!(
                     "range_many stream ended without reporting range {range}"
                 ))),
                 None => Ok(None),
             },
+            Err(err) => Err(client_error_from_connect(err, self.credential)),
         };
         self.finished = !matches!(chunk, Ok(Some(_)));
         chunk
@@ -1736,7 +1732,10 @@ impl RangeManyStream {
 
     /// Checks and decodes one frame, then records which ranges it reports and, in a session,
     /// its sequence number. A frame that fails a check records nothing in the session.
-    fn chunk(&mut self, frame: proto_query::RangeManyFrame) -> Result<RangeManyChunk, ClientError> {
+    fn accept_frame(
+        &mut self,
+        frame: proto_query::RangeManyFrame,
+    ) -> Result<RangeManyChunk, ClientError> {
         let detail = frame.detail.as_option().cloned();
         if let Some(detail) = &detail {
             let first = *self.sequence_number.get_or_insert(detail.sequence_number);
@@ -4710,11 +4709,11 @@ mod tests {
         );
     }
 
-    /// Answers each RangeMany request with the same data frames and a clean EOF.
+    /// Answers each RangeMany request with the same response.
     #[derive(Clone)]
     struct RangeManyFrameTransport {
-        /// The frames every response carries, in order.
-        frames: Vec<proto_query::RangeManyFrame>,
+        /// The stream body every response carries.
+        body: Bytes,
     }
 
     impl connectrpc::client::ClientTransport for RangeManyFrameTransport {
@@ -4730,23 +4729,9 @@ mod tests {
             Result<http::Response<Self::ResponseBody>, Self::Error>,
         > {
             assert_eq!(request.uri().path(), "/store.query.v1.Service/RangeMany");
-            let payloads = self
-                .frames
-                .iter()
-                .map(|frame| frame.encode_to_bytes())
-                .collect::<Vec<_>>();
+            let body = self.body.clone();
             Box::pin(async move {
-                let mut envelope = Vec::new();
-                for payload in payloads {
-                    envelope.push(0);
-                    envelope
-                        .extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
-                    envelope.extend_from_slice(&payload);
-                }
-                envelope.extend_from_slice(&[2, 0, 0, 0, 2, b'{', b'}']);
-                let body = http_body_util::BodyExt::boxed_unsync(http_body_util::Full::new(
-                    Bytes::from(envelope),
-                ));
+                let body = http_body_util::BodyExt::boxed_unsync(http_body_util::Full::new(body));
                 Ok(http::Response::builder()
                     .header(http::header::CONTENT_TYPE, "application/connect+proto")
                     .body(body)
@@ -4755,12 +4740,15 @@ mod tests {
         }
     }
 
-    /// A client under prefix `p/` whose every RangeMany response is `frames`, then a clean end.
-    fn range_many_client(frames: Vec<proto_query::RangeManyFrame>) -> PrefixedStoreClient {
+    /// A client under prefix `p/` whose every RangeMany response is `frames`, then `end` as the
+    /// JSON of the end-of-stream message. `{}` is a clean end.
+    fn range_many_client(frames: &[proto_query::RangeManyFrame], end: &str) -> PrefixedStoreClient {
         StoreClient::builder()
             .url("http://query.internal")
             .retry_config(RetryConfig::disabled())
-            .client_transport(RangeManyFrameTransport { frames })
+            .client_transport(RangeManyFrameTransport {
+                body: reduce_body(frames, end.as_bytes()),
+            })
             .build()
             .unwrap()
             .prefixed(StoreKeyPrefix::new("p/").unwrap())
@@ -4782,7 +4770,7 @@ mod tests {
         frames: Vec<proto_query::RangeManyFrame>,
         range_count: usize,
     ) -> Result<RangeManyStream, ClientError> {
-        range_many_client(frames)
+        range_many_client(&frames, "{}")
             .query()
             .range_many(&range_specs(range_count), 10)
             .await
@@ -4842,20 +4830,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn range_many_rejects_a_range_index_outside_the_request() {
-        let frame = proto_query::RangeManyFrame {
-            results: vec![range_many_result(0, &[]), range_many_result(1, &[])],
-            ..Default::default()
-        };
-        // The first frame is checked while the stream opens.
-        let error = range_many_with_frames(vec![frame], 1)
-            .await
-            .err()
-            .expect("a bad first frame fails the open");
-        assert!(matches!(error, ClientError::WireFormat(message) if message.contains("range 1")));
-    }
-
-    #[tokio::test]
     async fn range_many_rejects_frames_at_different_sequence_numbers() {
         let frames = vec![range_many_frame_at(7), range_many_frame_at(8)];
         let mut stream = range_many_with_frames(frames, 1).await.unwrap();
@@ -4872,11 +4846,17 @@ mod tests {
         // The frame names range 1 of a one-range request.
         let mut bad = range_many_frame_at(9);
         bad.results = vec![range_many_result(1, &[])];
-        let session = range_many_client(vec![bad]).create_session();
-        assert!(session.range_many(&range_specs(1), 10).await.is_err());
+        let session = range_many_client(&[bad], "{}").create_session();
+        // The first frame is checked while the stream opens.
+        let error = session
+            .range_many(&range_specs(1), 10)
+            .await
+            .err()
+            .expect("a bad first frame fails the open");
+        assert!(matches!(error, ClientError::WireFormat(message) if message.contains("range 1")));
         assert_eq!(session.evaluated_sequence(), None);
 
-        let session = range_many_client(vec![range_many_frame_at(9)]).create_session();
+        let session = range_many_client(&[range_many_frame_at(9)], "{}").create_session();
         session.range_many(&range_specs(1), 10).await.unwrap();
         assert_eq!(session.evaluated_sequence(), Some(9));
     }
@@ -4916,11 +4896,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn range_many_rejects_too_many_ranges_before_opening_stream() {
+    async fn range_many_rejects_bad_requests_before_opening_stream() {
+        for range_count in [0, limits::MAX_RANGE_MANY_RANGES + 1] {
+            assert!(matches!(
+                range_many_with_frames(Vec::new(), range_count).await,
+                Err(ClientError::WireFormat(message)) if message.contains("between 1 and 4096")
+            ));
+        }
+        let zero_batch = range_many_client(&[], "{}")
+            .query()
+            .range_many(&range_specs(1), 0)
+            .await;
         assert!(matches!(
-            range_many_with_frames(Vec::new(), limits::MAX_RANGE_MANY_RANGES + 1).await,
-            Err(ClientError::WireFormat(message)) if message.contains("4096")
+            zero_batch,
+            Err(ClientError::WireFormat(message)) if message.contains("batch_size")
         ));
+    }
+
+    #[tokio::test]
+    async fn range_many_collect_returns_an_error_that_follows_a_frame() {
+        let end = r#"{"error":{"code":"internal","message":"cursor failed"}}"#;
+        let stream = range_many_client(&[range_many_frame_at(7)], end)
+            .query()
+            .range_many(&range_specs(1), 10)
+            .await
+            .unwrap();
+        // The first frame held every range's rows, and the error still wins.
+        let error = stream.collect().await.unwrap_err();
+        assert_eq!(error.rpc_code(), Some(ErrorCode::Internal));
     }
 
     #[test]

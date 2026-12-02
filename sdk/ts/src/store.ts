@@ -677,9 +677,16 @@ async function performRange(
     }
 }
 
+/** Throws unless `value` is a whole number from `min` to the largest uint32. */
+function requireUint32(name: string, value: number, min: number): void {
+    if (!Number.isInteger(value) || value < min || value > 0xffff_ffff) {
+        throw new RangeError(`${name} must be a whole number from ${min} to 4294967295, got ${value}`);
+    }
+}
+
 /**
  * Sends one RangeMany request and collects each range's rows. Rejects a response that names a
- * range outside the request or ends without reporting every range.
+ * range outside the request, carries two sequence numbers, or ends without reporting every range.
  */
 async function performRangeMany(
     client: StoreClient,
@@ -693,9 +700,13 @@ async function performRangeMany(
     if (ranges.length === 0 || ranges.length > MAX_RANGE_MANY_RANGES) {
         throw new RangeError(`rangeMany needs between 1 and ${MAX_RANGE_MANY_RANGES} ranges, got ${ranges.length}`);
     }
+    requireUint32('rangeMany batchSize', batchSize, 1);
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const req = create(RangeManyRequestSchema, {
-        ranges: ranges.map((range) => {
+        ranges: ranges.map((range, index) => {
+            if (range.limit !== undefined) {
+                requireUint32(`rangeMany ranges[${index}].limit`, range.limit, 0);
+            }
             const physicalRange = encodeStoreRange(prefix, range.start, range.end);
             return {
                 start: physicalRange.start,

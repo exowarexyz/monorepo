@@ -10,6 +10,7 @@
 
 mod connect;
 mod engine;
+mod frame;
 pub mod ingest;
 mod range_many;
 mod reduce;

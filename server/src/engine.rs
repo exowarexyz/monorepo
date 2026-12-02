@@ -77,14 +77,15 @@ pub struct RangeScanBatch {
 /// handlers to pull rows lazily without borrowing the engine.
 pub trait RangeScan: Send {
     /// Pull up to `max_items` rows whose keys and values total about
-    /// `target_bytes`. Stop before the row that would pass the target, except
-    /// that a page always takes its first row, so a cursor makes progress when
-    /// one row exceeds the target. Returning an empty `rows` batch marks EOF.
-    /// EOF may carry non-empty `extra` with final query metadata.
+    /// `target_bytes`, which can be `usize::MAX`. Stop before the row that would
+    /// pass the target, except that a batch always takes its first row. An empty
+    /// `rows` batch always marks EOF, so a batch must never be empty because its
+    /// first row exceeds the target. EOF may carry non-empty `extra` with final
+    /// query metadata.
     ///
     /// RangeMany and ReduceMany rely on the target to bound their memory, so a
     /// backend that cannot see row sizes before reading should still return
-    /// small pages.
+    /// small batches.
     fn next_batch_bounded(
         &mut self,
         max_items: usize,
@@ -173,8 +174,10 @@ pub trait Query: Sequence {
     /// `next_batch_bounded`.
     ///
     /// The server keeps every cursor until it ends but pulls only a bounded
-    /// number at once, so defer expensive per-cursor work to the first pull.
-    /// ReduceMany reads each cursor it has started to its end. RangeMany and
+    /// number at once, so defer expensive per-cursor work to the first
+    /// pull. ReduceMany reads each cursor it has started to its end. Cursors
+    /// live until the client has read the response. When it fails or the
+    /// client leaves, they are dropped, some never pulled. RangeMany and
     /// ReduceMany frames carry the sequence number but no `extra`.
     fn range_scan_many(
         &self,
