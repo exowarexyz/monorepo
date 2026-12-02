@@ -245,9 +245,12 @@ mod tests {
         },
         transport::set_tcp_nodelay,
     };
-    use std::sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+    use std::{
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        },
+        time::Duration,
     };
 
     #[derive(Clone, Copy)]
@@ -255,6 +258,7 @@ mod tests {
         AlwaysInvalidArgument,
         AlwaysUnavailable,
         UnavailableFirst(u64),
+        Stalled,
     }
 
     #[derive(Clone)]
@@ -276,6 +280,7 @@ mod tests {
                     Err(ConnectError::invalid_argument("put rejected"))
                 }
                 IngestFault::AlwaysUnavailable => Err(ConnectError::unavailable("store down")),
+                IngestFault::Stalled => std::future::pending().await,
                 IngestFault::UnavailableFirst(n) if call <= n => {
                     Err(ConnectError::unavailable("store warming up"))
                 }
@@ -315,6 +320,7 @@ mod tests {
                 store_url: "http://localhost:8080/".to_string(),
                 read_retry_attempts: 3,
                 request_compression: RequestCompression::default(),
+                request_timeout_ms: 30_000,
             },
             keys: 100,
             batch_size: 25,
@@ -438,6 +444,34 @@ mod tests {
             .await
             .expect("load must complete after transient failures resolve");
         assert_eq!(puts.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn load_fails_instead_of_hanging_when_ingest_stalls() {
+        let (url, puts) = spawn_ingest_harness(IngestFault::Stalled).await;
+        let mut args = sample_args();
+        args.client.store_url = url;
+        args.client.request_timeout_ms = 100;
+        args.keys = 2;
+        args.batch_size = 2;
+        args.concurrency = 1;
+        args.ingest_retry.attempts = 2;
+        args.ingest_retry.backoff_ms = 1;
+
+        let err = tokio::time::timeout(Duration::from_secs(10), run(args))
+            .await
+            .expect("a stalled store must not hang the load")
+            .expect_err("a put that never completes must fail the load");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("after 2 attempt(s) (configured maximum: 2)"),
+            "{text}"
+        );
+        assert_eq!(
+            puts.load(Ordering::SeqCst),
+            2,
+            "a put that timed out is retried as transient"
+        );
     }
 
     #[tokio::test]

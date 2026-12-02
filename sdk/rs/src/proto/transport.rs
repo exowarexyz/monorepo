@@ -69,7 +69,7 @@ use tower::{util::BoxCloneSyncService, ServiceExt};
 use tracing::warn;
 
 const DEFAULT_CONNECTIONS_PER_ORIGIN: usize = 4;
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -95,7 +95,8 @@ impl BalancedHttp2Config {
         self
     }
 
-    /// Sets the unary RPC deadline and the maximum wait for streaming response headers.
+    /// Sets the request timeout described on
+    /// [`StoreClientBuilder::request_timeout`](crate::StoreClientBuilder::request_timeout).
     #[must_use]
     pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;

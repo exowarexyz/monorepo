@@ -9,6 +9,9 @@ use std::time::Duration;
 const DEFAULT_INITIAL_BACKOFF_MS: u64 = 50;
 const DEFAULT_MAX_BACKOFF_MS: u64 = 1_000;
 
+// No retry runs until a request fails, so a request on a dead connection has to time out.
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
+
 // Deterministic validation values contain long zero-filled regions. Zstd keeps
 // generated write batches small without changing the SDK default for callers
 // with less compressible payloads.
@@ -43,12 +46,28 @@ pub struct ClientArgs {
     /// Request-body compression for outgoing RPCs.
     #[arg(long, value_enum, default_value_t = RequestCompression::Zstd)]
     pub request_compression: RequestCompression,
+    /// Milliseconds one request may wait on the store before it fails as timed out.
+    ///
+    /// Bounds each point read and write attempt as a whole, and each wait for the next frame
+    /// of a range or multi-get.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_REQUEST_TIMEOUT_MS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub request_timeout_ms: u64,
 }
 
 impl ClientArgs {
     pub fn into_config(self) -> anyhow::Result<ClientConfig> {
+        let request_timeout = self.request_timeout();
         Ok(ClientConfig::new(self.store_url, self.read_retry_attempts)?
-            .with_request_compression(self.request_compression))
+            .with_request_compression(self.request_compression)
+            .with_request_timeout(request_timeout))
+    }
+
+    pub const fn request_timeout(&self) -> Duration {
+        Duration::from_millis(self.request_timeout_ms)
     }
 }
 
@@ -58,6 +77,7 @@ pub struct ClientConfig {
     store_url: String,
     read_retry_attempts: usize,
     request_compression: RequestCompression,
+    request_timeout: Duration,
 }
 
 impl ClientConfig {
@@ -67,6 +87,7 @@ impl ClientConfig {
             store_url: normalize_store_url(&store_url.into()),
             read_retry_attempts,
             request_compression: RequestCompression::default(),
+            request_timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
         };
         validate_config(&config)?;
         Ok(config)
@@ -75,6 +96,12 @@ impl ClientConfig {
     /// Overrides the request-body compression (see [`RequestCompression`]).
     pub const fn with_request_compression(mut self, compression: RequestCompression) -> Self {
         self.request_compression = compression;
+        self
+    }
+
+    /// Overrides how long one request may wait on the store.
+    pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
         self
     }
 
@@ -92,6 +119,11 @@ impl ClientConfig {
     pub const fn request_compression(&self) -> RequestCompression {
         self.request_compression
     }
+
+    /// Returns how long one request may wait on the store.
+    pub const fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
 }
 
 /// Constructs the SDK client used by load, bench, and validate commands.
@@ -99,6 +131,7 @@ pub fn build_client(config: &ClientConfig) -> anyhow::Result<PrefixedStoreClient
     let client = StoreClient::builder()
         .url(config.store_url())
         .connect_request_compression(config.request_compression.into())
+        .request_timeout(config.request_timeout)
         .retry_config(
             RetryConfig::standard()
                 .with_max_attempts(config.read_retry_attempts())
@@ -136,10 +169,15 @@ pub(crate) fn is_transient_ingest_error(err: &ClientError) -> bool {
 
 /// Query error codes worth re-polling; anything else fails validation fast so
 /// store bugs are not retried into a timeout.
+///
+/// A request that ran out of time returned no answer to compare, so it is re-polled.
 pub(crate) const fn is_transient_query_code(code: ErrorCode) -> bool {
     matches!(
         code,
-        ErrorCode::Aborted | ErrorCode::ResourceExhausted | ErrorCode::Unavailable
+        ErrorCode::Aborted
+            | ErrorCode::DeadlineExceeded
+            | ErrorCode::ResourceExhausted
+            | ErrorCode::Unavailable
     )
 }
 
@@ -221,6 +259,20 @@ mod tests {
     }
 
     #[test]
+    fn request_timeout_cli_defaults_to_a_bound_and_rejects_zero() {
+        let parsed = ClientCli::try_parse_from(["validation"]).unwrap();
+        let config = parsed.client.into_config().unwrap();
+        assert_eq!(config.request_timeout(), Duration::from_secs(30));
+
+        let parsed =
+            ClientCli::try_parse_from(["validation", "--request-timeout-ms", "250"]).unwrap();
+        let config = parsed.client.into_config().unwrap();
+        assert_eq!(config.request_timeout(), Duration::from_millis(250));
+
+        assert!(ClientCli::try_parse_from(["validation", "--request-timeout-ms", "0"]).is_err());
+    }
+
+    #[test]
     fn config_rejects_relative_store_url() {
         let err = ClientConfig::new("not-a-url", 3).expect_err("relative URL should be rejected");
         assert!(err.to_string().contains("http:// or https://"));
@@ -232,6 +284,7 @@ mod tests {
             store_url: "http://[::1".to_string(),
             read_retry_attempts: 3,
             request_compression: RequestCompression::default(),
+            request_timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
         };
         build_client(&config).expect_err("malformed Store URL should be rejected");
     }
@@ -250,6 +303,7 @@ mod tests {
     #[test]
     fn transient_query_codes_cover_consistency_and_gateway_transients() {
         assert!(is_transient_query_code(ErrorCode::Aborted));
+        assert!(is_transient_query_code(ErrorCode::DeadlineExceeded));
         assert!(is_transient_query_code(ErrorCode::ResourceExhausted));
         assert!(is_transient_query_code(ErrorCode::Unavailable));
         assert!(!is_transient_query_code(ErrorCode::InvalidArgument));
