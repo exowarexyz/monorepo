@@ -1,9 +1,10 @@
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { Code, ConnectError } from '@connectrpc/connect';
-import type { CallOptions } from '@connectrpc/connect';
+import { createContextValues, type CallOptions } from '@connectrpc/connect';
 import type { StoreClient } from './client.js';
 import { credentialRemedy, withoutHtmlBody, type Credential } from './credential.js';
 import { HttpError } from './error.js';
+import { CALLER_RETRIES, RETRYABLE_CODES, retryBackoffDelay } from './retry.js';
 import { PruneRequestSchema } from './gen/ts/store/v1/prune_pb.js';
 import type { Policy } from './gen/ts/store/v1/prune_pb.js';
 import {
@@ -17,6 +18,8 @@ import { PutRequestSchema } from './gen/ts/log/v1/ingest_pb.js';
 import {
     MAX_KEY_LEN,
     MAX_RANGE_MANY_RANGES,
+    MAX_REDUCE_MANY_PARAMS,
+    MAX_REDUCE_MANY_RANGES,
     normalizePutLimits,
     putEncodedLen,
     putEntryEncodedLen,
@@ -38,6 +41,7 @@ import type {
     KvExpr,
     KvFieldRef,
     KvPredicate,
+    RangeReduceResult,
     RangeReducerSpec,
     ReduceManyFrame,
     ReduceParams,
@@ -86,8 +90,8 @@ export interface RangeSpec {
 }
 
 /**
- * One range of a `rangeReduceMany` read. `params` indexes the params sent with the ranges. An
- * absent or empty `end` is unbounded above.
+ * One range of a `rangeReduceMany` read. `start` and `end` are inclusive, and an absent or empty
+ * `end` is unbounded above. `params` indexes the params sent with the ranges.
  */
 export interface ReduceRangeSpec {
     start?: Uint8Array;
@@ -788,17 +792,31 @@ async function* performReduceMany(
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
 ): AsyncIterable<ReduceManyFrame> {
-    if (params.length === 0 || ranges.length === 0) {
-        throw new Error('rangeReduceMany needs at least one params entry and one range');
+    if (params.length === 0 || params.length > MAX_REDUCE_MANY_PARAMS) {
+        throw new RangeError(
+            `rangeReduceMany needs between 1 and ${MAX_REDUCE_MANY_PARAMS} params, got ${params.length}`,
+        );
     }
+    if (ranges.length === 0 || ranges.length > MAX_REDUCE_MANY_RANGES) {
+        throw new RangeError(
+            `rangeReduceMany needs between 1 and ${MAX_REDUCE_MANY_RANGES} ranges, got ${ranges.length}`,
+        );
+    }
+    const used = new Array<boolean>(params.length).fill(false);
     // Reducers per scalar range, or undefined for a grouped one.
     const shapes = ranges.map((range) => {
         const entry = params[range.params];
         if (entry === undefined) {
-            throw new Error(`range names params ${range.params}, but only ${params.length} were given`);
+            throw new RangeError(`range names params ${range.params}, but only ${params.length} were given`);
         }
+        used[range.params] = true;
         return entry.groupBy.length === 0 ? entry.reducers.length : undefined;
     });
+    // The server rejects params no range uses.
+    const unused = used.indexOf(false);
+    if (unused !== -1) {
+        throw new RangeError(`no range uses params ${unused}`);
+    }
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const req = create(ReduceManyRequestSchema, {
         params: params.map((entry) => prefixReduceParams(entry, prefix)),
@@ -822,9 +840,6 @@ async function* performReduceMany(
     let last = -1;
     try {
         for await (const frame of client.query.reduceMany(req, { ...options, signal: controller.signal })) {
-            if (frame.detail) {
-                detailObserver?.(frame.detail);
-            }
             for (const result of frame.results) {
                 const range = result.range;
                 if (range >= ranges.length) {
@@ -847,6 +862,10 @@ async function* performReduceMany(
                 }
                 last = range;
             }
+            // Check a frame before its sequence moves a session's floor.
+            if (frame.detail) {
+                detailObserver?.(frame.detail);
+            }
             yield frame;
         }
     } catch (e) {
@@ -857,6 +876,58 @@ async function* performReduceMany(
     }
     if (last !== ranges.length - 1) {
         throw new Error(`rangeReduceMany stream ended after ${last + 1} of ${ranges.length} ranges`);
+    }
+}
+
+/**
+ * Every scalar range's results, indexed like `ranges`, from one ReduceMany request. Scalar results
+ * are small and nothing is handed out before the response ends, so the whole request is retried on
+ * a retryable error at any point, as each one-frame scalar Reduce would be. One attempt budget
+ * covers opening and reading, and `minSequenceNumber` runs before each attempt so a retry sends a
+ * session's latest floor.
+ */
+async function performScalarReduceMany(
+    client: StoreClient,
+    params: ReduceParams[],
+    ranges: ReduceRangeSpec[],
+    minSequenceNumber: () => bigint | undefined,
+    detailObserver?: DetailObserver,
+    prefix?: StoreKeyPrefix,
+    options?: CallOptions,
+): Promise<RangeReduceResult[][]> {
+    if (params.some((entry) => entry.groupBy.length !== 0)) {
+        throw new RangeError('grouped reductions require rangeReduceMany');
+    }
+    const config = client.retryConfig;
+    const maxAttempts = Math.max(config.maxAttempts, 1);
+    const contextValues = (options?.contextValues ?? createContextValues()).set(CALLER_RETRIES, true);
+    for (let attempt = 1; ; attempt++) {
+        try {
+            const results: RangeReduceResult[][] = [];
+            for await (const frame of performReduceMany(
+                client,
+                params,
+                ranges,
+                minSequenceNumber(),
+                detailObserver,
+                prefix,
+                { ...options, contextValues },
+            )) {
+                // The stream checked that each range reports once, in order.
+                for (const result of frame.results) results.push(result.results);
+            }
+            return results;
+        } catch (err) {
+            if (
+                attempt >= maxAttempts ||
+                options?.signal?.aborted ||
+                !(err instanceof HttpError) ||
+                !RETRYABLE_CODES.has(err.connectCode)
+            ) {
+                throw err;
+            }
+            await new Promise((resolve) => setTimeout(resolve, retryBackoffDelay(attempt, config)));
+        }
     }
 }
 
@@ -1166,6 +1237,27 @@ export class ReadSession {
         );
     }
 
+    /**
+     * Scalar results of one reduction per range, indexed like `ranges`, from one `ReduceMany`
+     * request. Every params entry must be scalar. The whole request is retried on a retryable
+     * error at any point, with the session's latest floor.
+     */
+    rangeReduceManyResults(
+        params: ReduceParams[],
+        ranges: ReduceRangeSpec[],
+        options?: CallOptions,
+    ): Promise<RangeReduceResult[][]> {
+        return performScalarReduceMany(
+            this.client,
+            params,
+            ranges,
+            () => this.minSequenceNumber(),
+            (detail) => this.observe(detail),
+            this.keyPrefix,
+            options,
+        );
+    }
+
     /** Read a historical batch. */
     async getBatch(sequenceNumber: bigint, options?: CallOptions): Promise<StoreBatch | null> {
         const batch = await performGetBatch(this.client, sequenceNumber, this.keyPrefix, options);
@@ -1358,6 +1450,28 @@ export class PrefixedStoreClient {
             params,
             ranges,
             minSequenceNumber,
+            undefined,
+            this.keyPrefix,
+            options,
+        );
+    }
+
+    /**
+     * Scalar results of one reduction per range, indexed like `ranges`, from one `ReduceMany`
+     * request. Every params entry must be scalar. The whole request is retried on a retryable
+     * error at any point.
+     */
+    rangeReduceManyResults(
+        params: ReduceParams[],
+        ranges: ReduceRangeSpec[],
+        minSequenceNumber?: bigint,
+        options?: CallOptions,
+    ): Promise<RangeReduceResult[][]> {
+        return performScalarReduceMany(
+            this.client,
+            params,
+            ranges,
+            () => minSequenceNumber,
             undefined,
             this.keyPrefix,
             options,

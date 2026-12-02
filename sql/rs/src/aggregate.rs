@@ -221,7 +221,8 @@ pub(crate) struct AggregateReduceJob {
     /// Each range returns partial results per group, or one scalar result when `group_by` is
     /// empty.
     pub(crate) request: RangeReduceParams,
-    /// Primary key or secondary index key ranges to reduce, each sent as its own request.
+    /// Primary key or secondary index key ranges to reduce, each one reduction in the
+    /// aggregate's ReduceMany request.
     /// The ranges may cover more rows than the filters accept, and `request.filter` enforces
     /// the rest. Ranges that hold exactly the accepted rows need no filter.
     /// Empty when the predicate yields no range, so the job reduces nothing.
@@ -229,7 +230,7 @@ pub(crate) struct AggregateReduceJob {
 }
 
 impl AggregateReduceJob {
-    /// Whether one request per range can carry the reducers of both jobs. The jobs must read
+    /// Whether one job (one params entry per range) can carry the reducers of both. The jobs must read
     /// the same ranges and send the Store the same group keys and row filter, compared in
     /// their wire form so that float literals and bounds match bit for bit.
     fn shares_request(&self, other: &Self) -> bool {
@@ -268,10 +269,11 @@ pub(crate) struct CombinedAggregateJob {
 /// Compiled Store reductions that produce partial aggregate states for one SQL aggregate.
 ///
 /// Expressions whose jobs read the same ranges with the same group keys and row filter share one
-/// job, and a job sends one Reduce request per range:
+/// job. Each job sends its params once, and each of its ranges is one reduction in a single
+/// ReduceMany request for the whole aggregate:
 ///
 /// ```text
-///   expressions   jobs                Reduce requests
+///   expressions   jobs                ranges (one ReduceMany request)
 ///
 ///   expr 0 --+                   +--> range A --+
 ///            +--> job 0 ---------+              |
@@ -280,9 +282,10 @@ pub(crate) struct CombinedAggregateJob {
 ///   expr 2 -----> job 1 ------------> range C --+
 /// ```
 ///
-/// Each job runs independently with its own access path and ranges. The same group can
-/// therefore appear in several rows, and DataFusion merges those rows in its final aggregate.
-/// `seed_job`, when present, sends its requests the same way.
+/// Each job has its own access path and ranges. The same group can therefore appear in several
+/// rows, and DataFusion merges those rows in its final aggregate. `seed_job`, when present, goes
+/// first in the same request. Every job reads one Store sequence unless the aggregate passes a
+/// request's caps.
 #[derive(Debug, Clone)]
 pub(crate) struct AggregatePushdownSpec {
     /// Store client for the table's key prefix.
@@ -846,8 +849,10 @@ impl ExecutionPlan for KvAggregateExec {
         let store_ranges = MetricBuilder::new(&self.metrics).counter("store_ranges", partition);
 
         // Every job's ranges go in one ReduceMany request, so the whole aggregate reads one
-        // Store sequence. Results come back in request order, job by job and range by range,
-        // so the final merge order stays stable.
+        // Store sequence. Only an aggregate past a request's caps sends several, one after
+        // another, and each reads its own sequence. Results come back in request order, job
+        // by job and range by range, so the final merge order stays stable. The Store sets how
+        // many ranges it reduces at once, so `target_partitions` does not limit this.
         let jobs = self
             .spec
             .seed_job
@@ -945,6 +950,15 @@ struct ReduceManyRequest {
 /// statement past a request's caps (65,536 ranges or 4096 jobs) needs more than one, and
 /// each request then reads its own Store sequence. A job without ranges sends nothing.
 fn reduce_many_requests(jobs: &[Arc<CombinedAggregateJob>]) -> Vec<ReduceManyRequest> {
+    split_reduce_many(jobs, MAX_REDUCE_MANY_RANGES, MAX_REDUCE_MANY_PARAMS)
+}
+
+/// [`reduce_many_requests`] with the caps as arguments, so tests can use small ones.
+fn split_reduce_many(
+    jobs: &[Arc<CombinedAggregateJob>],
+    max_ranges: usize,
+    max_params: usize,
+) -> Vec<ReduceManyRequest> {
     let mut requests = Vec::new();
     let mut current = ReduceManyRequest {
         jobs: Vec::new(),
@@ -953,8 +967,8 @@ fn reduce_many_requests(jobs: &[Arc<CombinedAggregateJob>]) -> Vec<ReduceManyReq
     for job in jobs {
         let mut params = None;
         for range in &job.job.ranges {
-            if current.ranges.len() == MAX_REDUCE_MANY_RANGES
-                || (params.is_none() && current.jobs.len() == MAX_REDUCE_MANY_PARAMS)
+            if current.ranges.len() == max_ranges
+                || (params.is_none() && current.jobs.len() == max_params)
             {
                 requests.push(std::mem::replace(
                     &mut current,
@@ -1004,12 +1018,22 @@ async fn execute_reduce_many(
     let scalar = source.spec.group_count == 0;
     let decode = move |frame: &query::ReduceManyFrameView<'_>| {
         let _timer = decode_time.timer();
-        frame
-            .results
-            .iter()
-            .map(|result| {
-                source.decode_reduce_batch(&jobs[range_jobs[result.range as usize]], result)
-            })
+        let results = frame.results.iter().collect::<Vec<_>>();
+        let job_of = |result: &&query::ReduceManyResultView<'_>| range_jobs[result.range as usize];
+        // Consecutive grouped results of one job become one batch, since the grouped final
+        // aggregate merges rows one at a time in order. A scalar result stays its own batch:
+        // the scalar final aggregate sums a batch with lane-parallel kernels, so merging would
+        // tie float SUM and AVG to where frames happen to split.
+        let runs: Vec<&[&query::ReduceManyResultView<'_>]> = if scalar {
+            results.chunks(1).collect()
+        } else {
+            results
+                .chunk_by(|left, right| job_of(left) == job_of(right))
+                .collect()
+        };
+        runs.into_iter()
+            .map(|run| source.decode_reduce_batch(&jobs[job_of(&run[0])], run))
+            .filter(|batch| !matches!(batch, Ok(batch) if batch.num_rows() == 0))
             .collect::<Vec<_>>()
     };
     if scalar {
@@ -1061,33 +1085,43 @@ fn reduced_count(value: Option<&query::KvReducedValueView<'_>>) -> DataFusionRes
 
 impl KvAggregateExec {
     /// Partial states from one range's ReduceMany result.
+    /// One batch of partial states from `responses`, which all belong to `job`. Each scalar
+    /// response is one row, and each group of a grouped response is one row.
     fn decode_reduce_batch(
         &self,
         job: &CombinedAggregateJob,
-        response: &query::ReduceManyResultView<'_>,
+        responses: &[&query::ReduceManyResultView<'_>],
     ) -> DataFusionResult<RecordBatch> {
-        let row_count = if self.spec.group_count == 0 {
-            if !response.groups.is_empty()
-                || response.results.len() != job.job.request.reducers.len()
+        let scalar = self.spec.group_count == 0;
+        for response in responses {
+            if scalar
+                && (!response.groups.is_empty()
+                    || response.results.len() != job.job.request.reducers.len())
             {
                 return Err(DataFusionError::Execution(
                     "scalar aggregate response shape mismatch".to_string(),
                 ));
             }
-            1
-        } else {
-            if !response.results.is_empty() {
+            if !scalar && !response.results.is_empty() {
                 return Err(DataFusionError::Execution(
                     "grouped aggregate job returned scalar reductions".to_string(),
                 ));
             }
-            response.groups.len()
+        }
+        let groups = responses
+            .iter()
+            .flat_map(|response| response.groups.iter())
+            .collect::<Vec<_>>();
+        let row_count = if scalar {
+            responses.len()
+        } else {
+            groups.len()
         };
         let schema = self.schema();
         if row_count == 0 {
             return Ok(RecordBatch::new_empty(schema));
         }
-        for group in &response.groups {
+        for group in &groups {
             if group.group_values_present.len() != self.spec.group_count
                 || group.results.len() != job.job.request.reducers.len()
                 || group.group_values.len()
@@ -1106,14 +1140,12 @@ impl KvAggregateExec {
 
         // Dense key iterators advance with each group's validity flags as columns
         // are built directly from the borrowed response.
-        let mut group_values = response
-            .groups
+        let mut group_values = groups
             .iter()
             .map(|group| group.group_values.iter())
             .collect::<Vec<_>>();
         for (idx, field) in schema.fields()[..self.spec.group_count].iter().enumerate() {
-            let values = response
-                .groups
+            let values = groups
                 .iter()
                 .zip(&mut group_values)
                 .map(|(group, values)| {
@@ -1128,10 +1160,10 @@ impl KvAggregateExec {
             columns.push(ScalarValue::iter_to_array(values)?);
         }
         let result_value = |row: usize, reducer: usize| {
-            let results = if self.spec.group_count == 0 {
-                &response.results
+            let results = if scalar {
+                &responses[row].results
             } else {
-                &response.groups[row].results
+                &groups[row].results
             };
             results[reducer].value.as_option()
         };
@@ -2377,6 +2409,80 @@ mod tests {
         },
     };
 
+    #[test]
+    fn split_reduce_many_keeps_order_and_restarts_params_per_request() {
+        // A job's reducer count tells it apart in the output.
+        let job = |ranges: u8| {
+            Arc::new(CombinedAggregateJob {
+                job: AggregateReduceJob {
+                    request: RangeReduceParams {
+                        reducers: vec![
+                            RangeReducerSpec {
+                                op: RangeReduceOp::CountAll,
+                                expr: None,
+                                filter: None,
+                            };
+                            usize::from(ranges) + 1
+                        ],
+                        group_by: Vec::new(),
+                        filter: None,
+                    },
+                    ranges: (0..ranges)
+                        .map(|key| KeyRange {
+                            start: Bytes::from(vec![key]),
+                            end: Bytes::from(vec![key]),
+                        })
+                        .collect(),
+                },
+                expr_plans: Vec::new(),
+            })
+        };
+        let summary = |requests: &[ReduceManyRequest]| {
+            requests
+                .iter()
+                .map(|request| {
+                    request
+                        .ranges
+                        .iter()
+                        .map(|range| {
+                            (
+                                request.jobs[range.params].job.request.reducers.len(),
+                                range.start[0],
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // A range cap of 2 splits a job across requests. Each request lists only the jobs
+        // it uses, so params indexes start again at 0, and a job without ranges is skipped.
+        let jobs = [job(3), job(0), job(2)];
+        let requests = split_reduce_many(&jobs, 2, 2);
+        assert_eq!(
+            summary(&requests),
+            [vec![(4, 0), (4, 1)], vec![(4, 2), (3, 0)], vec![(3, 1)]]
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.jobs.len())
+                .collect::<Vec<_>>(),
+            [1, 2, 1]
+        );
+
+        // A params cap of 2 moves the third job to a second request.
+        let jobs = [job(1), job(2), job(1)];
+        let requests = split_reduce_many(&jobs, 10, 2);
+        assert_eq!(
+            summary(&requests),
+            [vec![(2, 0), (3, 0), (3, 1)], vec![(2, 0)]]
+        );
+
+        assert!(split_reduce_many(&[job(0)], 2, 2).is_empty());
+        assert_eq!(reduce_many_requests(&[job(3), job(0), job(2)]).len(), 1);
+    }
+
     #[derive(Default)]
     struct Rows {
         values: Mutex<BTreeMap<Bytes, Bytes>>,
@@ -2785,7 +2891,7 @@ mod tests {
         }
 
         /// Checks that the Store reduces the query without a row scan and matches native
-        /// DataFusion. The number of Reduce requests is left open.
+        /// DataFusion. The number of reductions is left open.
         async fn check_reduced(&self, sql: &str) {
             let expected = values(&self.native, sql).await.unwrap();
             self.rows.paths.lock().unwrap().clear();
@@ -2832,6 +2938,7 @@ mod tests {
             // one ReduceMany request.
             assert_eq!(requests.len(), reductions, "{sql}: {requests:?}");
             let paths = self.rows.paths.lock().unwrap();
+            assert_eq!(paths.len(), usize::from(reductions > 0), "{sql}: {paths:?}");
             assert!(
                 paths.iter().all(|p| p.ends_with("/ReduceMany")),
                 "{sql}: {paths:?}"
@@ -3153,7 +3260,7 @@ mod tests {
     async fn guards_share_the_request_that_reads_the_unguarded_range() {
         let fixture = Fixture::new().await;
 
-        // Each guarded aggregate joins the one request per range that its query needs
+        // Each guarded aggregate joins the one reduction per range that its query needs
         // anyway, as a reducer with its own filter. Groups that no guard selects remain.
         for (sql, requests) in [
             (
@@ -3335,7 +3442,7 @@ mod tests {
         }
 
         // The worker cannot read a text key column, so this FILTER cannot run as a reducer
-        // filter. Its own request reads the one entity that the key ranges select.
+        // filter. Its own job reads the one entity that the key ranges select.
         let fixture = Fixture::new().await;
         let rows = [("1234567", 1, 10), ("1234567", 2, 20), ("other", 1, 30)];
         fixture
@@ -4706,7 +4813,7 @@ mod tests {
                 groups,
                 ..Default::default()
             });
-            let actual = source.decode_reduce_batch(job, result.view());
+            let actual = source.decode_reduce_batch(job, &[result.view()]);
             match value {
                 Some(KvReducedValue::UInt64(count)) => {
                     let native = ScalarValue::UInt64(Some(count)).cast_to(&DataType::Int64);
@@ -4749,7 +4856,7 @@ mod tests {
                 ..Default::default()
             });
             assert!(
-                source.decode_reduce_batch(job, result.view()).is_err(),
+                source.decode_reduce_batch(job, &[result.view()]).is_err(),
                 "{malformed}"
             );
         }
@@ -5266,6 +5373,9 @@ mod tests {
         found.expect("Final aggregation must consume the Store REDUCE source")
     }
 
+    /// A session over `fixture` with a `limit`-byte query pool. `target_partitions` sets
+    /// DataFusion's partitions for the final aggregate, not how many ranges the Store reduces
+    /// at once.
     fn aggregate_session_with_pool(
         fixture: &Fixture,
         limit: usize,
@@ -6143,7 +6253,7 @@ mod tests {
         let fixture = Fixture::new().await;
         install_regions(&fixture).await;
 
-        // Each case lists its Reduce requests and the rows its ranges hold. The last two
+        // Each case lists its reductions and the rows its ranges hold. The last two
         // regions are too long for any key, so they have no range to read.
         let unstorable_regions = unstorable_regions();
         for (predicate, requests, scanned_rows) in [

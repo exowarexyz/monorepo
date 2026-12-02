@@ -177,8 +177,9 @@ pub trait Query: Sequence {
     /// asks for forward ranges with no limit and reads them with `next_batch`.
     ///
     /// The server keeps every cursor until it ends but pulls only a bounded
-    /// number at once, so defer expensive per-cursor work to the first
-    /// pull. Backends that report metadata update the shared
+    /// number at once (4 for RangeMany, 16 by default for ReduceMany, which
+    /// reads each of those to its end), so defer expensive per-cursor work to
+    /// the first pull. Backends that report metadata update the shared
     /// [`RangeScanManyResult::stats`] as they read.
     fn range_scan_many(
         &self,

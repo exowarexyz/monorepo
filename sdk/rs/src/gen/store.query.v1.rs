@@ -9414,7 +9414,7 @@ pub const __REDUCE_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::bu
     from_json: ::buffa::type_registry::any_from_json::<ReduceRequest>,
     is_wkt: false,
 };
-/// One range of a ReduceMany request. `start` and `end` mean what they mean in
+/// One range of a ReduceMany request. `start` and `end` are inclusive, as in
 /// `ReduceRequest`.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
@@ -9591,13 +9591,16 @@ pub const __REDUCE_MANY_RANGE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = :
     is_wkt: false,
 };
 /// ReduceMany runs one reduction per range, all at one sequence number. Several
-/// ranges can share one params entry, so the params are sent once.
+/// ranges can share one params entry, so the params are sent once. Every params
+/// entry must be used by at least one range.
 ///
 /// Results stream back in request order: every result of range 0, then of
-/// range 1, and so on. A range with scalar params reports exactly one result.
-/// A range with grouped params may spread its groups over several results and
-/// frames, and reports one result with no groups when it has none. A range is
-/// complete when a later range reports or the stream ends.
+/// range 1, and so on, never interleaved. One frame can hold results of several
+/// ranges. A range with scalar params reports exactly one result. A range with
+/// grouped params may spread its groups over several results and frames, and
+/// reports one result with no groups when it has none. A range is complete when
+/// a later range reports or the stream ends without an error. After an error,
+/// the last range reported may be missing groups.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -10030,9 +10033,11 @@ pub struct ReduceManyFrame {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub results: ::buffa::alloc::vec::Vec<ReduceManyResult>,
-    /// The sequence number is the same in every frame. The metadata reflects the
-    /// query after this frame's results were computed. For a successful stream,
-    /// the last detail observed by the client contains the final metadata summary.
+    /// The sequence number is the same in every frame. The metadata covers the
+    /// request's reads so far, which can include ranges after this frame's, since
+    /// several reductions run at once. For a successful stream, the last detail
+    /// observed by the client contains the final metadata summary. The metadata
+    /// can be empty.
     ///
     /// Field 2: `detail`
     #[serde(
@@ -25091,7 +25096,7 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// One range of a ReduceMany request. `start` and `end` mean what they mean in
+        /// One range of a ReduceMany request. `start` and `end` are inclusive, as in
         /// `ReduceRequest`.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceManyRangeView<'a> {
@@ -25424,13 +25429,16 @@ pub mod __buffa {
             }
         }
         /// ReduceMany runs one reduction per range, all at one sequence number. Several
-        /// ranges can share one params entry, so the params are sent once.
+        /// ranges can share one params entry, so the params are sent once. Every params
+        /// entry must be used by at least one range.
         ///
         /// Results stream back in request order: every result of range 0, then of
-        /// range 1, and so on. A range with scalar params reports exactly one result.
-        /// A range with grouped params may spread its groups over several results and
-        /// frames, and reports one result with no groups when it has none. A range is
-        /// complete when a later range reports or the stream ends.
+        /// range 1, and so on, never interleaved. One frame can hold results of several
+        /// ranges. A range with scalar params reports exactly one result. A range with
+        /// grouped params may spread its groups over several results and frames, and
+        /// reports one result with no groups when it has none. A range is complete when
+        /// a later range reports or the stream ends without an error. After an error,
+        /// the last range reported may be missing groups.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceManyRequestView<'a> {
             /// Field 1: `params`
@@ -26222,9 +26230,11 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::ReduceManyResultView<'a>,
             >,
-            /// The sequence number is the same in every frame. The metadata reflects the
-            /// query after this frame's results were computed. For a successful stream,
-            /// the last detail observed by the client contains the final metadata summary.
+            /// The sequence number is the same in every frame. The metadata covers the
+            /// request's reads so far, which can include ranges after this frame's, since
+            /// several reductions run at once. For a successful stream, the last detail
+            /// observed by the client contains the final metadata summary. The metadata
+            /// can be empty.
             ///
             /// Field 2: `detail`
             pub detail: ::buffa::MessageFieldView<
@@ -26543,9 +26553,11 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().results
             }
-            /// The sequence number is the same in every frame. The metadata reflects the
-            /// query after this frame's results were computed. For a successful stream,
-            /// the last detail observed by the client contains the final metadata summary.
+            /// The sequence number is the same in every frame. The metadata covers the
+            /// request's reads so far, which can include ranges after this frame's, since
+            /// several reductions run at once. For a successful stream, the last detail
+            /// observed by the client contains the final metadata summary. The metadata
+            /// can be empty.
             ///
             /// Field 2: `detail`
             #[must_use]

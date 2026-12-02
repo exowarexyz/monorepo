@@ -389,6 +389,17 @@ pub fn validate_reduce_many_request(
             ));
         }
     }
+    // Every params entry must be used, so the server plans nothing it will not run.
+    let mut used = vec![false; request.params.len()];
+    for range in request.ranges.iter() {
+        used[range.params as usize] = true;
+    }
+    if let Some(index) = used.iter().position(|used| !used) {
+        return Err(reduce_many_params_error(
+            index,
+            "no range uses these params",
+        ));
+    }
     Ok(())
 }
 
@@ -844,13 +855,19 @@ mod tests {
     #[test]
     fn reduce_many_rejects_empty_and_over_cap_lists() {
         let range = exoware_proto::query::ReduceManyRange::default();
-        let error = validate_reduce_many(vec![], vec![range.clone()]).unwrap_err();
+        let error = validate_reduce_many(vec![], vec![range]).unwrap_err();
         assert_eq!(reason(&error), "INVALID_BATCH");
         let error = validate_reduce_many(vec![count_params()], vec![]).unwrap_err();
         assert_eq!(reason(&error), "INVALID_BATCH");
 
         let params = vec![count_params(); MAX_REDUCE_MANY_PARAMS];
-        let ranges = vec![range; MAX_REDUCE_MANY_RANGES];
+        // Every params entry must be used.
+        let ranges = (0..MAX_REDUCE_MANY_RANGES)
+            .map(|index| exoware_proto::query::ReduceManyRange {
+                params: (index % MAX_REDUCE_MANY_PARAMS) as u32,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
         validate_reduce_many(params.clone(), ranges.clone()).expect("both caps are allowed");
         let mut over = params.clone();
         over.push(count_params());
@@ -877,6 +894,20 @@ mod tests {
         };
         let error = validate_reduce_many(vec![count_params()], vec![outside]).unwrap_err();
         assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
+
+        let error = validate_reduce_many(
+            vec![count_params(), count_params()],
+            vec![Default::default()],
+        )
+        .unwrap_err();
+        assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
+        let violation = &exoware_proto::decode_connect_error(&error)
+            .unwrap()
+            .bad_request
+            .unwrap()
+            .field_violations[0];
+        assert_eq!(violation.field, "params[1]");
+        assert_eq!(violation.description, "no range uses these params");
 
         let oversized = exoware_proto::query::ReduceManyRange {
             start: vec![0u8; 255],

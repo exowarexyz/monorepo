@@ -81,8 +81,9 @@ const REDUCE_FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 // bound times the subscriber count. Engines stay responsible for protecting
 // their own read path (for example via caching or request collapsing).
 const SUBSCRIBE_GET_BATCH_LOOKAHEAD: usize = 8;
-/// Default for [`QueryState::with_reduce_many_concurrency`]. Each running reduction can hold a
-/// 16 MiB input batch plus its group state.
+/// Default for [`QueryState::with_reduce_many_concurrency`]. It is higher than RangeMany's
+/// four live pulls because each slot does a whole reduction (reading, extracting and
+/// aggregating a range), not one cursor pull, so it sets the request's CPU parallelism.
 const REDUCE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 pub(crate) fn query_detail(sequence_number: u64, extra: QueryExtra) -> Detail {
@@ -337,7 +338,8 @@ impl<Q> QueryState<Q> {
 
     /// Sets how many reductions of one ReduceMany request run at once (default 16). Each
     /// holds its own input batch and group state, so one request can use this many times
-    /// the memory and CPU of one Reduce request.
+    /// the CPU and group-state memory of one Reduce request. With a finite memory pool the
+    /// input batch budget is split across them.
     pub const fn with_reduce_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
         self.reduce_many_concurrency = concurrency;
         self
@@ -712,7 +714,8 @@ where
             request.min_sequence_number,
             self.state.query.current_sequence(),
         )?;
-        // Plan every params before opening a snapshot, so bad params fail first.
+        // Plan every params before opening a snapshot, so bad params fail first. Validation
+        // checked that a range uses each one.
         let plans = request
             .params
             .iter()
@@ -3814,19 +3817,23 @@ mod tests {
                 .collect(),
         );
         let connect = QueryConnect::new(QueryState::new(engine.clone()));
-        let range = |start: &[u8], end: &[u8]| exoware_proto::query::ReduceManyRange {
+        let range = |start: &[u8], end: &[u8], params| exoware_proto::query::ReduceManyRange {
             start: start.to_vec(),
             end: end.to_vec(),
+            params,
             ..Default::default()
         };
+        // The second params counts twice, so each result shows which params it used.
+        let mut count_twice = count_all_params();
+        count_twice.reducers.push(count_twice.reducers[0].clone());
         let bytes = exoware_proto::query::ReduceManyRequest {
-            params: vec![count_all_params()],
+            params: vec![count_all_params(), count_twice],
             // The first range repeats, as SQL sends a job's ranges once per job.
             ranges: vec![
-                range(b"a", b"c"),
-                range(b"x", b"z"),
-                range(b"c", b""),
-                range(b"a", b"c"),
+                range(b"a", b"c", 0),
+                range(b"x", b"z", 1),
+                range(b"c", b"", 0),
+                range(b"a", b"c", 1),
             ],
             ..Default::default()
         }
@@ -3848,13 +3855,23 @@ mod tests {
                     .view(),
                 )
                 .unwrap();
-                counts.push((result.range, response.results[0].value.clone()));
+                let values = response
+                    .results
+                    .into_iter()
+                    .map(|result| result.value)
+                    .collect::<Vec<_>>();
+                counts.push((result.range, values));
             }
         }
         let count = |n| Some(KvReducedValue::UInt64(n));
         assert_eq!(
             counts,
-            [(0, count(3)), (1, count(0)), (2, count(2)), (3, count(3))]
+            [
+                (0, vec![count(3)]),
+                (1, vec![count(0), count(0)]),
+                (2, vec![count(2)]),
+                (3, vec![count(3), count(3)]),
+            ]
         );
         assert_eq!(engine.state.lock().unwrap().query_calls[3], 1);
     }
@@ -3873,7 +3890,13 @@ mod tests {
         };
         let bytes = exoware_proto::query::ReduceManyRequest {
             params: vec![count_all_params(), sum_without_expr],
-            ranges: vec![Default::default()],
+            ranges: vec![
+                Default::default(),
+                exoware_proto::query::ReduceManyRange {
+                    params: 1,
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         }
         .encode_to_vec();

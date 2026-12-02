@@ -397,6 +397,9 @@ struct Fixture {
     servers: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// Worker threads of the multi-thread fixture, fixed so runs on different machines compare.
+const MULTI_THREAD_WORKERS: usize = 8;
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         for server in &self.servers {
@@ -406,11 +409,29 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
+    /// Client and in-process server on one runtime thread, so profiles see every allocation.
     fn new() -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        Self::on(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// Client and server on a multi-thread runtime, as in production binaries. The Store then
+    /// runs Reduce requests and ReduceMany reductions on several cores.
+    fn multi_thread() -> Self {
+        Self::on(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(MULTI_THREAD_WORKERS)
+                .enable_all()
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn on(runtime: tokio::runtime::Runtime) -> Self {
         let backend = Arc::new(Backend::default());
         let traffic = backend.traffic.clone();
         let app = Router::new()
@@ -625,6 +646,33 @@ fn read_path_perf(c: &mut Criterion) {
             },
         );
     }
+    // Pushed aggregates again on a multi-thread runtime, where the Store's reductions use
+    // several cores. The single-thread numbers above count per-request work only.
+    let multi_thread = Fixture::multi_thread();
+    for (name, sql, expected_rows) in cases.iter().filter(|(name, _, _)| {
+        [
+            "aggregate_fused",
+            "aggregate_scalar",
+            "aggregate_grouped",
+            "aggregate_float_ranges",
+            "aggregate_grouped_ranges",
+            "aggregate_filtered_jobs",
+            "aggregate_seeded_jobs",
+            "aggregate_points_257",
+        ]
+        .contains(name)
+    }) {
+        let plan = multi_thread.plan(sql);
+        assert_eq!(multi_thread.execute(plan.clone()), *expected_rows, "{name}");
+        c.bench_with_input(
+            BenchmarkId::new("exoware_sql_execution_mt", name),
+            &plan,
+            |b, plan| {
+                b.iter(|| assert_eq!(multi_thread.execute(plan.clone()), *expected_rows));
+            },
+        );
+    }
+    drop(multi_thread);
     c.bench_function("exoware_sql_end_to_end_index_scan", |b| {
         b.iter(|| assert_eq!(fixture.execute(fixture.plan(&cases[0].1)), 1000));
     });

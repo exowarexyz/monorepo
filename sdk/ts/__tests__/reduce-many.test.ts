@@ -10,6 +10,9 @@ import {
     type ReduceManyFrame,
     type ReduceManyRequest,
 } from '../src/gen/ts/store/v1/query_pb';
+import { Code } from '@connectrpc/connect';
+import { HttpError } from '../src/error';
+import { MAX_REDUCE_MANY_PARAMS, MAX_REDUCE_MANY_RANGES } from '../src/limits';
 import { PrefixedStoreClient, ReadSession, StoreKeyPrefix, type ReduceRangeSpec } from '../src/store';
 
 const count = create(ReduceParamsSchema, { reducers: [{ op: RangeReduceOp.COUNT_ALL }] });
@@ -90,13 +93,29 @@ test.each([
     );
 });
 
-test('rangeReduceMany rejects a range naming missing params before sending', async () => {
+test.each([
+    ['a range naming missing params', [count], [{ params: 1 }], 'names params 1'],
+    ['params no range uses', [count, count], [{ params: 0 }], 'no range uses params 1'],
+    ['no params', [], [{ params: 0 }], 'between 1 and 4096 params'],
+    ['too many params', new Array(MAX_REDUCE_MANY_PARAMS + 1).fill(count), [{ params: 0 }], 'got 4097'],
+    ['no ranges', [count], [], 'between 1 and 65536 ranges'],
+    ['too many ranges', [count], new Array(MAX_REDUCE_MANY_RANGES + 1).fill({ params: 0 }), 'got 65537'],
+])('rangeReduceMany rejects %s before sending', async (_name, params, specs, message) => {
     const reduceMany = jest.fn();
     const client = clientWithReduceMany(reduceMany);
-    await expect(
-        drain(new PrefixedStoreClient(client).rangeReduceMany([count], [{ params: 1 }])),
-    ).rejects.toThrow('names params 1');
+    const call = drain(new PrefixedStoreClient(client).rangeReduceMany(params, specs as ReduceRangeSpec[]));
+    await expect(call).rejects.toThrow(RangeError);
+    await expect(call).rejects.toThrow(message);
     expect(reduceMany).not.toHaveBeenCalled();
+});
+
+test('rangeReduceMany checks a frame before observing its sequence', async () => {
+    const client = clientWithReduceMany(async function* () {
+        yield frame([grouped(1)], 50n);
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client), 5n);
+    await expect(drain(session.rangeReduceMany([count, countByKey], ranges))).rejects.toThrow('out of order');
+    expect(session.evaluatedSequence()).not.toBe(50n);
 });
 
 function response(frames: ReduceManyFrame[], code?: string): Response {
@@ -129,11 +148,72 @@ test('rangeReduceMany retries before its first frame and never after it', async 
             for await (const result of new PrefixedStoreClient(client).rangeReduceMany([count, countByKey], ranges)) {
                 received.push(result);
             }
-        })()).rejects.toThrow();
+        })()).rejects.toThrow(expect.objectContaining({ connectCode: Code.Unavailable }));
         expect(received).toEqual([frame([scalar(0)])]);
         expect(requests).toHaveLength(2);
         expect(requests[1]).toEqual(requests[0]);
     } finally {
         fetch.mockRestore();
     }
+});
+
+function fetchResponses(responses: Response[]): { requests: unknown[]; restore: () => void } {
+    const requests: unknown[] = [];
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        requests.push(init?.body);
+        const next = responses.shift();
+        if (next === undefined) throw new Error('unexpected request');
+        return next;
+    });
+    return { requests, restore: () => fetch.mockRestore() };
+}
+
+function retryingClient(maxAttempts: number): StoreClient {
+    return new StoreClient('http://reduce-many.test', {
+        token: '',
+        useBinaryFormat: true,
+        retry: { maxAttempts, initialBackoffMs: 0, maxBackoffMs: 0 },
+    });
+}
+
+test('rangeReduceManyResults retries the whole request after results, with the latest floor', async () => {
+    const { requests, restore } = fetchResponses([
+        response([frame([scalar(0)], 47n)], 'unavailable'),
+        response([frame([scalar(0), scalar(1)], 48n)]),
+    ]);
+    try {
+        const session = ReadSession.monotonic(new PrefixedStoreClient(retryingClient(3)), 5n);
+        const results = await session.rangeReduceManyResults([count], [{ params: 0 }, { params: 0 }]);
+        expect(results.map((range) => range.map((result) => result.value?.value.value))).toEqual([[3n], [3n]]);
+        expect(requests).toHaveLength(2);
+        const floors = requests.map((body) => {
+            const bytes = body as Uint8Array;
+            return fromBinary(ReduceManyRequestSchema, bytes.subarray(5)).minSequenceNumber;
+        });
+        expect(floors).toEqual([5n, 47n]);
+        expect(session.evaluatedSequence()).toBe(48n);
+    } finally {
+        restore();
+    }
+});
+
+test('rangeReduceManyResults shares one attempt budget with opening the stream', async () => {
+    // Two attempts in all. The retry interceptor must not retry each open as well.
+    const { requests, restore } = fetchResponses([response([], 'unavailable'), response([], 'unavailable')]);
+    try {
+        const call = new PrefixedStoreClient(retryingClient(2)).rangeReduceManyResults([count], [{ params: 0 }]);
+        await expect(call).rejects.toBeInstanceOf(HttpError);
+        await expect(call).rejects.toThrow(expect.objectContaining({ connectCode: Code.Unavailable }));
+        expect(requests).toHaveLength(2);
+    } finally {
+        restore();
+    }
+});
+
+test('rangeReduceManyResults rejects grouped params', async () => {
+    const reduceMany = jest.fn();
+    await expect(
+        new PrefixedStoreClient(clientWithReduceMany(reduceMany)).rangeReduceManyResults([countByKey], [{ params: 0 }]),
+    ).rejects.toThrow('grouped reductions');
+    expect(reduceMany).not.toHaveBeenCalled();
 });

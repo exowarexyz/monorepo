@@ -1751,6 +1751,9 @@ mod tests {
 
         #[derive(Clone, Default)]
         struct OverflowReduceTransport {
+            /// HTTP requests sent.
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            /// One per range, each with its range's params.
             requests: Arc<Mutex<Vec<exoware_sdk::query::ReduceRequest>>>,
         }
 
@@ -1774,7 +1777,9 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                    // One recorded Reduce per range, each with its range's params.
+                    transport
+                        .calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let ranges = crate::tests::decode_reduce_many_request(&body);
                     transport
                         .requests
@@ -1835,19 +1840,24 @@ mod tests {
                                 ..Default::default()
                             }
                         })
-                        .collect();
-                    let response = exoware_sdk::query::ReduceManyFrame {
-                        results,
-                        detail: Some(exoware_sdk::query::Detail {
-                            sequence_number: 7,
+                        .collect::<Vec<_>>();
+                    // One frame per range, so the first range's partial reaches the final
+                    // aggregate on its own before the second overflows it.
+                    let mut body = Vec::new();
+                    for result in results {
+                        let frame = exoware_sdk::query::ReduceManyFrame {
+                            results: vec![result],
+                            detail: Some(exoware_sdk::query::Detail {
+                                sequence_number: 7,
+                                ..Default::default()
+                            })
+                            .into(),
                             ..Default::default()
-                        })
-                        .into(),
-                        ..Default::default()
-                    };
-                    let mut body = connectrpc::envelope::Envelope::data(response.encode_to_bytes())
-                        .encode()
-                        .to_vec();
+                        };
+                        body.extend_from_slice(
+                            &connectrpc::envelope::Envelope::data(frame.encode_to_bytes()).encode(),
+                        );
+                    }
                     body.extend_from_slice(
                         &connectrpc::envelope::Envelope::end_stream(Bytes::from_static(b"{}"))
                             .encode(),
@@ -1913,6 +1923,9 @@ mod tests {
         for aggregate in ["COUNT(*)", "AVG(value)"] {
             for grouped in [true, false] {
                 transport.requests.lock().unwrap().clear();
+                transport
+                    .calls
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
                 pool.reset_peak();
                 let (key, group_by) = if grouped {
                     ("category, ", " GROUP BY category")
@@ -1947,6 +1960,11 @@ mod tests {
                 }
                 {
                     let requests = transport.requests.lock().unwrap();
+                    assert_eq!(
+                        transport.calls.load(std::sync::atomic::Ordering::SeqCst),
+                        1,
+                        "{sql}"
+                    );
                     assert_eq!(requests.len(), 2, "{sql}: {requests:?}");
                     assert!(
                         requests[0].end < requests[1].start,
