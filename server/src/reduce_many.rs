@@ -9,7 +9,8 @@
 //! at once. A scalar reduction gives up its slot as soon as it has its one result, which then
 //! waits its turn, so a slow range does not stop later scalar ranges from running. A grouped
 //! reduction keeps its slot until its groups are sent, since unsent groups can be large.
-//! Without a multi-thread runtime, reductions are polled inline, one after another.
+//! Without a multi-thread runtime, or for a request with one range, reductions are polled
+//! inline, one after another.
 
 use crate::{
     connect::{query_detail, reduce_error},
@@ -249,7 +250,9 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
     concurrency: usize,
     target_bytes: usize,
 ) -> ReduceManyFrames {
-    let spawn = spawn_reductions();
+    // One range gains nothing from its own task, and the handoff costs a one-point
+    // aggregate about 10% on a multi-thread runtime.
+    let spawn = reductions.len() > 1 && spawn_reductions();
     let slots = Arc::new(Semaphore::new(concurrency));
     let starts = stream::iter(reductions.into_iter().enumerate())
         // Slots are taken in range order, so all held slots belong to the earliest unsent
