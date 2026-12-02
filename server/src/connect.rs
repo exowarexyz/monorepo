@@ -1528,6 +1528,8 @@ mod tests {
         range_eof_extra: QueryExtra,
         range_next_count: usize,
         range_batch_limit: Option<usize>,
+        /// Makes `range_scan_many` open one cursor fewer than asked.
+        range_many_drops_a_scan: bool,
         query_extra: QueryExtra,
         prune_policy_counts: Vec<usize>,
         put_error: Option<IngestError>,
@@ -1785,7 +1787,7 @@ mod tests {
         ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
             let mut state = self.state.lock().map_err(|e| e.to_string())?;
             state.query_calls[3] += 1;
-            let scans = ranges
+            let mut scans = ranges
                 .into_iter()
                 .map(|range| {
                     let mut rows = state
@@ -1805,7 +1807,10 @@ mod tests {
                         state.range_eof_extra.clone(),
                     )
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            if state.range_many_drops_a_scan {
+                scans.pop();
+            }
             Ok(RangeScanManyResult {
                 scans,
                 sequence_number: state.query_sequence.unwrap_or(state.current_sequence),
@@ -3913,6 +3918,22 @@ mod tests {
             "params[1]"
         );
         assert_eq!(engine.state.lock().unwrap().query_calls[3], 0);
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_a_backend_that_opens_the_wrong_number_of_scans() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.state.lock().unwrap().range_many_drops_a_scan = true;
+        let connect = QueryConnect::new(QueryState::new(engine));
+        let error = send_range_many(&connect, range_many_request_bytes(None, None))
+            .await
+            .expect_err("a missing scan is an internal error");
+        assert_eq!(error.code, connectrpc::ErrorCode::Internal);
+        assert!(error
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("0 range scans for 1 ranges"));
     }
 
     #[tokio::test]

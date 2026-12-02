@@ -424,7 +424,9 @@ message RangeRequest {
 // single frame with empty `results` and populated `detail`.
 message RangeFrame {
   repeated common.kv.v1.Entry results = 1;
-  // Carries the sequence number, the same in every frame.
+  // The sequence number is the same in every frame. The metadata reflects the
+  // query after this frame's rows have been read. For a successful stream,
+  // the last detail observed by the client contains the final metadata summary.
   Detail detail = 2;
 }
 

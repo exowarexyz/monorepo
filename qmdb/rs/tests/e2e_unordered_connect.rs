@@ -1674,6 +1674,37 @@ async fn test_unordered_get_many_at_batches_found_operations() {
         .collect::<Vec<_>>();
     assert_eq!(values, [Some(b"one".to_vec()), None, Some(b"two".to_vec())]);
 
+    // Past the RangeMany cap, keys split into one RangeMany (and its GetMany) per chunk
+    let mut keys = vec![missing; exoware_sdk::limits::MAX_RANGE_MANY_RANGES + 1];
+    keys[0] = source.alpha;
+    keys[exoware_sdk::limits::MAX_RANGE_MANY_RANGES] = source.beta;
+    let calls = store_calls(&query, async {
+        let values = client.get_many_at(tip, &keys, None).await?;
+        assert_eq!(values.len(), keys.len());
+        let found = values
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| Some((index, value.as_ref()?.key)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                (0, source.alpha),
+                (exoware_sdk::limits::MAX_RANGE_MANY_RANGES, source.beta)
+            ]
+        );
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        calls,
+        common::StoreCalls {
+            range_many: 2,
+            get_many: 2,
+            ..Default::default()
+        }
+    );
+
     // Misses do not consume an operation slot. Cross the 256-hit boundary by one.
     let mut keys = vec![missing; 1024];
     for key in keys.iter_mut().step_by(4) {
