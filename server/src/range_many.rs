@@ -20,7 +20,8 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Most cursor pulls in flight at once.
+/// Most cursor pulls in flight at once. A pull can return one row of up to `MAX_VALUE_LEN`
+/// whatever its byte budget, so this bounds the rows a response holds in memory.
 const MAX_SCAN_CONCURRENCY: usize = 4;
 
 /// Bytes counted per row beyond its key and value, for tags and length prefixes. An empty
@@ -38,8 +39,20 @@ enum Item {
     Empty { range: u32 },
 }
 
-/// One page pull, which hands its cursor back with the result.
-type Pull<S> = Pin<Box<dyn Future<Output = (u32, S, bool, Result<RangeScanBatch, String>)> + Send>>;
+/// A finished page pull.
+struct Pulled<S> {
+    /// Index of the cursor's range.
+    range: u32,
+    /// The cursor, handed back for its next pull.
+    scan: S,
+    /// Whether an earlier pull of this cursor returned rows.
+    had_rows: bool,
+    /// The page, or the cursor's error.
+    result: Result<RangeScanBatch, String>,
+}
+
+/// One page pull in flight.
+type Pull<S> = Pin<Box<dyn Future<Output = Pulled<S>> + Send>>;
 
 /// Pulls every cursor to its end, a bounded number at a time. A cursor has at most one pull
 /// in flight, so the rows of one range keep their order. A cursor drops when it reports EOF.
@@ -62,7 +75,12 @@ impl<S: RangeScan + 'static> Pulls<S> {
         let bytes = self.target_bytes / slots;
         self.active.push(Box::pin(async move {
             let result = scan.next_batch_bounded(rows, bytes).await;
-            (range, scan, had_rows, result)
+            Pulled {
+                range,
+                scan,
+                had_rows,
+                result,
+            }
         }));
     }
 
@@ -79,7 +97,12 @@ impl<S: RangeScan + 'static> Pulls<S> {
                 // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
                 self.launch(index as u32, scan, false, slots);
             }
-            let Some((range, scan, had_rows, result)) = ready!(self.active.poll_next_unpin(cx))
+            let Some(Pulled {
+                range,
+                scan,
+                had_rows,
+                result,
+            }) = ready!(self.active.poll_next_unpin(cx))
             else {
                 return Poll::Ready(None);
             };
@@ -454,6 +477,25 @@ mod tests {
         let frames = collect(scans, 4096, usize::MAX);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].as_ref().unwrap().results.len(), 10);
+    }
+
+    #[test]
+    fn an_empty_report_that_does_not_fit_goes_in_the_next_frame() {
+        let mut empty = script(vec![]);
+        empty.slow_eof = true;
+        // Row "a" counts 97 bytes, so the empty range's 16-byte report would pass the target.
+        let frames = collect(
+            vec![script(vec![batch(vec![row("a", 80)])]), empty],
+            10,
+            100,
+        );
+        let results = frames
+            .iter()
+            .flat_map(|frame| &frame.as_ref().unwrap().results)
+            .map(|result| (result.range, result.entries.len()))
+            .collect::<Vec<_>>();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(results, [(0, 1), (1, 0)]);
     }
 
     #[test]

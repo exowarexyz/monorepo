@@ -443,14 +443,15 @@ message RangeSpec {
 // any order. The rows of one range keep that range's order. A range with no
 // rows reports exactly once with empty `entries`, so every range appears in
 // at least one result and a caller can check that none was skipped. A range
-// is complete only when the stream ends.
+// is complete only when the stream ends. A frame is sent when it is full or
+// the stream ends, so the first frame may arrive only at the end.
 message RangeManyRequest {
   // The ranges to read. Results name them by their index here.
   repeated RangeSpec ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
   // Read a state at or after this sequence number.
   optional uint64 min_sequence_number = 2;
   // Maximum rows per frame across all ranges. An empty range's report counts
-  // as one row.
+  // as one row. The server caps this at 4,096.
   uint32 batch_size = 3 [(buf.validate.field).uint32.gt = 0];
 }
 

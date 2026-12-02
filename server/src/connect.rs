@@ -70,7 +70,7 @@ pub const MAX_CONNECTRPC_BODY_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_MESSAGE_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES: usize = 192 * 1024 * 1024;
 const RANGE_STREAM_MAX_FRAME_ROWS: usize = 4096;
-const REDUCE_FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
+const FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 // Per-subscription bound on concurrent subscribe log reads. Each slot can pin
 // a fully materialized batch (in flight, or completed but held for in-order
 // delivery), so server-wide memory and engine read pressure scale with this
@@ -652,7 +652,7 @@ where
         Ok(connectrpc::Response::stream(range_many_frames(
             result,
             batch_size,
-            REDUCE_FRAME_TARGET_BYTES,
+            FRAME_TARGET_BYTES,
         )))
     }
 
@@ -757,7 +757,7 @@ fn reduce_frames(
                 }
                 let group_bytes = group.encoded_len() as usize + 16;
                 if !response.groups.is_empty()
-                    && frame_bytes.saturating_add(group_bytes) > REDUCE_FRAME_TARGET_BYTES
+                    && frame_bytes.saturating_add(group_bytes) > FRAME_TARGET_BYTES
                 {
                     break;
                 }
@@ -3460,7 +3460,7 @@ mod tests {
         while let Some(frame) = frames.next().await {
             let frame = frame.unwrap();
             assert!(frame.groups.len() <= REDUCE_BATCH_ROWS);
-            assert!(frame.encoded_len() as usize <= REDUCE_FRAME_TARGET_BYTES);
+            assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
             assert_eq!(frame.detail.as_option().unwrap().sequence_number, 9);
             assert_eq!(
                 frame.detail.as_option().unwrap().extra["final_rows"].as_number(),
@@ -3504,7 +3504,7 @@ mod tests {
         let mut frame_count = 0;
         while let Some(frame) = frames.next().await {
             let frame = frame.unwrap();
-            assert!(frame.encoded_len() as usize <= REDUCE_FRAME_TARGET_BYTES);
+            assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
             count += frame.groups.len();
             frame_count += 1;
         }
@@ -3526,7 +3526,7 @@ mod tests {
             .unwrap();
         let mut frames = Box::pin(reduce_frames(execution));
         let frame = frames.next().await.unwrap().unwrap();
-        assert!(frame.encoded_len() as usize > REDUCE_FRAME_TARGET_BYTES);
+        assert!(frame.encoded_len() as usize > FRAME_TARGET_BYTES);
         assert!((frame.encoded_len() as usize) < MAX_CONNECTRPC_BODY_BYTES);
         let response =
             to_domain_reduce_response(connectrpc::StreamMessage::from_message(&frame).view())

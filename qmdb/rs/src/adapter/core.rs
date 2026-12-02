@@ -214,6 +214,18 @@ where
     Ok(values)
 }
 
+/// A requested key whose latest update was found.
+struct Hit<'a, F: Family> {
+    /// Position of the key in the input.
+    index: usize,
+    /// The requested key.
+    key: &'a [u8],
+    /// Location of the key's latest operation.
+    location: Location<F>,
+    /// Store key of that operation's row.
+    operation_key: Key,
+}
+
 /// [`get_many_at`] for at most [`MAX_RANGE_MANY_RANGES`] keys.
 async fn get_chunk_at<F, K, V, Q, R>(
     session: &ReadSession,
@@ -243,34 +255,40 @@ where
         .collect()
         .await?;
 
-    // Each found key, by input index, with its operation's location and row key.
     let mut hits = Vec::new();
     for (index, (key, rows)) in keys.iter().zip(rows).enumerate() {
         if let Some((row_key, _)) = rows.first() {
             let location = decode_update_location::<F>(row_key)?;
-            hits.push((
+            hits.push(Hit {
                 index,
-                key.as_ref(),
+                key: key.as_ref(),
                 location,
-                encode_operation_key(location),
-            ));
+                operation_key: encode_operation_key(location),
+            });
         }
     }
     let mut values: Vec<_> = keys.iter().map(|_| None).collect();
     let mut batches = stream::iter(hits.chunks(OPERATION_READ_BATCH_SIZE))
         .map(|hits| async move {
-            let keys = hits.iter().map(|(_, _, _, key)| key).collect::<Vec<_>>();
+            let keys = hits
+                .iter()
+                .map(|hit| &hit.operation_key)
+                .collect::<Vec<_>>();
             let operations = session.get_many(&keys, keys.len()).await?.collect().await?;
             Ok::<_, QmdbError>((hits, operations))
         })
         .buffered(OPERATION_READS_IN_FLIGHT);
     while let Some(batch) = batches.next().await {
         let (hits, operations) = batch?;
-        for (index, key, location, operation_key) in hits {
-            let op_bytes = operations.get(operation_key).ok_or_else(|| {
-                QmdbError::CorruptData(format!("missing operation row at location {location}"))
+        for hit in hits {
+            let op_bytes = operations.get(&hit.operation_key).ok_or_else(|| {
+                QmdbError::CorruptData(format!(
+                    "missing operation row at location {}",
+                    hit.location
+                ))
             })?;
-            values[*index] = Some(resolver.resolve_latest_value(*location, key, op_bytes)?);
+            values[hit.index] =
+                Some(resolver.resolve_latest_value(hit.location, hit.key, op_bytes)?);
         }
     }
     Ok(values)

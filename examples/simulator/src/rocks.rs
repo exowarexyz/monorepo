@@ -488,13 +488,13 @@ impl RocksRangeScanState {
     /// ```
     ///
     /// An empty `end` or `start` leaves that side of the range open, without a bound.
-    fn new(
-        snapshot: Arc<OwnedRocksSnapshot>,
-        start: Bytes,
-        end: Bytes,
-        limit: usize,
-        forward: bool,
-    ) -> Self {
+    fn new(snapshot: Arc<OwnedRocksSnapshot>, range: ScanRange) -> Self {
+        let ScanRange {
+            start,
+            end,
+            limit,
+            forward,
+        } = range;
         let mut options = ReadOptions::default();
         let mut checks_start = false;
         if forward {
@@ -621,13 +621,7 @@ impl RangeScan for RocksRangeScanCursor {
         };
         let (state, result) = tokio::task::spawn_blocking(move || {
             let mut scan = match state {
-                CursorState::Deferred(snapshot, range) => RocksRangeScanState::new(
-                    snapshot,
-                    range.start,
-                    range.end,
-                    range.limit,
-                    range.forward,
-                ),
+                CursorState::Deferred(snapshot, range) => RocksRangeScanState::new(snapshot, range),
                 CursorState::Open(scan) => scan,
             };
             let result = scan.next_batch(max_items, target_bytes);
@@ -7571,10 +7565,12 @@ mod tests {
                 let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
                 let mut scan = RocksRangeScanState::new(
                     Arc::new(snapshot),
-                    Bytes::from_static(start),
-                    Bytes::from_static(end),
-                    usize::MAX,
-                    forward,
+                    ScanRange {
+                        start: Bytes::from_static(start),
+                        end: Bytes::from_static(end),
+                        limit: usize::MAX,
+                        forward,
+                    },
                 );
 
                 // Pages of two rows, until a page comes back short.
@@ -7645,10 +7641,12 @@ mod tests {
                 let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
                 let mut scan = RocksRangeScanState::new(
                     Arc::new(snapshot),
-                    Bytes::from_static(b"a"),
-                    Bytes::from_static(b"e"),
-                    limit,
-                    forward,
+                    ScanRange {
+                        start: Bytes::from_static(b"a"),
+                        end: Bytes::from_static(b"e"),
+                        limit,
+                        forward,
+                    },
                 );
                 let read: Vec<(Bytes, Bytes)> = pages
                     .iter()
@@ -7876,10 +7874,12 @@ mod tests {
             let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
             let mut scan = RocksRangeScanState::new(
                 Arc::new(snapshot),
-                Bytes::from_static(b"m\0"),
-                Bytes::from_static(b"n"),
-                usize::MAX,
-                forward,
+                ScanRange {
+                    start: Bytes::from_static(b"m\0"),
+                    end: Bytes::from_static(b"n"),
+                    limit: usize::MAX,
+                    forward,
+                },
             );
             let mut expected = kept.to_vec();
             if !forward {

@@ -8650,7 +8650,8 @@ pub const __RANGE_SPEC_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa:
 /// any order. The rows of one range keep that range's order. A range with no
 /// rows reports exactly once with empty `entries`, so every range appears in
 /// at least one result and a caller can check that none was skipped. A range
-/// is complete only when the stream ends.
+/// is complete only when the stream ends. A frame is sent when it is full or
+/// the stream ends, so the first frame may arrive only at the end.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -8675,7 +8676,7 @@ pub struct RangeManyRequest {
     )]
     pub min_sequence_number: ::core::option::Option<u64>,
     /// Maximum rows per frame across all ranges. An empty range's report counts
-    /// as one row.
+    /// as one row. The server caps this at 4,096.
     ///
     /// Field 3: `batch_size`
     #[serde(
@@ -22864,7 +22865,8 @@ pub mod __buffa {
         /// any order. The rows of one range keep that range's order. A range with no
         /// rows reports exactly once with empty `entries`, so every range appears in
         /// at least one result and a caller can check that none was skipped. A range
-        /// is complete only when the stream ends.
+        /// is complete only when the stream ends. A frame is sent when it is full or
+        /// the stream ends, so the first frame may arrive only at the end.
         #[derive(Clone, Debug, Default)]
         pub struct RangeManyRequestView<'a> {
             /// The ranges to read. Results name them by their index here.
@@ -22879,7 +22881,7 @@ pub mod __buffa {
             /// Field 2: `min_sequence_number`
             pub min_sequence_number: ::core::option::Option<u64>,
             /// Maximum rows per frame across all ranges. An empty range's report counts
-            /// as one row.
+            /// as one row. The server caps this at 4,096.
             ///
             /// Field 3: `batch_size`
             pub batch_size: u32,
@@ -23197,7 +23199,7 @@ pub mod __buffa {
                 self.0.reborrow().min_sequence_number
             }
             /// Maximum rows per frame across all ranges. An empty range's report counts
-            /// as one row.
+            /// as one row. The server caps this at 4,096.
             ///
             /// Field 3: `batch_size`
             #[must_use]

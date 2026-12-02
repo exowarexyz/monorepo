@@ -85,7 +85,7 @@ export interface RangeSpec {
 }
 
 /** The collected rows of a `rangeMany` read. */
-export interface RangeManyResult {
+export interface RangeManyResponse {
     /** Sequence number every range was read at. */
     sequenceNumber: bigint;
     /** Each range's rows, indexed like the request. */
@@ -676,7 +676,7 @@ async function performRangeMany(
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
-): Promise<RangeManyResult> {
+): Promise<RangeManyResponse> {
     if (ranges.length === 0 || ranges.length > MAX_RANGE_MANY_RANGES) {
         throw new RangeError(`rangeMany needs between 1 and ${MAX_RANGE_MANY_RANGES} ranges, got ${ranges.length}`);
     }
@@ -1026,7 +1026,7 @@ export class ReadSession {
         ranges: RangeSpec[],
         batchSize: number = 4096,
         options?: CallOptions,
-    ): Promise<RangeManyResult> {
+    ): Promise<RangeManyResponse> {
         return performRangeMany(
             this.client,
             ranges,
@@ -1185,7 +1185,7 @@ export class PrefixedStoreClient {
         batchSize: number = 4096,
         minSequenceNumber?: bigint,
         options?: CallOptions,
-    ): Promise<RangeManyResult> {
+    ): Promise<RangeManyResponse> {
         return performRangeMany(
             this.client,
             ranges,
