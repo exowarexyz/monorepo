@@ -4,7 +4,6 @@ import { CookieJar, fetchWithCookieJar } from './cookies.js';
 import { environmentApiKey, resolveCredential, type Credential } from './credential.js';
 import { PrefixedStoreClient, type StoreKeyPrefix } from './store.js';
 import { normalizePutLimits, type PutLimits } from './limits.js';
-import { CALLER_RETRIES, RETRYABLE_CODES, retryBackoffDelay, sleep, type RetryConfig } from './retry.js';
 import { Service as IngestService } from './gen/ts/log/v1/ingest_pb.js';
 import { Service as PruneService } from './gen/ts/store/v1/prune_pb.js';
 import { Service as QueryService } from './gen/ts/store/v1/query_pb.js';
@@ -12,13 +11,31 @@ import { Service as RetentionService } from './gen/ts/log/v1/retention_pb.js';
 import { Service as StreamService } from './gen/ts/log/v1/stream_pb.js';
 import { ErrorInfoSchema, RetryInfoSchema } from './gen/ts/google/rpc/error_details_pb.js';
 
-export type { RetryConfig } from './retry.js';
+export type RetryConfig = {
+    maxAttempts: number;
+    initialBackoffMs: number;
+    maxBackoffMs: number;
+};
 
 const DEFAULT_RETRY_CONFIG: RetryConfig = {
     maxAttempts: 3,
     initialBackoffMs: 100,
     maxBackoffMs: 2000,
 };
+
+const RETRYABLE_CODES = new Set<Code>([
+    Code.Aborted,
+    Code.Unavailable,
+    Code.ResourceExhausted,
+]);
+
+function retryBackoffDelay(attempt: number, config: RetryConfig): number {
+    const exponent = Math.min(Math.max(attempt - 1, 0), 20);
+    const baseMs = config.initialBackoffMs * (1 << exponent);
+    const cappedMs = Math.min(baseMs, config.maxBackoffMs);
+    const jitter = cappedMs * (0.5 + 0.5 * Math.random());
+    return Math.round(jitter);
+}
 
 function putRetryHint(err: unknown): number | undefined {
     if (!(err instanceof ConnectError) || err.code !== Code.ResourceExhausted) return undefined;
@@ -105,9 +122,8 @@ function waitForPutRetry(delay: number, signal: AbortSignal, deadline: number | 
     });
 }
 
-// Reduce and ReduceMany retry until their first frame. Later frames are not retried here, so
-// a retry cannot duplicate results already handed out. Scalar ReduceMany reads retry the whole
-// request themselves (see CALLER_RETRIES).
+// Reduce and ReduceMany retry until their first frame. Later frames are not retried, so a
+// retry cannot duplicate results already handed out.
 function isReduce(method: unknown): boolean {
     return method === QueryService.method.reduce || method === QueryService.method.reduceMany;
 }
@@ -115,7 +131,6 @@ function isReduce(method: unknown): boolean {
 function makeRetryInterceptor(config: RetryConfig): Interceptor {
     const maxAttempts = Math.max(config.maxAttempts, 1);
     return (next) => async (req) => {
-        if (req.contextValues.get(CALLER_RETRIES)) return next(req);
         const isPut = req.service.typeName === IngestService.typeName && req.method.name === IngestService.method.put.name;
         const deadline = isPut ? putDeadline(req.header) : undefined;
         if (req.stream && isReduce(req.method)) {
@@ -181,7 +196,8 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                     err instanceof ConnectError &&
                     RETRYABLE_CODES.has(err.code)
                 ) {
-                    await sleep(retryBackoffDelay(attempt, config), req.signal);
+                    const delay = retryBackoffDelay(attempt, config);
+                    await new Promise((resolve) => setTimeout(resolve, delay));
                     attempt++;
                     continue;
                 }

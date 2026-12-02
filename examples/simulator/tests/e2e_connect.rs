@@ -14,7 +14,7 @@ use exoware_sdk::{
     prune_policy,
     selector::Selector as DomainSelector,
     PreferZstdHttpClient, PrefixedStoreClient, RangeMode, RangeReduceOp, RangeReduceParams,
-    RangeReducerSpec, RangeSpec, ReduceRange, RetryConfig, StoreClient, StoreKeyPrefix,
+    RangeReducerSpec, RangeSpec, ReduceRangeSpec, RetryConfig, StoreClient, StoreKeyPrefix,
 };
 use exoware_simulator::RocksStore;
 use futures::StreamExt;
@@ -416,7 +416,7 @@ async fn reduce_many_reduces_each_range_through_a_prefix() {
         })],
         ..count.clone()
     };
-    let range = |start: &[u8], end: &[u8], params: usize| ReduceRange {
+    let range = |start: &[u8], end: &[u8], params: usize| ReduceRangeSpec {
         start: key(start),
         end: key(end),
         params,

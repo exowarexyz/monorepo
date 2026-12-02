@@ -177,20 +177,21 @@ for that column.
 An aggregate sends every range of every job in one `ReduceMany` request through the
 query's read session, so all of its jobs read one Store sequence. Each job's params are
 sent once, and its ranges refer to them. Results come back in request order, job by
-job and range by range, and merge in that order. Only an aggregate past a request's
-caps (65,536 ranges or 4096 jobs) sends several requests, one after another. Each of
-those reads its own sequence, so such an aggregate can mix Store states.
+job and range by range, and merge in that order. Only an aggregate with more than
+65,536 ranges sends several requests, one after another. Each of those reads its own
+sequence, so such an aggregate can mix Store states. An aggregate with more than 4096
+jobs is an error.
 
 The Store decides how many ranges it reduces at once (16 by default on a multi-thread
 runtime, set with `QueryState::with_reduce_many_concurrency` in
 [`exoware-server`](../../server/README.md)), so `target_partitions` does not limit
-pushed reductions, and one aggregate runs on one Store server. Opening the request and
-reading its first frame are retried on transient errors. A scalar aggregate collects
-every result before using any, so it can retry the whole request after that too, but
-only when the Store became unavailable or aborted. A grouped aggregate hands groups to
-the final aggregate as they arrive, so it fails on an error after the first frame. When
-a range fails, the Store stops starting new ranges, and the query fails once the ranges
-before it have been sent.
+pushed reductions, and one aggregate runs on one Store server. The Store sends a
+response frame when it holds 4096 results or groups or about 16 MiB, or when the last
+range ends. Opening the request and reading its first frame are retried on transient
+errors, so an aggregate whose results fit one frame is retried as a whole. A larger one
+fails on an error after its first frame. The Store client's request timeout covers the
+wait for the first frame, which for a one-frame aggregate is the whole aggregate. When a
+range fails, the query fails once the ranges before it have finished.
 
 Workers stream completed groups in batches, and the coordinator's final aggregate uses
 the query's memory pool and spill configuration. Both stages keep groups in memory by

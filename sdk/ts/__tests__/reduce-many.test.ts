@@ -10,9 +10,7 @@ import {
     type ReduceManyFrame,
     type ReduceManyRequest,
 } from '../src/gen/ts/store/v1/query_pb';
-import { Code, createContextValues } from '@connectrpc/connect';
-import { CALLER_RETRIES } from '../src/retry';
-import { HttpError } from '../src/error';
+import { Code } from '@connectrpc/connect';
 import { MAX_REDUCE_MANY_PARAMS, MAX_REDUCE_MANY_RANGES } from '../src/limits';
 import { PrefixedStoreClient, ReadSession, StoreKeyPrefix, type ReduceRangeSpec } from '../src/store';
 
@@ -96,7 +94,6 @@ test.each([
 
 test.each([
     ['a range naming missing params', [count], [{ params: 1 }], 'names params 1'],
-    ['params no range uses', [count, count], [{ params: 0 }], 'no range uses params 1'],
     ['no params', [], [{ params: 0 }], 'between 1 and 4096 params'],
     ['too many params', new Array(MAX_REDUCE_MANY_PARAMS + 1).fill(count), [{ params: 0 }], 'got 4097'],
     ['no ranges', [count], [], 'between 1 and 65536 ranges'],
@@ -153,144 +150,6 @@ test('rangeReduceMany retries before its first frame and never after it', async 
         expect(received).toEqual([frame([scalar(0)])]);
         expect(requests).toHaveLength(2);
         expect(requests[1]).toEqual(requests[0]);
-    } finally {
-        fetch.mockRestore();
-    }
-});
-
-function fetchResponses(responses: Response[]): { requests: unknown[]; restore: () => void } {
-    const requests: unknown[] = [];
-    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-        requests.push(init?.body);
-        const next = responses.shift();
-        if (next === undefined) throw new Error('unexpected request');
-        return next;
-    });
-    return { requests, restore: () => fetch.mockRestore() };
-}
-
-function retryingClient(maxAttempts: number): StoreClient {
-    return new StoreClient('http://reduce-many.test', {
-        token: '',
-        useBinaryFormat: true,
-        retry: { maxAttempts, initialBackoffMs: 0, maxBackoffMs: 0 },
-    });
-}
-
-test('rangeReduceManyResults retries the whole request after results, with the latest floor', async () => {
-    const { requests, restore } = fetchResponses([
-        response([frame([scalar(0)], 47n)], 'unavailable'),
-        response([frame([scalar(0), scalar(1)], 48n)]),
-    ]);
-    try {
-        const session = ReadSession.monotonic(new PrefixedStoreClient(retryingClient(3)), 5n);
-        const results = await session.rangeReduceManyResults([count], [{ params: 0 }, { params: 0 }]);
-        expect(results.map((range) => range.map((result) => result.value?.value.value))).toEqual([[3n], [3n]]);
-        expect(requests).toHaveLength(2);
-        const floors = requests.map((body) => {
-            const bytes = body as Uint8Array;
-            return fromBinary(ReduceManyRequestSchema, bytes.subarray(5)).minSequenceNumber;
-        });
-        expect(floors).toEqual([5n, 47n]);
-        expect(session.evaluatedSequence()).toBe(48n);
-    } finally {
-        restore();
-    }
-});
-
-test('rangeReduceManyResults shares one attempt budget with opening the stream', async () => {
-    // Two attempts in all. The retry interceptor must not retry each open as well.
-    const { requests, restore } = fetchResponses([response([], 'unavailable'), response([], 'unavailable')]);
-    try {
-        const call = new PrefixedStoreClient(retryingClient(2)).rangeReduceManyResults([count], [{ params: 0 }]);
-        await expect(call).rejects.toBeInstanceOf(HttpError);
-        await expect(call).rejects.toThrow(expect.objectContaining({ connectCode: Code.Unavailable }));
-        expect(requests).toHaveLength(2);
-    } finally {
-        restore();
-    }
-});
-
-test('rangeReduceManyResults rejects grouped params', async () => {
-    const reduceMany = jest.fn();
-    await expect(
-        new PrefixedStoreClient(clientWithReduceMany(reduceMany)).rangeReduceManyResults([countByKey], [{ params: 0 }]),
-    ).rejects.toThrow('grouped reductions');
-    expect(reduceMany).not.toHaveBeenCalled();
-});
-
-test('rangeReduceManyResults leaves the caller\'s context values unchanged', async () => {
-    const { restore } = fetchResponses([response([frame([scalar(0)])])]);
-    try {
-        const contextValues = createContextValues();
-        await new PrefixedStoreClient(retryingClient(3)).rangeReduceManyResults([count], [{ params: 0 }], undefined, {
-            contextValues,
-        });
-        // Otherwise every later call made with these values would skip retries.
-        expect(contextValues.get(CALLER_RETRIES)).toBe(false);
-    } finally {
-        restore();
-    }
-});
-
-test('rangeReduceManyResults does not rerun every range after results on an exhausted pool', async () => {
-    const { requests, restore } = fetchResponses([response([frame([scalar(0)])], 'resource_exhausted')]);
-    try {
-        const call = new PrefixedStoreClient(retryingClient(3)).rangeReduceManyResults(
-            [count],
-            [{ params: 0 }, { params: 0 }],
-        );
-        await expect(call).rejects.toThrow(expect.objectContaining({ connectCode: Code.ResourceExhausted }));
-        expect(requests).toHaveLength(1);
-    } finally {
-        restore();
-    }
-});
-
-test('rangeReduceManyResults stops waiting to retry once aborted', async () => {
-    const { restore } = fetchResponses([response([], 'unavailable')]);
-    try {
-        const client = new StoreClient('http://reduce-many.test', {
-            token: '',
-            useBinaryFormat: true,
-            retry: { maxAttempts: 3, initialBackoffMs: 60_000, maxBackoffMs: 60_000 },
-        });
-        const controller = new AbortController();
-        const started = performance.now();
-        const call = new PrefixedStoreClient(client).rangeReduceManyResults([count], [{ params: 0 }], undefined, {
-            signal: controller.signal,
-        });
-        setTimeout(() => controller.abort(), 20);
-        await expect(call).rejects.toThrow(expect.objectContaining({ connectCode: Code.Canceled }));
-        expect(performance.now() - started).toBeLessThan(5_000);
-    } finally {
-        restore();
-    }
-});
-
-test('rangeReduceManyResults applies timeoutMs to the whole call', async () => {
-    const requests: unknown[] = [];
-    // Each attempt fails with a retryable error after 60 ms.
-    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-        requests.push(init?.body);
-        await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(resolve, 60);
-            init?.signal?.addEventListener('abort', () => {
-                clearTimeout(timer);
-                reject(init.signal?.reason);
-            });
-        });
-        return response([], 'unavailable');
-    });
-    try {
-        const started = performance.now();
-        const call = new PrefixedStoreClient(retryingClient(5)).rangeReduceManyResults([count], [{ params: 0 }], undefined, {
-            timeoutMs: 100,
-        });
-        await expect(call).rejects.toBeInstanceOf(HttpError);
-        // Five attempts would take 300 ms if each had its own 100 ms.
-        expect(performance.now() - started).toBeLessThan(250);
-        expect(requests.length).toBeLessThanOrEqual(2);
     } finally {
         fetch.mockRestore();
     }

@@ -389,24 +389,22 @@ fn match_function(op: RangeReduceOp) -> Arc<AggregateUDF> {
     }
 }
 
-/// `extra` of the last input batch a Reduce read, which its frames carry. ReduceMany frames
-/// report request-wide stats instead and keep no slot.
-#[derive(Default)]
-pub(crate) struct ExtraSlot(Mutex<QueryExtra>);
-
-impl ExtraSlot {
-    fn set(&self, extra: QueryExtra) {
-        *self.0.lock().unwrap() = extra;
-    }
-
-    pub(crate) fn get(&self) -> QueryExtra {
-        self.0.lock().unwrap().clone()
-    }
+/// How a reduction reads its cursor.
+#[derive(Clone)]
+pub(crate) enum Input {
+    /// A Reduce. Its pages have no byte target, and the `extra` of the last page read is kept
+    /// here for the response frames.
+    Reduce(Arc<Mutex<QueryExtra>>),
+    /// One of this many ReduceMany reductions that can run at once. Input stays outside the
+    /// memory pool, so with a finite pool they split one Reduce's input budget, and each pulls
+    /// pages against its share. Raw and extracted input together then stay near what one
+    /// Reduce uses.
+    Shared(usize),
 }
 
 pub(crate) struct ReduceExecution {
     pub(crate) batches: SendableRecordBatchStream,
-    pub(crate) extra: Arc<ExtraSlot>,
+    pub(crate) extra: Arc<Mutex<QueryExtra>>,
     pub(crate) sequence_number: u64,
     pub(crate) group_count: usize,
     pub(crate) result_kinds: Vec<ResultKind>,
@@ -420,25 +418,17 @@ pub(crate) fn plan_reduce(
     Ok(Arc::new(ReducePlan::new(Arc::new(params), context)?))
 }
 
-/// Run `plan` over `scan`. Each input batch read records its `extra` in `extra`, if given.
-///
-/// `share` is `None` for a Reduce, which pulls cursor pages with no byte target. A ReduceMany
-/// reduction passes how many reductions can run at once. Input stays outside the memory
-/// pool, so with a finite pool its input budget is divided by that number, and it pulls
-/// cursor pages against that budget too, so raw and extracted input together stay near what
-/// one Reduce uses.
+/// Run `plan` over `scan`.
 pub(crate) fn run_reduce<S: RangeScan + 'static>(
     plan: &Arc<ReducePlan>,
     scan: S,
-    extra: Option<Arc<ExtraSlot>>,
-    share: Option<usize>,
+    input: Input,
     context: Arc<TaskContext>,
 ) -> Result<SendableRecordBatchStream, RangeError> {
     let partition = ReducePartition {
         scan: Mutex::new(Some(scan)),
         plan: plan.clone(),
-        extra,
-        share,
+        input,
     };
     let source = StreamingTableExec::try_new(
         plan.schema.clone(),
@@ -466,8 +456,8 @@ pub(crate) async fn execute_reduce<Q: Query>(
         .range_scan(start, end, usize::MAX, true)
         .await
         .map_err(RangeError::Backend)?;
-    let extra = Arc::new(ExtraSlot::default());
-    let batches = run_reduce(&plan, scan, Some(extra.clone()), None, context)?;
+    let extra = Arc::new(Mutex::new(QueryExtra::new()));
+    let batches = run_reduce(&plan, scan, Input::Reduce(extra.clone()), context)?;
     Ok(ReduceExecution {
         batches,
         extra,
@@ -480,8 +470,7 @@ pub(crate) async fn execute_reduce<Q: Query>(
 struct ReducePartition<S> {
     scan: Mutex<Option<S>>,
     plan: Arc<ReducePlan>,
-    extra: Option<Arc<ExtraSlot>>,
-    share: Option<usize>,
+    input: Input,
 }
 
 impl<S> fmt::Debug for ReducePartition<S> {
@@ -492,13 +481,11 @@ impl<S> fmt::Debug for ReducePartition<S> {
 
 struct InputState<S> {
     plan: Arc<ReducePlan>,
-    extra: Option<Arc<ExtraSlot>>,
+    input: Input,
     scan: S,
     pending: VecDeque<(Key, Bytes)>,
     extracted: Option<ExtractedReductionRow>,
     batch_bytes: usize,
-    /// Whether cursor pulls target `batch_bytes`.
-    bounded_pulls: bool,
 }
 
 impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
@@ -507,9 +494,13 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
     }
 
     fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let share = match self.input {
+            Input::Reduce(_) => 1,
+            Input::Shared(share) => share.max(1),
+        };
         let state = InputState {
             plan: self.plan.clone(),
-            extra: self.extra.clone(),
+            input: self.input.clone(),
             scan: self
                 .scan
                 .lock()
@@ -519,28 +510,26 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
             pending: VecDeque::new(),
             extracted: None,
             batch_bytes: match context.memory_pool().memory_limit() {
-                MemoryLimit::Finite(limit) => {
-                    (limit / 8 / self.share.unwrap_or(1).max(1)).clamp(1, REDUCE_BATCH_BYTES)
-                }
+                MemoryLimit::Finite(limit) => (limit / 8 / share).clamp(1, REDUCE_BATCH_BYTES),
                 MemoryLimit::Infinite => REDUCE_BATCH_BYTES,
                 _ => REDUCE_BATCH_BYTES,
             },
-            bounded_pulls: self.share.is_some(),
         };
         let stream = futures::stream::try_unfold(state, |mut state| async move {
             if state.pending.is_empty() && state.extracted.is_none() {
-                let batch = if state.bounded_pulls {
-                    state
-                        .scan
-                        .next_batch_bounded(REDUCE_BATCH_ROWS, state.batch_bytes)
-                        .await
-                } else {
-                    state.scan.next_batch(REDUCE_BATCH_ROWS).await
+                let batch = match &state.input {
+                    Input::Reduce(_) => state.scan.next_batch(REDUCE_BATCH_ROWS).await,
+                    Input::Shared(_) => {
+                        state
+                            .scan
+                            .next_batch_bounded(REDUCE_BATCH_ROWS, state.batch_bytes)
+                            .await
+                    }
                 }
                 .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
-                if let Some(extra) = &state.extra {
+                if let Input::Reduce(extra) = &state.input {
                     if !batch.extra.is_empty() || !batch.rows.is_empty() {
-                        extra.set(batch.extra);
+                        *extra.lock().unwrap() = batch.extra;
                     }
                 }
                 if batch.rows.is_empty() {
@@ -1898,7 +1887,7 @@ mod tests {
                 literal_bytes * outputs,
                 REDUCE_BATCH_BYTES,
                 context.clone(),
-                None,
+                Input::Reduce(Arc::default()),
             ));
         }
         let budget = 8 * 1024;
@@ -1925,11 +1914,17 @@ mod tests {
                 count / 8,
                 budget / 4,
                 context.clone(),
-                Some(4),
+                Input::Shared(4),
             ));
-            cases.push((params, count / 8, budget, context.clone(), None));
+            cases.push((
+                params,
+                count / 8,
+                budget,
+                context.clone(),
+                Input::Reduce(Arc::default()),
+            ));
         }
-        for (params, bytes_per_row, budget, context, share) in cases {
+        for (params, bytes_per_row, budget, context, input) in cases {
             let plan = Arc::new(ReducePlan::new(Arc::new(params), &context).unwrap());
             let partition = ReducePartition {
                 scan: Mutex::new(Some(Rows(vec![
@@ -1937,8 +1932,7 @@ mod tests {
                     REDUCE_BATCH_ROWS
                 ]))),
                 plan,
-                extra: None,
-                share,
+                input,
             };
             let mut stream = partition.execute(context.clone());
             let mut total_rows = 0;

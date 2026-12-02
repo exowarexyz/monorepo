@@ -824,110 +824,41 @@ impl PrefixedStoreClient {
             .await
     }
 
-    /// Prefixed params and encoded ranges of a `ReduceMany` request, built once for every
-    /// attempt.
-    fn reduce_many_request(
-        &self,
-        params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
-    ) -> Result<ReduceManyRequest, ClientError> {
-        let shapes = reduce_many_shapes(params, ranges)?;
-        let params = params
-            .iter()
-            .map(|params| {
-                Ok(proto_to_proto_reduce_params(
-                    self.prefix_reduce_params(params)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, ClientError>>()?;
-        let ranges = ranges
-            .iter()
-            .map(|range| {
-                let (start, end) = self.encode_store_range(&range.start, &range.end)?;
-                // `reduce_many_shapes` checked the index against at most
-                // MAX_REDUCE_MANY_PARAMS params.
-                Ok((start, end, range.params as u32))
-            })
-            .collect::<Result<Vec<_>, ClientError>>()?;
-        Ok(ReduceManyRequest {
-            params,
-            ranges,
-            shapes,
-        })
-    }
-
     pub(crate) async fn range_reduce_many_stream_internal(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
+        ranges: &[ReduceRangeSpec],
         options: QueryStreamReadOptions,
     ) -> Result<ReduceManyStream, ClientError> {
-        let request = self.reduce_many_request(params, ranges)?;
+        let shapes = reduce_many_shapes(params, ranges)?;
+        let request = ProtoReduceManyRequest {
+            params: params
+                .iter()
+                .map(|params| {
+                    Ok(proto_to_proto_reduce_params(
+                        self.prefix_reduce_params(params)?,
+                    ))
+                })
+                .collect::<Result<_, ClientError>>()?,
+            ranges: ranges
+                .iter()
+                .map(|range| {
+                    let (start, end) = self.encode_store_range(&range.start, &range.end)?;
+                    Ok(ProtoReduceManyRange {
+                        start: start.into(),
+                        end: end.into(),
+                        // `reduce_many_shapes` checked the index against at most
+                        // MAX_REDUCE_MANY_PARAMS params.
+                        params: range.params as u32,
+                        ..Default::default()
+                    })
+                })
+                .collect::<Result<_, ClientError>>()?,
+            ..Default::default()
+        };
         self.client
-            .range_reduce_many_stream_internal(
-                &request,
-                options,
-                self.client.retry_config.max_attempts,
-            )
+            .range_reduce_many_stream_internal(request, shapes, options)
             .await
-    }
-
-    /// Every frame of a scalar-only `ReduceMany` request. Scalar results are small and
-    /// nothing is handed out before the stream ends, so the whole request is retried on a
-    /// transient error at any point, as each one-frame scalar `Reduce` would be. One attempt
-    /// budget covers opening and reading. `options` runs before each attempt, so a retry
-    /// sends a session's latest floor.
-    pub(crate) async fn range_reduce_many_frames_internal(
-        &self,
-        params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
-        options: impl Fn() -> QueryStreamReadOptions,
-    ) -> Result<Vec<connectrpc::StreamMessage<proto_query::ReduceManyFrame>>, ClientError> {
-        if params.iter().any(|params| !params.group_by.is_empty()) {
-            return Err(ClientError::WireFormat(
-                "grouped reductions require range_reduce_many_stream".to_string(),
-            ));
-        }
-        let request = self.reduce_many_request(params, ranges)?;
-        let retry_config = self.client.retry_config;
-        let mut attempt = 1usize;
-        loop {
-            // Before the first frame, errors retry as for any query. After it, only errors
-            // that say the server went away retry, since a retry reruns every range and an
-            // error such as an exhausted memory pool would likely just happen again.
-            let (err, opened) = match self
-                .client
-                .range_reduce_many_stream_internal(&request, options(), 1)
-                .await
-            {
-                Ok(stream) => match futures::TryStreamExt::try_collect::<Vec<_>>(stream).await {
-                    Ok(frames) => return Ok(frames),
-                    Err(err) => (err, true),
-                },
-                Err(err) => (err, false),
-            };
-            let retry = err.rpc_error().filter(|rpc| {
-                attempt < retry_config.max_attempts
-                    && if opened {
-                        matches!(rpc.code, ErrorCode::Unavailable | ErrorCode::Aborted)
-                    } else {
-                        is_retryable_error(rpc)
-                    }
-            });
-            let Some(rpc) = retry else {
-                return Err(err);
-            };
-            let delay = retry_delay_for_error(rpc, attempt, retry_config);
-            tracing::debug!(
-                attempt,
-                max_attempts = retry_config.max_attempts,
-                code = rpc.code.as_str(),
-                delay_ms = delay.as_millis() as u64,
-                "store client retrying a scalar ReduceMany request",
-            );
-            tokio::time::sleep(delay).await;
-            attempt += 1;
-        }
     }
 
     pub(crate) async fn apply_prune_policies(
@@ -1404,7 +1335,7 @@ pub type ReduceStream =
 /// One range of a `ReduceMany` read. `start` and `end` are inclusive, and an empty `end` is
 /// unbounded above. `params` indexes the params sent with the ranges.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReduceRange {
+pub struct ReduceRangeSpec {
     pub start: Key,
     pub end: Key,
     pub params: usize,
@@ -1416,8 +1347,8 @@ pub struct ReduceRange {
 /// Each frame is checked against that order and against its range's params: a scalar range
 /// reports once with one result per reducer, and a grouped range reports groups only. A
 /// stream that ends before its last range reports is an error. Only opening the stream and
-/// receiving its first frame may be retried. Each later frame must arrive within the client's
-/// request timeout, or the stream ends with `DeadlineExceeded`, which is not retried.
+/// receiving its first frame may be retried. `exoware-server` sends a frame when it is full
+/// or the response ends, so a response that fits one frame is retried as a whole.
 pub type ReduceManyStream = BoxStream<
     'static,
     Result<connectrpc::StreamMessage<proto_query::ReduceManyFrame>, ClientError>,
@@ -1429,7 +1360,7 @@ type ReduceManyShape = Option<usize>;
 
 fn reduce_many_shapes(
     params: &[DomainRangeReduceParams],
-    ranges: &[ReduceRange],
+    ranges: &[ReduceRangeSpec],
 ) -> Result<Arc<[ReduceManyShape]>, ClientError> {
     if !(1..=limits::MAX_REDUCE_MANY_PARAMS).contains(&params.len()) {
         return Err(ClientError::WireFormat(format!(
@@ -1445,8 +1376,7 @@ fn reduce_many_shapes(
             ranges.len()
         )));
     }
-    let mut used = vec![false; params.len()];
-    let shapes = ranges
+    ranges
         .iter()
         .map(|range| {
             let params = params.get(range.params).ok_or_else(|| {
@@ -1456,45 +1386,9 @@ fn reduce_many_shapes(
                     params.len()
                 ))
             })?;
-            used[range.params] = true;
             Ok(params.group_by.is_empty().then_some(params.reducers.len()))
         })
-        .collect::<Result<Arc<[_]>, ClientError>>()?;
-    // The server rejects params no range uses.
-    if let Some(index) = used.iter().position(|used| !used) {
-        return Err(ClientError::WireFormat(format!(
-            "no range uses params {index}"
-        )));
-    }
-    Ok(shapes)
-}
-
-/// A `ReduceMany` request as every attempt sends it.
-struct ReduceManyRequest {
-    params: Vec<proto_query::ReduceParams>,
-    /// Encoded start, end and params index of each range.
-    ranges: Vec<(Key, Key, u32)>,
-    shapes: Arc<[ReduceManyShape]>,
-}
-
-impl ReduceManyRequest {
-    fn to_proto(&self, min_sequence_number: Option<u64>) -> ProtoReduceManyRequest {
-        ProtoReduceManyRequest {
-            params: self.params.clone(),
-            ranges: self
-                .ranges
-                .iter()
-                .map(|(start, end, params)| ProtoReduceManyRange {
-                    start: start.to_vec(),
-                    end: end.to_vec(),
-                    params: *params,
-                    ..Default::default()
-                })
-                .collect(),
-            min_sequence_number,
-            ..Default::default()
-        }
-    }
+        .collect()
 }
 
 /// Checks that `ReduceMany` results follow request order and each range's shape.
@@ -1565,14 +1459,19 @@ fn observe_reduce_many_sequence(
     }
 }
 
-/// Every scalar range's reducer results, indexed like the request. The frames passed the
-/// stream's order and shape checks, so each range has exactly one result.
-fn scalar_reduce_many_values(
-    frames: &[connectrpc::StreamMessage<proto_query::ReduceManyFrame>],
-    range_count: usize,
+/// Every range's reducer results of a scalar-only `ReduceMany` stream, indexed like the
+/// request. The stream checks order and shape, so each range has exactly one result.
+async fn scalar_reduce_many_results(
+    mut stream: ReduceManyStream,
+    params: &[DomainRangeReduceParams],
 ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
-    let mut ranges = Vec::with_capacity(range_count);
-    for frame in frames {
+    if params.iter().any(|params| !params.group_by.is_empty()) {
+        return Err(ClientError::WireFormat(
+            "grouped reductions require range_reduce_many_stream".to_string(),
+        ));
+    }
+    let mut ranges = Vec::new();
+    while let Some(frame) = stream.next().await.transpose()? {
         for result in frame.view().results.iter() {
             let values = result
                 .results
@@ -2160,10 +2059,7 @@ impl StoreClientBuilder {
     }
 
     /// Bounds unary calls and the opening of streaming calls across RPC transports.
-    /// `ReduceMany` streams also bound the gap between frames. A range reports only once its
-    /// reduction ends, so this roughly bounds how long one range can hold up the stream.
-    /// Overrides the timeout supplied by [`Self::balanced_http2_transport`], which applies
-    /// the same way when this is not set.
+    /// Overrides the timeout supplied by [`Self::balanced_http2_transport`].
     pub const fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
         self
@@ -2962,24 +2858,25 @@ impl StoreClient {
         )
     }
 
-    /// Physical `ReduceMany`. Opening the stream and reading its first frame get up to
-    /// `max_attempts` attempts. Each later frame must arrive within the client's RPC
-    /// timeout, so every range's reduction is bounded as a separate `Reduce` was.
+    /// Physical `ReduceMany`, with `request`'s params prefixed and ranges encoded.
     async fn range_reduce_many_stream_internal(
         &self,
-        request: &ReduceManyRequest,
+        request: ProtoReduceManyRequest,
+        shapes: Arc<[ReduceManyShape]>,
         options: QueryStreamReadOptions,
-        max_attempts: usize,
     ) -> Result<ReduceManyStream, ClientError> {
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
         let min_sequence_number = options.min_sequence_number;
         // As for Reduce: retry opening the stream and its first frame only.
         let (stream, first) = self
-            .send_with_attempts(max_attempts, || {
+            .send_with_retry(|| {
                 self.with_streaming_timeout(async {
                     let mut stream = client
-                        .reduce_many(request.to_proto(min_sequence_number))
+                        .reduce_many(ProtoReduceManyRequest {
+                            min_sequence_number,
+                            ..request.clone()
+                        })
                         .await?;
                     let first = stream
                         .message::<proto_query::ReduceManyFrame>()
@@ -2994,16 +2891,12 @@ impl StoreClient {
                 })
             })
             .await?;
-        let mut order = ReduceManyOrder {
-            shapes: request.shapes.clone(),
-            last: None,
-        };
+        let mut order = ReduceManyOrder { shapes, last: None };
         // Check a frame before its sequence moves a session's floor.
         order.check(first.view())?;
         let observed_sequence = options.observed_sequence;
         observe_reduce_many_sequence(observed_sequence.as_deref(), &first);
         let credential = self.credential;
-        let rpc_timeout = self.rpc_timeout;
         Ok(futures::stream::try_unfold(
             (stream, Some(first), order),
             move |(mut stream, first, mut order)| {
@@ -3012,18 +2905,10 @@ impl StoreClient {
                     if let Some(frame) = first {
                         return Ok(Some((frame, (stream, None, order))));
                     }
-                    let next = match rpc_timeout {
-                        Some(timeout) => tokio::time::timeout(timeout, stream.message())
-                            .await
-                            .unwrap_or_else(|_| {
-                                Err(ConnectError::deadline_exceeded(
-                                    "client-side deadline exceeded waiting for the next frame",
-                                ))
-                            }),
-                        None => stream.message().await,
-                    };
-                    let Some(frame) =
-                        next.map_err(|err| client_error_from_connect(err, credential))?
+                    let Some(frame) = stream
+                        .message()
+                        .await
+                        .map_err(|err| client_error_from_connect(err, credential))?
                     else {
                         order.finish()?;
                         return Ok(None);
@@ -3037,24 +2922,12 @@ impl StoreClient {
         .boxed())
     }
 
-    async fn send_with_retry<F, Fut, T>(&self, make_request: F) -> Result<T, ClientError>
+    async fn send_with_retry<F, Fut, T>(&self, mut make_request: F) -> Result<T, ClientError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, ConnectError>>,
     {
-        self.send_with_attempts(self.retry_config.max_attempts, make_request)
-            .await
-    }
-
-    async fn send_with_attempts<F, Fut, T>(
-        &self,
-        max_attempts: usize,
-        mut make_request: F,
-    ) -> Result<T, ClientError>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<T, ConnectError>>,
-    {
+        let max_attempts = self.retry_config.max_attempts;
         let mut attempt = 1usize;
         loop {
             match make_request().await {
@@ -3444,7 +3317,7 @@ impl<'a> Query<'a> {
     pub async fn range_reduce_many_stream(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
+        ranges: &[ReduceRangeSpec],
     ) -> Result<ReduceManyStream, ClientError> {
         self.c
             .range_reduce_many_stream_internal(params, ranges, QueryStreamReadOptions::default())
@@ -3456,7 +3329,7 @@ impl<'a> Query<'a> {
     pub async fn range_reduce_many_stream_with_min_sequence_number(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
+        ranges: &[ReduceRangeSpec],
         min_sequence_number: u64,
     ) -> Result<ReduceManyStream, ClientError> {
         self.c
@@ -3476,13 +3349,10 @@ impl<'a> Query<'a> {
     pub async fn range_reduce_many(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
+        ranges: &[ReduceRangeSpec],
     ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
-        let frames = self
-            .c
-            .range_reduce_many_frames_internal(params, ranges, QueryStreamReadOptions::default)
-            .await?;
-        scalar_reduce_many_values(&frames, ranges.len())
+        scalar_reduce_many_results(self.range_reduce_many_stream(params, ranges).await?, params)
+            .await
     }
 
     /// Like [`Self::range_reduce_many`], reading a store state at or after
@@ -3490,30 +3360,19 @@ impl<'a> Query<'a> {
     pub async fn range_reduce_many_with_min_sequence_number(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
+        ranges: &[ReduceRangeSpec],
         min_sequence_number: u64,
     ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
-        let frames = self
-            .c
-            .range_reduce_many_frames_internal(params, ranges, || QueryStreamReadOptions {
-                min_sequence_number: Some(min_sequence_number),
-                observed_sequence: None,
-            })
-            .await?;
-        scalar_reduce_many_values(&frames, ranges.len())
-    }
-
-    /// Every frame of a scalar-only `ReduceMany` request, checked like
-    /// [`Self::range_reduce_many_stream`] and held in memory until the response ends. Retried
-    /// like [`Self::range_reduce_many`].
-    pub async fn range_reduce_many_frames(
-        &self,
-        params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
-    ) -> Result<Vec<connectrpc::StreamMessage<proto_query::ReduceManyFrame>>, ClientError> {
-        self.c
-            .range_reduce_many_frames_internal(params, ranges, QueryStreamReadOptions::default)
-            .await
+        scalar_reduce_many_results(
+            self.range_reduce_many_stream_with_min_sequence_number(
+                params,
+                ranges,
+                min_sequence_number,
+            )
+            .await?,
+            params,
+        )
+        .await
     }
 }
 
@@ -3773,7 +3632,7 @@ impl ReadSession {
     pub async fn range_reduce_many_stream(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
+        ranges: &[ReduceRangeSpec],
     ) -> Result<ReduceManyStream, ClientError> {
         self.client
             .range_reduce_many_stream_internal(params, ranges, self.read_options())
@@ -3785,23 +3644,9 @@ impl ReadSession {
     pub async fn range_reduce_many(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
+        ranges: &[ReduceRangeSpec],
     ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
-        let frames = self.range_reduce_many_frames(params, ranges).await?;
-        scalar_reduce_many_values(&frames, ranges.len())
-    }
-
-    /// Every frame of a scalar-only `ReduceMany` request, checked like
-    /// [`Self::range_reduce_many_stream`] and held in memory until the response ends. Like
-    /// [`Self::range_reduce_many`], the whole request is retried on a transient error at any
-    /// point. Callers that decode frames themselves use this to skip a conversion.
-    pub async fn range_reduce_many_frames(
-        &self,
-        params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRange],
-    ) -> Result<Vec<connectrpc::StreamMessage<proto_query::ReduceManyFrame>>, ClientError> {
-        self.client
-            .range_reduce_many_frames_internal(params, ranges, || self.read_options())
+        scalar_reduce_many_results(self.range_reduce_many_stream(params, ranges).await?, params)
             .await
     }
 
@@ -4380,10 +4225,10 @@ mod tests {
         }
     }
 
-    fn reduce_ranges(params: &[usize]) -> Vec<ReduceRange> {
+    fn reduce_ranges(params: &[usize]) -> Vec<ReduceRangeSpec> {
         params
             .iter()
-            .map(|&params| ReduceRange {
+            .map(|&params| ReduceRangeSpec {
                 start: Bytes::from_static(b"a"),
                 end: Bytes::from_static(b"z"),
                 params,
@@ -4392,10 +4237,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reduce_many_prefixes_once_and_retries_scalar_reads_after_results() {
-        let unavailable = br#"{"error":{"code":"unavailable","message":"failed after results"}}"#;
+    async fn reduce_many_prefixes_once_and_retries_before_the_first_frame() {
+        let unavailable = br#"{"error":{"code":"unavailable","message":"retry open"}}"#;
         let transport = ReduceTransport::reduce_many([
-            reduce_body(&[count_many_frame(&[0], 47)], unavailable),
+            reduce_body::<proto_query::ReduceManyFrame>(&[], unavailable),
             reduce_body(
                 &[count_many_frame(&[0, 1], 48), count_many_frame(&[2], 48)],
                 b"{}",
@@ -4423,13 +4268,7 @@ mod tests {
         assert_eq!(results, [three.clone(), three.clone(), three]);
         assert_eq!(session.min_sequence_number(), Some(48));
         let requests = transport.requests.lock().unwrap();
-        assert_eq!(
-            requests.len(),
-            2,
-            "a scalar read retries after a result frame"
-        );
-        assert_eq!(requests[0].min_sequence_number, None);
-        assert_eq!(requests[1].min_sequence_number, Some(47));
+        assert_eq!(requests.len(), 2, "a failed open is retried");
         let mut shifted = sum_key;
         shift_reduce_params_key_offsets(b"tenant/".len(), &mut shifted).unwrap();
         assert_ne!(shifted, params[1]);
@@ -4546,112 +4385,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reduce_many_scalar_reads_share_one_attempt_budget() {
-        let unavailable = br#"{"error":{"code":"unavailable","message":"retry open"}}"#;
-        // max_attempts is 2. A third request would panic in the transport.
-        let transport = ReduceTransport::reduce_many([
-            reduce_body::<proto_query::ReduceManyFrame>(&[], unavailable),
-            reduce_body::<proto_query::ReduceManyFrame>(&[], unavailable),
-        ]);
-        let error = reduce_test_client(transport.clone())
-            .query()
-            .range_reduce_many(&[count_request()], &reduce_ranges(&[0]))
-            .await
-            .unwrap_err();
-        assert_eq!(error.rpc_code(), Some(ErrorCode::Unavailable));
-        assert_eq!(transport.requests.lock().unwrap().len(), 2);
-    }
-
-    fn frame_bytes(ranges: &[u32]) -> Bytes {
-        use buffa::Message;
-        connectrpc::envelope::Envelope::data(count_many_frame(ranges, 1).encode_to_bytes()).encode()
-    }
-
-    fn pending_reduce_client(
-        timeout: Duration,
-        retry: RetryConfig,
-    ) -> (
-        PrefixedStoreClient,
-        futures::channel::mpsc::UnboundedSender<
-            Result<http_body::Frame<Bytes>, std::convert::Infallible>,
-        >,
-    ) {
-        let (sender, receiver) = futures::channel::mpsc::unbounded();
-        // A second request would find no receiver and panic.
-        let transport = PendingReduceTransport {
-            receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
-        };
-        let client = StoreClient::builder()
-            .url("http://query.internal")
-            .retry_config(retry)
-            .request_timeout(timeout)
-            .client_transport(transport)
-            .build()
-            .unwrap()
-            .prefixed(StoreKeyPrefix::new("tenant/").unwrap());
-        (client, sender)
-    }
-
-    #[tokio::test]
-    async fn reduce_many_bounds_the_wait_for_each_frame() {
-        let (client, sender) =
-            pending_reduce_client(Duration::from_millis(100), RetryConfig::disabled());
-        sender
-            .unbounded_send(Ok(http_body::Frame::data(frame_bytes(&[0]))))
-            .unwrap();
-        let mut stream = client
-            .query()
-            .range_reduce_many_stream(&[count_request()], &reduce_ranges(&[0, 0, 0, 0]))
-            .await
-            .unwrap();
-        // Ranges 1 and 2 each take 60 ms, 120 ms in all: the timeout restarts per frame.
-        let slow = sender.clone();
-        tokio::spawn(async move {
-            for range in [1, 2] {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                slow.unbounded_send(Ok(http_body::Frame::data(frame_bytes(&[range]))))
-                    .unwrap();
-            }
-        });
-        for _ in 0..3 {
-            assert!(stream.next().await.unwrap().is_ok());
-        }
-        // Range 3 never arrives.
-        let error = tokio::time::timeout(Duration::from_secs(10), stream.next())
-            .await
-            .expect("the frame wait is bounded")
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.rpc_code(), Some(ErrorCode::DeadlineExceeded));
-        drop(sender);
-    }
-
-    #[tokio::test]
-    async fn reduce_many_scalar_reads_do_not_retry_a_frame_timeout() {
-        let (client, sender) = pending_reduce_client(
-            Duration::from_millis(50),
-            RetryConfig {
-                max_attempts: 3,
-                initial_backoff: Duration::ZERO,
-                max_backoff: Duration::ZERO,
-            },
-        );
-        sender
-            .unbounded_send(Ok(http_body::Frame::data(frame_bytes(&[0]))))
-            .unwrap();
-        let error = client
-            .query()
-            .range_reduce_many(&[count_request()], &reduce_ranges(&[0, 0]))
-            .await
-            .unwrap_err();
-        assert_eq!(error.rpc_code(), Some(ErrorCode::DeadlineExceeded));
-        drop(sender);
-    }
-
-    #[tokio::test]
-    async fn reduce_many_errors_after_results_reach_the_caller() {
+    async fn reduce_many_errors_after_the_first_frame_reach_the_caller() {
         let unavailable = br#"{"error":{"code":"unavailable","message":"after results"}}"#;
-        let exhausted = br#"{"error":{"code":"resource_exhausted","message":"pool exhausted"}}"#;
         // A stream hands its error to the caller and sends no second request.
         let transport =
             ReduceTransport::reduce_many([reduce_body(&[count_many_frame(&[0], 1)], unavailable)]);
@@ -4669,22 +4404,21 @@ mod tests {
         );
         assert_eq!(transport.requests.lock().unwrap().len(), 1);
 
-        // A scalar read reruns the whole request only when the server went away, so an
-        // exhausted pool after results is returned at once.
+        // So does a scalar read, which collects the same stream.
         let transport =
-            ReduceTransport::reduce_many([reduce_body(&[count_many_frame(&[0], 1)], exhausted)]);
+            ReduceTransport::reduce_many([reduce_body(&[count_many_frame(&[0], 1)], unavailable)]);
         let error = reduce_test_client(transport.clone())
             .query()
             .range_reduce_many(&[count_request()], &reduce_ranges(&[0, 0]))
             .await
             .unwrap_err();
-        assert_eq!(error.rpc_code(), Some(ErrorCode::ResourceExhausted));
+        assert_eq!(error.rpc_code(), Some(ErrorCode::Unavailable));
         assert_eq!(transport.requests.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn reduce_many_checks_caps_and_unused_params() {
-        let range = |params| ReduceRange {
+    fn reduce_many_checks_caps_and_params_indexes() {
+        let range = |params| ReduceRangeSpec {
             start: Bytes::new(),
             end: Bytes::new(),
             params,
@@ -4699,13 +4433,6 @@ mod tests {
         assert!(message(reduce_many_shapes(&params, &[range(0)])).contains("params"));
         let ranges = vec![range(0); limits::MAX_REDUCE_MANY_RANGES + 1];
         assert!(message(reduce_many_shapes(&[count_request()], &ranges)).contains("ranges"));
-        assert_eq!(
-            message(reduce_many_shapes(
-                &[count_request(), count_request()],
-                &[range(0)]
-            )),
-            "no range uses params 1"
-        );
         assert!(message(reduce_many_shapes(&[count_request()], &[range(1)])).contains("params 1"));
         let ranges = vec![range(0); limits::MAX_REDUCE_MANY_RANGES];
         assert_eq!(

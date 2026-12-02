@@ -4,7 +4,6 @@ import type { CallOptions } from '@connectrpc/connect';
 import type { StoreClient } from './client.js';
 import { credentialRemedy, withoutHtmlBody, type Credential } from './credential.js';
 import { HttpError } from './error.js';
-import { RETRYABLE_CODES, retryBackoffDelay, sleep, withCallerRetries } from './retry.js';
 import { PruneRequestSchema } from './gen/ts/store/v1/prune_pb.js';
 import type { Policy } from './gen/ts/store/v1/prune_pb.js';
 import {
@@ -41,7 +40,6 @@ import type {
     KvExpr,
     KvFieldRef,
     KvPredicate,
-    RangeReduceResult,
     RangeReducerSpec,
     ReduceManyFrame,
     ReduceParams,
@@ -802,21 +800,14 @@ async function* performReduceMany(
             `rangeReduceMany needs between 1 and ${MAX_REDUCE_MANY_RANGES} ranges, got ${ranges.length}`,
         );
     }
-    const used = new Array<boolean>(params.length).fill(false);
     // Reducers per scalar range, or undefined for a grouped one.
     const shapes = ranges.map((range) => {
         const entry = params[range.params];
         if (entry === undefined) {
             throw new RangeError(`range names params ${range.params}, but only ${params.length} were given`);
         }
-        used[range.params] = true;
         return entry.groupBy.length === 0 ? entry.reducers.length : undefined;
     });
-    // The server rejects params no range uses.
-    const unused = used.indexOf(false);
-    if (unused !== -1) {
-        throw new RangeError(`no range uses params ${unused}`);
-    }
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const req = create(ReduceManyRequestSchema, {
         params: params.map((entry) => prefixReduceParams(entry, prefix)),
@@ -876,76 +867,6 @@ async function* performReduceMany(
     }
     if (last !== ranges.length - 1) {
         throw new Error(`rangeReduceMany stream ended after ${last + 1} of ${ranges.length} ranges`);
-    }
-}
-
-/**
- * Every scalar range's results, indexed like `ranges`, from one ReduceMany request. Scalar results
- * are small and nothing is handed out before the response ends, so the whole request is retried,
- * as each one-frame scalar Reduce would be. Before the first frame the usual retryable errors
- * count. After it only `Unavailable` and `Aborted` do, since a retry reruns every range. One
- * attempt budget covers opening and reading, `options.timeoutMs` bounds the whole call, and
- * `minSequenceNumber` runs before each attempt so a retry sends a session's latest floor.
- */
-async function performScalarReduceMany(
-    client: StoreClient,
-    params: ReduceParams[],
-    ranges: ReduceRangeSpec[],
-    minSequenceNumber: () => bigint | undefined,
-    detailObserver?: DetailObserver,
-    prefix?: StoreKeyPrefix,
-    options?: CallOptions,
-): Promise<RangeReduceResult[][]> {
-    if (params.some((entry) => entry.groupBy.length !== 0)) {
-        throw new RangeError('grouped reductions require rangeReduceMany');
-    }
-    const config = client.retryConfig;
-    const maxAttempts = Math.max(config.maxAttempts, 1);
-    // The retry interceptor sends each attempt once, and the caller's values stay unchanged.
-    const contextValues = withCallerRetries(options?.contextValues);
-    const deadline = options?.timeoutMs !== undefined && options.timeoutMs > 0
-        ? performance.now() + options.timeoutMs
-        : undefined;
-    for (let attempt = 1; ; attempt++) {
-        const timeoutMs = deadline === undefined
-            ? options?.timeoutMs
-            : Math.max(1, Math.ceil(deadline - performance.now()));
-        let opened = false;
-        try {
-            const results: RangeReduceResult[][] = [];
-            for await (const frame of performReduceMany(
-                client,
-                params,
-                ranges,
-                minSequenceNumber(),
-                detailObserver,
-                prefix,
-                { ...options, contextValues, timeoutMs },
-            )) {
-                opened = true;
-                // The stream checked that each range reports once, in order.
-                for (const result of frame.results) results.push(result.results);
-            }
-            return results;
-        } catch (err) {
-            const delay = retryBackoffDelay(attempt, config);
-            const retryable = err instanceof HttpError && (opened
-                ? err.connectCode === Code.Unavailable || err.connectCode === Code.Aborted
-                : RETRYABLE_CODES.has(err.connectCode));
-            if (
-                !retryable ||
-                attempt >= maxAttempts ||
-                options?.signal?.aborted ||
-                (deadline !== undefined && performance.now() + delay >= deadline)
-            ) {
-                throw err;
-            }
-            try {
-                await sleep(delay, options?.signal);
-            } catch (aborted) {
-                mapConnectToHttpError(aborted, client.credential);
-            }
-        }
     }
 }
 
@@ -1238,8 +1159,8 @@ export class ReadSession {
     /**
      * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
      * range names its entry of `params`, and results arrive in request order. Opening the stream
-     * and its first frame are retried, later frames are not. `timeoutMs` bounds the whole stream.
-     * (The Rust SDK instead bounds each frame by its request timeout.)
+     * and its first frame are retried, later frames are not. The server sends a frame when it is
+     * full or the response ends, so a response that fits one frame is retried as a whole.
      */
     async *rangeReduceMany(
         params: ReduceParams[],
@@ -1251,27 +1172,6 @@ export class ReadSession {
             params,
             ranges,
             this.minSequenceNumber(),
-            (detail) => this.observe(detail),
-            this.keyPrefix,
-            options,
-        );
-    }
-
-    /**
-     * Scalar results of one reduction per range, indexed like `ranges`, from one `ReduceMany`
-     * request. Every params entry must be scalar. The whole request is retried on a retryable
-     * error at any point, with the session's latest floor.
-     */
-    rangeReduceManyResults(
-        params: ReduceParams[],
-        ranges: ReduceRangeSpec[],
-        options?: CallOptions,
-    ): Promise<RangeReduceResult[][]> {
-        return performScalarReduceMany(
-            this.client,
-            params,
-            ranges,
-            () => this.minSequenceNumber(),
             (detail) => this.observe(detail),
             this.keyPrefix,
             options,
@@ -1458,8 +1358,8 @@ export class PrefixedStoreClient {
     /**
      * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
      * range names its entry of `params`, and results arrive in request order. Opening the stream
-     * and its first frame are retried, later frames are not. `timeoutMs` bounds the whole stream.
-     * (The Rust SDK instead bounds each frame by its request timeout.)
+     * and its first frame are retried, later frames are not. The server sends a frame when it is
+     * full or the response ends, so a response that fits one frame is retried as a whole.
      */
     rangeReduceMany(
         params: ReduceParams[],
@@ -1472,28 +1372,6 @@ export class PrefixedStoreClient {
             params,
             ranges,
             minSequenceNumber,
-            undefined,
-            this.keyPrefix,
-            options,
-        );
-    }
-
-    /**
-     * Scalar results of one reduction per range, indexed like `ranges`, from one `ReduceMany`
-     * request. Every params entry must be scalar. The whole request is retried on a retryable
-     * error at any point.
-     */
-    rangeReduceManyResults(
-        params: ReduceParams[],
-        ranges: ReduceRangeSpec[],
-        minSequenceNumber?: bigint,
-        options?: CallOptions,
-    ): Promise<RangeReduceResult[][]> {
-        return performScalarReduceMany(
-            this.client,
-            params,
-            ranges,
-            () => minSequenceNumber,
             undefined,
             this.keyPrefix,
             options,

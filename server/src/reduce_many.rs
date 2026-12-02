@@ -2,39 +2,35 @@
 //!
 //! Each range of a request runs its own reduction over one cursor of a
 //! [`Query::range_scan_many`](crate::Query::range_scan_many) call, and results go out in
-//! request order: all of range 0, then all of range 1, and so on.
+//! request order: all of range 0, then all of range 1, and so on. As for RangeMany, a frame
+//! is sent when it reaches a row count or a byte target, or when the last range ends, and
+//! every frame carries the fixed sequence number.
 //!
-//! On a multi-thread tokio runtime, a request with several ranges runs each reduction in its
-//! own task, so it can use several cores, as separate Reduce requests do. At most
-//! `concurrency` run at once. A scalar reduction gives up its slot as soon as it has its one
-//! result, which then waits its turn, so a slow range does not stop later scalar ranges from
-//! running. Waiting results are bounded by count and by bytes. A grouped reduction keeps its
-//! slot until its groups are sent, since unsent groups can be large. Once any range fails, no
-//! new range starts and ranges after it stop. Without a multi-thread runtime, or for a request
-//! with one range, reductions are polled inline, one after another.
+//! At most `concurrency` ranges are started and not yet fully sent: the one being sent and the
+//! ones running ahead of it. On a multi-thread tokio runtime, a request with several ranges
+//! runs each reduction in its own task, so it can use several cores, as separate Reduce
+//! requests do. Otherwise reductions are polled inline, one after another. An error ends the
+//! stream when its range's turn comes, which stops every range after it.
 
 use crate::{
     connect::{query_detail, reduce_error},
-    reduce::{decode_group, run_reduce, RangeError, ReducePlan, REDUCE_BATCH_ROWS},
+    reduce::{decode_group, run_reduce, Input, RangeError, ReducePlan, REDUCE_BATCH_ROWS},
     RangeScan,
 };
 use buffa::Message;
 use connectrpc::ConnectError;
 use datafusion::{common::runtime::SpawnedTask, execution::context::TaskContext};
 use exoware_sdk::query::{RangeReduceGroup, RangeReduceResult, ReduceManyFrame, ReduceManyResult};
-use futures::{future, stream, Stream, StreamExt, TryStreamExt};
+use futures::{future, ready, stream, Stream, StreamExt, TryStreamExt};
 use std::{
     collections::VecDeque,
     pin::Pin,
-    sync::{
-        atomic::{AtomicU32, AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
     task::{Context, Poll},
 };
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
-    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+    sync::mpsc,
 };
 
 /// Bytes counted per group or result beyond its encoded size, for tags and length prefixes.
@@ -43,8 +39,8 @@ const RESULT_OVERHEAD_BYTES: usize = 16;
 
 /// What one reduction produced next.
 enum Piece {
-    /// The one result set of a scalar reduction and its counted bytes. Nothing follows it.
-    Results(Vec<RangeReduceResult>, usize),
+    /// The one result set of a scalar reduction. Nothing follows it.
+    Results(Vec<RangeReduceResult>),
     /// Some groups of a grouped reduction, in emission order.
     Groups(VecDeque<RangeReduceGroup>),
     /// A grouped reduction finished.
@@ -57,27 +53,6 @@ type Pieces = Pin<Box<dyn Stream<Item = Result<Item, RangeError>> + Send>>;
 /// Whether `item` is the last a reduction sends.
 const fn ends_range(item: &Result<Item, RangeError>) -> bool {
     matches!(item, Err(_) | Ok((_, Piece::Results(..) | Piece::End)))
-}
-
-/// State the reductions of one request share with its frame stream.
-#[derive(Debug)]
-struct Shared {
-    /// The lowest range that failed, or `u32::MAX`. Later ranges are no use once it is set,
-    /// since its error ends the stream.
-    failed_at: AtomicU32,
-    /// Bytes of scalar results computed and not yet put in a frame.
-    waiting_bytes: AtomicUsize,
-}
-
-impl Shared {
-    fn failed(&self) -> bool {
-        self.failed_at.load(Ordering::Relaxed) != u32::MAX
-    }
-
-    /// Whether `range` comes after a failed range.
-    fn after_failure(&self, range: u32) -> bool {
-        range > self.failed_at.load(Ordering::Relaxed)
-    }
 }
 
 /// One range of a ReduceMany request with the plan of its params.
@@ -94,12 +69,9 @@ fn range_pieces<S: RangeScan + 'static>(
     reduction: Reduction<S>,
     context: Arc<TaskContext>,
     share: usize,
-    shared: Arc<Shared>,
 ) -> Pieces {
     let Reduction { plan, scan } = reduction;
-    // Frames carry the sequence number only, as RangeMany's do, so each cursor's batch
-    // metadata is not kept.
-    let batches = match run_reduce(&plan, scan, None, Some(share), context) {
+    let batches = match run_reduce(&plan, scan, Input::Shared(share), context) {
         Ok(batches) => batches,
         Err(error) => return Box::pin(stream::once(future::ready(Err(error)))),
     };
@@ -109,24 +81,14 @@ fn range_pieces<S: RangeScan + 'static>(
         return Box::pin(stream::once(async move {
             let batches = batches.try_collect::<Vec<_>>().await?;
             let rows = batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
-            let Some(batch) = batches.iter().find(|batch| batch.num_rows() == 1) else {
-                return Err(RangeError::Backend(format!(
-                    "scalar reduction produced {rows} rows"
-                )));
-            };
-            if rows != 1 {
-                return Err(RangeError::Backend(format!(
-                    "scalar reduction produced {rows} rows"
-                )));
-            }
-            let results = decode_group(batch, 0, 0, plan.result_kinds())?.results;
-            let bytes = results
+            let batch = batches
                 .iter()
-                .map(|result| result.encoded_len() as usize)
-                .sum::<usize>()
-                + RESULT_OVERHEAD_BYTES;
-            shared.waiting_bytes.fetch_add(bytes, Ordering::Relaxed);
-            Ok((range, Piece::Results(results, bytes)))
+                .find(|batch| rows == 1 && batch.num_rows() == 1)
+                .ok_or_else(|| {
+                    RangeError::Backend(format!("scalar reduction produced {rows} rows"))
+                })?;
+            let results = decode_group(batch, 0, 0, plan.result_kinds())?.results;
+            Ok((range, Piece::Results(results)))
         }));
     }
     let groups = batches.filter_map(move |batch| {
@@ -150,51 +112,26 @@ fn range_pieces<S: RangeScan + 'static>(
 /// task's last piece, and reports a task that died before finishing (a panic or an abort)
 /// as an error, so a lost task can never look like a finished range. Dropping the stream
 /// aborts the task.
-///
-/// `slot` is the reduction's share of the request's concurrency. A scalar reduction frees
-/// it once it has its result. A grouped one keeps it until it has queued its End, which is
-/// after its last group was taken.
-fn spawn_pieces(
-    range: u32,
-    pieces: impl FnOnce() -> Pieces + Send + 'static,
-    slot: OwnedSemaphorePermit,
-    shared: Arc<Shared>,
-) -> Pieces {
+fn spawn_pieces(pieces: impl FnOnce() -> Pieces + Send + 'static) -> Pieces {
     let (sender, receiver) = mpsc::channel(1);
     let task = SpawnedTask::spawn(async move {
-        let mut slot = Some(slot);
         // Planning and executing the reduction happen here too, off the response task.
         let mut pieces = pieces();
         // Wait for room before computing the next piece, so the task holds at most one.
         while let Ok(room) = sender.reserve().await {
-            // A failed earlier range ends the stream before this one is reached. The stream
-            // never asks for the missing End.
-            if shared.after_failure(range) {
-                return;
-            }
             let Some(item) = pieces.next().await else {
                 return;
             };
             let last = ends_range(&item);
-            match &item {
-                Ok((_, Piece::Results(..))) => slot = None,
-                Err(_) => {
-                    shared.failed_at.fetch_min(range, Ordering::Relaxed);
-                }
-                Ok(_) => {}
-            }
             room.send(item);
             if last {
                 return;
             }
         }
-        drop(slot);
     });
     Box::pin(stream::unfold(Some((receiver, task)), |state| async move {
         let (mut receiver, task) = state?;
-        // A finished result is ready to take. Outside tokio's cooperative budget, a frame
-        // of ready results is not cut at about 128 receives.
-        match tokio::task::unconstrained(receiver.recv()).await {
+        match receiver.recv().await {
             Some(item) => {
                 let last = ends_range(&item);
                 Some((item, (!last).then_some((receiver, task))))
@@ -211,69 +148,35 @@ fn spawn_pieces(
     }))
 }
 
-/// A reduction polled on the response task. It holds `slot` until its last piece is taken.
-fn inline_pieces(pieces: Pieces, slot: OwnedSemaphorePermit) -> Pieces {
-    Box::pin(pieces.map(move |item| {
-        let _slot = &slot;
-        item
-    }))
-}
-
-/// Starts reductions as slots free up and yields their pieces in range order. Unlike
-/// `buffered(..).flatten()`, which only starts ranges between ranges, it keeps starting them
-/// while the earliest one is still running.
+/// Starts ranges in order, keeping at most `concurrency` started and not fully sent, and
+/// yields their pieces in range order.
 struct InOrder {
-    starts: Pin<Box<dyn Stream<Item = Pieces> + Send>>,
+    /// Ranges not started yet. Taking one starts it.
+    waiting: Box<dyn Iterator<Item = Pieces> + Send>,
     /// Started ranges in order. The front one is the next to send.
     started: VecDeque<Pieces>,
-    /// The most ranges started and not yet sent.
-    window: usize,
-    /// No new range starts while waiting scalar results hold more bytes than this.
-    waiting_bytes: usize,
-    shared: Arc<Shared>,
-    starts_done: bool,
-}
-
-impl InOrder {
-    /// Whether another range may start. The front range always may, so the stream makes
-    /// progress whatever the budgets.
-    fn may_start(&self) -> bool {
-        !self.starts_done
-            && (self.started.is_empty()
-                || (self.started.len() < self.window
-                    && self.shared.waiting_bytes.load(Ordering::Relaxed) < self.waiting_bytes
-                    && !self.shared.failed()))
-    }
+    concurrency: usize,
 }
 
 impl Stream for InOrder {
     type Item = Result<Item, RangeError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
         loop {
-            while this.may_start() {
-                match this.starts.poll_next_unpin(cx) {
-                    Poll::Ready(Some(pieces)) => this.started.push_back(pieces),
-                    Poll::Ready(None) => this.starts_done = true,
-                    Poll::Pending => break,
-                }
+            while this.started.len() < this.concurrency {
+                let Some(pieces) = this.waiting.next() else {
+                    break;
+                };
+                this.started.push_back(pieces);
             }
             let Some(front) = this.started.front_mut() else {
-                return if this.starts_done {
-                    Poll::Ready(None)
-                } else {
-                    Poll::Pending
-                };
+                return Poll::Ready(None);
             };
-            match front.poll_next_unpin(cx) {
-                Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
-                // That range freed its slot, so more may start.
-                Poll::Ready(None) => {
-                    this.started.pop_front();
-                }
-                Poll::Pending => return Poll::Pending,
+            if let Some(item) = ready!(front.poll_next_unpin(cx)) {
+                return Poll::Ready(Some(item));
             }
+            this.started.pop_front();
         }
     }
 }
@@ -287,20 +190,16 @@ fn spawn_reductions() -> bool {
 /// The frame stream of one ReduceMany response.
 pub(crate) struct ReduceManyFrames {
     items: Pieces,
-    shared: Arc<Shared>,
     sequence_number: u64,
-    target_bytes: usize,
-    /// Groups a full frame could not take.
+    /// What a full frame could not take.
     carry: Option<Item>,
-    /// The range whose results were sent or folded last.
-    last_reported: Option<u32>,
-    /// An error to send after the frame that was being built when it arrived.
-    error: Option<ConnectError>,
+    /// The frame being built, kept while the next result is pending so frames fill up.
+    frame: Frame,
     done: bool,
 }
 
 /// Frames for the reductions of one request, one per range, at `sequence_number`. At most
-/// `concurrency` reductions run at once, and it must be positive.
+/// `concurrency` ranges are started and not yet sent, and it must be positive.
 pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
     reductions: Vec<Reduction<S>>,
     sequence_number: u64,
@@ -317,56 +216,33 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
     } else {
         1
     };
-    let shared = Arc::new(Shared {
-        failed_at: AtomicU32::new(u32::MAX),
-        waiting_bytes: AtomicUsize::new(0),
-    });
-    let slots = Arc::new(Semaphore::new(concurrency));
-    let starts = {
-        let shared = shared.clone();
-        stream::iter(reductions.into_iter().enumerate())
-            // Slots are taken in range order, so every held slot belongs to the front range
-            // or a later one, and the front range never waits for a slot.
-            .then(move |(range, reduction)| {
-                let slots = slots.clone();
-                async move {
-                    let slot = slots.acquire_owned().await.expect("never closed");
-                    (range, reduction, slot)
-                }
-            })
-            .map(move |(range, reduction, slot)| {
-                // The server validates at most MAX_REDUCE_MANY_RANGES ranges, so indexes fit.
-                let range = range as u32;
-                let context = context.clone();
-                let pieces = {
-                    let shared = shared.clone();
-                    move || range_pieces(range, reduction, context, share, shared)
-                };
-                if spawn {
-                    spawn_pieces(range, pieces, slot, shared.clone())
-                } else {
-                    inline_pieces(pieces(), slot)
-                }
-            })
-    };
+    let waiting = reductions
+        .into_iter()
+        .enumerate()
+        .map(move |(range, reduction)| {
+            // The server validates at most MAX_REDUCE_MANY_RANGES ranges, so indexes fit.
+            let range = range as u32;
+            let context = context.clone();
+            let pieces = move || range_pieces(range, reduction, context, share);
+            if spawn {
+                spawn_pieces(pieces)
+            } else {
+                pieces()
+            }
+        });
     let items = InOrder {
-        starts: Box::pin(starts),
+        waiting: Box::new(waiting),
         started: VecDeque::new(),
-        // Enough finished scalar results to fill a frame can wait for their turn. Running
-        // reductions are bounded by `slots`.
-        window: concurrency.max(REDUCE_BATCH_ROWS),
-        waiting_bytes: target_bytes.saturating_mul(2),
-        shared: shared.clone(),
-        starts_done: false,
+        concurrency,
     };
     ReduceManyFrames {
         items: Box::pin(items),
-        shared,
         sequence_number,
-        target_bytes,
         carry: None,
-        last_reported: None,
-        error: None,
+        frame: Frame {
+            target_bytes,
+            ..Default::default()
+        },
         done: false,
     }
 }
@@ -376,18 +252,27 @@ struct Frame {
     results: Vec<ReduceManyResult>,
     items: usize,
     bytes: usize,
+    target_bytes: usize,
+    /// The range folded last, into this frame or an earlier one.
+    last_reported: Option<u32>,
 }
 
 impl Frame {
     /// A frame always takes its first item, so one large group still gets sent.
-    const fn fits(&self, bytes: usize, target_bytes: usize) -> bool {
-        self.items == 0 || (self.items < REDUCE_BATCH_ROWS && self.bytes + bytes <= target_bytes)
+    const fn fits(&self, bytes: usize) -> bool {
+        self.items == 0
+            || (self.items < REDUCE_BATCH_ROWS && self.bytes + bytes <= self.target_bytes)
+    }
+
+    const fn is_full(&self) -> bool {
+        self.items >= REDUCE_BATCH_ROWS || self.bytes >= self.target_bytes
     }
 
     /// The result of `range` to add to, merging consecutive pieces of one range.
     fn result(&mut self, range: u32, bytes: usize) -> &mut ReduceManyResult {
         self.items += 1;
         self.bytes += bytes;
+        self.last_reported = Some(range);
         if self
             .results
             .last()
@@ -400,55 +285,51 @@ impl Frame {
         }
         self.results.last_mut().expect("just pushed")
     }
-}
 
-impl ReduceManyFrames {
-    fn frame(&self, results: Vec<ReduceManyResult>) -> ReduceManyFrame {
-        ReduceManyFrame {
-            results,
-            detail: Some(query_detail(self.sequence_number, Default::default())).into(),
-            ..Default::default()
-        }
-    }
-
-    /// Move what fits of `item` into `frame`. Returns what is left.
-    fn fold(&mut self, frame: &mut Frame, (range, piece): Item) -> Option<Item> {
+    /// Move what fits of `item` into the frame. Returns what is left.
+    fn fold(&mut self, (range, piece): Item) -> Option<Item> {
         match piece {
             Piece::End => {
                 // A range with no groups reports once, with none.
                 if self.last_reported != Some(range) {
-                    if !frame.fits(RESULT_OVERHEAD_BYTES, self.target_bytes) {
+                    if !self.fits(RESULT_OVERHEAD_BYTES) {
                         return Some((range, Piece::End));
                     }
-                    frame.result(range, RESULT_OVERHEAD_BYTES);
-                    self.last_reported = Some(range);
+                    self.result(range, RESULT_OVERHEAD_BYTES);
                 }
                 None
             }
-            Piece::Results(results, bytes) => {
-                if !frame.fits(bytes, self.target_bytes) {
-                    return Some((range, Piece::Results(results, bytes)));
+            Piece::Results(results) => {
+                let bytes = results
+                    .iter()
+                    .map(|result| result.encoded_len() as usize)
+                    .sum::<usize>()
+                    + RESULT_OVERHEAD_BYTES;
+                if !self.fits(bytes) {
+                    return Some((range, Piece::Results(results)));
                 }
-                frame.result(range, bytes).results = results;
-                self.shared
-                    .waiting_bytes
-                    .fetch_sub(bytes, Ordering::Relaxed);
-                self.last_reported = Some(range);
+                self.result(range, bytes).results = results;
                 None
             }
             Piece::Groups(mut groups) => {
                 while let Some(group) = groups.front() {
                     let bytes = group.encoded_len() as usize + RESULT_OVERHEAD_BYTES;
-                    if !frame.fits(bytes, self.target_bytes) {
+                    if !self.fits(bytes) {
                         break;
                     }
                     let group = groups.pop_front().expect("front exists");
-                    frame.result(range, bytes).groups.push(group);
-                    self.last_reported = Some(range);
+                    self.result(range, bytes).groups.push(group);
                 }
                 (!groups.is_empty()).then_some((range, Piece::Groups(groups)))
             }
         }
+    }
+
+    /// Take the results, leaving an empty frame.
+    fn take(&mut self) -> Vec<ReduceManyResult> {
+        self.items = 0;
+        self.bytes = 0;
+        std::mem::take(&mut self.results)
     }
 }
 
@@ -457,49 +338,46 @@ impl Stream for ReduceManyFrames {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if let Some(error) = this.error.take() {
-            this.done = true;
-            return Poll::Ready(Some(Err(error)));
-        }
         if this.done {
             return Poll::Ready(None);
         }
-        let mut frame = Frame::default();
         loop {
             let item = match this.carry.take() {
                 Some(item) => item,
-                None => match this.items.poll_next_unpin(cx) {
-                    Poll::Ready(Some(Ok(item))) => item,
-                    Poll::Ready(Some(Err(error))) => {
-                        let error = reduce_error(error);
+                None => match ready!(this.items.poll_next_unpin(cx)) {
+                    Some(Ok(item)) => item,
+                    // The frame being built is dropped: a client discards it anyway.
+                    Some(Err(error)) => {
                         this.done = true;
                         // Stop every other reduction now rather than when the client
                         // drops the response.
                         this.items = Box::pin(stream::empty());
-                        if frame.results.is_empty() {
-                            return Poll::Ready(Some(Err(error)));
-                        }
-                        this.error = Some(error);
-                        break;
+                        return Poll::Ready(Some(Err(reduce_error(error))));
                     }
-                    Poll::Ready(None) => {
+                    None => {
                         this.done = true;
-                        if frame.results.is_empty() {
-                            return Poll::Ready(None);
-                        }
                         break;
                     }
-                    // Send what is ready rather than wait for later ranges.
-                    Poll::Pending if frame.results.is_empty() => return Poll::Pending,
-                    Poll::Pending => break,
                 },
             };
-            if let Some(rest) = this.fold(&mut frame, item) {
+            if let Some(rest) = this.frame.fold(item) {
                 this.carry = Some(rest);
                 break;
             }
+            // A full frame goes out now, not when the next result arrives.
+            if this.frame.is_full() {
+                break;
+            }
         }
-        Poll::Ready(Some(Ok(this.frame(frame.results))))
+        let results = this.frame.take();
+        if results.is_empty() {
+            return Poll::Ready(None);
+        }
+        Poll::Ready(Some(Ok(ReduceManyFrame {
+            results,
+            detail: Some(query_detail(this.sequence_number, Default::default())).into(),
+            ..Default::default()
+        })))
     }
 }
 
@@ -528,26 +406,15 @@ mod tests {
         max_active: AtomicUsize,
         dropped: AtomicUsize,
         pulls: AtomicUsize,
-        /// Cursors that have pulled at least once.
-        started: AtomicUsize,
         /// Pulls made with no byte target.
         unbounded_pulls: AtomicUsize,
-        /// `started` when a cursor with a `sleep` woke up.
-        started_at_wake: AtomicUsize,
     }
 
     struct Cursor {
         rows: VecDeque<(Bytes, Bytes)>,
         /// Yields before the first batch, so later ranges can finish first.
         delay: usize,
-        /// Sleeps before the first batch.
-        sleep: Duration,
-        /// Yields before the first batch until this many cursors have dropped, then waits
-        /// a little more so their results are sent too.
-        wait_for_drops: usize,
         panic: bool,
-        /// Returns an error on its first pull.
-        fail: bool,
         probe: Arc<Probe>,
         started: bool,
     }
@@ -564,30 +431,13 @@ mod tests {
             }
             if !self.started {
                 self.started = true;
-                self.probe.started.fetch_add(1, Ordering::SeqCst);
                 let active = self.probe.active.fetch_add(1, Ordering::SeqCst) + 1;
                 self.probe.max_active.fetch_max(active, Ordering::SeqCst);
             }
             for _ in 0..std::mem::take(&mut self.delay) {
                 tokio::task::yield_now().await;
             }
-            if !self.sleep.is_zero() {
-                tokio::time::sleep(std::mem::take(&mut self.sleep)).await;
-                let started = self.probe.started.load(Ordering::SeqCst);
-                self.probe.started_at_wake.store(started, Ordering::SeqCst);
-            }
-            if self.wait_for_drops > 0 {
-                while self.probe.dropped.load(Ordering::SeqCst) < self.wait_for_drops {
-                    tokio::task::yield_now().await;
-                }
-                // A cursor drops just before its result is sent.
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                self.wait_for_drops = 0;
-            }
             assert!(!self.panic, "cursor failed");
-            if self.fail {
-                return Err("cursor failed".to_string());
-            }
             let rows = self
                 .rows
                 .drain(..max_items.min(self.rows.len()))
@@ -632,34 +482,6 @@ mod tests {
         })])
     }
 
-    fn shared() -> Arc<Shared> {
-        Arc::new(Shared {
-            failed_at: AtomicU32::new(u32::MAX),
-            waiting_bytes: AtomicUsize::new(0),
-        })
-    }
-
-    /// The largest value of each row's text field, as one scalar result.
-    fn max_text() -> Arc<ReducePlan> {
-        plan_reduce(
-            RangeReduceParams {
-                reducers: vec![RangeReducerSpec {
-                    op: RangeReduceOp::MaxField,
-                    expr: Some(KvExpr::Field(KvFieldRef::Value {
-                        index: 0,
-                        kind: KvFieldKind::Utf8,
-                        nullable: true,
-                    })),
-                    filter: None,
-                }],
-                group_by: Vec::new(),
-                filter: None,
-            },
-            &TaskContext::default(),
-        )
-        .unwrap()
-    }
-
     fn plan(group_by: Vec<KvExpr>) -> Arc<ReducePlan> {
         plan_reduce(
             RangeReduceParams {
@@ -680,10 +502,7 @@ mod tests {
         plan: Arc<ReducePlan>,
         rows: Vec<(Bytes, Bytes)>,
         delay: usize,
-        sleep: Duration,
-        wait_for_drops: usize,
         panic: bool,
-        fail: bool,
     }
 
     fn spec(plan: Arc<ReducePlan>, rows: Vec<(Bytes, Bytes)>) -> Spec {
@@ -691,10 +510,7 @@ mod tests {
             plan,
             rows,
             delay: 0,
-            sleep: Duration::ZERO,
-            wait_for_drops: 0,
             panic: false,
-            fail: false,
         }
     }
 
@@ -706,10 +522,7 @@ mod tests {
                 scan: Cursor {
                     rows: spec.rows.into(),
                     delay: spec.delay,
-                    sleep: spec.sleep,
-                    wait_for_drops: spec.wait_for_drops,
                     panic: spec.panic,
-                    fail: spec.fail,
                     probe: probe.clone(),
                     started: false,
                 },
@@ -787,6 +600,8 @@ mod tests {
                 spec(count_all(), vec![row(9, "z")]),
             ];
             let frames = reduce(specs, &probe, 4, 16 << 20).collect::<Vec<_>>().await;
+            // The frame waits for the slow first range, so every result fits in it.
+            assert_eq!(frames.len(), 1);
             let mut order = Vec::new();
             let mut scalars = Vec::new();
             let mut groups = Vec::new();
@@ -805,8 +620,7 @@ mod tests {
                     }
                 }
             }
-            // A grouped range may continue into the next frame. Every other range reports
-            // exactly once.
+            // Every range but the grouped one with groups reports exactly once.
             assert!(order.is_sorted(), "{order:?}");
             for range in [0, 2, 3, 4] {
                 let reports = order.iter().filter(|&&reported| reported == range).count();
@@ -866,27 +680,23 @@ mod tests {
     }
 
     #[test]
-    fn ready_scalar_ranges_share_a_frame() {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let probe = Arc::new(Probe::default());
-                let specs = (0..100)
-                    .map(|key| spec(count_all(), vec![row(key, "a")]))
-                    .collect();
-                let frames = reduce(specs, &probe, 16, 16 << 20)
-                    .collect::<Vec<_>>()
-                    .await;
-                let results = frames
-                    .iter()
-                    .map(|frame| frame.as_ref().unwrap().results.len())
-                    .collect::<Vec<_>>();
-                assert_eq!(results.iter().sum::<usize>(), 100);
-                // Inline reductions yield to the runtime every so often (DataFusion's
-                // cooperative scheduling), and a yield sends the frame built so far.
-                assert!(results.len() <= 5, "frames: {results:?}");
-            });
+    fn ready_results_fill_one_frame() {
+        on_both_runtimes(|_| async {
+            let probe = Arc::new(Probe::default());
+            // Enough ranges that tasks and inline reductions yield to the runtime part way.
+            // A yield holds the frame being built. It does not send it.
+            let specs = (0..1000)
+                .map(|key| spec(count_all(), vec![row(key, "a")]))
+                .collect();
+            let frames = reduce(specs, &probe, 16, 16 << 20)
+                .collect::<Vec<_>>()
+                .await;
+            let results = frames
+                .iter()
+                .map(|frame| frame.as_ref().unwrap().results.len())
+                .collect::<Vec<_>>();
+            assert_eq!(results, [1000]);
+        });
     }
 
     #[test]
@@ -906,15 +716,13 @@ mod tests {
                 },
             ];
             let mut frames = reduce(specs, &probe, 4, 16 << 20);
-            let mut reported = Vec::new();
-            let error = loop {
-                match frames.next().await.expect("the stream ends with an error") {
-                    Ok(frame) => reported.extend(frame.results.iter().map(|result| result.range)),
-                    Err(error) => break error,
-                }
-            };
+            // Range 0 finished, but the frame holding its result is dropped with the error.
+            let error = frames
+                .next()
+                .await
+                .expect("the stream ends with an error")
+                .expect_err("no frame is sent before the error");
             assert_eq!(error.code, connectrpc::ErrorCode::Internal);
-            assert_eq!(reported, [0], "no range after the failure reports");
             assert!(frames.next().await.is_none());
             // The response is still open, yet the range still running has stopped.
             if spawned {
@@ -930,40 +738,6 @@ mod tests {
             }
             drop(frames);
         });
-    }
-
-    #[test]
-    fn a_slow_range_does_not_hold_back_later_scalar_ranges() {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let probe = Arc::new(Probe::default());
-                let later = 999;
-                let mut specs = vec![Spec {
-                    wait_for_drops: later,
-                    ..spec(count_all(), vec![row(0, "a")])
-                }];
-                specs.extend((1..=later).map(|key| spec(count_all(), vec![row(key as u32, "a")])));
-                let frames = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    reduce(specs, &probe, 4, 16 << 20).collect::<Vec<_>>(),
-                )
-                .await
-                .expect("later ranges run while the first waits for them");
-                // The later results were sent before the first range finished, so they go out
-                // together. Tokio's cooperative budget would split them into 8 or more.
-                assert_eq!(frames.len(), 1);
-                let results = frames
-                    .iter()
-                    .flat_map(|frame| frame.as_ref().unwrap().results.iter())
-                    .map(|result| result.range as usize)
-                    .collect::<Vec<_>>();
-                assert_eq!(results, (0..=later).collect::<Vec<_>>());
-                assert!(probe.max_active.load(Ordering::SeqCst) <= 4);
-            });
     }
 
     #[test]
@@ -986,9 +760,32 @@ mod tests {
                 .map(|result| result.range as usize)
                 .collect::<Vec<_>>();
             assert_eq!(reported, (0..REDUCE_BATCH_ROWS + 2).collect::<Vec<_>>());
+            assert_eq!(frames.len(), 2);
             assert!(frames
                 .iter()
                 .all(|frame| frame.as_ref().unwrap().results.len() <= REDUCE_BATCH_ROWS));
+        });
+    }
+
+    #[test]
+    fn a_full_frame_does_not_wait_for_the_next_range() {
+        on_both_runtimes(|_| async {
+            let probe = Arc::new(Probe::default());
+            let mut specs = (0..REDUCE_BATCH_ROWS)
+                .map(|key| spec(count_all(), vec![row(key as u32, "a")]))
+                .collect::<Vec<_>>();
+            // Never finishes on its own.
+            specs.push(Spec {
+                delay: usize::MAX,
+                ..spec(count_all(), vec![row(0, "a")])
+            });
+            let mut frames = reduce(specs, &probe, 16, 16 << 20);
+            let first = tokio::time::timeout(Duration::from_secs(30), frames.next())
+                .await
+                .expect("the full frame is sent")
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.results.len(), REDUCE_BATCH_ROWS);
         });
     }
 
@@ -1023,8 +820,12 @@ mod tests {
                 ..spec(count_all(), vec![row(1, "a")])
             }));
             let mut frames = reduce(specs, &probe, 4, 16 << 20);
-            let first = frames.next().await.unwrap().unwrap();
-            assert_eq!(first.results[0].range, 0);
+            // Range 0 finishes, and the frame waits for the ranges that never do.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), frames.next())
+                    .await
+                    .is_err()
+            );
             drop(frames);
             tokio::time::timeout(Duration::from_secs(10), async {
                 while probe.dropped.load(Ordering::SeqCst) < 4 {
@@ -1064,7 +865,8 @@ mod tests {
                 spec(count_all(), vec![row(1, "a")]),
             ];
             let frames = reduce(specs, &probe, 4, 16 << 20).collect::<Vec<_>>().await;
-            assert!(frames.len() > 2);
+            // 10,001 groups and results at REDUCE_BATCH_ROWS per frame.
+            assert_eq!(frames.len(), 3);
             let mut counts = [0usize; 3];
             let mut order = Vec::new();
             for frame in &frames {
@@ -1089,85 +891,19 @@ mod tests {
         });
     }
 
-    #[test]
-    fn a_failure_stops_later_ranges_before_its_turn() {
-        spawning_runtime().block_on(async {
-            let probe = Arc::new(Probe::default());
-            let later = 300;
-            // Range 0 is slow, so range 1's failure is found long before its turn.
-            let mut specs = vec![
-                Spec {
-                    sleep: Duration::from_millis(200),
-                    ..spec(count_all(), vec![row(0, "a")])
-                },
-                Spec {
-                    fail: true,
-                    ..spec(count_all(), vec![row(1, "a")])
-                },
-            ];
-            specs.extend((0..later).map(|key| spec(count_all(), vec![row(key, "a")])));
-            let frames = reduce(specs, &probe, 4, 16 << 20).collect::<Vec<_>>().await;
-            let (last, sent) = frames.split_last().unwrap();
-            assert!(last.is_err());
-            let reported = sent
-                .iter()
-                .flat_map(|frame| frame.as_ref().unwrap().results.iter())
-                .map(|result| result.range)
-                .collect::<Vec<_>>();
-            assert_eq!(reported, [0]);
-            // Without the stop, every later range would start while range 0 sleeps.
-            let started = probe.started_at_wake.load(Ordering::SeqCst);
-            assert!(started < 50, "{started} ranges started");
-        });
-    }
-
-    #[test]
-    fn waiting_results_are_bounded_by_bytes() {
-        spawning_runtime().block_on(async {
-            let probe = Arc::new(Probe::default());
-            let later = 100;
-            let big = "x".repeat(10_000);
-            let mut specs = vec![Spec {
-                sleep: Duration::from_millis(200),
-                ..spec(count_all(), vec![row(0, "a")])
-            }];
-            specs.extend((0..later).map(|key| spec(max_text(), vec![row(key, &big)])));
-            // Two 16 KiB frames' worth of 10 KB results can wait: about 3 of them.
-            let frames = reduce(specs, &probe, 4, 16 << 10).collect::<Vec<_>>().await;
-            let reported = frames
-                .iter()
-                .flat_map(|frame| frame.as_ref().unwrap().results.iter())
-                .count();
-            assert_eq!(reported, later as usize + 1);
-            let started = probe.started_at_wake.load(Ordering::SeqCst);
-            assert!(
-                started <= 10,
-                "{started} ranges started while range 0 slept"
-            );
-        });
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_task_that_dies_is_an_error_not_a_finished_range() {
         let panics: Pieces = Box::pin(stream::poll_fn(|_| -> Poll<Option<_>> {
             panic!("reduction panicked outside DataFusion")
         }));
-        let slots = Arc::new(Semaphore::new(1));
-        let slot = slots.clone().acquire_owned().await.unwrap();
-        let items = spawn_pieces(0, move || panics, slot, shared())
-            .collect::<Vec<_>>()
-            .await;
+        let items = spawn_pieces(move || panics).collect::<Vec<_>>().await;
         assert!(
             matches!(&items[..], [Err(RangeError::Backend(message))] if message.contains("panic"))
         );
-        assert_eq!(slots.available_permits(), 1, "a dead task frees its slot");
 
         // A grouped piece stream that stops without its End marker.
         let stops: Pieces = Box::pin(stream::iter([Ok((0, Piece::Groups(VecDeque::new())))]));
-        let slot = slots.clone().acquire_owned().await.unwrap();
-        let items = spawn_pieces(0, move || stops, slot, shared())
-            .collect::<Vec<_>>()
-            .await;
+        let items = spawn_pieces(move || stops).collect::<Vec<_>>().await;
         assert!(matches!(
             &items[..],
             [Ok((0, Piece::Groups(_))), Err(RangeError::Backend(_))]

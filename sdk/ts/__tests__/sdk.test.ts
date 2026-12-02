@@ -416,16 +416,6 @@ describe('Exoware TS SDK', () => {
             expect(reported).toEqual([0, 1, 2, 3]);
             expect(counts).toEqual([[0, 3n], [3, 2n]]);
             expect(groups).toEqual([[1, 3n]]);
-
-            const scalars = await store.rangeReduceManyResults(
-                [count],
-                [
-                    { start: encoder.encode('a'), end: encoder.encode('c'), params: 0 },
-                    { start: encoder.encode('c'), params: 0 },
-                ],
-                sequenceNumber,
-            );
-            expect(scalars.map((results) => results.map((result) => result.value?.value.value))).toEqual([[3n], [2n]]);
         });
 
         it('should reduce with COUNT_ALL', async () => {

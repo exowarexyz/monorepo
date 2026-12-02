@@ -83,7 +83,10 @@ const REDUCE_FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 const SUBSCRIBE_GET_BATCH_LOOKAHEAD: usize = 8;
 /// Default for [`QueryState::with_reduce_many_concurrency`]. It is higher than RangeMany's
 /// four live pulls because each slot does a whole reduction (reading, extracting and
-/// aggregating a range), not one cursor pull, so it sets the request's CPU parallelism.
+/// aggregating a range), not one cursor pull, so it sets the request's CPU parallelism. It is
+/// a fixed number, not the core count, because a reduction also waits on its backend. Before
+/// ReduceMany, SQL kept one Reduce request per core of its own host in flight, and 16 is in
+/// that range.
 const REDUCE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 pub(crate) fn query_detail(sequence_number: u64, extra: QueryExtra) -> Detail {
@@ -336,19 +339,12 @@ impl<Q> QueryState<Q> {
         }
     }
 
-    /// Sets how many reductions of one ReduceMany request run at once (default 16), on a
-    /// multi-thread runtime. Each holds its own group state, so one request can use this
-    /// many times the CPU and group-state memory of one Reduce request. With a finite memory
-    /// pool they split one Reduce's input budget. Values above the 65,536-range cap of a
-    /// request act as the cap.
+    /// Sets how many ranges of one ReduceMany request are started and not yet sent (default
+    /// 16). On a multi-thread runtime that many reductions run at once. Each holds its own
+    /// group state, so one request can use this many times the CPU and group-state memory of
+    /// one Reduce request. With a finite memory pool they split one Reduce's input budget.
     pub const fn with_reduce_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
-        // A larger semaphore would only waste memory, and tokio panics above usize::MAX >> 3.
-        self.reduce_many_concurrency =
-            if concurrency.get() > exoware_sdk::limits::MAX_REDUCE_MANY_RANGES {
-                NonZeroUsize::new(exoware_sdk::limits::MAX_REDUCE_MANY_RANGES).unwrap()
-            } else {
-                concurrency
-            };
+        self.reduce_many_concurrency = concurrency;
         self
     }
 
@@ -865,8 +861,11 @@ fn reduce_frames(
             if response.results.is_empty() && response.groups.is_empty() && state.emitted && done {
                 return None;
             }
-            response.detail =
-                Some(query_detail(sequence_number, state.execution.extra.get())).into();
+            response.detail = Some(query_detail(
+                sequence_number,
+                state.execution.extra.lock().unwrap().clone(),
+            ))
+            .into();
             state.emitted = true;
             Some((Ok(response), if done { None } else { Some(state) }))
         },
@@ -3820,7 +3819,7 @@ mod tests {
                 .map(|key| (Bytes::from_static(key), Bytes::from_static(b"v")))
                 .collect(),
         );
-        // The setting is capped, so even the largest value works.
+        // More than the request has ranges, which starts them all at once.
         let connect = QueryConnect::new(
             QueryState::new(engine.clone()).with_reduce_many_concurrency(NonZeroUsize::MAX),
         );

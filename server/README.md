@@ -135,6 +135,11 @@ with [QueryState::with_reduce_many_concurrency](src/connect.rs). On other
 runtimes, and for a request with one range, reductions run one after another on
 the request's task.
 
+ReduceMany results go out in request order. As for RangeMany, a frame is sent
+when it holds 4096 results or groups or about 16 MiB, or when the last range
+ends, so results that fit one frame arrive together when the request is done. A
+client timeout on the first frame therefore has to cover that whole request.
+
 ## Status
 
 `exoware-server` is **ALPHA** software and is not yet recommended for production use.
