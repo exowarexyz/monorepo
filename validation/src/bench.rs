@@ -250,7 +250,7 @@ impl Config {
                 manifest.config.read_retry_attempts,
             )?
             .with_request_compression(request_compression)
-            .with_request_timeout(request_timeout)?,
+            .with_request_timeout(request_timeout),
             namespace: manifest.config.namespace,
             keyspace: Keyspace::from_u64_namespace(
                 manifest.config.namespace,
@@ -600,6 +600,9 @@ mod tests {
     #[derive(Clone)]
     struct BenchQueryHarness {
         ranges: Arc<Mutex<Vec<CapturedRange>>>,
+        // A stalled harness never completes a query, as a store looks from behind a connection
+        // that died without a reset.
+        stalled: bool,
     }
 
     #[derive(Default)]
@@ -640,6 +643,9 @@ mod tests {
             _ctx: RequestContext,
             _request: ServiceRequest<'_, GetRequest>,
         ) -> connectrpc::ServiceResult<GetResponse> {
+            if self.stalled {
+                std::future::pending::<()>().await;
+            }
             Err(ConnectError::unimplemented("test harness"))
         }
 
@@ -669,12 +675,18 @@ mod tests {
                 value: vec![1].into(),
                 ..Default::default()
             };
-            Ok(connectrpc::Response::stream(stream::iter([Ok(
-                RangeFrame {
-                    results: vec![entry.clone(), entry],
-                    ..Default::default()
-                },
-            )])))
+            let frames = stream::iter([Ok(RangeFrame {
+                results: vec![entry.clone(), entry],
+                ..Default::default()
+            })]);
+
+            // The first frame arrives, so only the wait for the next one can time out.
+            if self.stalled {
+                return Ok(connectrpc::Response::stream(
+                    frames.chain(stream::pending()),
+                ));
+            }
+            Ok(connectrpc::Response::stream(frames))
         }
 
         async fn reduce(
@@ -755,74 +767,6 @@ mod tests {
         }
     }
 
-    // Accepts every query and never completes one, as a store looks from behind a connection
-    // that died without a reset.
-    #[derive(Clone)]
-    struct StalledQueryHarness;
-
-    #[allow(refining_impl_trait)]
-    impl QueryService for StalledQueryHarness {
-        async fn get(
-            &self,
-            _ctx: RequestContext,
-            _request: ServiceRequest<'_, GetRequest>,
-        ) -> connectrpc::ServiceResult<GetResponse> {
-            std::future::pending().await
-        }
-
-        async fn get_many(
-            &self,
-            _ctx: RequestContext,
-            _request: ServiceRequest<'_, GetManyRequest>,
-        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<GetManyFrame>> {
-            Err(ConnectError::unimplemented("test harness"))
-        }
-
-        // The first frame arrives, so only the wait for the next one can time out.
-        async fn range(
-            &self,
-            _ctx: RequestContext,
-            request: ServiceRequest<'_, RangeRequest>,
-        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeFrame>> {
-            let first = RangeFrame {
-                results: vec![Entry {
-                    key: request.start.to_vec(),
-                    value: vec![1].into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-            Ok(connectrpc::Response::stream(
-                stream::iter([Ok(first)]).chain(stream::pending()),
-            ))
-        }
-
-        async fn reduce(
-            &self,
-            _ctx: RequestContext,
-            _request: ServiceRequest<'_, ReduceRequest>,
-        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
-            Err(ConnectError::unimplemented("test harness"))
-        }
-    }
-
-    async fn spawn_stalled_query_harness() -> String {
-        let connect = ConnectRpcService::new(QueryServiceServer::new(StalledQueryHarness));
-        let app = Router::new().fallback_service(connect);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind test listener")
-            .tap_io(set_tcp_nodelay);
-        let url = format!(
-            "http://{}",
-            listener.local_addr().expect("listener address")
-        );
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve test app");
-        });
-        url
-    }
-
     async fn spawn_ingest_harness() -> (String, Arc<Mutex<Vec<usize>>>) {
         let batch_sizes = Arc::new(Mutex::new(Vec::new()));
         let harness = BenchIngestHarness {
@@ -844,10 +788,11 @@ mod tests {
         (url, batch_sizes)
     }
 
-    async fn spawn_query_harness() -> (String, Arc<Mutex<Vec<CapturedRange>>>) {
+    async fn spawn_query_harness(stalled: bool) -> (String, Arc<Mutex<Vec<CapturedRange>>>) {
         let ranges = Arc::new(Mutex::new(Vec::new()));
         let harness = BenchQueryHarness {
             ranges: ranges.clone(),
+            stalled,
         };
         let connect = ConnectRpcService::new(QueryServiceServer::new(harness));
         let app = Router::new().fallback_service(connect);
@@ -1213,7 +1158,7 @@ mod tests {
 
     #[tokio::test]
     async fn scan_operations_send_prefix_bound_and_limit_and_count_rows() {
-        let (url, ranges) = spawn_query_harness().await;
+        let (url, ranges) = spawn_query_harness(false).await;
         let initial_keys = 100;
         let scan_length = 7;
         let batch_size = 3;
@@ -1276,7 +1221,7 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_requests_fail_within_the_request_timeout() {
-        let url = spawn_stalled_query_harness().await;
+        let (url, _ranges) = spawn_query_harness(true).await;
         let ops = 4;
 
         for (read_ratio, scan_ratio) in [(1.0, 0.0), (0.0, 1.0)] {
