@@ -468,7 +468,7 @@ mod tests {
         panic: bool,
         /// Returns an error on its first pull.
         fail: bool,
-        /// Yields on its first pull until this many cursors are active.
+        /// Yields until this many cursors have been active at once.
         wait_for_active: usize,
         /// Where the cursor reports its pulls and its drop.
         probe: Arc<Probe>,
@@ -494,9 +494,9 @@ mod tests {
             for _ in 0..std::mem::take(&mut self.delay) {
                 tokio::task::yield_now().await;
             }
-            // Only the first pull waits. By a later pull the other cursors may be gone.
-            let wait_for_active = std::mem::take(&mut self.wait_for_active);
-            while self.probe.active.load(Ordering::SeqCst) < wait_for_active {
+            // The most ever active never goes back down, so a cursor that finishes early cannot
+            // leave the others waiting.
+            while self.probe.max_active.load(Ordering::SeqCst) < self.wait_for_active {
                 tokio::task::yield_now().await;
             }
             assert!(!self.panic, "cursor panicked");
@@ -579,7 +579,7 @@ mod tests {
         panic: bool,
         /// Whether the cursor returns an error on its first pull.
         fail: bool,
-        /// How many cursors must be active before this one returns its first batch.
+        /// How many cursors must have been active at once before this one returns a batch.
         wait_for_active: usize,
     }
 
