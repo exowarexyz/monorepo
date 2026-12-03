@@ -230,7 +230,7 @@ use regex::bytes::{Captures, Regex};
 use rocksdb::{
     compaction_filter::CompactionFilter,
     compaction_filter_factory::{CompactionFilterContext, CompactionFilterFactory},
-    BlockBasedOptions, BottommostLevelCompaction, ColumnFamily, ColumnFamilyDescriptor,
+    properties, BlockBasedOptions, BottommostLevelCompaction, ColumnFamily, ColumnFamilyDescriptor,
     CompactOptions, CompactionDecision, DBCompactionStyle, DBCompressionType, DBRawIterator,
     IngestExternalFileOptions, Options, ReadOptions, Snapshot, SstFileWriter, WriteOptions, DB,
 };
@@ -440,6 +440,28 @@ impl OwnedRocksIterator {
         Self {
             iter,
             _snapshot: snapshot,
+        }
+    }
+}
+
+/// Runs `create` until the state family's memtables and files are the same after it as before,
+/// and returns what that run created. The iterators of that run all read the same files.
+///
+/// An iterator keeps the memtables and files that were current when it was created. A flush or
+/// a compaction that finishes between two iterators would give the second one other files,
+/// without the rows that the compaction pruned. RocksDB numbers each set it installs, so an
+/// unchanged number means that no install happened.
+fn on_one_file_set<T>(db: &DB, mut create: impl FnMut() -> T) -> Result<T, String> {
+    let file_set = || {
+        db.property_int_value(properties::CURRENT_SUPER_VERSION_NUMBER)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "RocksDB reported no super version number".to_string())
+    };
+    loop {
+        let before = file_set()?;
+        let created = create();
+        if file_set()? == before {
+            return Ok(created);
         }
     }
 }
@@ -2861,23 +2883,25 @@ impl Query for RocksStore {
         ranges: Vec<ScanRange>,
     ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
         let (db, frontiers) = (self.db.clone(), self.frontiers.clone());
-        // Each cursor creates its iterator now, right after the snapshot, so a compaction that
-        // prunes rows cannot land between the two. Thousands of iterators take milliseconds, so
-        // they are created on the blocking pool.
+        // Each cursor creates its iterator now, and all of them on one set of files, so no two
+        // ranges differ by a compaction that prunes rows. Thousands of iterators take
+        // milliseconds, so they are created on the blocking pool.
         tokio::task::spawn_blocking(move || {
-            let snapshot = Arc::new(OwnedRocksSnapshot::capture(db, &frontiers));
+            let snapshot = Arc::new(OwnedRocksSnapshot::capture(db.clone(), &frontiers));
             let sequence_number = snapshot.sequence_number;
-            let scans = ranges
-                .into_iter()
-                .map(|range| RocksRangeScanCursor::new(snapshot.clone(), range))
-                .collect();
-            RangeScanManyResult {
+            let scans = on_one_file_set(&db, || {
+                ranges
+                    .iter()
+                    .map(|range| RocksRangeScanCursor::new(snapshot.clone(), range.clone()))
+                    .collect()
+            })?;
+            Ok(RangeScanManyResult {
                 scans,
                 sequence_number,
-            }
+            })
         })
         .await
-        .map_err(|e| format!("range scan task failed: {e}"))
+        .map_err(|e| format!("range scan task failed: {e}"))?
     }
 
     async fn get_many(
@@ -4923,6 +4947,27 @@ mod tests {
         assert!(!removes(&mut filter, &versioned_key(&[1], b"row", 1)));
         assert!(removes(&mut filter, &versioned_key(&[2], b"row", 1)));
         assert!(removes(&mut filter, &versioned_key(&[3], b"row", 1)));
+    }
+
+    /// Iterators are created again when a flush or a compaction finished while they were
+    /// being created.
+    #[test]
+    fn iterators_are_created_again_after_a_flush_or_a_compaction() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+        store.db.put(b"key", b"row").expect("put");
+
+        let mut runs = 0;
+        on_one_file_set(&store.db, || {
+            runs += 1;
+            match runs {
+                1 => store.db.flush().expect("flush"),
+                2 => store.compact_state(),
+                _ => {}
+            }
+        })
+        .expect("create");
+        assert_eq!(runs, 3);
     }
 
     #[test]
