@@ -111,7 +111,7 @@ function store(retry: RetryConfig = { maxAttempts: 2, initialBackoffMs: 0, maxBa
     return new PrefixedStoreClient(new StoreClient('http://read-requests.test', { token: '', retry }));
 }
 
-/** Waits for a read's result. A stream sends nothing until it is drained. */
+/** Waits for a read's result, draining it if it is a stream. */
 async function finish(result: Promise<unknown> | AsyncIterable<unknown>): Promise<unknown> {
     if (!(Symbol.asyncIterator in result)) return result;
     for await (const _frame of result) { /* drain */ }
@@ -289,11 +289,11 @@ test('subscribe does not wait for a first batch', async () => {
 });
 
 test('a raw stream that fails before it is read rejects when it is read', async () => {
-    const fetch = mockFetch(() => streamed([], 'invalid_argument'));
+    const fetch = mockFetch(() => streamed([], 'unavailable'));
     const unhandled = jest.fn();
     process.on('unhandledRejection', unhandled);
     try {
-        const client = new StoreClient('http://read-requests.test', { token: '' });
+        const client = new StoreClient('http://read-requests.test', { token: '', retry: { maxAttempts: 1, initialBackoffMs: 0, maxBackoffMs: 0 } });
         const frames = client.query.range(create(RangeRequestSchema, { batchSize: 1 }));
         // The call has failed by now. Node reports a rejection nothing handles once its tasks have run.
         await new Promise((resolve) => setTimeout(resolve, 10));
