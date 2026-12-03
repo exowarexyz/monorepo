@@ -704,7 +704,8 @@ async function performRangeMany(
     }
     requireUint32('rangeMany batchSize', batchSize, 1);
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
-    // The ranges as requested, which responses are checked against even if the caller changes them.
+    // The ranges as requested, bounds copied, which responses are checked against even if the
+    // caller changes a range or reuses its buffers.
     const specs: RangeSpec[] = [];
     const req = create(RangeManyRequestSchema, {
         // `Array.from` visits a slot the caller never set, which `map` would skip.
@@ -712,7 +713,7 @@ async function performRangeMany(
             if (!range) {
                 throw new RangeError(`rangeMany ranges[${index}] is missing`);
             }
-            specs.push({ ...range });
+            specs.push({ ...range, start: range.start?.slice(), end: range.end?.slice() });
             if (range.limit !== undefined) {
                 requireUint32(`rangeMany ranges[${index}].limit`, range.limit, 0);
             }

@@ -188,8 +188,8 @@ pub(crate) async fn load_latest_update_row<F: Family>(
 /// is about 64 MiB, which bounds the raw operation bytes held at once.
 const OPERATIONS_PER_REQUEST: usize = 1024;
 /// Most rows one frame of either response holds. The Rust SDK's deadline covers the wait for the
-/// first frame, so a small frame keeps that wait short. A frame of operations is about 16 MiB at
-/// the maximum operation size.
+/// first frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait
+/// short. A `GetMany` frame of operations is about 16 MiB at the maximum operation size.
 const FRAME_ROWS: usize = 256;
 
 /// Loads each key's latest operation at `resolved.tip` and decodes it with `resolver`.
