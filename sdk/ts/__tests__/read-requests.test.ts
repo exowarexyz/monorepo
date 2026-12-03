@@ -1,6 +1,7 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { Code, type CallOptions } from '@connectrpc/connect';
 import { encodeEnvelope } from '@connectrpc/connect/protocol';
+import { runInNewContext } from 'vm';
 import { StoreClient, createTransport, type RetryConfig } from '../src/client';
 import { SubscribeResponseSchema } from '../src/gen/ts/log/v1/stream_pb';
 import {
@@ -20,6 +21,7 @@ import { PrefixedStoreClient } from '../src/store';
 const KEY = [1, 2, 3];
 const detail = { sequenceNumber: 7n };
 const entry = { key: Uint8Array.from(KEY), value: new Uint8Array([7]) };
+const later = { key: Uint8Array.from([4, 5, 6]), value: new Uint8Array([8]) };
 
 /** A streamed response of encoded `frames`, ending cleanly or with error `code`. */
 function streamed(frames: Uint8Array[], code?: string): Response {
@@ -126,9 +128,13 @@ describe.each(reads)('$name', (read) => {
         }
     });
 
-    test('resends the key it was called with when the buffer changes before a retry', async () => {
-        // A Node Buffer, whose `slice` shares memory where a Uint8Array's copies.
-        const scratch = Buffer.from(KEY);
+    test.each([
+        // Its `slice` shares memory where a Uint8Array's copies.
+        ['a Node Buffer', () => Buffer.from(KEY)],
+        // `instanceof Uint8Array` is false for it.
+        ['a Uint8Array from another realm', () => runInNewContext('new Uint8Array([1, 2, 3])') as Uint8Array],
+    ])('resends the key it was called with when %s changes before a retry', async (_name, buffer) => {
+        const scratch = buffer();
         const fetch = mockFetch((attempt) => {
             if (attempt > 1) return read.ok();
             scratch.fill(9);
@@ -142,7 +148,7 @@ describe.each(reads)('$name', (read) => {
         }
     });
 
-    test('rejects a key that is not bytes without sending it', async () => {
+    test('rejects a string key without sending it', async () => {
         const fetch = mockFetch(() => read.ok());
         try {
             // Copied as bytes, a string would be sent as an empty key.
@@ -178,13 +184,25 @@ describe.each(reads)('$name', (read) => {
 });
 
 describe.each([
-    { read: getMany, frame: getManyFrame, empty: [] as unknown },
-    { read: range, frame: rangeFrame, empty: { sequenceNumber: 0n, results: [] } as unknown },
-])('$read.name', ({ read, frame, empty }) => {
-    test('retries an error that ends the stream before any frame', async () => {
-        const fetch = mockFetch((attempt) => attempt === 1 ? streamed([], 'unavailable') : read.ok());
+    {
+        read: getMany,
+        frame: getManyFrame,
+        next: toBinary(GetManyFrameSchema, create(GetManyFrameSchema, { results: [later], detail })),
+        both: [entry, later] as unknown,
+        empty: [] as unknown,
+    },
+    {
+        read: range,
+        frame: rangeFrame,
+        next: toBinary(RangeFrameSchema, create(RangeFrameSchema, { results: [later], detail })),
+        both: { sequenceNumber: 7n, results: [entry, later] } as unknown,
+        empty: { sequenceNumber: 0n, results: [] } as unknown,
+    },
+])('$read.name', ({ read, frame, next, both, empty }) => {
+    test('retries an error that ends the stream before any frame, then returns every row once', async () => {
+        const fetch = mockFetch((attempt) => attempt === 1 ? streamed([], 'unavailable') : streamed([frame, next]));
         try {
-            await finish(read.call(store(), Uint8Array.from(KEY)));
+            await expect(finish(read.call(store(), Uint8Array.from(KEY)))).resolves.toEqual(both);
             expectKeySent(read, fetch.bodies, 2);
         } finally {
             fetch.restore();
@@ -210,6 +228,30 @@ describe.each([
             fetch.restore();
         }
     });
+});
+
+test('getMany delivers nothing when the caller aborts before its first frame is read', async () => {
+    // The first frame has arrived. The body fails once the request is aborted, as a fetched one does.
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => new Response(
+        new ReadableStream<Uint8Array>({
+            start(body) {
+                body.enqueue(encodeEnvelope(0, getManyFrame));
+                init?.signal?.addEventListener('abort', () => body.error(init.signal?.reason));
+            },
+        }),
+        { headers: { 'content-type': 'application/connect+proto' } },
+    ));
+    try {
+        const controller = new AbortController();
+        const onChunk = jest.fn();
+        // Connect calls `onHeader` after the retry code has read the first frame.
+        const options = { signal: controller.signal, onHeader: () => controller.abort() };
+        await expect(store().getMany([Uint8Array.from(KEY)], undefined, onChunk, undefined, options))
+            .rejects.toMatchObject({ status: 499 });
+        expect(onChunk).not.toHaveBeenCalled();
+    } finally {
+        fetch.mockRestore();
+    }
 });
 
 test('getMany rejects an unset key without sending it', async () => {

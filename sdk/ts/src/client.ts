@@ -163,6 +163,8 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                     return {
                         ...response,
                         message: (async function* () {
+                            // The caller may have aborted since the first frame was read.
+                            if (req.signal.aborted) throw ConnectError.from(req.signal.reason, Code.Canceled);
                             if (!first.done) yield first.value;
                             yield* { [Symbol.asyncIterator]: () => iterator };
                         })(),

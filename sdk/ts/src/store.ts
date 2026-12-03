@@ -178,10 +178,12 @@ function copyBytes(value: Uint8Array | Buffer): Uint8Array {
     return new Uint8Array(toUint8Array(value));
 }
 
-// Copies a key or bound. Anything that is not bytes passes through for serialization to reject,
-// because `new Uint8Array` reads a string as an empty key and a number as that many zero bytes.
+// Copies a key or bound. Any other input passes through unchanged, so serialization still rejects
+// a string or a number. `new Uint8Array` would read those as an empty key and as that many zero
+// bytes. The tag check finds a Uint8Array from another realm, which `instanceof` misses.
 function copyKey(key: Uint8Array): Uint8Array {
-    return key instanceof Uint8Array ? new Uint8Array(key) : key;
+    const bytes = key instanceof Uint8Array || Object.prototype.toString.call(key) === '[object Uint8Array]';
+    return bytes ? new Uint8Array(key) : key;
 }
 
 // New bytes with or without a prefix. The request is serialized after this returns, and again on

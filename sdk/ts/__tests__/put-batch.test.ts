@@ -185,7 +185,7 @@ test('rejects an oversized raw key before invoking the transport', async () => {
     expect(put).not.toHaveBeenCalled();
 });
 
-test('rejects a key that is not bytes without sending it', async () => {
+test('rejects a string key without sending it', async () => {
     const store = client().unprefixed();
     const fetch = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('sent'));
     try {
