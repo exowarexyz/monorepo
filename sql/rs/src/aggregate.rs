@@ -918,7 +918,7 @@ pub(crate) fn reduced_value_to_scalar(
             )));
         }
         (_, Some(KvReducedValue::FixedSizeBinary(v))) => {
-            ScalarValue::FixedSizeBinary(v.len() as i32, Some(v.to_vec()))
+            ScalarValue::FixedSizeBinary(v.len() as i32, Some(Vec::from(v)))
         }
         (_, None) => return ScalarValue::try_new_null(data_type),
     };

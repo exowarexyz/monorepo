@@ -221,7 +221,7 @@ pub fn encode_operation_range_proof<D: Digest, F: Graftable>(
     message_bytes(operation_range_proof_len(proof), |buf| {
         write_operation_range_proof(buf, proof);
     })
-    .to_vec()
+    .into()
 }
 
 /// Encode `proof` as a `qmdb.v1.OperationMultiProof` protobuf message.
@@ -231,7 +231,7 @@ pub fn encode_operation_multi_proof<D: Digest, F: Graftable>(
     message_bytes(operation_multi_proof_len(proof), |buf| {
         write_operation_multi_proof(buf, proof);
     })
-    .to_vec()
+    .into()
 }
 
 fn current_operation_range_proof_len<D: Digest, Op: Encode, const N: usize, F: Graftable>(

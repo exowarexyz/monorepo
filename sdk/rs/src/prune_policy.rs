@@ -363,7 +363,7 @@ pub fn decode_policy_document(raw: &[u8]) -> anyhow::Result<PrunePolicyDocument>
 
 pub fn encode_policy_document(document: &PrunePolicyDocument) -> anyhow::Result<Vec<u8>> {
     validate_policy_document(document)?;
-    Ok(document.encode().to_vec())
+    Ok(Vec::from(document.encode()))
 }
 
 fn validate_capture_groups(
