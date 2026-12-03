@@ -127,7 +127,9 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
     return (next) => async (req) => {
         const isPut = req.service.typeName === IngestService.typeName && req.method.name === IngestService.method.put.name;
         const deadline = isPut ? putDeadline(req.header) : undefined;
-        if (req.stream) {
+        // A stream of requests is left unread for the transport to reject, because fetch cannot
+        // send one.
+        if (req.stream && req.method.methodKind === 'server_streaming') {
             // Each retry must serialize the same input after Connect consumes its request iterator.
             const input = await req.message[Symbol.asyncIterator]().next();
             req = {

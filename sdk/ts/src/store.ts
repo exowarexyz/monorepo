@@ -178,10 +178,16 @@ function copyBytes(value: Uint8Array | Buffer): Uint8Array {
     return new Uint8Array(toUint8Array(value));
 }
 
-// Always new bytes. The request is serialized after this returns, and again on each retry, so it
-// must not share a buffer the caller may reuse.
+// Copies a key or bound. Anything that is not bytes passes through for serialization to reject,
+// because `new Uint8Array` reads a string as an empty key and a number as that many zero bytes.
+function copyKey(key: Uint8Array): Uint8Array {
+    return key instanceof Uint8Array ? new Uint8Array(key) : key;
+}
+
+// New bytes with or without a prefix. The request is serialized after this returns, and again on
+// each retry, so it must not share a buffer the caller may reuse.
 function encodeStoreKey(prefix: StoreKeyPrefix | undefined, key: Uint8Array): Uint8Array {
-    return prefix ? prefix.encodeKey(key) : copyBytes(key);
+    return prefix ? prefix.encodeKey(key) : copyKey(key);
 }
 
 function decodeStoreKey(prefix: StoreKeyPrefix | undefined, key: Uint8Array): Uint8Array {
@@ -198,8 +204,8 @@ function encodeStoreRange(
     }
     // Copied for the same reason as in `encodeStoreKey`.
     return {
-        start: start ? copyBytes(start) : new Uint8Array(),
-        end: end ? copyBytes(end) : new Uint8Array(),
+        start: copyKey(start ?? new Uint8Array()),
+        end: copyKey(end ?? new Uint8Array()),
     };
 }
 
@@ -950,8 +956,8 @@ export class ReadSession {
     ): AsyncIterable<ReduceResponse> {
         return performReduce(
             this.client,
-            copyBytes(start),
-            copyBytes(end),
+            copyKey(start),
+            copyKey(end),
             params,
             () => this.minSequenceNumber(),
             (detail) => this.observe(detail),
@@ -1109,8 +1115,8 @@ export class PrefixedStoreClient {
     ): AsyncIterable<ReduceResponse> {
         return performReduce(
             this.client,
-            copyBytes(start),
-            copyBytes(end),
+            copyKey(start),
+            copyKey(end),
             params,
             () => minSequenceNumber,
             undefined,

@@ -185,6 +185,28 @@ test('rejects an oversized raw key before invoking the transport', async () => {
     expect(put).not.toHaveBeenCalled();
 });
 
+test('rejects a key that is not bytes without sending it', async () => {
+    const store = client().unprefixed();
+    const fetch = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('sent'));
+    try {
+        // Copied as bytes, a string would be written as an empty key.
+        const key = 'user:1' as unknown as Uint8Array;
+        await expect(store.put(key, filled(1, 1))).rejects.toThrow('cannot encode field');
+        await expect(store.putPrepared(batch([{ key, value: filled(1, 1) }], store)))
+            .rejects.toThrow('cannot encode field');
+        expect(fetch).not.toHaveBeenCalled();
+    } finally {
+        fetch.mockRestore();
+    }
+});
+
+test('a staged key keeps its bytes when its buffer changes', () => {
+    const key = filled(1, 1);
+    const write = batch([{ key, value: filled(1, 2) }]);
+    key.fill(9);
+    expect(write.entries()[0].key).toEqual(filled(1, 1));
+});
+
 test.each([undefined, false, true])('applies protobuf byte limits when binary is %s', async (useBinaryFormat) => {
     const key = filled(1, 1);
     const value = filled(1, 2);

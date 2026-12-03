@@ -1,7 +1,7 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { Code, type CallOptions } from '@connectrpc/connect';
 import { encodeEnvelope } from '@connectrpc/connect/protocol';
-import { StoreClient, type RetryConfig } from '../src/client';
+import { StoreClient, createTransport, type RetryConfig } from '../src/client';
 import { SubscribeResponseSchema } from '../src/gen/ts/log/v1/stream_pb';
 import {
     GetManyFrameSchema,
@@ -13,6 +13,7 @@ import {
     ReduceParamsSchema,
     ReduceRequestSchema,
     ReduceResponseSchema,
+    Service as QueryService,
 } from '../src/gen/ts/store/v1/query_pb';
 import { PrefixedStoreClient } from '../src/store';
 
@@ -141,6 +142,18 @@ describe.each(reads)('$name', (read) => {
         }
     });
 
+    test('rejects a key that is not bytes without sending it', async () => {
+        const fetch = mockFetch(() => read.ok());
+        try {
+            // Copied as bytes, a string would be sent as an empty key.
+            const key = 'abc' as unknown as Uint8Array;
+            await expect(finish(read.call(store(), key))).rejects.toThrow('cannot encode field');
+            expect(fetch.bodies).toHaveLength(0);
+        } finally {
+            fetch.restore();
+        }
+    });
+
     test('rejects as soon as the caller aborts during a retry backoff', async () => {
         jest.useFakeTimers();
         const fetch = mockFetch(() => new Response(null, { status: 503 }));
@@ -197,6 +210,39 @@ describe.each([
             fetch.restore();
         }
     });
+});
+
+test('getMany rejects an unset key without sending it', async () => {
+    const fetch = mockFetch(() => getMany.ok());
+    try {
+        const keys = [undefined as unknown as Uint8Array];
+        await expect(store().getMany(keys)).rejects.toThrow('cannot encode field');
+        expect(fetch.bodies).toHaveLength(0);
+    } finally {
+        fetch.restore();
+    }
+});
+
+test('a stream of requests is rejected without being read', async () => {
+    const fetch = mockFetch(() => getMany.ok());
+    try {
+        // No Store method takes a stream of requests, so one is made from GetMany.
+        const method = { ...QueryService.method.getMany, methodKind: 'client_streaming' } as unknown as typeof QueryService.method.getMany;
+        let read = 0;
+        const requests = {
+            async *[Symbol.asyncIterator]() {
+                read++;
+                yield create(GetManyRequestSchema);
+            },
+        };
+        const transport = createTransport('http://read-requests.test', { token: '' });
+        await expect(transport.stream(method, undefined, undefined, undefined, requests))
+            .rejects.toThrow('does not support streaming request bodies');
+        expect(read).toBe(0);
+        expect(fetch.bodies).toHaveLength(0);
+    } finally {
+        fetch.restore();
+    }
 });
 
 test('subscribe resends its request after an HTTP 503', async () => {
