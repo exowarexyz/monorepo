@@ -870,16 +870,16 @@ async function* performReduceMany(
         for await (const frame of client.query.reduceMany(req, { ...options, signal: call.signal })) {
             const frameSequence = frame.detail?.sequenceNumber;
             if (frameSequence === undefined) {
-                throw new Error('rangeReduceMany frame carries no sequence number');
+                throw new ExowareError('rangeReduceMany frame carries no sequence number');
             }
             if (effective !== undefined && frameSequence < effective) {
-                throw new Error(
+                throw new ExowareError(
                     `rangeReduceMany frame is at sequence number ${frameSequence}, below the requested minimum ${effective}`,
                 );
             }
             sequence ??= frameSequence;
             if (frameSequence !== sequence) {
-                throw new Error(
+                throw new ExowareError(
                     `rangeReduceMany frame is at sequence number ${frameSequence}, but an earlier frame was at ${sequence}`,
                 );
             }
@@ -887,28 +887,28 @@ async function* performReduceMany(
             for (const result of frame.results) {
                 const range = result.range;
                 if (range >= shapes.length) {
-                    throw new Error(
+                    throw new ExowareError(
                         `rangeReduceMany result names range ${range}, but the request has ${shapes.length} ranges`,
                     );
                 }
                 const repeat = range === last;
                 if (!repeat && range !== last + 1) {
-                    throw new Error(`rangeReduceMany result for range ${range} arrived out of order`);
+                    throw new ExowareError(`rangeReduceMany result for range ${range} arrived out of order`);
                 }
                 const { reducers, keys } = shapes[range];
                 if (keys === undefined) {
-                    if (repeat) throw new Error(`scalar range ${range} reported more than once`);
+                    if (repeat) throw new ExowareError(`scalar range ${range} reported more than once`);
                     if (result.results.length !== reducers || result.groups.length !== 0) {
-                        throw new Error(`scalar range ${range} returned an invalid result shape`);
+                        throw new ExowareError(`scalar range ${range} returned an invalid result shape`);
                     }
                 } else if (result.results.length !== 0) {
-                    throw new Error(`grouped range ${range} returned scalar results`);
+                    throw new ExowareError(`grouped range ${range} returned scalar results`);
                 } else if (
                     result.groups.some(
                         (group) => group.groupValuesPresent.length !== keys || group.results.length !== reducers,
                     )
                 ) {
-                    throw new Error(`grouped range ${range} returned a group of an invalid shape`);
+                    throw new ExowareError(`grouped range ${range} returned a group of an invalid shape`);
                 }
                 last = range;
             }
@@ -924,7 +924,7 @@ async function* performReduceMany(
         call.abort();
     }
     if (last !== shapes.length - 1) {
-        throw new Error(`rangeReduceMany stream ended after ${last + 1} of ${shapes.length} ranges`);
+        throw new ExowareError(`rangeReduceMany stream ended after ${last + 1} of ${shapes.length} ranges`);
     }
 }
 
