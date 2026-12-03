@@ -157,3 +157,24 @@ test.each([
         fetch.mockRestore();
     }
 });
+
+test('rangeMany resends the bounds it first sent when the caller reuses a buffer', async () => {
+    const start = new Uint8Array([1]);
+    const requests: Array<BodyInit | null | undefined> = [];
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        requests.push(init?.body);
+        if (requests.length === 1) {
+            // The caller writes its next bound into the same buffer before the retry.
+            start[0] = 8;
+            return new Response(null, { status: 503 });
+        }
+        return response([rows([0, [[2]]])]);
+    });
+    try {
+        const result = await store().rangeMany([{ start, end: new Uint8Array([9]) }]);
+        expect(result.results[0].map(({ key }) => Array.from(key))).toEqual([[2]]);
+        expect(requests[1]).toEqual(requests[0]);
+    } finally {
+        fetch.mockRestore();
+    }
+});
