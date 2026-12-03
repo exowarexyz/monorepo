@@ -914,7 +914,13 @@ async function* performReduceMany(
     const req = create(ReduceManyRequestSchema, {
         params: sent,
         ranges: ranges.map((range) => {
-            const physicalRange = encodeStoreRange(prefix, range.start, range.end);
+            // Bounds are copied, so a retry sends the same ranges even if the caller reuses a
+            // buffer. `copyBytes` and not `slice`, which on a Node `Buffer` shares memory.
+            const physicalRange = encodeStoreRange(
+                prefix,
+                range.start && copyBytes(range.start),
+                range.end && copyBytes(range.end),
+            );
             return { start: physicalRange.start, end: physicalRange.end, params: range.params };
         }),
         minSequenceNumber: effective,

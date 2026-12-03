@@ -237,3 +237,31 @@ test('rangeReduceMany retries before its first frame and never after it', async 
         fetch.mockRestore();
     }
 });
+
+test('rangeReduceMany resends the bounds it first sent when the caller reuses a buffer', async () => {
+    const start = new Uint8Array([1]);
+    const requests: Array<BodyInit | null | undefined> = [];
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        requests.push(init?.body);
+        if (requests.length === 1) {
+            // The caller writes its next bound into the same buffer before the retry.
+            start[0] = 8;
+            return response([], 'unavailable');
+        }
+        return response([frame([scalar(0)])]);
+    });
+    try {
+        const client = new StoreClient('http://reduce-many.test', {
+            token: '',
+            useBinaryFormat: true,
+            retry: { maxAttempts: 3, initialBackoffMs: 0, maxBackoffMs: 0 },
+        });
+        const sent = [{ start, end: new Uint8Array([9]), params: 0 }];
+        const frames = await drain(new PrefixedStoreClient(client).rangeReduceMany([count], sent));
+        expect(frames).toEqual([frame([scalar(0)])]);
+        expect(requests).toHaveLength(2);
+        expect(requests[1]).toEqual(requests[0]);
+    } finally {
+        fetch.mockRestore();
+    }
+});
