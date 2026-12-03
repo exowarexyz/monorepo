@@ -209,9 +209,13 @@ where
     R: LatestValueResolver<F, K, V>,
 {
     let session = ReadSession::fixed(store.clone(), Some(resolved.sequence_number));
-    let mut values = Vec::with_capacity(keys.len());
-    for chunk in keys.chunks(MAX_RANGE_MANY_RANGES) {
-        values.extend(get_chunk_at(&session, chunk, resolved.tip, resolver).await?);
+    let mut values = Vec::new();
+    values.resize_with(keys.len(), || None);
+    let chunks = keys
+        .chunks(MAX_RANGE_MANY_RANGES)
+        .zip(values.chunks_mut(MAX_RANGE_MANY_RANGES));
+    for (keys, values) in chunks {
+        fill_chunk_at(&session, keys, resolved.tip, resolver, values).await?;
     }
     Ok(values)
 }
@@ -226,13 +230,15 @@ struct Hit<F: Family> {
     operation_key: Key,
 }
 
-/// [`get_many_at`] for at most [`MAX_RANGE_MANY_RANGES`] keys.
-async fn get_chunk_at<F, K, V, Q, R>(
+/// [`get_many_at`] for at most [`MAX_RANGE_MANY_RANGES`] keys. Writes each found key's value
+/// into its slot of `values`, which holds one `None` per key.
+async fn fill_chunk_at<F, K, V, Q, R>(
     session: &ReadSession,
     keys: &[Q],
     tip: Location<F>,
     resolver: &R,
-) -> Result<Vec<Option<VersionedValue<K, V, F>>>, QmdbError>
+    values: &mut [Option<VersionedValue<K, V, F>>],
+) -> Result<(), QmdbError>
 where
     F: Family,
     Q: AsRef<[u8]>,
@@ -256,7 +262,8 @@ where
         .await?;
 
     let mut hits = Vec::new();
-    for (index, rows) in rows.iter().enumerate() {
+    // Each range's rows are dropped here, before the operations are fetched.
+    for (index, rows) in rows.into_iter().enumerate() {
         if let Some((row_key, _)) = rows.first() {
             let location = decode_update_location::<F>(row_key)?;
             hits.push(Hit {
@@ -266,8 +273,6 @@ where
             });
         }
     }
-    let mut values = Vec::new();
-    values.resize_with(keys.len(), || None);
     for hits in hits.chunks(OPERATIONS_PER_REQUEST) {
         let operation_keys = hits
             .iter()
@@ -292,7 +297,7 @@ where
             )?);
         }
     }
-    Ok(values)
+    Ok(())
 }
 
 pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(

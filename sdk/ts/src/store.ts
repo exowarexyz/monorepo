@@ -692,7 +692,11 @@ async function performRangeMany(
     requireUint32('rangeMany batchSize', batchSize, 1);
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const req = create(RangeManyRequestSchema, {
-        ranges: ranges.map((range, index) => {
+        // `Array.from` visits a slot the caller never set, which `map` would skip.
+        ranges: Array.from(ranges, (range, index) => {
+            if (!range) {
+                throw new RangeError(`rangeMany ranges[${index}] is missing`);
+            }
             if (range.limit !== undefined) {
                 requireUint32(`rangeMany ranges[${index}].limit`, range.limit, 0);
             }

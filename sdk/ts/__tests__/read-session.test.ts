@@ -192,6 +192,15 @@ test('rangeMany rejects no ranges and more than 4,096', async () => {
     await expect(session.rangeMany(new Array(4097))).rejects.toThrow('got 4097');
 });
 
+test('rangeMany rejects a list with an unset slot before sending anything', async () => {
+    const rangeMany = jest.fn();
+    const session = ReadSession.monotonic(new PrefixedStoreClient(mockClient({ rangeMany })));
+    const ranges = new Array<{ start: Uint8Array }>(2);
+    ranges[0] = { start: key };
+    await expect(session.rangeMany(ranges)).rejects.toThrow('ranges[1] is missing');
+    expect(rangeMany).not.toHaveBeenCalled();
+});
+
 test('rangeMany accepts 4,096 ranges and the smallest and largest limits', async () => {
     let request: RangeManyRequest | undefined;
     const client = mockClient({
