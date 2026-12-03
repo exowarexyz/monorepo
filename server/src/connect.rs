@@ -74,7 +74,7 @@ pub const MAX_CONNECTRPC_BODY_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_MESSAGE_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES: usize = 192 * 1024 * 1024;
 const RANGE_STREAM_MAX_FRAME_ROWS: usize = 4096;
-/// Bytes a Reduce or RangeMany frame aims to stay under.
+/// Bytes a Reduce, RangeMany or ReduceMany frame aims to stay under.
 const FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 // Per-subscription bound on concurrent subscribe log reads. Each slot can pin
 // a fully materialized batch (in flight, or completed but held for in-order
