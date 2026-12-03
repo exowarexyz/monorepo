@@ -622,15 +622,19 @@ impl PrefixedStoreClient {
                         self.prefix.clone(),
                         self.client.credential,
                     );
-                    let first = stream.read_frame().await?;
+                    // Every range reports, so a response with no frames is a failed attempt.
+                    let first = stream.read_frame().await?.ok_or_else(|| {
+                        ConnectError::new(
+                            ErrorCode::Internal,
+                            "range_many stream returned no frames",
+                        )
+                    })?;
                     Ok((stream, first))
                 })
             })
             .await?;
-        // Check the first frame before a session records its sequence number.
-        if let Some(frame) = first {
-            stream.pending = Some(stream.accept_frame(frame)?);
-        }
+        // Check the first frame outside the retry, since a malformed frame is not retried.
+        stream.pending = Some(stream.accept_frame(first)?);
         Ok(stream)
     }
 
@@ -1446,6 +1450,8 @@ pub struct RangeManyStream {
     min_sequence_number: Option<u64>,
     /// Whether the stream ended or failed.
     finished: bool,
+    /// Whether `next_chunk` returned an error.
+    failed: bool,
     /// Whether each requested range has reported, by index.
     reported: Vec<bool>,
     /// Where a session records each frame's sequence number.
@@ -1474,6 +1480,7 @@ impl RangeManyStream {
             sequence_number: None,
             min_sequence_number,
             finished: false,
+            failed: false,
             reported: vec![false; range_count],
             observed_sequence,
             key_prefix,
@@ -1507,6 +1514,7 @@ impl RangeManyStream {
             Err(err) => Err(client_error_from_connect(err, self.credential)),
         };
         self.finished = !matches!(chunk, Ok(Some(_)));
+        self.failed = chunk.is_err();
         chunk
     }
 
@@ -1563,8 +1571,13 @@ impl RangeManyStream {
     }
 
     /// Each range's remaining rows, indexed like the request. Fails if the stream ends without
-    /// reporting some range.
+    /// reporting some range, or if `next_chunk` already returned an error.
     pub async fn collect(mut self) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
+        if self.failed {
+            return Err(ClientError::WireFormat(
+                "range_many stream already failed".to_string(),
+            ));
+        }
         let mut ranges = vec![Vec::new(); self.reported.len()];
         while let Some(chunk) = self.next_chunk().await? {
             for (range, rows) in chunk.results {
@@ -4052,6 +4065,8 @@ mod tests {
     struct RangeManyFrameTransport {
         /// The encoded frames and end-of-stream message.
         body: Bytes,
+        /// Requests sent so far.
+        requests: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl connectrpc::client::ClientTransport for RangeManyFrameTransport {
@@ -4067,6 +4082,8 @@ mod tests {
             Result<http::Response<Self::ResponseBody>, Self::Error>,
         > {
             assert_eq!(request.uri().path(), "/store.query.v1.Service/RangeMany");
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let body = self.body.clone();
             Box::pin(async move {
                 let body = http_body_util::BodyExt::boxed_unsync(http_body_util::Full::new(body));
@@ -4081,15 +4098,27 @@ mod tests {
     /// A client under prefix `p/` whose every RangeMany response is `frames`, then `end` as the
     /// JSON of the end-of-stream message. `{}` is a clean end.
     fn range_many_client(frames: &[proto_query::RangeManyFrame], end: &str) -> PrefixedStoreClient {
-        StoreClient::builder()
+        range_many_client_with_retry(frames, end, RetryConfig::disabled()).0
+    }
+
+    /// Like [`range_many_client`] with `retry_config`, and a count of the requests sent.
+    fn range_many_client_with_retry(
+        frames: &[proto_query::RangeManyFrame],
+        end: &str,
+        retry_config: RetryConfig,
+    ) -> (PrefixedStoreClient, Arc<std::sync::atomic::AtomicUsize>) {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = StoreClient::builder()
             .url("http://query.internal")
-            .retry_config(RetryConfig::disabled())
+            .retry_config(retry_config)
             .client_transport(RangeManyFrameTransport {
                 body: stream_body(frames, end.as_bytes()),
+                requests: requests.clone(),
             })
             .build()
             .unwrap()
-            .prefixed(StoreKeyPrefix::new("p/").unwrap())
+            .prefixed(StoreKeyPrefix::new("p/").unwrap());
+        (client, requests)
     }
 
     /// `count` copies of the range `a..z`.
@@ -4249,12 +4278,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn range_many_rejects_a_stream_with_no_frames() {
-        let mut stream = range_many_with_frames(Vec::new(), 1).await.unwrap();
-        assert!(
-            matches!(stream.next_chunk().await, Err(ClientError::WireFormat(message)) if message.contains("without reporting range 0"))
-        );
-        assert!(stream.next_chunk().await.unwrap().is_none());
+    async fn range_many_retries_a_stream_with_no_frames() {
+        let retry = RetryConfig::standard()
+            .with_max_attempts(3)
+            .with_initial_backoff(Duration::from_millis(1))
+            .with_max_backoff(Duration::from_millis(1));
+        let (client, requests) = range_many_client_with_retry(&[], "{}", retry);
+        let error = client
+            .query()
+            .range_many(&range_specs(1), 10)
+            .await
+            .err()
+            .expect("a stream with no frames fails the open");
+        assert_eq!(error.rpc_code(), Some(ErrorCode::Internal));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn range_many_collect_fails_after_next_chunk_failed() {
+        let frames = vec![range_many_frame_at(7), range_many_frame_at(8)];
+        let mut stream = range_many_with_frames(frames, 1).await.unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        assert!(stream.next_chunk().await.is_err());
+        assert!(stream.collect().await.is_err());
     }
 
     #[tokio::test]
