@@ -177,11 +177,12 @@ excludes. Every other guard keeps a job of its own over the ranges it selects. A
 for that column.
 
 An aggregate sends every range of every job in one `ReduceMany` request through the
-query's read session, so all of its jobs read one Store sequence. Each job's params are
-sent once, and its ranges refer to them. Results come back in request order, job by
-job and range by range, and merge in that order. A request holds at most 4096 ranges.
-An aggregate with more sends several requests, one after another. Each of those reads
-its own sequence, so such an aggregate can mix Store states.
+query's read session, so all of its jobs read one Store sequence. A request lists a
+job's params once, and the job's ranges refer to them. Results come back in request
+order, job by job and range by range, and merge in that order. A request holds at most
+4096 ranges. An aggregate with more sends several requests, one after another. Each of
+those reads its own sequence, so such an aggregate can mix Store states. A job whose
+ranges fall in two requests has its params in both.
 
 The Store decides how many ranges it reduces at once (16 by default on a multi-thread
 runtime, set with `QueryState::with_reduce_many_concurrency` in

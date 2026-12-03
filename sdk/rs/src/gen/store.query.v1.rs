@@ -10059,8 +10059,8 @@ pub struct ReduceManyFrame {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub results: ::buffa::alloc::vec::Vec<ReduceManyResult>,
-    /// Present on every frame, with the same sequence number. Unlike Reduce,
-    /// `extra` is never set.
+    /// Present on every frame, with the same sequence number. `extra` may be
+    /// empty.
     ///
     /// Field 2: `detail`
     #[serde(
@@ -26299,8 +26299,8 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::ReduceManyResultView<'a>,
             >,
-            /// Present on every frame, with the same sequence number. Unlike Reduce,
-            /// `extra` is never set.
+            /// Present on every frame, with the same sequence number. `extra` may be
+            /// empty.
             ///
             /// Field 2: `detail`
             pub detail: ::buffa::MessageFieldView<
@@ -26621,8 +26621,8 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().results
             }
-            /// Present on every frame, with the same sequence number. Unlike Reduce,
-            /// `extra` is never set.
+            /// Present on every frame, with the same sequence number. `extra` may be
+            /// empty.
             ///
             /// Field 2: `detail`
             #[must_use]

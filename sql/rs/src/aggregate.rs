@@ -270,8 +270,9 @@ pub(crate) struct CombinedAggregateJob {
 /// Compiled Store reductions that produce partial aggregate states for one SQL aggregate.
 ///
 /// Expressions whose jobs read the same ranges with the same group keys and row filter share one
-/// job. Each job sends its params once, and each of its ranges is one reduction in a single
-/// ReduceMany request for the whole aggregate:
+/// job. A ReduceMany request lists a job's params once, and each of the job's ranges is one
+/// reduction in it. The whole aggregate is one request unless it has more ranges than a
+/// request holds:
 ///
 /// ```text
 ///   expressions   jobs                ranges (one ReduceMany request)

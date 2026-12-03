@@ -715,12 +715,9 @@ where
         request: ServiceRequest<'_, exoware_proto::store::query::v1::ReduceManyRequest>,
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
         validate::validate_reduce_many_request(request.view())?;
-        ensure_min_sequence_number(
-            request.min_sequence_number,
-            self.state.query.current_sequence(),
-        )?;
-        // Plan every params before opening a snapshot, so bad params fail first. Validation
-        // checked that a range uses each one.
+        // Plan every params before checking the frontier or opening a snapshot. Bad params then
+        // fail as such, not as a retryable stale read. Validation checked that a range uses
+        // each one.
         let plans = request
             .params
             .iter()
@@ -736,6 +733,10 @@ where
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        ensure_min_sequence_number(
+            request.min_sequence_number,
+            self.state.query.current_sequence(),
+        )?;
         let wire = request.bytes();
         let ranges = request
             .ranges
@@ -3891,7 +3892,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reduce_many_rejects_bad_params_before_opening_a_snapshot() {
+    async fn reduce_many_rejects_bad_params_before_the_frontier_check() {
         let engine = Arc::new(FakeEngine::default());
         let connect = QueryConnect::new(QueryState::new(engine.clone()));
         // SUM needs an expression.
@@ -3911,6 +3912,8 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            // Ahead of the store, so a frontier check that ran first would answer ABORTED.
+            min_sequence_number: Some(u64::MAX),
             ..Default::default()
         }
         .encode_to_vec();

@@ -535,8 +535,8 @@ message ReduceManyResult {
 message ReduceManyFrame {
   // A grouped range can appear in several results and frames.
   repeated ReduceManyResult results = 1;
-  // Present on every frame, with the same sequence number. Unlike Reduce,
-  // `extra` is never set.
+  // Present on every frame, with the same sequence number. `extra` may be
+  // empty.
   Detail detail = 2;
 }
 

@@ -1501,8 +1501,8 @@ export type ReduceManyFrame = Message<"store.query.v1.ReduceManyFrame"> & {
   results: ReduceManyResult[];
 
   /**
-   * Present on every frame, with the same sequence number. Unlike Reduce,
-   * `extra` is never set.
+   * Present on every frame, with the same sequence number. `extra` may be
+   * empty.
    *
    * @generated from field: store.query.v1.Detail detail = 2;
    */
