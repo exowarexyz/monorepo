@@ -178,8 +178,21 @@ function copyBytes(value: Uint8Array | Buffer): Uint8Array {
     return new Uint8Array(toUint8Array(value));
 }
 
+// The name of a typed array's type, and undefined for any other value. Unlike `instanceof`, it
+// knows a typed array from another realm.
+const typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag)!.get!;
+
+// Copies a key or bound. Any other input passes through unchanged, so serialization still rejects
+// a string or a number. `new Uint8Array` would read `'user:1'` as an empty key and `5` as five
+// zero bytes.
+function copyKey(key: Uint8Array): Uint8Array {
+    return typedArrayName.call(key) === 'Uint8Array' ? new Uint8Array(key) : key;
+}
+
+// New bytes with or without a prefix. The request is serialized after this returns, and again on
+// each retry, so it must not share a buffer the caller may reuse.
 function encodeStoreKey(prefix: StoreKeyPrefix | undefined, key: Uint8Array): Uint8Array {
-    return prefix ? prefix.encodeKey(key) : key;
+    return prefix ? prefix.encodeKey(key) : copyKey(key);
 }
 
 function decodeStoreKey(prefix: StoreKeyPrefix | undefined, key: Uint8Array): Uint8Array {
@@ -194,9 +207,10 @@ function encodeStoreRange(
     if (prefix) {
         return prefix.encodeRange(start, end);
     }
+    // Copied for the same reason as in `encodeStoreKey`.
     return {
-        start: start ?? new Uint8Array(),
-        end: end ?? new Uint8Array(),
+        start: copyKey(start ?? new Uint8Array()),
+        end: copyKey(end ?? new Uint8Array()),
     };
 }
 
@@ -642,17 +656,19 @@ async function performRange(
     }
 }
 
+// Nothing here runs until the first frame is asked for. Callers pass copies of `start` and `end`,
+// and `minSequenceNumber` is read then.
 async function* performReduce(
     client: StoreClient,
     start: Uint8Array,
     end: Uint8Array,
     params: ReduceParams,
-    minSequenceNumber?: bigint,
+    minSequenceNumber: () => bigint | undefined,
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
 ): AsyncIterable<ReduceResponse> {
-    const effective = normalizeMinSequenceNumber(minSequenceNumber);
+    const effective = normalizeMinSequenceNumber(minSequenceNumber());
     const physicalRange = encodeStoreRange(prefix, start, end);
     const req = create(ReduceRequestSchema, {
         start: physicalRange.start,
@@ -937,18 +953,18 @@ export class ReadSession {
         );
     }
 
-    async *rangeReduce(
+    rangeReduce(
         start: Uint8Array,
         end: Uint8Array,
         params: ReduceParams,
         options?: CallOptions,
     ): AsyncIterable<ReduceResponse> {
-        yield* performReduce(
+        return performReduce(
             this.client,
-            start,
-            end,
+            copyKey(start),
+            copyKey(end),
             params,
-            this.minSequenceNumber(),
+            () => this.minSequenceNumber(),
             (detail) => this.observe(detail),
             this.keyPrefix,
             options,
@@ -1104,10 +1120,10 @@ export class PrefixedStoreClient {
     ): AsyncIterable<ReduceResponse> {
         return performReduce(
             this.client,
-            start,
-            end,
+            copyKey(start),
+            copyKey(end),
             params,
-            minSequenceNumber,
+            () => minSequenceNumber,
             undefined,
             this.keyPrefix,
             options,

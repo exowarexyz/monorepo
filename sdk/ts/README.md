@@ -130,6 +130,9 @@ admitted. Generic errors, timeouts, and lost responses are not automatically
 retried. Store and session reads and writes take Connect call options as their
 last argument, where a `timeoutMs` or abort `signal` spans every attempt and
 backoff. An aborted call rejects with an `HttpError` whose `status` is 499.
+A streamed read (`getMany`, `range`, `rangeReduce`) is retried only until its
+first frame arrives, so no result is delivered twice. Its `onHeader` runs when
+that frame arrives.
 
 ## Status
 

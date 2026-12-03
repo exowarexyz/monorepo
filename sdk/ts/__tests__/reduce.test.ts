@@ -309,6 +309,19 @@ test('reduce observes metadata on frame consumption and sends the monotonic sess
     expect(floors).toEqual([undefined, 7n]);
 });
 
+test('a session reduce reads its floor when the first frame is asked for', async () => {
+    const floors: Array<bigint | undefined> = [];
+    const client = clientWithReduce(async function* (request) {
+        floors.push((request as ReduceRequest).minSequenceNumber);
+        yield frame(1n);
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    const stream = session.rangeReduce(start, end, params);
+    session.observeWrite(9n);
+    for await (const _frame of stream) { /* drain */ }
+    expect(floors).toEqual([9n]);
+});
+
 test('reduce returns a midstream error without replaying delivered groups', async () => {
     const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => response([frame(1n)], 'unavailable'));
     try {

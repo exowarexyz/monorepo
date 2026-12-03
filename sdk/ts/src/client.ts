@@ -81,14 +81,14 @@ function putDeadline(header: Headers): number | undefined {
     return Number.isFinite(timeoutMs) && timeoutMs >= 0 ? performance.now() + timeoutMs : undefined;
 }
 
-function checkPutCancellation(signal: AbortSignal, deadline: number | undefined): void {
+function checkCancellation(signal: AbortSignal, deadline: number | undefined): void {
     if (signal.aborted) throw ConnectError.from(signal.reason, Code.Canceled);
     if (deadline !== undefined && performance.now() >= deadline) {
         throw new ConnectError('the operation timed out', Code.DeadlineExceeded);
     }
 }
 
-function waitForPutRetry(delay: number, signal: AbortSignal, deadline: number | undefined): Promise<void> {
+function waitForRetry(delay: number, signal: AbortSignal, deadline: number | undefined): Promise<void> {
     return new Promise((resolve, reject) => {
         const retryAt = performance.now() + delay;
         let timer: ReturnType<typeof setTimeout>;
@@ -98,7 +98,7 @@ function waitForPutRetry(delay: number, signal: AbortSignal, deadline: number | 
         };
         const wake = () => {
             try {
-                checkPutCancellation(signal, deadline);
+                checkCancellation(signal, deadline);
                 const remaining = retryAt - performance.now();
                 if (remaining > 0) {
                     // Timers can fire early or overflow for long hints. Recheck before retrying.
@@ -127,7 +127,9 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
     return (next) => async (req) => {
         const isPut = req.service.typeName === IngestService.typeName && req.method.name === IngestService.method.put.name;
         const deadline = isPut ? putDeadline(req.header) : undefined;
-        if (req.stream && req.method === QueryService.method.reduce) {
+        // A stream of requests is left unread for the transport to reject, because fetch cannot
+        // send one.
+        if (req.stream && req.method.methodKind === 'server_streaming') {
             // Each retry must serialize the same input after Connect consumes its request iterator.
             const input = await req.message[Symbol.asyncIterator]().next();
             req = {
@@ -142,7 +144,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
         let attempt = 1;
         for (;;) {
             if (isPut) {
-                checkPutCancellation(req.signal, deadline);
+                checkCancellation(req.signal, deadline);
                 if (deadline !== undefined) {
                     const remaining = deadline - performance.now();
                     if (remaining <= 0) throw new ConnectError('the operation timed out', Code.DeadlineExceeded);
@@ -152,15 +154,18 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
             if (req.signal.aborted) throw ConnectError.from(req.signal.reason, Code.Canceled);
             try {
                 const response = await next(req);
-                if (response.stream && response.method === QueryService.method.reduce) {
-                    // Before any result is exposed, a retry cannot duplicate delivered groups.
+                if (response.stream && response.service.typeName === QueryService.typeName) {
+                    // Before any result is exposed, a retry cannot duplicate delivered results.
                     const iterator = response.message[Symbol.asyncIterator]();
                     const first = await iterator.next();
-                    if (first.done) throw new ConnectError('reduction stream returned no frames', Code.Internal);
+                    // GetMany and Range read a response without frames as an empty result.
+                    if (first.done && response.method === QueryService.method.reduce) throw new ConnectError('reduction stream returned no frames', Code.Internal);
                     return {
                         ...response,
                         message: (async function* () {
-                            yield first.value;
+                            // The caller may have aborted since the first frame was read.
+                            if (req.signal.aborted) throw ConnectError.from(req.signal.reason, Code.Canceled);
+                            if (!first.done) yield first.value;
                             yield* { [Symbol.asyncIterator]: () => iterator };
                         })(),
                     };
@@ -168,7 +173,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                 return response;
             } catch (err) {
                 if (isPut) {
-                    checkPutCancellation(req.signal, deadline);
+                    checkCancellation(req.signal, deadline);
                     const hint = putRetryHint(err);
                     if (!(attempt < maxAttempts) || hint === undefined || !(hint <= config.maxBackoffMs)) throw err;
 
@@ -181,7 +186,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                     const delay = minimum + (maximum - minimum) * Math.random();
                     if (!Number.isFinite(delay)) throw err;
 
-                    await waitForPutRetry(delay, req.signal, deadline);
+                    await waitForRetry(delay, req.signal, deadline);
                     attempt++;
                     continue;
                 }
@@ -190,8 +195,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                     err instanceof ConnectError &&
                     RETRYABLE_CODES.has(err.code)
                 ) {
-                    const delay = retryBackoffDelay(attempt, config);
-                    await new Promise((resolve) => setTimeout(resolve, delay));
+                    await waitForRetry(retryBackoffDelay(attempt, config), req.signal, undefined);
                     attempt++;
                     continue;
                 }
@@ -237,12 +241,23 @@ function transportFactory(opts: StoreClientOptions): {
     interceptors.push(makeRetryInterceptor(retryConfig));
     const fetch = fetchWithCookieJar(new CookieJar());
     return {
-        create: (baseUrl, useBinaryFormat = true) => createConnectTransport({
-            baseUrl: baseUrl.replace(/\/$/, ''),
-            useBinaryFormat,
-            interceptors,
-            fetch,
-        }),
+        create: (baseUrl, useBinaryFormat = true) => {
+            const transport = createConnectTransport({
+                baseUrl: baseUrl.replace(/\/$/, ''),
+                useBinaryFormat,
+                interceptors,
+                fetch,
+            });
+            // Connect starts a streamed call at once and awaits it when the first message is
+            // asked for. A call that fails before then would be an unhandled rejection, so the
+            // failure is marked as handled. It is still thrown when the first message is asked for.
+            const stream: typeof transport.stream = (...args) => {
+                const response = transport.stream(...args);
+                response.catch(() => {});
+                return response;
+            };
+            return { ...transport, stream };
+        },
         credential,
     };
 }

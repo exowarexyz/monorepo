@@ -1,4 +1,4 @@
-import { create, toBinary } from '@bufbuild/protobuf';
+import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { Code, ConnectError, createClient } from '@connectrpc/connect';
 import { StoreClient, createTransport, type RetryConfig } from '../src/client';
 import { ErrorInfoSchema, RetryInfoSchema } from '../src/gen/ts/google/rpc/error_details_pb';
@@ -90,6 +90,23 @@ test('admission retry preserves every byte and waits for the hint minimum', asyn
     for (const [, init] of fetch.mock.calls) {
         expect(init?.body).toEqual(toBinary(PutRequestSchema, request));
         expect(new Headers(init?.headers).has('connect-timeout-ms')).toBe(false);
+    }
+});
+
+test('admission retry resends the key put was called with when the buffer changes', async () => {
+    const key = new Uint8Array([1]);
+    const fetch = jest.spyOn(globalThis, 'fetch')
+        .mockImplementationOnce(async () => {
+            key.fill(9);
+            return rejected();
+        })
+        .mockResolvedValueOnce(accepted());
+    const pending = client().unprefixed().put(key, new Uint8Array([2]));
+    await jest.advanceTimersByTimeAsync(20);
+    await expect(pending).resolves.toBe(7n);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetch.mock.calls) {
+        expect(fromBinary(PutRequestSchema, init?.body as Uint8Array).kvs[0].key).toEqual(new Uint8Array([1]));
     }
 });
 
