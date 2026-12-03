@@ -1304,8 +1304,8 @@ export const RangeManyResultSchema: GenMessage<RangeManyResult> = /*@__PURE__*/
  * order. A range with no rows reports exactly once with empty `entries`, so
  * every range appears in at least one result and a caller can check that none
  * was skipped. A range is complete only when the stream ends without an
- * error. A frame is sent when it is full or the stream ends, so the first
- * frame may arrive only at the end.
+ * error. A server may hold a frame until it is full, so the first frame may
+ * arrive only at the end.
  *
  * @generated from message store.query.v1.RangeManyFrame
  */
@@ -1318,7 +1318,8 @@ export type RangeManyFrame = Message<"store.query.v1.RangeManyFrame"> & {
   results: RangeManyResult[];
 
   /**
-   * Present on every frame, with the same sequence number. `extra` is unused.
+   * Present on every frame, with the same sequence number. `extra` may be
+   * empty.
    *
    * @generated from field: store.query.v1.Detail detail = 2;
    */
