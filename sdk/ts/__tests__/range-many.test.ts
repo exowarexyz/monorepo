@@ -136,8 +136,10 @@ test('rangeMany checks bounds and order on logical keys under a prefix', async (
     await expect(rangeManyWith([oneToNine], [rows([0, [[5, 9, 1]]])], prefix)).rejects.toThrow('outside range 0');
 });
 
-test('rangeMany checks rows against the bounds it sent when the caller reuses a buffer', async () => {
-    const start = new Uint8Array([1]);
+test.each([
+    ['Uint8Array', new Uint8Array([1])],
+    ['Buffer', Buffer.from([1])],
+])('rangeMany checks rows against the bounds it sent when the caller reuses a %s', async (_name, start) => {
     const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => {
         // The request is on its way, and the caller writes its next bound into the same buffer.
         start[0] = 8;
