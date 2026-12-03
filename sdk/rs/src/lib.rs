@@ -2070,18 +2070,22 @@ impl StoreClient {
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
         let max_attempts = self.retry_config.max_attempts;
+        let mut request = ProtoGetManyRequest {
+            keys: proto_keys,
+            min_sequence_number,
+            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
         let mut attempt = 1usize;
         loop {
             let result = self
                 .with_streaming_timeout(async {
-                    let response = client
-                        .get_many(ProtoGetManyRequest {
-                            keys: proto_keys.clone(),
-                            min_sequence_number,
-                            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
-                            ..Default::default()
-                        })
-                        .await?;
+                    let request = if attempt == max_attempts {
+                        std::mem::take(&mut request)
+                    } else {
+                        request.clone()
+                    };
+                    let response = client.get_many(request).await?;
                     let mut stream = GetManyStream::from_connect_stream(
                         response,
                         observed_sequence.clone(),

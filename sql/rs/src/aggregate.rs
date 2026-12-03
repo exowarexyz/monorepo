@@ -1300,14 +1300,15 @@ pub(crate) fn try_build_aggregate_pushdown_spec(
         .iter()
         .map(|job| aggregate_diagnostics[job.expr_plans[0].0].clone())
         .collect();
+    let (seed_job, seed_diagnostics) = seed_job.unzip();
     Ok(Some(AggregatePushdownSpec {
         store: table.store.clone(),
         group_count: compiled_group_exprs.len(),
-        seed_job: seed_job.as_ref().map(|(job, _)| job.clone()),
+        seed_job,
         aggregate_jobs,
         diagnostics: AggregatePushdownDiagnostics {
             grouped: !compiled_group_exprs.is_empty(),
-            seed_job: seed_job.map(|(_, diagnostics)| diagnostics),
+            seed_job: seed_diagnostics,
             aggregate_jobs: aggregate_diagnostics,
         },
         schema: Arc::new(schema.as_arrow().clone()),

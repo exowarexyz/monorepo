@@ -195,12 +195,13 @@ where
                 "failed to decode authenticated operation at {location}: {error}"
             ))
         })?;
-        if operation.encode().as_ref() != encoded {
+        let canonical = operation.encode();
+        if canonical.as_ref() != encoded {
             return Err(QmdbError::CorruptData(format!(
                 "authenticated operation at {location} is not canonically encoded"
             )));
         }
-        Ok((operation, encoded.clone()))
+        Ok((operation, Vec::from(canonical)))
     };
     let operations = authenticated
         .encoded_operations
@@ -416,7 +417,7 @@ where
         })?;
     let encoded_operations = operations
         .iter()
-        .map(|operation| operation.encode().to_vec())
+        .map(|operation| Vec::from(operation.encode()))
         .collect::<Vec<_>>();
     let inactive_peaks = F::inactive_peaks(end, floor);
     let authenticated = AuthenticatedOperationRange {
