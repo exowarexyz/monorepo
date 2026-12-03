@@ -505,7 +505,7 @@ mod tests {
             let (batch_size, target_bytes) = (4096, 16 << 20);
             let mut frames = frame_stream(scans, batch_size, target_bytes);
             // Each pull gets an equal share of the frame.
-            let share = (batch_size / PULLS.get(), target_bytes / PULLS.get());
+            let share = (batch_size / PULLS, target_bytes / PULLS);
             assert!(frames.next().now_or_never().is_none());
             assert_eq!(*budgets.lock().unwrap(), vec![share; PULLS.get()]);
             release.add_permits(1);
