@@ -856,8 +856,8 @@ impl ExecutionPlan for KvAggregateExec {
                 expr_plans: Vec::new(),
             })
             .chain(self.spec.aggregate_jobs.clone())
-            .flat_map(|job| {
-                let ranges = job.job.ranges.clone();
+            .flat_map(|mut job| {
+                let ranges = std::mem::take(&mut job.job.ranges);
                 let job = Arc::new(job);
                 ranges.into_iter().map(move |range| (job.clone(), range))
             });

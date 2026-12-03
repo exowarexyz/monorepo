@@ -551,7 +551,7 @@ impl PrefixedStoreClient {
         for key in keys {
             // `encode_store_key` already rejects keys over `MAX_KEY_LEN`, and
             // `MIN_KEY_LEN` is 0, so the encoded key is a valid size.
-            proto_keys.push(self.encode_store_key(key)?.to_vec());
+            proto_keys.push(Vec::from(self.encode_store_key(key)?));
         }
         let mut stream = self
             .client
@@ -1178,7 +1178,7 @@ impl RangeStream {
                 frame
             };
 
-            let detail = frame.detail.as_option().cloned();
+            let detail = frame.detail.into_option();
             let n = frame.results.len();
 
             // Hide default/empty wire frames from the SDK's semantic chunk stream.
@@ -1304,7 +1304,7 @@ impl GetManyStream {
                 frame
             };
 
-            let detail = frame.detail.as_option().cloned();
+            let detail = frame.detail.into_option();
             let n = frame.results.len();
 
             // Hide default/empty wire frames from the SDK's semantic chunk stream.
