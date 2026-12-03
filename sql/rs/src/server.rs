@@ -1755,6 +1755,9 @@ mod tests {
             calls: Arc<std::sync::atomic::AtomicUsize>,
             /// One per range, each with its range's params.
             requests: Arc<Mutex<Vec<exoware_sdk::query::ReduceRequest>>>,
+            /// Whether both ranges' results share one frame, as a server sends them. Otherwise
+            /// each range gets its own frame.
+            one_frame: Arc<std::sync::atomic::AtomicBool>,
         }
 
         impl connectrpc::client::ClientTransport for OverflowReduceTransport {
@@ -1841,12 +1844,18 @@ mod tests {
                             }
                         })
                         .collect::<Vec<_>>();
-                    // One frame per range, so the first range's partial reaches the final
-                    // aggregate on its own before the second overflows it.
+                    let one_frame = transport
+                        .one_frame
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let frames = if one_frame {
+                        vec![results]
+                    } else {
+                        results.into_iter().map(|result| vec![result]).collect()
+                    };
                     let mut body = Vec::new();
-                    for result in results {
+                    for results in frames {
                         let frame = exoware_sdk::query::ReduceManyFrame {
-                            results: vec![result],
+                            results,
                             detail: Some(exoware_sdk::query::Detail {
                                 sequence_number: 7,
                                 ..Default::default()
@@ -1920,8 +1929,13 @@ mod tests {
             ClientConfig::new(format!("http://{address}").parse().unwrap())
                 .with_default_timeout(std::time::Duration::from_secs(5)),
         );
+        // The overflow must fail the query however the Store packs the two partial counts.
         for aggregate in ["COUNT(*)", "AVG(value)"] {
-            for grouped in [true, false] {
+            for (grouped, one_frame) in [(true, false), (true, true), (false, false), (false, true)]
+            {
+                transport
+                    .one_frame
+                    .store(one_frame, std::sync::atomic::Ordering::SeqCst);
                 transport.requests.lock().unwrap().clear();
                 transport
                     .calls
@@ -1952,7 +1966,9 @@ mod tests {
                     "{sql}"
                 );
                 assert_eq!(pool.reserved(), 0, "query reservation after panic: {sql}");
-                if grouped {
+                // With a frame per range, the first range's partial reaches the final
+                // aggregate on its own before the second overflows it.
+                if grouped && !one_frame {
                     assert!(
                         pool.peak_reserved() > 0,
                         "first partial must reach Final aggregation: {sql}"

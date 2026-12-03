@@ -1009,17 +1009,12 @@ async fn execute_reduce_many(
             .collect::<Vec<_>>(),
     );
     let jobs = Arc::new(request.jobs);
-    // Whether each scalar result must reach the final aggregate as its own one-row batch. The
-    // scalar final aggregate sums a batch with lane-parallel kernels, so batching several
-    // ranges would round a float SUM or AVG differently from adding them in request order.
-    // Only float states round. Counts, integer and decimal sums, MIN and MAX come out the
-    // same however the rows are batched.
-    let one_row_batches = source.spec.group_count == 0
-        && source
-            .schema()
-            .fields()
-            .iter()
-            .any(|field| field.data_type().is_floating());
+    // Whether each result must reach the final aggregate as its own one-row batch, as separate
+    // Reduce responses did. The scalar final aggregate first folds a batch with wrapping,
+    // lane-parallel kernels and then adds that to its total. Batching several ranges would
+    // round a float SUM or AVG differently, and would let partial counts wrap where adding
+    // them one at a time fails the query.
+    let one_row_batches = source.spec.group_count == 0;
     let frames = session
         .range_reduce_many_stream(&params, &request.ranges)
         .await
