@@ -9026,8 +9026,8 @@ pub const __RANGE_MANY_RESULT_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = :
 /// order. A range with no rows reports exactly once with empty `entries`, so
 /// every range appears in at least one result and a caller can check that none
 /// was skipped. A range is complete only when the stream ends without an
-/// error. A frame is sent when it is full or the stream ends, so the first
-/// frame may arrive only at the end.
+/// error. A server may hold a frame until it is full, so the first frame may
+/// arrive only at the end.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -9041,7 +9041,8 @@ pub struct RangeManyFrame {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub results: ::buffa::alloc::vec::Vec<RangeManyResult>,
-    /// Present on every frame, with the same sequence number. `extra` is unused.
+    /// Present on every frame, with the same sequence number. `extra` may be
+    /// empty.
     ///
     /// Field 2: `detail`
     #[serde(
@@ -23577,8 +23578,8 @@ pub mod __buffa {
         /// order. A range with no rows reports exactly once with empty `entries`, so
         /// every range appears in at least one result and a caller can check that none
         /// was skipped. A range is complete only when the stream ends without an
-        /// error. A frame is sent when it is full or the stream ends, so the first
-        /// frame may arrive only at the end.
+        /// error. A server may hold a frame until it is full, so the first frame may
+        /// arrive only at the end.
         #[derive(Clone, Debug, Default)]
         pub struct RangeManyFrameView<'a> {
             /// A range can appear in several results and frames.
@@ -23588,7 +23589,8 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::RangeManyResultView<'a>,
             >,
-            /// Present on every frame, with the same sequence number. `extra` is unused.
+            /// Present on every frame, with the same sequence number. `extra` may be
+            /// empty.
             ///
             /// Field 2: `detail`
             pub detail: ::buffa::MessageFieldView<
@@ -23909,7 +23911,8 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().results
             }
-            /// Present on every frame, with the same sequence number. `extra` is unused.
+            /// Present on every frame, with the same sequence number. `extra` may be
+            /// empty.
             ///
             /// Field 2: `detail`
             #[must_use]

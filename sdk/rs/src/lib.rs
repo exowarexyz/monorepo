@@ -1503,8 +1503,14 @@ impl RangeManyStream {
     }
 
     /// The next frame's results. Rows of one range arrive in that range's order, and a range
-    /// with no rows is reported once with no rows. An error ends the stream.
+    /// with no rows is reported once with no rows. An error ends the stream, and every later
+    /// call fails too, so a failed stream never reads as one that ended.
     pub async fn next_chunk(&mut self) -> Result<Option<RangeManyChunk>, ClientError> {
+        if self.failed {
+            return Err(ClientError::WireFormat(
+                "range_many stream already failed".to_string(),
+            ));
+        }
         if self.finished {
             return Ok(None);
         }
@@ -1576,11 +1582,6 @@ impl RangeManyStream {
     /// Each range's remaining rows, indexed like the request. Fails if the stream ends without
     /// reporting some range, or if `next_chunk` already returned an error.
     pub async fn collect(mut self) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
-        if self.failed {
-            return Err(ClientError::WireFormat(
-                "range_many stream already failed".to_string(),
-            ));
-        }
         let mut ranges = vec![Vec::new(); self.ranges.len()];
         while let Some(chunk) = self.next_chunk().await? {
             for (range, rows) in chunk.results {
@@ -4313,7 +4314,10 @@ mod tests {
         assert!(
             matches!(error, ClientError::WireFormat(message) if message.contains("sequence number 8"))
         );
-        assert!(stream.next_chunk().await.unwrap().is_none());
+        let error = stream.next_chunk().await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::WireFormat(message) if message.contains("already failed"))
+        );
     }
 
     #[tokio::test]

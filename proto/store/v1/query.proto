@@ -464,12 +464,13 @@ message RangeManyResult {
 // order. A range with no rows reports exactly once with empty `entries`, so
 // every range appears in at least one result and a caller can check that none
 // was skipped. A range is complete only when the stream ends without an
-// error. A frame is sent when it is full or the stream ends, so the first
-// frame may arrive only at the end.
+// error. A server may hold a frame until it is full, so the first frame may
+// arrive only at the end.
 message RangeManyFrame {
   // A range can appear in several results and frames.
   repeated RangeManyResult results = 1;
-  // Present on every frame, with the same sequence number. `extra` is unused.
+  // Present on every frame, with the same sequence number. `extra` may be
+  // empty.
   Detail detail = 2;
 }
 
