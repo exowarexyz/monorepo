@@ -88,7 +88,7 @@ function checkPutCancellation(signal: AbortSignal, deadline: number | undefined)
     }
 }
 
-function waitForPutRetry(delay: number, signal: AbortSignal, deadline: number | undefined): Promise<void> {
+function waitForRetry(delay: number, signal: AbortSignal, deadline: number | undefined): Promise<void> {
     return new Promise((resolve, reject) => {
         const retryAt = performance.now() + delay;
         let timer: ReturnType<typeof setTimeout>;
@@ -127,7 +127,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
     return (next) => async (req) => {
         const isPut = req.service.typeName === IngestService.typeName && req.method.name === IngestService.method.put.name;
         const deadline = isPut ? putDeadline(req.header) : undefined;
-        if (req.stream && req.method === QueryService.method.reduce) {
+        if (req.stream) {
             // Each retry must serialize the same input after Connect consumes its request iterator.
             const input = await req.message[Symbol.asyncIterator]().next();
             req = {
@@ -152,15 +152,16 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
             if (req.signal.aborted) throw ConnectError.from(req.signal.reason, Code.Canceled);
             try {
                 const response = await next(req);
-                if (response.stream && response.method === QueryService.method.reduce) {
-                    // Before any result is exposed, a retry cannot duplicate delivered groups.
+                if (response.stream && response.service.typeName === QueryService.typeName) {
+                    // Before any result is exposed, a retry cannot duplicate delivered results.
                     const iterator = response.message[Symbol.asyncIterator]();
                     const first = await iterator.next();
-                    if (first.done) throw new ConnectError('reduction stream returned no frames', Code.Internal);
+                    // GetMany and Range read a response without frames as an empty result.
+                    if (first.done && response.method === QueryService.method.reduce) throw new ConnectError('reduction stream returned no frames', Code.Internal);
                     return {
                         ...response,
                         message: (async function* () {
-                            yield first.value;
+                            if (!first.done) yield first.value;
                             yield* { [Symbol.asyncIterator]: () => iterator };
                         })(),
                     };
@@ -181,7 +182,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                     const delay = minimum + (maximum - minimum) * Math.random();
                     if (!Number.isFinite(delay)) throw err;
 
-                    await waitForPutRetry(delay, req.signal, deadline);
+                    await waitForRetry(delay, req.signal, deadline);
                     attempt++;
                     continue;
                 }
@@ -190,8 +191,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                     err instanceof ConnectError &&
                     RETRYABLE_CODES.has(err.code)
                 ) {
-                    const delay = retryBackoffDelay(attempt, config);
-                    await new Promise((resolve) => setTimeout(resolve, delay));
+                    await waitForRetry(retryBackoffDelay(attempt, config), req.signal, undefined);
                     attempt++;
                     continue;
                 }

@@ -1,0 +1,212 @@
+import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
+import { Code, type CallOptions } from '@connectrpc/connect';
+import { encodeEnvelope } from '@connectrpc/connect/protocol';
+import { StoreClient, type RetryConfig } from '../src/client';
+import { SubscribeResponseSchema } from '../src/gen/ts/log/v1/stream_pb';
+import {
+    GetManyFrameSchema,
+    GetManyRequestSchema,
+    GetRequestSchema,
+    GetResponseSchema,
+    RangeFrameSchema,
+    RangeRequestSchema,
+    ReduceParamsSchema,
+    ReduceRequestSchema,
+    ReduceResponseSchema,
+} from '../src/gen/ts/store/v1/query_pb';
+import { PrefixedStoreClient } from '../src/store';
+
+const KEY = [1, 2, 3];
+const detail = { sequenceNumber: 7n };
+const entry = { key: Uint8Array.from(KEY), value: new Uint8Array([7]) };
+
+/** A streamed response of encoded `frames`, ending cleanly or with error `code`. */
+function streamed(frames: Uint8Array[], code?: string): Response {
+    return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+            for (const frame of frames) controller.enqueue(encodeEnvelope(0, frame));
+            const terminal = code ? { error: { code, message: 'retryable failure' } } : {};
+            controller.enqueue(encodeEnvelope(2, new TextEncoder().encode(JSON.stringify(terminal))));
+            controller.close();
+        },
+    }), { headers: { 'content-type': 'application/connect+proto' } });
+}
+
+/** One read method, driven the same way by every test. */
+interface Read {
+    name: string;
+    /** Calls the method with `key` as every key or bound. */
+    call(store: PrefixedStoreClient, key: Uint8Array, options?: CallOptions): Promise<unknown> | AsyncIterable<unknown>;
+    /** A successful response. */
+    ok(): Response;
+    /** Every key or bound in a request body. A streamed body starts with a 5-byte header. */
+    keys(body: Uint8Array): Uint8Array[];
+}
+
+const getManyFrame = toBinary(GetManyFrameSchema, create(GetManyFrameSchema, { results: [entry], detail }));
+const getMany: Read = {
+    name: 'getMany',
+    call: (store, key, options) => store.getMany([key], undefined, undefined, undefined, options),
+    ok: () => streamed([getManyFrame]),
+    keys: (body) => fromBinary(GetManyRequestSchema, body.subarray(5)).keys,
+};
+
+const rangeFrame = toBinary(RangeFrameSchema, create(RangeFrameSchema, { results: [entry], detail }));
+const range: Read = {
+    name: 'range',
+    call: (store, key, options) => store.range(key, key, undefined, undefined, undefined, undefined, options),
+    ok: () => streamed([rangeFrame]),
+    keys: (body) => {
+        const request = fromBinary(RangeRequestSchema, body.subarray(5));
+        return [request.start, request.end];
+    },
+};
+
+const reads: Read[] = [
+    {
+        name: 'get',
+        call: (store, key, options) => store.get(key, undefined, options),
+        ok: () => new Response(
+            toBinary(GetResponseSchema, create(GetResponseSchema, { value: entry.value, detail })),
+            { headers: { 'content-type': 'application/proto' } },
+        ),
+        keys: (body) => [fromBinary(GetRequestSchema, body).key],
+    },
+    getMany,
+    range,
+    {
+        name: 'rangeReduce',
+        call: (store, key, options) => store.rangeReduce(key, key, create(ReduceParamsSchema), undefined, options),
+        ok: () => streamed([toBinary(ReduceResponseSchema, create(ReduceResponseSchema, { detail }))]),
+        keys: (body) => {
+            const request = fromBinary(ReduceRequestSchema, body.subarray(5));
+            return [request.start, request.end];
+        },
+    },
+];
+
+function store(retry: RetryConfig = { maxAttempts: 2, initialBackoffMs: 0, maxBackoffMs: 0 }): PrefixedStoreClient {
+    return new PrefixedStoreClient(new StoreClient('http://read-requests.test', { token: '', retry }));
+}
+
+/** Waits for a read's result. A stream sends nothing until it is drained. */
+async function finish(result: Promise<unknown> | AsyncIterable<unknown>): Promise<unknown> {
+    if (!(Symbol.asyncIterator in result)) return result;
+    for await (const _frame of result) { /* drain */ }
+}
+
+/** Mocks `fetch` with `respond`, which gets the 1-based attempt number, and records each request body. */
+function mockFetch(respond: (attempt: number) => Response): { bodies: Uint8Array[]; restore: () => void } {
+    const bodies: Uint8Array[] = [];
+    const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        bodies.push(init?.body as Uint8Array);
+        return respond(bodies.length);
+    });
+    return { bodies, restore: () => spy.mockRestore() };
+}
+
+/** Expects `count` requests whose every key or bound is `KEY`. */
+function expectKeySent(read: Read, bodies: Uint8Array[], count: number): void {
+    expect(bodies).toHaveLength(count);
+    for (const key of bodies.flatMap(read.keys)) expect([...key]).toEqual(KEY);
+}
+
+describe.each(reads)('$name', (read) => {
+    test('sends the key it was called with when the buffer changes right after the call', async () => {
+        const fetch = mockFetch(() => read.ok());
+        try {
+            const scratch = Uint8Array.from(KEY);
+            const result = read.call(store(), scratch);
+            scratch.fill(9);
+            await finish(result);
+            expectKeySent(read, fetch.bodies, 1);
+        } finally {
+            fetch.restore();
+        }
+    });
+
+    test('resends the key it was called with when the buffer changes before a retry', async () => {
+        // A Node Buffer, whose `slice` shares memory where a Uint8Array's copies.
+        const scratch = Buffer.from(KEY);
+        const fetch = mockFetch((attempt) => {
+            if (attempt > 1) return read.ok();
+            scratch.fill(9);
+            return new Response(null, { status: 503 });
+        });
+        try {
+            await finish(read.call(store(), scratch));
+            expectKeySent(read, fetch.bodies, 2);
+        } finally {
+            fetch.restore();
+        }
+    });
+
+    test('rejects as soon as the caller aborts during a retry backoff', async () => {
+        jest.useFakeTimers();
+        const fetch = mockFetch(() => new Response(null, { status: 503 }));
+        try {
+            const controller = new AbortController();
+            const minute = { maxAttempts: 2, initialBackoffMs: 60_000, maxBackoffMs: 60_000 };
+            let failure: unknown;
+            finish(read.call(store(minute), Uint8Array.from(KEY), { signal: controller.signal }))
+                .catch((err: unknown) => { failure = err; });
+            await jest.advanceTimersByTimeAsync(0);
+            expect(fetch.bodies).toHaveLength(1);
+            controller.abort();
+            // No time passes here, so the backoff timer has not fired.
+            await jest.advanceTimersByTimeAsync(0);
+            expect(failure).toMatchObject({ status: 499, connectCode: Code.Canceled });
+            expect(jest.getTimerCount()).toBe(0);
+        } finally {
+            fetch.restore();
+            jest.useRealTimers();
+        }
+    });
+});
+
+describe.each([
+    { read: getMany, frame: getManyFrame, empty: [] as unknown },
+    { read: range, frame: rangeFrame, empty: { sequenceNumber: 0n, results: [] } as unknown },
+])('$read.name', ({ read, frame, empty }) => {
+    test('retries an error that ends the stream before any frame', async () => {
+        const fetch = mockFetch((attempt) => attempt === 1 ? streamed([], 'unavailable') : read.ok());
+        try {
+            await finish(read.call(store(), Uint8Array.from(KEY)));
+            expectKeySent(read, fetch.bodies, 2);
+        } finally {
+            fetch.restore();
+        }
+    });
+
+    test('does not retry once a frame has arrived', async () => {
+        const fetch = mockFetch(() => streamed([frame], 'unavailable'));
+        try {
+            await expect(finish(read.call(store(), Uint8Array.from(KEY)))).rejects.toThrow('retryable failure');
+            expect(fetch.bodies).toHaveLength(1);
+        } finally {
+            fetch.restore();
+        }
+    });
+
+    // Reduce rejects such a response.
+    test('reads a response without a frame as an empty result', async () => {
+        const fetch = mockFetch(() => streamed([]));
+        try {
+            await expect(finish(read.call(store(), Uint8Array.from(KEY)))).resolves.toEqual(empty);
+        } finally {
+            fetch.restore();
+        }
+    });
+});
+
+test('subscribe resends its request after an HTTP 503', async () => {
+    const batch = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 7n, entries: [entry] }));
+    const fetch = mockFetch((attempt) => attempt === 1 ? new Response(null, { status: 503 }) : streamed([batch]));
+    try {
+        await finish(store().subscribe({ selectors: [{ prefix: Uint8Array.from(KEY) }] }));
+        expect(fetch.bodies).toHaveLength(2);
+        expect(fetch.bodies[1]).toEqual(fetch.bodies[0]);
+    } finally {
+        fetch.restore();
+    }
+});

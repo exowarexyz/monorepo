@@ -178,8 +178,10 @@ function copyBytes(value: Uint8Array | Buffer): Uint8Array {
     return new Uint8Array(toUint8Array(value));
 }
 
+// Always new bytes. The request is serialized after this returns, and again on each retry, so it
+// must not share a buffer the caller may reuse.
 function encodeStoreKey(prefix: StoreKeyPrefix | undefined, key: Uint8Array): Uint8Array {
-    return prefix ? prefix.encodeKey(key) : key;
+    return prefix ? prefix.encodeKey(key) : copyBytes(key);
 }
 
 function decodeStoreKey(prefix: StoreKeyPrefix | undefined, key: Uint8Array): Uint8Array {
@@ -194,9 +196,10 @@ function encodeStoreRange(
     if (prefix) {
         return prefix.encodeRange(start, end);
     }
+    // Copied for the same reason as in `encodeStoreKey`.
     return {
-        start: start ?? new Uint8Array(),
-        end: end ?? new Uint8Array(),
+        start: start ? copyBytes(start) : new Uint8Array(),
+        end: end ? copyBytes(end) : new Uint8Array(),
     };
 }
 
@@ -642,17 +645,19 @@ async function performRange(
     }
 }
 
+// Nothing here runs until the first frame is asked for. Callers pass copies of `start` and `end`,
+// and `minSequenceNumber` is read then.
 async function* performReduce(
     client: StoreClient,
     start: Uint8Array,
     end: Uint8Array,
     params: ReduceParams,
-    minSequenceNumber?: bigint,
+    minSequenceNumber: () => bigint | undefined,
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
 ): AsyncIterable<ReduceResponse> {
-    const effective = normalizeMinSequenceNumber(minSequenceNumber);
+    const effective = normalizeMinSequenceNumber(minSequenceNumber());
     const physicalRange = encodeStoreRange(prefix, start, end);
     const req = create(ReduceRequestSchema, {
         start: physicalRange.start,
@@ -937,18 +942,18 @@ export class ReadSession {
         );
     }
 
-    async *rangeReduce(
+    rangeReduce(
         start: Uint8Array,
         end: Uint8Array,
         params: ReduceParams,
         options?: CallOptions,
     ): AsyncIterable<ReduceResponse> {
-        yield* performReduce(
+        return performReduce(
             this.client,
-            start,
-            end,
+            copyBytes(start),
+            copyBytes(end),
             params,
-            this.minSequenceNumber(),
+            () => this.minSequenceNumber(),
             (detail) => this.observe(detail),
             this.keyPrefix,
             options,
@@ -1104,10 +1109,10 @@ export class PrefixedStoreClient {
     ): AsyncIterable<ReduceResponse> {
         return performReduce(
             this.client,
-            start,
-            end,
+            copyBytes(start),
+            copyBytes(end),
             params,
-            minSequenceNumber,
+            () => minSequenceNumber,
             undefined,
             this.keyPrefix,
             options,
