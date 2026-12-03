@@ -178,12 +178,15 @@ function copyBytes(value: Uint8Array | Buffer): Uint8Array {
     return new Uint8Array(toUint8Array(value));
 }
 
+// The name of a typed array's type, and undefined for any other value. Unlike `instanceof`, it
+// knows a typed array from another realm.
+const typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag)!.get!;
+
 // Copies a key or bound. Any other input passes through unchanged, so serialization still rejects
 // a string or a number. `new Uint8Array` would read `'user:1'` as an empty key and `5` as five
-// zero bytes. The tag check finds a Uint8Array from another realm, which `instanceof` misses.
+// zero bytes.
 function copyKey(key: Uint8Array): Uint8Array {
-    const bytes = key instanceof Uint8Array || Object.prototype.toString.call(key) === '[object Uint8Array]';
-    return bytes ? new Uint8Array(key) : key;
+    return typedArrayName.call(key) === 'Uint8Array' ? new Uint8Array(key) : key;
 }
 
 // New bytes with or without a prefix. The request is serialized after this returns, and again on

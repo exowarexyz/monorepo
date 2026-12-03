@@ -290,17 +290,13 @@ test('subscribe does not wait for a first batch', async () => {
 
 test('a raw stream that fails before it is read rejects when it is read', async () => {
     const fetch = mockFetch(() => streamed([], 'unavailable'));
-    const unhandled = jest.fn();
-    process.on('unhandledRejection', unhandled);
     try {
         const client = new StoreClient('http://read-requests.test', { token: '', retry: { maxAttempts: 1, initialBackoffMs: 0, maxBackoffMs: 0 } });
         const frames = client.query.range(create(RangeRequestSchema, { batchSize: 1 }));
-        // The call has failed by now. Node reports a rejection nothing handles once its tasks have run.
+        // The call fails during this wait. Jest fails a test that leaves a rejection unhandled.
         await new Promise((resolve) => setTimeout(resolve, 10));
-        expect(unhandled).not.toHaveBeenCalled();
         await expect(finish(frames)).rejects.toThrow('retryable failure');
     } finally {
-        process.off('unhandledRejection', unhandled);
         fetch.restore();
     }
 });

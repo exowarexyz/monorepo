@@ -81,7 +81,7 @@ function putDeadline(header: Headers): number | undefined {
     return Number.isFinite(timeoutMs) && timeoutMs >= 0 ? performance.now() + timeoutMs : undefined;
 }
 
-function checkPutCancellation(signal: AbortSignal, deadline: number | undefined): void {
+function checkCancellation(signal: AbortSignal, deadline: number | undefined): void {
     if (signal.aborted) throw ConnectError.from(signal.reason, Code.Canceled);
     if (deadline !== undefined && performance.now() >= deadline) {
         throw new ConnectError('the operation timed out', Code.DeadlineExceeded);
@@ -98,7 +98,7 @@ function waitForRetry(delay: number, signal: AbortSignal, deadline: number | und
         };
         const wake = () => {
             try {
-                checkPutCancellation(signal, deadline);
+                checkCancellation(signal, deadline);
                 const remaining = retryAt - performance.now();
                 if (remaining > 0) {
                     // Timers can fire early or overflow for long hints. Recheck before retrying.
@@ -144,7 +144,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
         let attempt = 1;
         for (;;) {
             if (isPut) {
-                checkPutCancellation(req.signal, deadline);
+                checkCancellation(req.signal, deadline);
                 if (deadline !== undefined) {
                     const remaining = deadline - performance.now();
                     if (remaining <= 0) throw new ConnectError('the operation timed out', Code.DeadlineExceeded);
@@ -173,7 +173,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                 return response;
             } catch (err) {
                 if (isPut) {
-                    checkPutCancellation(req.signal, deadline);
+                    checkCancellation(req.signal, deadline);
                     const hint = putRetryHint(err);
                     if (!(attempt < maxAttempts) || hint === undefined || !(hint <= config.maxBackoffMs)) throw err;
 
