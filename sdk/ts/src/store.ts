@@ -829,8 +829,8 @@ async function* performReduce(
  */
 async function* performReduceMany(
     client: StoreClient,
-    params: ReduceParams[],
-    ranges: ReduceRangeSpec[],
+    params: readonly ReduceParams[],
+    ranges: readonly ReduceRangeSpec[],
     minSequenceNumber?: bigint,
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
@@ -1229,8 +1229,8 @@ export class ReadSession {
      * time that frame arrives. Only a failure while the stream then closes is left without a retry.
      */
     async *rangeReduceMany(
-        params: ReduceParams[],
-        ranges: ReduceRangeSpec[],
+        params: readonly ReduceParams[],
+        ranges: readonly ReduceRangeSpec[],
         options?: CallOptions,
     ): AsyncIterable<ReduceManyFrame> {
         yield* performReduceMany(
@@ -1437,8 +1437,8 @@ export class PrefixedStoreClient {
      * time that frame arrives. Only a failure while the stream then closes is left without a retry.
      */
     rangeReduceMany(
-        params: ReduceParams[],
-        ranges: ReduceRangeSpec[],
+        params: readonly ReduceParams[],
+        ranges: readonly ReduceRangeSpec[],
         minSequenceNumber?: bigint,
         options?: CallOptions,
     ): AsyncIterable<ReduceManyFrame> {
