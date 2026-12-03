@@ -717,8 +717,9 @@ async function performRangeMany(
     }
     requireUint32('rangeMany batchSize', batchSize, 1);
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
-    // The ranges as requested, bounds copied, which responses are checked against even if the
-    // caller changes a range or reuses its buffers.
+    // The ranges as requested, bounds copied. The request is built from them and responses are
+    // checked against them, so a retry sends and checks the same bounds even if the caller
+    // changes a range or reuses its buffers.
     const specs: RangeSpec[] = [];
     const req = create(RangeManyRequestSchema, {
         // `Array.from` visits a slot the caller never set, which `map` would skip.
@@ -727,17 +728,18 @@ async function performRangeMany(
                 throw new RangeError(`rangeMany ranges[${index}] is missing`);
             }
             // `copyBytes` and not `slice`, which on a Node `Buffer` shares the caller's memory.
-            specs.push({
+            const spec: RangeSpec = {
                 ...range,
                 start: range.start && copyBytes(range.start),
                 end: range.end && copyBytes(range.end),
-            });
-            if (range.limit !== undefined) {
-                requireUint32(`rangeMany ranges[${index}].limit`, range.limit, 0);
+            };
+            specs.push(spec);
+            if (spec.limit !== undefined) {
+                requireUint32(`rangeMany ranges[${index}].limit`, spec.limit, 0);
             }
-            const physicalRange = encodeStoreRange(prefix, range.start, range.end);
+            const physicalRange = encodeStoreRange(prefix, spec.start, spec.end);
             // An absent limit or mode stays unset in the request.
-            return { start: physicalRange.start, end: physicalRange.end, limit: range.limit, mode: range.mode };
+            return { start: physicalRange.start, end: physicalRange.end, limit: spec.limit, mode: spec.mode };
         }),
         batchSize,
         minSequenceNumber: effective,
