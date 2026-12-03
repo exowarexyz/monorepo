@@ -7,17 +7,16 @@ import "buf/validate/validate.proto";
 // Retention over the sequence log that `log.ingest.v1` appends to and
 // `log.stream.v1` serves.
 //
-// Retention is a persistent, continuously-enforced rule.
-// Once installed it keeps tracking the live
-// frontier, evicting whatever falls below the rule's
-// floor.
+// Retention is a stored rule. As the log grows it evicts whatever falls below
+// the rule's floor. A batch below the floor can stay readable for a while
+// after the floor has passed it.
 //
 // Evicted batches surface to `log.stream.v1` subscribers and
 // point-lookups as `OUT_OF_RANGE` with an `ErrorInfo { reason:
 // "BATCH_EVICTED", metadata: { "oldest_retained": ... } }`.
 service Service {
-  // Install or clear the sequence-log retention rule, and apply it once
-  // synchronously.
+  // Install or clear the sequence-log retention rule. The rule is stored when
+  // the call returns.
   rpc SetRetention(SetRetentionRequest) returns (SetRetentionResponse);
 }
 
@@ -54,14 +53,15 @@ message RetentionPolicy {
 
 // Request to change the installed rule.
 message SetRetentionRequest {
-  // The rule to install. Absent -> clear the rule: enforcement stops and no
-  // further eviction happens.
+  // The rule to install. Absent -> clear the rule. Clearing a rule does not
+  // bring evicted batches back.
   RetentionPolicy policy = 1;
 }
 
-// Result of applying the rule change once, synchronously.
+// Result of a rule change.
 message SetRetentionResponse {
-  // Lowest sequence number still retained after that application. Absent when
-  // the log is empty / no floor exists yet.
+  // Lowest sequence number retained under the rule. Batches below it can stay
+  // readable for a while after the call. Absent when the log is empty / no
+  // floor exists yet.
   optional uint64 oldest_retained_sequence = 1;
 }

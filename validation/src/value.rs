@@ -8,7 +8,7 @@ pub const DEFAULT_VALUE_SIZE: usize = 160;
 pub const DEFAULT_MAX_VALUE_SIZE: usize = 10 * 1024 * 1024;
 
 /// Compatibility limit for deployments that still cap encoded values at u16::MAX.
-pub const KV_MK1_COMPAT_MAX_VALUE_SIZE: usize = u16::MAX as usize;
+pub const COMPAT_MAX_VALUE_SIZE: usize = u16::MAX as usize;
 
 /// Version of the deterministic value generator used by validation reports.
 pub const VALUE_GENERATOR_VERSION: u16 = 1;

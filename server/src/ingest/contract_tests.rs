@@ -64,7 +64,7 @@ async fn parse_fragmented(
             content_length: Some(wire.len()),
         },
         PutLimits {
-            ingest: limits,
+            ingest_limits: limits,
             ..PutLimits::default()
         },
         tokio_deadline(Duration::from_secs(30)),

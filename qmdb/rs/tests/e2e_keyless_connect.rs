@@ -1,4 +1,4 @@
-//! Keyless QMDB ConnectRPC e2e: streamed range checkpoints plus client-side
+//! Keyless QMDB ConnectRPC e2e: streamed operation range proofs plus client-side
 //! validation of tampered proofs.
 
 mod common;
@@ -18,7 +18,7 @@ use commonware_utils::{channel::ring, NZUsize, NZU16, NZU64};
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport};
 use exoware_qmdb::{
     service::{
-        client::rpc::{OperationLogClient, OperationLogSubscribeProof},
+        client::rpc::{OperationLogClient, VerifiedSubscribeFrame},
         proto::qmdb::v1::{
             GetOperationRangeRequest as ProtoGetOperationRangeRequest,
             GetOperationsRequest as ProtoGetOperationsRequest,
@@ -57,16 +57,14 @@ type TestKeylessClient =
     exoware_qmdb::adapter::Keyless<mmr::Family, commonware_cryptography::Sha256, Vec<u8>>;
 type BatchOperation = KeylessOperation<mmr::Family, Vec<u8>>;
 
-async fn spawn_qmdb_server(
-    raw_store: PrefixedStoreClient,
-) -> (tokio::task::JoinHandle<()>, String) {
+async fn spawn_qmdb_server(store: PrefixedStoreClient) -> (tokio::task::JoinHandle<()>, String) {
     common::spawn_connect_service(
         exoware_qmdb::service::server::keyless_operation_log_stack::<
             mmr::Family,
             commonware_cryptography::Sha256,
             Vec<u8>,
-            commonware_storage::qmdb::any::value::VariableEncoding<Vec<u8>>,
-        >(raw_store, ((0..=10000).into(), ())),
+            commonware_storage::qmdb::value::VariableEncoding<Vec<u8>>,
+        >(store, ((0..=10000).into(), ())),
     )
     .await
 }
@@ -88,7 +86,7 @@ async fn test_overlapping_atomic_uploads_emit_each_operation_once() {
     use exoware_sdk::StoreWriteBatch;
 
     let store_client = common::local_store_client().await;
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     let operations = vec![
         KeylessOperation::Append(b"first".to_vec()),
         KeylessOperation::Commit(None, Location::new(0)),
@@ -107,7 +105,7 @@ async fn test_overlapping_atomic_uploads_emit_each_operation_once() {
     stage_watermark::<mmr::Family>(&upload_client, Location::new(3), &mut batch).unwrap();
     let sequence = batch.commit(&store_client).await.unwrap();
 
-    let (server, url) = spawn_qmdb_server(PrefixedStoreClient::empty(store_client)).await;
+    let (server, url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let mut stream = operation_log_client(&url)
         .subscribe(ProtoSubscribeRequest {
             since_sequence_number: Some(sequence),
@@ -162,16 +160,14 @@ async fn build_source_batch() -> SourceBatch {
                     .new_batch()
                     .append(b"first-value".to_vec())
                     .append(b"second-value".to_vec());
-                batch
-                    .merkleize(&db, None::<Vec<u8>>, db.inactivity_floor_loc())
-                    .await
-                    .expect("merkleize")
+                batch.merkleize(&db).await.expect("merkleize")
             };
             db = db.apply_batch(finalized).await.expect("apply");
             let finalized = {
                 let batch = db.new_batch().append(b"third-value".to_vec());
                 batch
-                    .merkleize(&db, None::<Vec<u8>>, db.bounds().end - 1)
+                    .with_inactivity_floor(db.bounds().end - 1)
+                    .merkleize(&db)
                     .await
                     .expect("merkleize")
             };
@@ -207,7 +203,7 @@ fn latest_inactivity_floor(ops: &[BatchOperation]) -> Location<mmr::Family> {
 
 async fn commit_upload(store_client: &StoreClient, batch: &SourceBatch) {
     common::commit_operations::<mmr::Family, BatchOperation>(
-        &PrefixedStoreClient::empty(store_client.clone()),
+        &store_client.unprefixed(),
         &batch.operations,
         &((0..=10000).into(), ()),
     )
@@ -223,8 +219,7 @@ async fn test_keyless_connect_subscribe_emits_verifiable_multi_proof() {
         *source.inactivity_floor > 0,
         "test must not rely on inactivity_floor = 0"
     );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     let mut stream = connect_client
@@ -235,15 +230,14 @@ async fn test_keyless_connect_subscribe_emits_verifiable_multi_proof() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     commit_upload(&store_client, &source).await;
 
-    let frame: OperationLogSubscribeProof<Digest, BatchOperation, mmr::Family> =
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            stream.message_with_root(common::trusted_root(source.root)),
-        )
-        .await
-        .expect("timeout")
-        .expect("stream result")
-        .expect("stream frame");
+    let frame: VerifiedSubscribeFrame<Digest, BatchOperation, mmr::Family> = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.message_with_root(common::trusted_root(source.root)),
+    )
+    .await
+    .expect("timeout")
+    .expect("stream result")
+    .expect("stream frame");
 
     assert!(frame.resume_sequence_number > 0);
     assert_eq!(frame.root, source.root);
@@ -266,8 +260,7 @@ async fn test_keyless_connect_get_operation_range_returns_verifiable_proof() {
     );
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     let request = ProtoGetOperationRangeRequest {
@@ -280,7 +273,7 @@ async fn test_keyless_connect_get_operation_range_returns_verifiable_proof() {
     let error = common::operation_log_rpc_client(&qmdb_url)
         .get_operation_range(request.clone())
         .await
-        .expect_err("caller floor must govern an uncached publication lookup");
+        .expect_err("caller floor must govern an uncached watermark lookup");
     assert_eq!(error.code, connectrpc::ErrorCode::Aborted);
 
     let detail = decode_connect_error(&error).expect("structured consistency error");
@@ -300,7 +293,7 @@ async fn test_keyless_connect_get_operation_range_returns_verifiable_proof() {
 
     for min_sequence_number in [None, Some(1)] {
         let proof = connect_client
-            .get_operation_range(
+            .operation_range(
                 ProtoGetOperationRangeRequest {
                     tip: u64::try_from(source.operations.len() - 1).expect("tip fits"),
                     start_location: 1,
@@ -331,14 +324,13 @@ async fn test_keyless_connect_get_operations_returns_verifiable_multi_proof() {
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
     let tip = u64::try_from(source.operations.len() - 1).expect("tip fits");
 
     for locations in [vec![0, 3], vec![tip], (0..=tip).collect::<Vec<_>>()] {
         let verified = connect_client
-            .get_operations(
+            .operations(
                 ProtoGetOperationsRequest {
                     tip,
                     locations: locations.clone(),
@@ -365,7 +357,7 @@ async fn test_keyless_connect_get_operations_returns_verifiable_multi_proof() {
         // Each operation matches what a single-location range proof returns.
         for &location in &locations {
             let range = connect_client
-                .get_operation_range(
+                .operation_range(
                     ProtoGetOperationRangeRequest {
                         tip,
                         start_location: location,
@@ -385,12 +377,49 @@ async fn test_keyless_connect_get_operations_returns_verifiable_multi_proof() {
 }
 
 #[tokio::test]
+async fn test_keyless_operations_match_between_reader_and_client() {
+    let store_client = common::local_store_client().await;
+    let source = build_source_batch().await;
+    commit_upload(&store_client, &source).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
+    let tip = Location::new(u64::try_from(source.operations.len() - 1).expect("tip fits"));
+    let locations = [Location::new(0), Location::new(3), tip];
+    let expected = locations
+        .iter()
+        .map(|&location| {
+            (
+                location,
+                source.operations[location.as_u64() as usize].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let native = TestKeylessClient::new(store_client.unprefixed(), ((0..=10000).into(), ()))
+        .operations(tip, &locations, None)
+        .await
+        .expect("native operations");
+    assert_eq!(native.root, source.root);
+    assert_eq!(native.operations, expected);
+
+    let client: exoware_qmdb::service::client::Keyless<
+        PreferZstdHttpClient,
+        mmr::Family,
+        commonware_cryptography::Sha256,
+        Vec<u8>,
+    > = exoware_qmdb::service::client::Keyless::plaintext(&qmdb_url, ((0..=10000).into(), ()));
+    let verified = client
+        .operations(tip, &locations, None, &source.root)
+        .await
+        .expect("client operations");
+    assert_eq!(verified, native);
+}
+
+#[tokio::test]
 async fn test_keyless_connect_get_operations_rejects_invalid_requests() {
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let rpc = common::operation_log_rpc_client(&qmdb_url);
     let connect_client = operation_log_client(&qmdb_url);
     let tip = u64::try_from(source.operations.len() - 1).expect("tip fits");
@@ -413,7 +442,7 @@ async fn test_keyless_connect_get_operations_rejects_invalid_requests() {
             .expect_err("server rejects invalid locations");
         assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
         let error = connect_client
-            .get_operations(request, &source.root)
+            .operations(request, &source.root)
             .await
             .expect_err("client rejects invalid locations before sending");
         assert!(matches!(error, QmdbError::InvalidRequestedLocations(_)));
@@ -440,13 +469,13 @@ async fn test_keyless_connect_get_operations_rejects_invalid_requests() {
         .expect_err("server rejects overflowing tip");
     assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
     let error = connect_client
-        .get_operations(request, &source.root)
+        .operations(request, &source.root)
         .await
         .expect_err("client rejects overflowing tip before sending");
     assert!(matches!(error, QmdbError::TipOverflow));
 
     let error = connect_client
-        .get_operations(
+        .operations(
             ProtoGetOperationsRequest {
                 tip,
                 locations: vec![0, 3],
@@ -459,7 +488,7 @@ async fn test_keyless_connect_get_operations_rejects_invalid_requests() {
     assert!(matches!(
         error,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::BatchMulti
+            kind: exoware_qmdb::ProofKind::OperationMulti
         }
     ));
 }
@@ -471,8 +500,7 @@ async fn test_keyless_connect_client_rejects_mismatched_operations_proof() {
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let tip = u64::try_from(source.operations.len() - 1).expect("tip fits");
     let honest = common::operation_log_rpc_client(&qmdb_url)
         .get_operations(ProtoGetOperationsRequest {
@@ -502,7 +530,7 @@ async fn test_keyless_connect_client_rejects_mismatched_operations_proof() {
         matches!(
             err,
             QmdbError::ProofVerification {
-                kind: exoware_qmdb::ProofKind::BatchMulti
+                kind: exoware_qmdb::ProofKind::OperationMulti
             }
         )
     };
@@ -552,7 +580,7 @@ async fn test_keyless_connect_client_rejects_mismatched_operations_proof() {
             })
             .await;
         let result = operation_log_client(&static_url)
-            .get_operations(
+            .operations(
                 ProtoGetOperationsRequest {
                     tip: requested_tip,
                     locations: vec![0, 1, 3],
@@ -615,16 +643,13 @@ async fn test_operation_range_preserves_late_consistency_errors() {
     let mut replicas = Vec::new();
     for frontier in [200, 250, 150] {
         let (handle, url) = exoware_simulator::open_temp().await.unwrap();
-        let store = PrefixedStoreClient::empty(StoreClient::new(&url));
+        let store = StoreClient::new(&url).unprefixed();
         common::commit_operations::<mmr::Family, BatchOperation>(&store, &operations, &config)
             .await
             .unwrap();
         for sequence in 2u64..=frontier {
             let key = Bytes::from(format!("unrelated/{sequence}"));
-            assert_eq!(
-                store.ingest().put(&[(&key, b"value")]).await.unwrap(),
-                sequence
-            );
+            assert_eq!(store.ingest().put(&key, b"value").await.unwrap(), sequence);
         }
         origins.push(url.parse().unwrap());
         handles.push(handle);
@@ -644,7 +669,7 @@ async fn test_operation_range_preserves_late_consistency_errors() {
         .build()
         .unwrap();
     let (root, _) = common::prepare_operations::<mmr::Family, BatchOperation>(&operations, &config);
-    let (qmdb_handle, url) = spawn_qmdb_server(PrefixedStoreClient::empty(client)).await;
+    let (qmdb_handle, url) = spawn_qmdb_server(client.unprefixed()).await;
     let error = common::operation_log_rpc_client(&url)
         .get_operation_range(ProtoGetOperationRangeRequest {
             tip: 3,
@@ -699,12 +724,12 @@ async fn test_operation_range_preserves_late_consistency_errors() {
     for sequence in 151u64..=200 {
         let key = Bytes::from(format!("unrelated/{sequence}"));
         assert_eq!(
-            replicas[2].ingest().put(&[(&key, b"value")]).await.unwrap(),
+            replicas[2].ingest().put(&key, b"value").await.unwrap(),
             sequence
         );
     }
     let proof = operation_log_client(&url)
-        .get_operation_range(
+        .operation_range(
             ProtoGetOperationRangeRequest {
                 tip: 3,
                 start_location: 1,
@@ -731,8 +756,7 @@ async fn test_keyless_operation_log_source_fetches_api_batches() {
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let resolver = OperationLogClient::<
         _,
         mmr::Family,
@@ -759,7 +783,7 @@ async fn test_keyless_operation_log_source_fetches_api_batches() {
         .iter()
         .map(|operation| operation.encode())
         .collect::<Vec<_>>();
-    assert!(proof.verify_range_inclusion(&hasher, &elements, Location::new(0), &source.root));
+    assert!(proof.verify_range_inclusion(&hasher, Location::new(0), &elements, &source.root));
     assert!(
         callback.is_none(),
         "direct sync source fetches do not allocate an unused validation callback"
@@ -789,8 +813,7 @@ async fn test_keyless_commonware_glue_state_sync_uses_operation_log_client() {
     );
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let resolver = OperationLogClient::<
         _,
         mmr::Family,
@@ -798,10 +821,10 @@ async fn test_keyless_commonware_glue_state_sync_uses_operation_log_client() {
         BatchOperation,
     >::plaintext(&qmdb_url, ((0..=10000).into(), ()));
     let op_count = Location::new(source.operations.len() as u64);
-    let target = Target::new(
-        source.root,
-        commonware_utils::non_empty_range!(source.inactivity_floor, op_count),
-    );
+    let target = Target {
+        root: source.root,
+        range: commonware_utils::non_empty_range!(source.inactivity_floor, op_count),
+    };
 
     let start = source.inactivity_floor;
     let start_index = usize::try_from(*start).expect("start fits usize");
@@ -879,8 +902,7 @@ async fn test_keyless_connect_client_rejects_invalid_streamed_proof() {
     );
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let rpc = common::operation_log_rpc_client(&qmdb_url);
     let mut raw_stream = rpc
         .subscribe(ProtoSubscribeRequest {
@@ -914,7 +936,7 @@ async fn test_keyless_connect_client_rejects_invalid_streamed_proof() {
     assert!(matches!(
         err,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::BatchMulti
+            kind: exoware_qmdb::ProofKind::OperationMulti
         }
     ));
 }
@@ -941,8 +963,7 @@ async fn test_keyless_connect_subscribe_filters_by_value_regex() {
         *source.inactivity_floor > 0,
         "test must not rely on inactivity_floor = 0"
     );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     // Only include ops whose value begins with "second".
@@ -957,15 +978,14 @@ async fn test_keyless_connect_subscribe_filters_by_value_regex() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     commit_upload(&store_client, &source).await;
 
-    let frame: OperationLogSubscribeProof<Digest, BatchOperation, mmr::Family> =
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            stream.message_with_root(common::trusted_root(source.root)),
-        )
-        .await
-        .expect("timeout")
-        .expect("stream result")
-        .expect("stream frame");
+    let frame: VerifiedSubscribeFrame<Digest, BatchOperation, mmr::Family> = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.message_with_root(common::trusted_root(source.root)),
+    )
+    .await
+    .expect("timeout")
+    .expect("stream result")
+    .expect("stream frame");
 
     assert_eq!(frame.root, source.root);
     let expected: Vec<(Location<mmr::Family>, BatchOperation)> = source
@@ -991,8 +1011,7 @@ async fn test_keyless_connect_subscribe_rejects_key_filters() {
         *source.inactivity_floor > 0,
         "test must not rely on inactivity_floor = 0"
     );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
 
     let rpc = common::operation_log_rpc_client(&qmdb_url);
     let mut stream = rpc
@@ -1030,7 +1049,7 @@ async fn test_keyless_data_only_frames_replay_in_store_order_after_delayed_publi
     use exoware_sdk::StoreWriteBatch;
 
     let store_client = common::local_store_client().await;
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     let operations: Vec<BatchOperation> = vec![
         KeylessOperation::Append(b"first".to_vec()),
         KeylessOperation::Append(b"second".to_vec()),

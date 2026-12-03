@@ -8,14 +8,14 @@ use commonware_runtime::{deterministic, Runner as _};
 use commonware_storage::{
     merkle::{mmr, Location},
     qmdb::{
-        any::value::VariableEncoding,
         immutable::variable::{Db as Immutable, Operation as ImmutableOperation},
+        value::VariableEncoding,
     },
     translator::TwoCap,
 };
 use commonware_utils::{NZUsize, NZU16, NZU64};
 use exoware_qmdb::{service::proto::qmdb::v1::GetOperationRangeRequest, QmdbError};
-use exoware_sdk::{PrefixedStoreClient, RetryConfig, StoreClient, StoreWriteBatch};
+use exoware_sdk::{RetryConfig, StoreClient, StoreWriteBatch};
 use exoware_server::{
     Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanResult, Sequence,
 };
@@ -63,10 +63,7 @@ async fn build_two_publications() -> (Vec<Operation>, Vec<Operation>) {
                 .expect("initialize source QMDB");
 
             let first = db.new_batch().set(b"key".to_vec(), b"old".to_vec());
-            let first = first
-                .merkleize(&db, None::<Vec<u8>>, db.inactivity_floor_loc())
-                .await
-                .expect("merkleize");
+            let first = first.merkleize(&db).await.expect("merkleize");
             db = db.apply_batch(first).await.expect("apply old value");
             let first_end = db.bounds().end;
             let (_, first_operations) = db
@@ -79,10 +76,7 @@ async fn build_two_publications() -> (Vec<Operation>, Vec<Operation>) {
                 .expect("read first publication");
 
             let second = db.new_batch().set(b"new-key".to_vec(), b"new".to_vec());
-            let second = second
-                .merkleize(&db, None::<Vec<u8>>, db.inactivity_floor_loc())
-                .await
-                .expect("merkleize");
+            let second = second.merkleize(&db).await.expect("merkleize");
             db = db.apply_batch(second).await.expect("apply new value");
             let full_end = db.bounds().end;
             let (_, all_operations) = db
@@ -103,7 +97,7 @@ async fn build_two_publications() -> (Vec<Operation>, Vec<Operation>) {
 }
 
 fn snapshot_rows(operations: &[Operation]) -> BTreeMap<Bytes, Bytes> {
-    let staging_client = PrefixedStoreClient::empty(StoreClient::new("http://127.0.0.1:1"));
+    let staging_client = StoreClient::new("http://127.0.0.1:1").unprefixed();
     let (_, prepared) =
         common::prepare_operations::<Family, Operation>(operations, &operation_cfg());
     let latest = prepared.latest_location();
@@ -116,7 +110,7 @@ fn snapshot_rows(operations: &[Operation]) -> BTreeMap<Bytes, Bytes> {
 }
 
 fn publication_key() -> Bytes {
-    let store = PrefixedStoreClient::empty(StoreClient::new("http://127.0.0.1:1"));
+    let store = StoreClient::new("http://127.0.0.1:1").unprefixed();
     let mut batch = StoreWriteBatch::new();
     exoware_qmdb::adapter::upload::stage_watermark(&store, Location::<Family>::new(0), &mut batch)
         .unwrap();
@@ -279,12 +273,12 @@ async fn cached_publication_fences_dependent_reads() {
         .retry_config(RetryConfig::disabled())
         .build()
         .unwrap();
-    let store_client = PrefixedStoreClient::empty(store_client);
+    let store_client = store_client.unprefixed();
     let qmdb = Client::new(store_client, operation_cfg());
     let watermark = Location::new((all_operations.len() - 1) as u64);
 
     let error = qmdb
-        .get_at(&b"new-key".to_vec(), watermark)
+        .get_at(watermark, &b"new-key".to_vec(), None)
         .await
         .expect_err("replica 100 cannot satisfy publication evidence from sequence 101");
     assert!(
@@ -307,7 +301,7 @@ async fn cached_publication_fences_dependent_reads() {
 
     query.new_reads.store(usize::MAX, Ordering::SeqCst);
     let value = qmdb
-        .get_at(&b"new-key".to_vec(), watermark)
+        .get_at(watermark, &b"new-key".to_vec(), None)
         .await
         .unwrap()
         .unwrap();
@@ -315,34 +309,39 @@ async fn cached_publication_fences_dependent_reads() {
     let (expected_root, _) =
         common::prepare_operations::<Family, Operation>(&all_operations, &operation_cfg());
     let cloned = qmdb.clone();
-    assert_eq!(cloned.root_at(watermark).await.unwrap(), expected_root);
-    let checkpoint = qmdb
-        .operation_range_checkpoint(watermark, Location::new(0), 1, None)
+    assert_eq!(
+        cloned.root_at(watermark, None).await.unwrap(),
+        expected_root
+    );
+    let proof = qmdb
+        .operation_range_proof(watermark, Location::new(0), 1, None)
         .await
         .unwrap();
-    assert_eq!(checkpoint.ops_root, expected_root);
-    assert!(checkpoint.verify::<commonware_cryptography::Sha256>());
+    assert_eq!(proof.ops_root, expected_root);
+    assert!(proof.verify::<commonware_cryptography::Sha256>());
     assert_eq!(query.publication_reads.load(Ordering::SeqCst), 1);
 
     let previous_watermark = Location::new((first_operations.len() - 1) as u64);
     let previous = qmdb
-        .get_at(&b"key".to_vec(), previous_watermark)
+        .get_at(previous_watermark, &b"key".to_vec(), None)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(previous.value, Some(b"old".to_vec()));
     let (previous_root, _) =
         common::prepare_operations::<Family, Operation>(&first_operations, &operation_cfg());
-    let checkpoint = qmdb
-        .operation_range_checkpoint(previous_watermark, Location::new(0), 1, None)
+    let proof = qmdb
+        .operation_range_proof(previous_watermark, Location::new(0), 1, None)
         .await
         .unwrap();
-    assert_eq!(checkpoint.ops_root, previous_root);
-    assert!(checkpoint.verify::<commonware_cryptography::Sha256>());
+    assert_eq!(proof.ops_root, previous_root);
+    assert!(proof.verify::<commonware_cryptography::Sha256>());
     assert_eq!(query.publication_reads.load(Ordering::SeqCst), 1);
 
     query.new_reads.store(0, Ordering::SeqCst);
-    let previous = qmdb.get_at(&b"key".to_vec(), previous_watermark).await;
+    let previous = qmdb
+        .get_at(previous_watermark, &b"key".to_vec(), None)
+        .await;
     assert!(
         matches!(previous, Err(QmdbError::Client(ref error)) if error.rpc_code() == Some(connectrpc::ErrorCode::Aborted)),
         "the greatest cached publication conservatively requires sequence 101"
@@ -383,13 +382,12 @@ async fn rpc_reads_do_not_inherit_previous_request_observations() {
         exoware_server::QueryState::new(query.clone()),
     ))
     .await;
-    let store = PrefixedStoreClient::empty(
-        StoreClient::builder()
-            .url(&query_url)
-            .retry_config(RetryConfig::disabled())
-            .build()
-            .unwrap(),
-    );
+    let store = StoreClient::builder()
+        .url(&query_url)
+        .retry_config(RetryConfig::disabled())
+        .build()
+        .unwrap()
+        .unprefixed();
     let (qmdb_server, qmdb_url) = common::spawn_connect_service(
         exoware_qmdb::service::server::immutable_operation_log_stack::<
             Family,
@@ -412,7 +410,7 @@ async fn rpc_reads_do_not_inherit_previous_request_observations() {
     let error = rpc
         .get_operation_range(request(Some(101)))
         .await
-        .expect_err("explicit floor must govern an uncached publication lookup");
+        .expect_err("explicit floor must govern an uncached watermark lookup");
     assert_eq!(error.code, connectrpc::ErrorCode::Aborted);
     query.publication_reads.store(0, Ordering::SeqCst);
 
@@ -477,13 +475,12 @@ async fn publication_lookup_propagates_errors_after_the_watermark_frame() {
         exoware_server::QueryState::new(query.clone()),
     ))
     .await;
-    let store = PrefixedStoreClient::empty(
-        StoreClient::builder()
-            .url(&url)
-            .retry_config(RetryConfig::disabled())
-            .build()
-            .unwrap(),
-    );
+    let store = StoreClient::builder()
+        .url(&url)
+        .retry_config(RetryConfig::disabled())
+        .build()
+        .unwrap()
+        .unprefixed();
     let client = Client::new(store, operation_cfg());
 
     let error = client
@@ -500,7 +497,7 @@ async fn publication_lookup_propagates_errors_after_the_watermark_frame() {
     let watermark = Location::new((operations.len() - 1) as u64);
     assert_eq!(
         client
-            .get_at(&b"key".to_vec(), watermark)
+            .get_at(watermark, &b"key".to_vec(), None)
             .await
             .unwrap()
             .unwrap()
@@ -510,7 +507,7 @@ async fn publication_lookup_propagates_errors_after_the_watermark_frame() {
     assert_eq!(
         query.publication_reads.load(Ordering::SeqCst),
         2,
-        "failed publication lookup must not populate the cache"
+        "failed watermark lookup must not populate the cache"
     );
     server.abort();
 }

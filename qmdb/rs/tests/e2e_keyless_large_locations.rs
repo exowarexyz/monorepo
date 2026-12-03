@@ -9,9 +9,9 @@ use commonware_parallel::Sequential;
 use commonware_storage::{
     merkle::{hasher::Hasher as _, mem::Mem, mmb, mmr, Graftable, Location, Position},
     qmdb::{
-        any::value::VariableEncoding,
         keyless::variable::Operation,
         sync::{Request, Response, Source as _},
+        value::VariableEncoding,
     },
 };
 use exoware_qmdb::{
@@ -21,12 +21,12 @@ use exoware_qmdb::{
     },
     service::{client::rpc::OperationLogClient, proto::qmdb::v1::GetOperationRangeRequest},
 };
-use exoware_sdk::{PrefixedStoreClient, StoreWriteBatch};
+use exoware_sdk::StoreWriteBatch;
 use std::sync::Arc;
 
 async fn check_large_locations<F: Graftable + PartialEq>(family: &str, start: u64) {
     let store_client = common::local_store_client().await;
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     let start = Location::<F>::new(start);
     let previous_size = Position::try_from(start).unwrap();
     // Opaque digests stand for a trusted pruned history, not four billion generated operations
@@ -93,7 +93,10 @@ async fn check_large_locations<F: Graftable + PartialEq>(family: &str, start: u6
         qmdb_client.latest_published_watermark().await.unwrap(),
         Some(end - 1)
     );
-    assert_eq!(qmdb_client.root_at(end - 1).await.unwrap(), expected_root);
+    assert_eq!(
+        qmdb_client.root_at(end - 1, None).await.unwrap(),
+        expected_root
+    );
     let (server, url) = common::spawn_connect_service(
         exoware_qmdb::service::server::keyless_operation_log_stack::<
             F,
@@ -131,10 +134,7 @@ async fn check_large_locations<F: Graftable + PartialEq>(family: &str, start: u6
     }
     assert_eq!(std::fs::read_to_string(fixture_path).unwrap(), fixture);
     let rpc = OperationLogClient::<_, F, Sha256, Operation<F, Vec<u8>>>::plaintext(&url, config);
-    let verified = rpc
-        .get_operation_range(request, &expected_root)
-        .await
-        .unwrap();
+    let verified = rpc.operation_range(request, &expected_root).await.unwrap();
     assert_eq!(verified.start_location, start);
     assert_eq!(verified.operations, operations);
     let (response, _) = rpc
@@ -153,7 +153,7 @@ async fn check_large_locations<F: Graftable + PartialEq>(family: &str, start: u6
         panic!("expected operation batch")
     };
     let encoded = received.iter().map(Encode::encode).collect::<Vec<_>>();
-    assert!(proof.verify_range_inclusion(&hasher, &encoded, start, &expected_root));
+    assert!(proof.verify_range_inclusion(&hasher, start, &encoded, &expected_root));
     assert_eq!(received, operations);
     server.abort();
 }
