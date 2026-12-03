@@ -27,8 +27,8 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{NZUsize, NZU16, NZU64};
-use exoware_qmdb::{adapter::upload::Publication, proof::RawKeyLookupProof, MAX_OPERATION_SIZE};
-use exoware_sdk::{PrefixedStoreClient, StoreClient};
+use exoware_qmdb::{adapter::upload::Publication, proof::KeyLookupProof, MAX_OPERATION_SIZE};
+use exoware_sdk::StoreClient;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -195,26 +195,23 @@ async fn check_ordered_get_many(
     keys: &[Vec<u8>],
     hit: bool,
 ) {
-    let proofs = client.get_many_raw(tip, keys, None).await.unwrap();
+    let proofs = client.get_many_proofs(tip, keys, None).await.unwrap();
     assert_eq!(proofs.len(), keys.len());
     assert!(proofs
         .iter()
-        .all(|proof| matches!(proof, RawKeyLookupProof::Hit(_)) == hit));
+        .all(|proof| matches!(proof, KeyLookupProof::Hit(_)) == hit));
 }
 
 async fn run(delay: Duration, runs: usize) {
     let (ordered_query, ordered_store) = delayed_store(delay).await;
     let source = ordered_source().await;
-    common::commit_publications(
-        &PrefixedStoreClient::empty(ordered_store.clone()),
-        &source.publications,
-    )
-    .await
-    .unwrap();
+    common::commit_publications(&ordered_store.unprefixed(), &source.publications)
+        .await
+        .unwrap();
     let latest = source.latest;
     let new_ordered = || {
         OrderedClient::new(
-            PrefixedStoreClient::empty(ordered_store.clone()),
+            ordered_store.unprefixed(),
             (bytes_cfg(), bytes_cfg()),
             bytes_cfg(),
         )
@@ -231,7 +228,7 @@ async fn run(delay: Duration, runs: usize) {
             let start = start.clone();
             async move {
                 let proof = client
-                    .get_range_raw(latest, start, None, BATCH as u32, None)
+                    .get_range_proof(latest, start, None, BATCH as u32, None)
                     .await
                     .unwrap();
                 assert_eq!(proof.entries.len(), BATCH);
@@ -284,26 +281,18 @@ async fn run(delay: Duration, runs: usize) {
 
     let (unordered_query, unordered_store) = delayed_store(delay).await;
     let source = unordered_source().await;
-    common::commit_publications(
-        &PrefixedStoreClient::empty(unordered_store.clone()),
-        &source.publications,
-    )
-    .await
-    .unwrap();
+    common::commit_publications(&unordered_store.unprefixed(), &source.publications)
+        .await
+        .unwrap();
     let latest = source.latest;
     let keys: Vec<Digest> = (0..BATCH).map(|i| unordered_key(FIRST + 7 * i)).collect();
     measure(
         "unordered_get_many_100_hits",
         runs,
         &unordered_query,
-        || {
-            UnorderedClient::new(
-                PrefixedStoreClient::empty(unordered_store.clone()),
-                ((), bytes_cfg()),
-            )
-        },
+        || UnorderedClient::new(unordered_store.unprefixed(), ((), bytes_cfg())),
         async |client: UnorderedClient| {
-            let proofs = client.get_many_raw(latest, &keys, None).await.unwrap();
+            let proofs = client.get_hit_proofs(latest, &keys, None).await.unwrap();
             assert_eq!(proofs.len(), keys.len());
         },
     )
