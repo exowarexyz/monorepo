@@ -117,7 +117,7 @@ fn assert_pending<T>(poll: std::task::Poll<T>) {
 }
 
 #[tokio::test]
-async fn get_many_at_rejects_a_key_too_long_to_read_before_reading() {
+async fn get_many_at_rejects_an_overlong_key_before_fetching_operations() {
     let (_server, url) = exoware_simulator::open_temp().await.unwrap();
     let raw = StoreClient::new(&url);
     let store = raw.prefixed(StoreKeyPrefix::new("p").unwrap());
@@ -149,7 +149,7 @@ async fn get_many_at_rejects_a_key_too_long_to_read_before_reading() {
         matches!(err, QmdbError::CorruptData(message) if message.contains("missing operation row"))
     );
 
-    // The 243-byte key exceeds the namespace limit only, and the 244-byte key the QMDB layout
+    // The 243-byte key exceeds the key prefix limit only, and the 244-byte key the QMDB layout
     // limit. Either fails the read before the earlier key's missing operation is found.
     let keys = [b"a".to_vec(), vec![1; 243]];
     let err = client.get_many_at(tip, &keys, None).await.unwrap_err();

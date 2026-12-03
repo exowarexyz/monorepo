@@ -1234,13 +1234,7 @@ export const RangeSpecSchema: GenMessage<RangeSpec> = /*@__PURE__*/
   messageDesc(file_store_v1_query, 18);
 
 /**
- * RangeMany reads several ranges at one sequence number. Results stream back
- * as frames. Each result names its range by index, so ranges may finish in
- * any order. The rows of one range keep that range's order. A range with no
- * rows reports exactly once with empty `entries`, so every range appears in
- * at least one result and a caller can check that none was skipped. A range
- * is complete only when the stream ends. A frame is sent when it is full or
- * the stream ends, so the first frame may arrive only at the end.
+ * RangeMany reads several ranges at one sequence number.
  *
  * @generated from message store.query.v1.RangeManyRequest
  */
@@ -1253,15 +1247,15 @@ export type RangeManyRequest = Message<"store.query.v1.RangeManyRequest"> & {
   ranges: RangeSpec[];
 
   /**
-   * Read a state at or after this sequence number.
+   * Optional freshness gate. See service-level comment.
    *
    * @generated from field: optional uint64 min_sequence_number = 2;
    */
   minSequenceNumber?: bigint;
 
   /**
-   * Maximum rows per frame across all ranges. An empty range's report counts
-   * as one row. The server caps this at 4,096. A smaller value sends rows
+   * Most rows per frame across all ranges. An empty range's report counts as
+   * one row. The server caps this at 4,096. A smaller value sends rows
    * sooner.
    *
    * @generated from field: uint32 batch_size = 3;
@@ -1305,7 +1299,13 @@ export const RangeManyResultSchema: GenMessage<RangeManyResult> = /*@__PURE__*/
   messageDesc(file_store_v1_query, 20);
 
 /**
- * One frame of a RangeMany response.
+ * One frame of a RangeMany response. Each result names its range by index, so
+ * ranges may finish in any order. The rows of one range keep that range's
+ * order. A range with no rows reports exactly once with empty `entries`, so
+ * every range appears in at least one result and a caller can check that none
+ * was skipped. A range is complete only when the stream ends without an
+ * error. A frame is sent when it is full or the stream ends, so the first
+ * frame may arrive only at the end.
  *
  * @generated from message store.query.v1.RangeManyFrame
  */
@@ -1318,7 +1318,7 @@ export type RangeManyFrame = Message<"store.query.v1.RangeManyFrame"> & {
   results: RangeManyResult[];
 
   /**
-   * Carries the sequence number, the same in every frame.
+   * Present on every frame, with the same sequence number. `extra` is unused.
    *
    * @generated from field: store.query.v1.Detail detail = 2;
    */
@@ -1555,7 +1555,8 @@ export const ReduceResponseSchema: GenMessage<ReduceResponse> = /*@__PURE__*/
   messageDesc(file_store_v1_query, 27);
 
 /**
- * Default when `RangeRequest.mode` is unset (proto3 implicit enum).
+ * Default when `RangeRequest.mode` or `RangeSpec.mode` is unset (proto3
+ * implicit enum).
  *
  * @generated from enum store.query.v1.TraversalMode
  */

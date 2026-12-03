@@ -379,7 +379,7 @@ impl Query for RoutedCurrentQuery {
         &self,
         ranges: Vec<ScanRange>,
     ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
-        // One routing decision covers every range, as one snapshot must.
+        // Route once, so every range reads one snapshot.
         let scans = ranges.iter().map(|range| self.cursor(range)).collect();
         Ok(RangeScanManyResult {
             scans,

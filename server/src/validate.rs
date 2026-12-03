@@ -712,21 +712,19 @@ mod tests {
 
     // -- range_many --
 
-    fn range_many_request_bytes(
+    /// Validates a RangeMany request holding `ranges` and `batch_size`.
+    fn validate_range_many(
         ranges: Vec<exoware_proto::query::RangeSpec>,
         batch_size: u32,
-    ) -> Vec<u8> {
+    ) -> Result<(), ConnectError> {
         use buffa::Message;
-        exoware_proto::query::RangeManyRequest {
+        let bytes = exoware_proto::query::RangeManyRequest {
             ranges,
             batch_size,
             ..Default::default()
         }
-        .encode_to_vec()
-    }
-
-    fn validate_range_many(bytes: &[u8]) -> Result<(), ConnectError> {
-        let view = exoware_proto::store::query::v1::RangeManyRequestView::decode_view(bytes)
+        .encode_to_vec();
+        let view = exoware_proto::store::query::v1::RangeManyRequestView::decode_view(&bytes)
             .expect("parse");
         validate_range_many_request(&view)
     }
@@ -741,43 +739,35 @@ mod tests {
     }
 
     #[test]
-    fn range_many_rejects_empty_and_over_cap_ranges() {
-        let error = validate_range_many(&range_many_request_bytes(vec![], 10)).unwrap_err();
+    fn range_many_rejects_no_ranges_and_too_many() {
+        let error = validate_range_many(vec![], 10).unwrap_err();
         assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
         assert_eq!(reason(&error), "INVALID_BATCH");
 
-        let ranges = vec![exoware_proto::query::RangeSpec::default(); MAX_RANGE_MANY_RANGES];
-        validate_range_many(&range_many_request_bytes(ranges.clone(), 10))
+        let spec = exoware_proto::query::RangeSpec::default();
+        validate_range_many(vec![spec.clone(); MAX_RANGE_MANY_RANGES], 10)
             .expect("a request at the cap is valid");
-        let mut over = ranges;
-        over.push(Default::default());
-        let error = validate_range_many(&range_many_request_bytes(over, 10)).unwrap_err();
+        let error = validate_range_many(vec![spec; MAX_RANGE_MANY_RANGES + 1], 10).unwrap_err();
         assert_eq!(reason(&error), "INVALID_BATCH");
     }
 
     #[test]
-    fn range_many_rejects_bad_ranges_and_batch_size() {
+    fn range_many_rejects_a_long_key_an_unknown_mode_and_a_zero_batch_size() {
         let oversized = exoware_proto::query::RangeSpec {
             end: vec![0u8; 255].into(),
             ..Default::default()
         };
-        let error = validate_range_many(&range_many_request_bytes(
-            vec![Default::default(), oversized],
-            10,
-        ))
-        .unwrap_err();
+        let error = validate_range_many(vec![Default::default(), oversized], 10).unwrap_err();
         assert_eq!(reason(&error), "INVALID_KEY_LENGTH");
 
         let unknown_mode = exoware_proto::query::RangeSpec {
             mode: buffa::EnumValue::<exoware_proto::query::TraversalMode>::Unknown(99),
             ..Default::default()
         };
-        let error =
-            validate_range_many(&range_many_request_bytes(vec![unknown_mode], 10)).unwrap_err();
+        let error = validate_range_many(vec![unknown_mode], 10).unwrap_err();
         assert_eq!(reason(&error), "INVALID_TRAVERSAL_MODE");
 
-        let error = validate_range_many(&range_many_request_bytes(vec![Default::default()], 0))
-            .unwrap_err();
+        let error = validate_range_many(vec![Default::default()], 0).unwrap_err();
         assert_eq!(reason(&error), "INVALID_BATCH_SIZE");
     }
 
