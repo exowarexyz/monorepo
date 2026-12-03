@@ -135,3 +135,23 @@ test('rangeMany checks bounds and order on logical keys under a prefix', async (
     expect(result.results.map((range) => range.map(({ key }) => Array.from(key)))).toEqual([[[1], [9]], [[255, 255], [1]]]);
     await expect(rangeManyWith([oneToNine], [rows([0, [[5, 9, 1]]])], prefix)).rejects.toThrow('outside range 0');
 });
+
+test('rangeMany checks rows against the bounds it sent when the caller reuses a buffer', async () => {
+    const start = new Uint8Array([1]);
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+        // The request is on its way, and the caller writes its next bound into the same buffer.
+        start[0] = 8;
+        return response([rows([0, [[2]]])]);
+    });
+    try {
+        const client = new StoreClient('http://range-many.test', {
+            token: '',
+            useBinaryFormat: true,
+            retry: { maxAttempts: 1, initialBackoffMs: 0, maxBackoffMs: 0 },
+        });
+        const result = await new PrefixedStoreClient(client).rangeMany([{ start, end: new Uint8Array([9]) }]);
+        expect(result.results[0].map(({ key }) => Array.from(key))).toEqual([[2]]);
+    } finally {
+        fetch.mockRestore();
+    }
+});
