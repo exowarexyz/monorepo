@@ -1,4 +1,4 @@
-//! The fill rules shared by the frames of multi-range responses.
+//! The fill rules of a response frame.
 
 /// How full a response frame is, and how full it may get.
 pub(crate) struct FrameBudget {

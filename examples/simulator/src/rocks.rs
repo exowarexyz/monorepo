@@ -544,11 +544,11 @@ impl RocksRangeScanState {
         }
     }
 
-    /// Reads one page and stops at the range or item limit, or before the row that would pass
-    /// `target_bytes` of keys and values (a page always takes its first row). The iterator moves
-    /// only when another row is wanted, so a page that reaches its row limit or its byte target,
-    /// and a scan that reaches its limit, make no step past their last row. A row that would pass
-    /// the byte target is kept for the next page. Each row is copied once.
+    /// Reads one page. It stops at the scan's limit, at `max_items` rows, or before the row that
+    /// would pass `target_bytes` of keys and values. A page always takes its first row, and a row
+    /// that would pass the byte target is kept for the next page. The iterator steps only when
+    /// another row is wanted, so a full page or a finished scan does not step past its last row.
+    /// Each row is copied once.
     fn next_batch(
         &mut self,
         max_items: usize,
@@ -590,8 +590,7 @@ impl RocksRangeScanState {
 }
 
 pub struct RocksRangeScanCursor {
-    /// `None` once the scan has returned its last row, and while a read holds the scan on the
-    /// blocking pool.
+    /// `None` once the scan has returned its last row.
     state: Option<CursorState>,
 }
 
@@ -628,7 +627,8 @@ impl RangeScan for RocksRangeScanCursor {
                 CursorState::Open(scan) => scan,
             };
             let result = scan.next_batch(max_items, target_bytes);
-            // A finished scan drops here, so EOF is answered without a trip to the blocking pool.
+            // A finished scan is dropped here, so EOF is answered without a trip to the blocking
+            // pool.
             ((!scan.done).then_some(CursorState::Open(scan)), result)
         })
         .await
@@ -2841,20 +2841,19 @@ impl Query for RocksStore {
         limit: usize,
         forward: bool,
     ) -> Result<RangeScanResult<Self::RangeScan>, String> {
-        let RangeScanManyResult {
-            mut scans,
-            sequence_number,
-        } = self
-            .range_scan_many(vec![ScanRange {
-                start,
-                end,
-                limit,
-                forward,
-            }])
-            .await?;
-        let scan = scans.pop().ok_or("range_scan_many opened no cursor")?;
+        let snapshot = Arc::new(OwnedRocksSnapshot::capture(
+            self.db.clone(),
+            &self.frontiers,
+        ));
+        let sequence_number = snapshot.sequence_number;
+        let range = ScanRange {
+            start,
+            end,
+            limit,
+            forward,
+        };
         Ok(RangeScanResult {
-            scan,
+            scan: RocksRangeScanCursor::new(snapshot, range),
             sequence_number,
         })
     }

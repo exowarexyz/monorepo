@@ -47,7 +47,7 @@ pub struct ScanRange {
     pub start: Bytes,
     /// Upper bound, inclusive. Empty means unbounded above.
     pub end: Bytes,
-    /// Most rows the cursor yields.
+    /// Most rows the cursor yields. `usize::MAX` means no limit.
     pub limit: usize,
     /// Whether rows come in ascending key order.
     pub forward: bool,
@@ -76,12 +76,11 @@ pub struct RangeScanBatch {
 /// Implementations own any state needed to produce batches, allowing query
 /// handlers to pull rows lazily without borrowing the engine.
 pub trait RangeScan: Send {
-    /// Pull up to `max_items` rows whose keys and values total about
-    /// `target_bytes`, which can be `usize::MAX`. Stop before the row that would
-    /// pass the target, except that a batch always takes its first row. An empty
-    /// `rows` batch always marks EOF, so a batch must never be empty because its
-    /// first row exceeds the target. EOF may carry non-empty `extra` with final
-    /// query metadata.
+    /// Pull up to `max_items` rows whose keys and values total at most
+    /// `target_bytes`, which can be `usize::MAX`. The first row is the
+    /// exception. It is always returned, however large, because an empty `rows`
+    /// batch always marks EOF. EOF may carry non-empty `extra` with final query
+    /// metadata.
     ///
     /// RangeMany and ReduceMany rely on the target to bound their memory, so a
     /// backend that cannot see row sizes before reading should still return
@@ -174,12 +173,12 @@ pub trait Query: Sequence {
     /// asks for forward ranges with no limit and reads them with
     /// `next_batch_bounded`.
     ///
-    /// The server keeps every cursor until it ends but pulls only a bounded
-    /// number at once, so defer expensive per-cursor work to the first
-    /// pull. ReduceMany reads each cursor it has started to its end. Cursors
-    /// live until the client has read the response. When it fails or the
-    /// client leaves, they are dropped, some never pulled. RangeMany and
-    /// ReduceMany frames carry the sequence number but no `extra`.
+    /// The server holds every cursor but pulls only a few at once, so defer
+    /// expensive per-cursor work to the first pull. ReduceMany reads each
+    /// cursor it has started to its end. The server drops a cursor at EOF.
+    /// If the response fails or the client leaves, it drops the rest, some
+    /// never pulled. RangeMany and ReduceMany frames carry the sequence
+    /// number but no `extra`.
     fn range_scan_many(
         &self,
         ranges: Vec<ScanRange>,

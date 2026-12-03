@@ -1,4 +1,4 @@
-import { create } from '@bufbuild/protobuf';
+import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { Code, ConnectError } from '@connectrpc/connect';
 import { StoreClient } from '../src/client';
 import { SelectorSchema } from '../src/gen/ts/common/v1/kv_pb';
@@ -17,6 +17,7 @@ import {
     ReduceResponseSchema,
     type GetRequest,
     type GetManyRequest,
+    type RangeManyFrame,
     type RangeManyRequest,
     type RangeRequest,
     type ReduceRequest,
@@ -31,6 +32,14 @@ function mockClient(
 }
 
 const key = new Uint8Array([3]);
+
+/** A RangeMany frame holding `results`. */
+function rangeManyFrame(
+    results: MessageInitShape<typeof RangeManyFrameSchema>['results'],
+    sequenceNumber: bigint = 11n,
+): RangeManyFrame {
+    return create(RangeManyFrameSchema, { results, detail: { sequenceNumber } });
+}
 
 test('monotonic sessions advance across point and range reads without treating the seed as observed', async () => {
     const getFloors: Array<bigint | undefined> = [];
@@ -61,13 +70,13 @@ test('monotonic sessions advance across point and range reads without treating t
     expect(rangeFloors).toEqual([7n]);
 });
 
-test('rangeMany sends the session floor, observes the sequence and checks range indexes', async () => {
+test('rangeMany sends the session floor, records the sequence number and removes the key prefix', async () => {
     const floors: Array<bigint | undefined> = [];
-    let results = [{ range: 1, entries: [{ key: new Uint8Array([1, 9]), value: key }] }, { range: 0, entries: [] }];
+    const results = [{ range: 1, entries: [{ key: new Uint8Array([1, 9]), value: key }] }, { range: 0, entries: [] }];
     const client = mockClient({
         rangeMany: async function* (request) {
             floors.push((request as RangeManyRequest).minSequenceNumber);
-            yield create(RangeManyFrameSchema, { results, detail: { sequenceNumber: 11n } });
+            yield rangeManyFrame(results);
         },
     });
     const session = ReadSession.monotonic(new PrefixedStoreClient(client, new StoreKeyPrefix(new Uint8Array([1]))), 5n);
@@ -87,7 +96,7 @@ test('rangeMany rejects a range index outside the request and a range that never
     let results = [{ range: 2, entries: [] }];
     const client = mockClient({
         rangeMany: async function* () {
-            yield create(RangeManyFrameSchema, { results, detail: { sequenceNumber: 11n } });
+            yield rangeManyFrame(results);
         },
     });
     const session = ReadSession.monotonic(new PrefixedStoreClient(client));
@@ -100,12 +109,12 @@ test('rangeMany rejects a range index outside the request and a range that never
 test('rangeMany rejects frames at different sequence numbers', async () => {
     const client = mockClient({
         rangeMany: async function* () {
-            yield create(RangeManyFrameSchema, { results: [{ range: 0, entries: [] }], detail: { sequenceNumber: 11n } });
-            yield create(RangeManyFrameSchema, { results: [], detail: { sequenceNumber: 12n } });
+            yield rangeManyFrame([{ range: 0, entries: [] }]);
+            yield rangeManyFrame([], 12n);
         },
     });
     const session = ReadSession.monotonic(new PrefixedStoreClient(client));
-    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('sequence number 12');
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('sequence number 12, but an earlier frame was at 11');
 });
 
 test('rangeMany rejects a frame without the sequence number it needs', async () => {
@@ -122,10 +131,41 @@ test('rangeMany rejects a frame without the sequence number it needs', async () 
     expect(session.evaluatedSequence()).toBeUndefined();
 });
 
+test('rangeMany leaves the session untouched when a later frame is rejected', async () => {
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield rangeManyFrame([{ range: 0, entries: [] }]);
+            yield rangeManyFrame([{ range: 5, entries: [] }]);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('names range 5');
+    expect(session.evaluatedSequence()).toBeUndefined();
+});
+
+test('rangeMany joins the rows one range sends in several frames', async () => {
+    const row = (byte: number) => ({ key: new Uint8Array([byte]), value: key });
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield rangeManyFrame([{ range: 0, entries: [row(1), row(2)] }]);
+            yield rangeManyFrame([{ range: 0, entries: [row(3)] }]);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    const result = await session.rangeMany([{ start: key }]);
+    expect(result.results).toEqual([[row(1), row(2), row(3)]]);
+});
+
+test('rangeMany rejects a response with no frames', async () => {
+    const client = mockClient({ rangeMany: async function* () {} });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('without reporting range 0');
+});
+
 test('rangeMany fails when the stream fails after a frame', async () => {
     const client = mockClient({
         rangeMany: async function* () {
-            yield create(RangeManyFrameSchema, { results: [{ range: 0, entries: [] }], detail: { sequenceNumber: 11n } });
+            yield rangeManyFrame([{ range: 0, entries: [] }]);
             throw new ConnectError('cursor failed', Code.Internal);
         },
     });
@@ -136,7 +176,7 @@ test('rangeMany fails when the stream fails after a frame', async () => {
 test('rangeMany is unaffected when the caller changes the array after the call', async () => {
     const client = mockClient({
         rangeMany: async function* () {
-            yield create(RangeManyFrameSchema, { results: [{ range: 0, entries: [] }], detail: { sequenceNumber: 11n } });
+            yield rangeManyFrame([{ range: 0, entries: [] }]);
         },
     });
     const session = ReadSession.monotonic(new PrefixedStoreClient(client));
@@ -150,6 +190,23 @@ test('rangeMany rejects no ranges and more than 4,096', async () => {
     const session = ReadSession.monotonic(new PrefixedStoreClient(mockClient({})));
     await expect(session.rangeMany([])).rejects.toThrow('got 0');
     await expect(session.rangeMany(new Array(4097))).rejects.toThrow('got 4097');
+});
+
+test('rangeMany accepts 4,096 ranges and the smallest and largest limits', async () => {
+    let request: RangeManyRequest | undefined;
+    const client = mockClient({
+        rangeMany: async function* (sent) {
+            request = sent as RangeManyRequest;
+            const results = request.ranges.map((_, range) => ({ range, entries: [] }));
+            yield rangeManyFrame(results);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    const ranges = [{ limit: 0 }, { limit: 2 ** 32 - 1 }, ...new Array(4094).fill({})];
+    const result = await session.rangeMany(ranges);
+    expect(result.results).toHaveLength(4096);
+    // A range with no limit sends none, which the server reads as no limit.
+    expect(request?.ranges.slice(0, 3).map((range) => range.limit)).toEqual([0, 2 ** 32 - 1, undefined]);
 });
 
 test('rangeMany rejects a limit or batch size that is not a whole number in range', async () => {

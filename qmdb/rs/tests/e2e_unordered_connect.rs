@@ -1649,13 +1649,14 @@ async fn test_unordered_get_many_at_batches_found_operations() {
 
     // One RangeMany finds each key's latest update and one GetMany loads the found operations
     let missing = Sha256::fill(0xC3);
-    let mut values = None;
     let calls = store_calls(&query, async {
-        values = Some(
-            client
-                .get_many_at(tip, &[source.alpha, missing, source.beta], None)
-                .await?,
-        );
+        let values = client
+            .get_many_at(tip, &[source.alpha, missing, source.beta], None)
+            .await?
+            .into_iter()
+            .map(|value| value.and_then(|value| value.value))
+            .collect::<Vec<_>>();
+        assert_eq!(values, [Some(b"one".to_vec()), None, Some(b"two".to_vec())]);
         Ok(())
     })
     .await;
@@ -1667,12 +1668,6 @@ async fn test_unordered_get_many_at_batches_found_operations() {
             ..Default::default()
         }
     );
-    let values = values
-        .unwrap()
-        .into_iter()
-        .map(|value| value.and_then(|value| value.value))
-        .collect::<Vec<_>>();
-    assert_eq!(values, [Some(b"one".to_vec()), None, Some(b"two".to_vec())]);
 
     // Past the RangeMany cap, keys split into one RangeMany (and its GetMany) per chunk
     let mut keys = vec![missing; exoware_sdk::limits::MAX_RANGE_MANY_RANGES + 1];

@@ -1,26 +1,23 @@
 //! Response frames for `store.query.v1.RangeMany`.
 //!
-//! The cursors of one [`Query::range_scan_many`](crate::Query::range_scan_many) call are pulled
-//! a bounded number at a time, and their rows fill frames, tagged by range. A frame is sent when
-//! it reaches `batch_size` rows or a byte target, or when the last cursor ends. Every frame
-//! carries the fixed sequence number.
+//! The server pulls a few of the cursors of one
+//! [`Query::range_scan_many`](crate::Query::range_scan_many) call at a time and fills frames with
+//! their rows. Each result names its range. A frame is sent when it reaches `batch_size` rows or
+//! a byte target, or when the last cursor ends. Every frame carries the fixed sequence number.
 
-use crate::{
-    connect::query_detail, frame::FrameBudget, RangeScan, RangeScanBatch, RangeScanManyResult,
-};
+use crate::{frame::FrameBudget, RangeScan, RangeScanBatch, RangeScanManyResult};
 use bytes::Bytes;
 use connectrpc::ConnectError;
 use exoware_sdk::{
     common::Entry,
-    query::{RangeManyFrame, RangeManyResult},
+    query::{Detail, RangeManyFrame, RangeManyResult},
 };
-use futures::{ready, stream::FuturesUnordered, Stream, StreamExt};
-use std::{
-    collections::VecDeque,
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
+use futures::{
+    future::BoxFuture,
+    stream::{self, FuturesUnordered},
+    FutureExt, Stream, StreamExt,
 };
+use std::collections::VecDeque;
 
 /// Most cursor pulls in flight at once. A pull can return one row of up to `MAX_VALUE_LEN`
 /// whatever its byte target, so this bounds the rows a response holds in memory.
@@ -53,42 +50,42 @@ struct Pulled<S> {
     result: Result<RangeScanBatch, String>,
 }
 
-/// One pull in flight.
-type Pull<S> = Pin<Box<dyn Future<Output = Pulled<S>> + Send>>;
-
-/// Pulls every cursor to its end, a bounded number at a time. A cursor has at most one pull
-/// in flight, so the rows of one range keep their order. A cursor drops when it reports EOF.
+/// Pulls every cursor to its end, a few at a time. A cursor has at most one pull in flight, so
+/// the rows of one range keep their order. A cursor is dropped when it reports EOF.
 struct Pulls<S> {
     /// Cursors not yet pulled, with their range index.
     waiting: std::iter::Enumerate<std::vec::IntoIter<S>>,
-    /// The pulls in flight.
-    active: FuturesUnordered<Pull<S>>,
-    /// The frame's row limit, shared among the pulls in flight.
+    /// Pulls in flight, at most [`MAX_PULLS_IN_FLIGHT`].
+    active: FuturesUnordered<BoxFuture<'static, Pulled<S>>>,
+    /// The frame's row limit.
     batch_size: usize,
-    /// The frame's byte target, shared among the pulls in flight.
+    /// The frame's byte target.
     target_bytes: usize,
 }
 
 impl<S: RangeScan + 'static> Pulls<S> {
-    /// Start one pull. The frame's row limit and byte target are shared among the pulls in
-    /// flight, and a pull always asks for at least one row.
+    /// Start one pull. The pulls in flight share the frame's row limit and byte target, and a
+    /// pull always asks for at least one row.
     fn launch(&mut self, range: u32, mut scan: S, had_rows: bool, slots: usize) {
         let rows = (self.batch_size / slots).max(1);
         let bytes = self.target_bytes / slots;
-        self.active.push(Box::pin(async move {
-            let result = scan.next_batch_bounded(rows, bytes).await;
-            Pulled {
-                range,
-                scan,
-                had_rows,
-                result,
+        self.active.push(
+            async move {
+                let result = scan.next_batch_bounded(rows, bytes).await;
+                Pulled {
+                    range,
+                    scan,
+                    had_rows,
+                    result,
+                }
             }
-        }));
+            .boxed(),
+        );
     }
 
-    /// Keep up to [`MAX_PULLS_IN_FLIGHT`] pulls in flight and return the next one's item,
-    /// or `None` once every cursor has ended.
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Item, String>>> {
+    /// Keep the pulls in flight topped up and return the next one's item, or `None` once every
+    /// cursor has ended.
+    async fn next(&mut self) -> Result<Option<Item>, String> {
         loop {
             let live = self.active.len() + self.waiting.len();
             let slots = MAX_PULLS_IN_FLIGHT.min(live);
@@ -96,7 +93,7 @@ impl<S: RangeScan + 'static> Pulls<S> {
                 let Some((index, scan)) = self.waiting.next() else {
                     break;
                 };
-                // The server validates at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
+                // The server accepts at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
                 self.launch(index as u32, scan, false, slots);
             }
             let Some(Pulled {
@@ -104,74 +101,92 @@ impl<S: RangeScan + 'static> Pulls<S> {
                 scan,
                 had_rows,
                 result,
-            }) = ready!(self.active.poll_next_unpin(cx))
+            }) = self.active.next().await
             else {
-                return Poll::Ready(None);
+                return Ok(None);
             };
-            let batch = match result {
-                Ok(batch) => batch,
-                Err(error) => return Poll::Ready(Some(Err(error))),
-            };
+            let batch = result?;
             if batch.rows.is_empty() {
                 // A range that sent rows ends silently.
                 if had_rows {
                     continue;
                 }
-                return Poll::Ready(Some(Ok(Item::Empty { range })));
+                return Ok(Some(Item::Empty { range }));
             }
             // The cursor takes back the slot its pull just freed, ahead of waiting cursors.
             self.launch(range, scan, true, slots);
-            return Poll::Ready(Some(Ok(Item::Rows {
+            return Ok(Some(Item::Rows {
                 range,
                 rows: batch.rows.into(),
-            })));
+            }));
         }
     }
 }
-
-/// The frame stream of one RangeMany response.
-pub(crate) struct RangeManyFrames<S> {
-    /// Source of the rows and empty-range reports that fill frames.
-    pulls: Pulls<S>,
-    /// The sequence number every frame carries.
-    sequence_number: u64,
-    /// Rows a full frame could not take, or an empty range's report that did not fit.
-    carry: Option<Item>,
-    /// The frame being built, kept while every pull is pending so frames fill up.
-    frame: Frame,
-    /// Whether the last frame or an error has been sent.
-    done: bool,
-}
-
-// No `Pin<&mut S>` is ever made: cursors move into boxed pull futures by value.
-impl<S> Unpin for RangeManyFrames<S> {}
 
 /// Frames for the cursors of one `range_scan_many` call. `batch_size` must be positive.
 pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     result: RangeScanManyResult<S>,
     batch_size: usize,
     target_bytes: usize,
-) -> RangeManyFrames<S> {
-    RangeManyFrames {
-        pulls: Pulls {
-            waiting: result.scans.into_iter().enumerate(),
-            active: FuturesUnordered::new(),
-            batch_size,
-            target_bytes,
+) -> impl Stream<Item = Result<RangeManyFrame, ConnectError>> + Send {
+    let sequence_number = result.sequence_number;
+    let pulls = Pulls {
+        waiting: result.scans.into_iter().enumerate(),
+        active: FuturesUnordered::new(),
+        batch_size,
+        target_bytes,
+    };
+    let frame = Frame {
+        results: Vec::new(),
+        budget: FrameBudget::new(batch_size, target_bytes),
+    };
+    // The state holds the frame being built, so it keeps filling while every pull is pending.
+    // `carry` is what a full frame could not take.
+    stream::unfold(
+        Some((pulls, frame, None::<Item>)),
+        move |state| async move {
+            let (mut pulls, mut frame, mut carry) = state?;
+            let mut ended = false;
+            loop {
+                let item = match carry.take() {
+                    Some(item) => item,
+                    None => match pulls.next().await {
+                        Ok(Some(item)) => item,
+                        Ok(None) => {
+                            ended = true;
+                            break;
+                        }
+                        // The response has failed, so the frame being built is dropped.
+                        Err(error) => return Some((Err(ConnectError::internal(error)), None)),
+                    },
+                };
+                carry = frame.fill_from(item);
+                // A full frame goes out now, not when the next pull returns.
+                if carry.is_some() || frame.budget.is_full() {
+                    break;
+                }
+            }
+            let results = frame.take();
+            if results.is_empty() {
+                return None;
+            }
+            let frame_out = RangeManyFrame {
+                results,
+                detail: Some(Detail {
+                    sequence_number,
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            };
+            Some((Ok(frame_out), (!ended).then_some((pulls, frame, carry))))
         },
-        sequence_number: result.sequence_number,
-        carry: None,
-        frame: Frame {
-            results: Vec::new(),
-            budget: FrameBudget::new(batch_size, target_bytes),
-        },
-        done: false,
-    }
+    )
 }
 
 /// A frame being filled.
 struct Frame {
-    /// The frame's contents so far.
+    /// Results so far, one for each run of rows from the same range.
     results: Vec<RangeManyResult>,
     /// How full the frame is. A row and an empty-range report each count as one item.
     budget: FrameBudget,
@@ -196,7 +211,7 @@ impl Frame {
     }
 
     /// Move what fits of `item` into the frame. Returns what is left.
-    fn fold(&mut self, item: Item) -> Option<Item> {
+    fn fill_from(&mut self, item: Item) -> Option<Item> {
         match item {
             Item::Empty { range } => {
                 if !self.budget.fits(ROW_OVERHEAD_BYTES) {
@@ -227,61 +242,17 @@ impl Frame {
         }
     }
 
+    /// Empty the frame and return its results.
     fn take(&mut self) -> Vec<RangeManyResult> {
         self.budget.reset();
         std::mem::take(&mut self.results)
     }
 }
 
-impl<S: RangeScan + 'static> Stream for RangeManyFrames<S> {
-    type Item = Result<RangeManyFrame, ConnectError>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        if this.done {
-            return Poll::Ready(None);
-        }
-        loop {
-            let item = match this.carry.take() {
-                Some(item) => item,
-                None => match ready!(this.pulls.poll_next(cx)) {
-                    Some(Ok(item)) => item,
-                    // The response has failed, so the frame being built is dropped.
-                    Some(Err(error)) => {
-                        this.done = true;
-                        return Poll::Ready(Some(Err(ConnectError::internal(error))));
-                    }
-                    None => {
-                        this.done = true;
-                        break;
-                    }
-                },
-            };
-            if let Some(rest) = this.frame.fold(item) {
-                this.carry = Some(rest);
-                break;
-            }
-            // A full frame goes out now, not when the next pull returns.
-            if this.frame.budget.is_full() {
-                break;
-            }
-        }
-        let results = this.frame.take();
-        if results.is_empty() {
-            return Poll::Ready(None);
-        }
-        Poll::Ready(Some(Ok(RangeManyFrame {
-            results,
-            detail: Some(query_detail(this.sequence_number, Default::default())).into(),
-            ..Default::default()
-        })))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::FutureExt;
+    use futures::stream::BoxStream;
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex},
@@ -333,21 +304,26 @@ mod tests {
         }
     }
 
+    /// The frame stream of a RangeMany response over `scans`, at sequence number 7.
+    fn frame_stream<S: RangeScan + 'static>(
+        scans: Vec<S>,
+        batch_size: usize,
+        target_bytes: usize,
+    ) -> BoxStream<'static, Result<RangeManyFrame, ConnectError>> {
+        let result = RangeScanManyResult {
+            scans,
+            sequence_number: 7,
+        };
+        range_many_frames(result, batch_size, target_bytes).boxed()
+    }
+
     /// Every frame of a RangeMany response over `scans`.
-    fn collect(
-        scans: Vec<Script>,
+    fn collect<S: RangeScan + 'static>(
+        scans: Vec<S>,
         batch_size: usize,
         target_bytes: usize,
     ) -> Vec<Result<RangeManyFrame, ConnectError>> {
-        let frames = range_many_frames(
-            RangeScanManyResult {
-                scans,
-                sequence_number: 7,
-            },
-            batch_size,
-            target_bytes,
-        );
-        futures::executor::block_on(frames.collect())
+        futures::executor::block_on(frame_stream(scans, batch_size, target_bytes).collect())
     }
 
     /// Each range's keys in arrival order.
@@ -520,14 +496,7 @@ mod tests {
                 })
                 .collect();
             let (batch_size, target_bytes) = (4096, 16 << 20);
-            let mut frames = range_many_frames(
-                RangeScanManyResult {
-                    scans,
-                    sequence_number: 1,
-                },
-                batch_size,
-                target_bytes,
-            );
+            let mut frames = frame_stream(scans, batch_size, target_bytes);
             // Each pull gets an equal share of the frame.
             let share = (
                 batch_size / MAX_PULLS_IN_FLIGHT,
@@ -552,14 +521,7 @@ mod tests {
             release: Arc::new(tokio::sync::Semaphore::new(1)),
             budgets: Arc::default(),
         }];
-        let mut frames = range_many_frames(
-            RangeScanManyResult {
-                scans,
-                sequence_number: 1,
-            },
-            1,
-            16 << 20,
-        );
+        let mut frames = frame_stream(scans, 1, 16 << 20);
         // The one permit lets the first pull return a row, which fills the frame. The second
         // pull blocks.
         let frame = frames.next().now_or_never().expect("frame is sent at once");
@@ -581,17 +543,9 @@ mod tests {
                 },
             })
             .collect();
-        let frames = range_many_frames(
-            RangeScanManyResult {
-                scans,
-                sequence_number: 1,
-            },
-            4096,
-            16 << 20,
-        );
-        let frames = futures::executor::block_on(frames.collect::<Vec<_>>());
+        let frames = collect(scans, 4096, 16 << 20);
         assert!(frames.iter().all(Result::is_ok));
-        // The last cursor is pulled four times: three rows, then EOF. Its first pull can start
+        // The last cursor is pulled four times, for three rows and then EOF. Its first pull can start
         // while other cursors are live, so only the later three must get the whole frame.
         let budgets = tail_budgets.lock().unwrap();
         assert_eq!(budgets.len(), 4);

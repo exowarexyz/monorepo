@@ -15,7 +15,7 @@
 //! stream when its range's turn comes, which stops every range after it.
 
 use crate::{
-    connect::{query_detail, reduce_error},
+    connect::reduce_error,
     frame::FrameBudget,
     reduce::{decode_group, Input, RangeError, ReducePlan, Reductions, REDUCE_BATCH_ROWS},
     RangeScan,
@@ -25,7 +25,9 @@ use connectrpc::ConnectError;
 use datafusion::{
     arrow::record_batch::RecordBatch, common::runtime::SpawnedTask, execution::context::TaskContext,
 };
-use exoware_sdk::query::{RangeReduceGroup, RangeReduceResult, ReduceManyFrame, ReduceManyResult};
+use exoware_sdk::query::{
+    Detail, RangeReduceGroup, RangeReduceResult, ReduceManyFrame, ReduceManyResult,
+};
 use futures::{future, ready, stream, Stream, StreamExt, TryStreamExt};
 use std::{
     collections::VecDeque,
@@ -442,7 +444,11 @@ impl Stream for ReduceManyFrames {
         }
         Poll::Ready(Some(Ok(ReduceManyFrame {
             results,
-            detail: Some(query_detail(this.sequence_number, Default::default())).into(),
+            detail: Some(Detail {
+                sequence_number: this.sequence_number,
+                ..Default::default()
+            })
+            .into(),
             ..Default::default()
         })))
     }

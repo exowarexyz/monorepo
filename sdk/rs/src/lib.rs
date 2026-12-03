@@ -610,7 +610,6 @@ impl PrefixedStoreClient {
             batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
             ..Default::default()
         };
-        // As for range: retry opening the stream and its first frame only.
         let (mut stream, first) = self
             .client
             .send_with_retry(|| {
@@ -1680,8 +1679,8 @@ pub struct RangeSpec {
 pub struct RangeManyChunk {
     /// Rows returned in this stream frame, by index into the requested ranges.
     pub results: Vec<(usize, Vec<(Key, Bytes)>)>,
-    /// Query detail reported after reading this chunk.
-    pub detail: Option<proto_query::Detail>,
+    /// The sequence number every range is read at.
+    pub sequence_number: u64,
 }
 
 /// The results of a `RangeMany` request, read one frame at a time.
@@ -1763,13 +1762,13 @@ impl RangeManyStream {
         chunk
     }
 
-    /// Checks and decodes one frame, then records which ranges it reports and, in a session,
-    /// its sequence number. A frame that fails a check records nothing in the session.
+    /// Checks and decodes one frame. A session records the frame's sequence number only if
+    /// every check passes.
     fn accept_frame(
         &mut self,
         frame: proto_query::RangeManyFrame,
     ) -> Result<RangeManyChunk, ClientError> {
-        let Some(detail) = frame.detail.as_option().cloned() else {
+        let Some(detail) = frame.detail.as_option() else {
             return Err(ClientError::WireFormat(
                 "range_many frame carries no sequence number".to_string(),
             ));
@@ -1811,7 +1810,7 @@ impl RangeManyStream {
         }
         Ok(RangeManyChunk {
             results,
-            detail: Some(detail),
+            sequence_number,
         })
     }
 
@@ -4120,7 +4119,7 @@ mod tests {
         assert!(sender.is_closed());
     }
 
-    fn reduce_body<M: buffa::Message>(frames: &[M], final_status: &[u8]) -> Bytes {
+    fn stream_body<M: buffa::Message>(frames: &[M], final_status: &[u8]) -> Bytes {
         let mut body = Vec::new();
         for frame in frames {
             body.extend_from_slice(
@@ -4181,12 +4180,12 @@ mod tests {
     #[tokio::test]
     async fn reduce_retries_before_first_frame_and_observes_response_details() {
         let transport = ReduceTransport::new([
-            reduce_body::<proto_query::ReduceResponse>(
+            stream_body::<proto_query::ReduceResponse>(
                 &[],
                 br#"{"error":{"code":"unavailable","message":"retry open"}}"#,
             ),
-            reduce_body(&[count_frame(None), count_frame(Some(47))], b"{}"),
-            reduce_body(&[count_frame(Some(50))], b"{}"),
+            stream_body(&[count_frame(None), count_frame(Some(47))], b"{}"),
+            stream_body(&[count_frame(Some(50))], b"{}"),
         ]);
         let session = reduce_test_client(transport.clone()).create_session();
         let start = Bytes::from_static(b"a");
@@ -4237,7 +4236,7 @@ mod tests {
 
     #[tokio::test]
     async fn reduce_never_retries_after_a_result_frame() {
-        let transport = ReduceTransport::new([reduce_body(
+        let transport = ReduceTransport::new([stream_body(
             &[count_frame(None)],
             br#"{"error":{"code":"unavailable","message":"failed after results"}}"#,
         )]);
@@ -4340,8 +4339,8 @@ mod tests {
     async fn reduce_many_prefixes_once_and_retries_before_the_first_frame() {
         let unavailable = br#"{"error":{"code":"unavailable","message":"retry open"}}"#;
         let transport = ReduceTransport::reduce_many([
-            reduce_body::<proto_query::ReduceManyFrame>(&[], unavailable),
-            reduce_body(
+            stream_body::<proto_query::ReduceManyFrame>(&[], unavailable),
+            stream_body(
                 &[count_many_frame(&[0, 1], 48), count_many_frame(&[2], 48)],
                 b"{}",
             ),
@@ -4486,7 +4485,7 @@ mod tests {
             ),
         ];
         for (frames, expected) in bad {
-            let transport = ReduceTransport::reduce_many([reduce_body(&frames, b"{}")]);
+            let transport = ReduceTransport::reduce_many([stream_body(&frames, b"{}")]);
             let client = reduce_test_client(transport);
             // A bad first frame fails the call, a later one fails the stream.
             let error = match client
@@ -4519,7 +4518,7 @@ mod tests {
             ]),
             frame(vec![group.clone()]),
         ];
-        let transport = ReduceTransport::reduce_many([reduce_body(&frames, b"{}")]);
+        let transport = ReduceTransport::reduce_many([stream_body(&frames, b"{}")]);
         let stream = reduce_test_client(transport)
             .query()
             .range_reduce_many_stream(&[count_request(), grouped], &reduce_ranges(&[0, 1]))
@@ -4533,7 +4532,7 @@ mod tests {
         let unavailable = br#"{"error":{"code":"unavailable","message":"after results"}}"#;
         // A stream hands its error to the caller and sends no second request.
         let transport =
-            ReduceTransport::reduce_many([reduce_body(&[count_many_frame(&[0], 1)], unavailable)]);
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[0], 1)], unavailable)]);
         let items = reduce_test_client(transport.clone())
             .query()
             .range_reduce_many_stream(&[count_request()], &reduce_ranges(&[0, 0]))
@@ -4550,7 +4549,7 @@ mod tests {
 
         // So does a scalar read, which collects the same stream.
         let transport =
-            ReduceTransport::reduce_many([reduce_body(&[count_many_frame(&[0], 1)], unavailable)]);
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[0], 1)], unavailable)]);
         let error = reduce_test_client(transport.clone())
             .query()
             .range_reduce_many(&[count_request()], &reduce_ranges(&[0, 0]))
@@ -4564,7 +4563,7 @@ mod tests {
     async fn reduce_many_rejects_a_frame_before_it_moves_the_session_floor() {
         // Range 1 before range 0, at sequence 50.
         let transport =
-            ReduceTransport::reduce_many([reduce_body(&[count_many_frame(&[1, 0], 50)], b"{}")]);
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[1, 0], 50)], b"{}")]);
         let session = reduce_test_client(transport).create_session();
         let error = session
             .range_reduce_many(&[count_request()], &reduce_ranges(&[0, 0]))
@@ -4579,7 +4578,7 @@ mod tests {
     #[tokio::test]
     async fn reduce_many_rejects_a_frame_below_the_requested_minimum() {
         let transport =
-            ReduceTransport::reduce_many([reduce_body(&[count_many_frame(&[0], 4)], b"{}")]);
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[0], 4)], b"{}")]);
         let error = reduce_test_client(transport)
             .query()
             .range_reduce_many_with_min_sequence_number(&[count_request()], &reduce_ranges(&[0]), 5)
@@ -4617,7 +4616,7 @@ mod tests {
 
     #[tokio::test]
     async fn reduce_many_sends_a_given_minimum_sequence_number() {
-        let body = || reduce_body(&[count_many_frame(&[0], 9)], b"{}");
+        let body = || stream_body(&[count_many_frame(&[0], 9)], b"{}");
         let transport = ReduceTransport::reduce_many([body(), body()]);
         let client = reduce_test_client(transport.clone());
         let results = client
@@ -4840,7 +4839,7 @@ mod tests {
     /// Answers each RangeMany request with the same response.
     #[derive(Clone)]
     struct RangeManyFrameTransport {
-        /// The stream body every response carries.
+        /// The encoded frames and end-of-stream message.
         body: Bytes,
     }
 
@@ -4875,7 +4874,7 @@ mod tests {
             .url("http://query.internal")
             .retry_config(RetryConfig::disabled())
             .client_transport(RangeManyFrameTransport {
-                body: reduce_body(frames, end.as_bytes()),
+                body: stream_body(frames, end.as_bytes()),
             })
             .build()
             .unwrap()
@@ -4963,7 +4962,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn range_many_rejects_a_frame_without_the_sequence_number_it_needs() {
+    async fn range_many_rejects_a_frame_with_no_sequence_number_or_one_below_the_minimum() {
         let unnumbered = proto_query::RangeManyFrame {
             results: vec![range_many_result(0, &[])],
             ..Default::default()
@@ -5031,7 +5030,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn range_many_collect_after_next_chunk_keeps_coverage() {
+    async fn range_many_collect_counts_ranges_next_chunk_already_reported() {
         let frame = range_many_frame(vec![range_many_result(0, &[])]);
         let mut stream = range_many_with_frames(vec![frame], 1).await.unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
@@ -5039,7 +5038,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn range_many_rejects_clean_empty_stream_once() {
+    async fn range_many_rejects_a_stream_with_no_frames() {
         let mut stream = range_many_with_frames(Vec::new(), 1).await.unwrap();
         assert!(
             matches!(stream.next_chunk().await, Err(ClientError::WireFormat(message)) if message.contains("without reporting range 0"))
@@ -5936,9 +5935,9 @@ mod tests {
     async fn session_policies_observe_stream_frames_without_changing_in_flight_floors() {
         for monotonic in [false, true] {
             let transport = ReduceTransport::new([
-                reduce_body(&[count_frame(Some(47)), count_frame(Some(50))], b"{}"),
-                reduce_body(&[count_frame(Some(48))], b"{}"),
-                reduce_body(&[count_frame(Some(51))], b"{}"),
+                stream_body(&[count_frame(Some(47)), count_frame(Some(50))], b"{}"),
+                stream_body(&[count_frame(Some(48))], b"{}"),
+                stream_body(&[count_frame(Some(51))], b"{}"),
             ]);
             let client = reduce_test_client(transport.clone());
             let session = if monotonic {
