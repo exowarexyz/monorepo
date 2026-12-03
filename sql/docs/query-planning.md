@@ -145,7 +145,9 @@ DataFusion semantics:
 - `AVG` converts each integer input to a double before accumulating. NULLs follow SQL
   aggregate rules.
 - Floating-point results, including `NaN` extrema, follow DataFusion's partial and
-  final aggregation and can vary with range partitioning and merge order.
+  final aggregation and can vary with range partitioning and merge order. A float `SUM`
+  or `AVG` also depends on how the Store pages a range's rows, since each page is summed
+  on its own.
 - A pushed aggregate reports payload decoding and expression errors as query errors.
   Requests without value-dependent expressions skip payload decoding. A plain base-row
   scan skips undecodable payloads, so queries over corrupt data can behave differently
@@ -251,7 +253,7 @@ A pushed grouped aggregate, for
 `SELECT status, SUM(amount_cents) ... WHERE status = 'open' GROUP BY status`:
 
 ```text
-KvAggregateExec: grouped=true, seed_job=none, aggregate_jobs=[job0{mode=secondary_index(status_idx, lexicographic), predicate=status = 'open', exact=true, row_recheck=false, ranges=1, full_scan_like=false, constrained_prefix=1}], query_stats=range_reduce(detail.extra: server-defined metadata)
+KvAggregateExec: grouped=true, seed_job=none, aggregate_jobs=[job0{mode=secondary_index(status_idx, lexicographic), predicate=status = 'open', exact=true, row_recheck=false, ranges=1, full_scan_like=false, constrained_prefix=1}], query_stats=reduce_many(detail.extra: none)
 ```
 
 Here the worker reads only the `status_idx` range, which holds exactly the open rows,

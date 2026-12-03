@@ -9616,7 +9616,11 @@ pub const __REDUCE_RANGE_SPEC_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = :
 /// grouped params may spread its groups over several results and frames, and
 /// reports one result with no groups when it has none. A range is complete when
 /// a later range reports or the stream ends without an error. After an error,
-/// the last range reported may be missing groups.
+/// the last range reported may be missing groups. Each group of a range appears
+/// exactly once.
+///
+/// A server may hold results until a frame is full, so the first frame can
+/// arrive only when every range is done.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -10058,7 +10062,8 @@ pub struct ReduceManyFrame {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub results: ::buffa::alloc::vec::Vec<ReduceManyResult>,
-    /// Carries the sequence number, the same in every frame.
+    /// Carries the sequence number, the same in every frame. Unlike Reduce,
+    /// `extra` is never set.
     ///
     /// Field 2: `detail`
     #[serde(
@@ -25490,7 +25495,11 @@ pub mod __buffa {
         /// grouped params may spread its groups over several results and frames, and
         /// reports one result with no groups when it has none. A range is complete when
         /// a later range reports or the stream ends without an error. After an error,
-        /// the last range reported may be missing groups.
+        /// the last range reported may be missing groups. Each group of a range appears
+        /// exactly once.
+        ///
+        /// A server may hold results until a frame is full, so the first frame can
+        /// arrive only when every range is done.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceManyRequestView<'a> {
             /// What to compute. Ranges name an entry by its index here.
@@ -26297,7 +26306,8 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::ReduceManyResultView<'a>,
             >,
-            /// Carries the sequence number, the same in every frame.
+            /// Carries the sequence number, the same in every frame. Unlike Reduce,
+            /// `extra` is never set.
             ///
             /// Field 2: `detail`
             pub detail: ::buffa::MessageFieldView<
@@ -26619,7 +26629,8 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().results
             }
-            /// Carries the sequence number, the same in every frame.
+            /// Carries the sequence number, the same in every frame. Unlike Reduce,
+            /// `extra` is never set.
             ///
             /// Field 2: `detail`
             #[must_use]

@@ -508,7 +508,11 @@ message ReduceRangeSpec {
 // grouped params may spread its groups over several results and frames, and
 // reports one result with no groups when it has none. A range is complete when
 // a later range reports or the stream ends without an error. After an error,
-// the last range reported may be missing groups.
+// the last range reported may be missing groups. Each group of a range appears
+// exactly once.
+//
+// A server may hold results until a frame is full, so the first frame can
+// arrive only when every range is done.
 message ReduceManyRequest {
   // What to compute. Ranges name an entry by its index here.
   repeated ReduceParams params = 1 [(buf.validate.field).repeated.min_items = 1];
@@ -534,7 +538,8 @@ message ReduceManyFrame {
   // Results in request order. A grouped range can appear in several results
   // and frames.
   repeated ReduceManyResult results = 1;
-  // Carries the sequence number, the same in every frame.
+  // Carries the sequence number, the same in every frame. Unlike Reduce,
+  // `extra` is never set.
   Detail detail = 2;
 }
 

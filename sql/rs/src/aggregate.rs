@@ -773,7 +773,7 @@ impl DisplayAs for KvAggregateExec {
             return write!(
                 f,
                 "query_stats={}",
-                format_query_stats_explain(QueryStatsExplainSurface::RangeReduceDetail)
+                format_query_stats_explain(QueryStatsExplainSurface::ReduceManyDetail)
             );
         }
         write!(
@@ -794,7 +794,7 @@ impl DisplayAs for KvAggregateExec {
                 .map(|(idx, diag)| format!("job{idx}{{{}}}", format_access_path_diagnostics(diag)))
                 .collect::<Vec<_>>()
                 .join("; "),
-            format_query_stats_explain(QueryStatsExplainSurface::RangeReduceDetail)
+            format_query_stats_explain(QueryStatsExplainSurface::ReduceManyDetail)
         )
     }
 }
@@ -5258,11 +5258,7 @@ mod tests {
             )
             .await;
         let word = |c: char| c.is_alphanumeric() || c == '_';
-        let query_stats = vec![
-            "query_stats:",
-            "range_reduce(detail.extra:",
-            "server-defined metadata)",
-        ];
+        let query_stats = vec!["query_stats:", "reduce_many(detail.extra:", "none)"];
 
         // The lines inside the KvAggregateExec box, below its title and separator.
         let node_lines = |plan: &str| {

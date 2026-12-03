@@ -84,8 +84,9 @@ const SUBSCRIBE_GET_BATCH_LOOKAHEAD: usize = 8;
 /// Default for [`QueryState::with_reduce_many_concurrency`]. It is higher than RangeMany's
 /// four live pulls because each slot does a whole reduction (reading, extracting and
 /// aggregating a range), not one cursor pull, so it sets the request's CPU parallelism. It is
-/// a fixed number, not the core count, because a reduction also waits on its backend. At 16
-/// a request gets about the parallelism SQL had from one Reduce request per range.
+/// a fixed number, not the core count, because a reduction also waits on its backend. 16 is a
+/// judgment, not a measured optimum: enough to use a server's cores for one request, and few
+/// enough to bound the group states one request holds.
 const REDUCE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 pub(crate) fn query_detail(sequence_number: u64, extra: QueryExtra) -> Detail {

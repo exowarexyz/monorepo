@@ -1111,7 +1111,7 @@ mod tests {
         assert!(explain.contains("exact=true, row_recheck=false"));
         assert_explain_includes_query_stats_surface(
             &explain,
-            QueryStatsExplainSurface::RangeReduceDetail,
+            QueryStatsExplainSurface::ReduceManyDetail,
         );
 
         let _ = shutdown_tx.send(());

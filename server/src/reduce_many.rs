@@ -2,7 +2,9 @@
 //!
 //! Each range of a request runs its own reduction over one cursor of a
 //! [`Query::range_scan_many`](crate::Query::range_scan_many) call, and results go out in
-//! request order: all of range 0, then all of range 1, and so on. As for RangeMany, a frame
+//! request order: all of range 0, then all of range 1, and so on. A client that merges
+//! ranges in a fixed order, as SQL does so that float sums come out the same every run, can
+//! then use results as they arrive without holding later ranges. As for RangeMany, a frame
 //! is sent when it reaches a row count or a byte target, or when the last range ends, and
 //! every frame carries the fixed sequence number.
 //!
@@ -14,6 +16,7 @@
 
 use crate::{
     connect::{query_detail, reduce_error},
+    frame::FrameBudget,
     reduce::{decode_group, Input, RangeError, ReducePlan, Reductions, REDUCE_BATCH_ROWS},
     RangeScan,
 };
@@ -150,7 +153,7 @@ fn range_pieces(
 fn spawn_pieces(pieces: impl FnOnce() -> Pieces + Send + 'static) -> Pieces {
     let (sender, receiver) = mpsc::channel(1);
     let task = SpawnedTask::spawn(async move {
-        // Planning and executing the reduction happen here too, off the response task.
+        // Starting the reduction happens here too, off the response task.
         let mut pieces = pieces();
         // Wait for room before computing the next piece, so the task holds at most one.
         while let Ok(room) = sender.reserve().await {
@@ -217,6 +220,16 @@ impl Stream for InOrder {
     }
 }
 
+/// `error` with the index of the range it came from.
+fn in_range(range: u32, error: RangeError) -> RangeError {
+    let name = |message: String| format!("range {range}: {message}");
+    match error {
+        RangeError::Reduce(message) => RangeError::Reduce(name(message)),
+        RangeError::Backend(message) => RangeError::Backend(name(message)),
+        RangeError::Resources(message) => RangeError::Resources(name(message)),
+    }
+}
+
 /// Whether reductions should run in their own tasks: only on a multi-thread runtime, where
 /// a task can run on another core. This is the rule DataFusion uses for its own spawns.
 fn spawn_reductions() -> bool {
@@ -280,11 +293,13 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
             let context = context.clone();
             let reductions = plans[plan].clone();
             let pieces = move || range_pieces(range, &reductions, partition, context, target_bytes);
-            if spawn {
+            let pieces = if spawn {
                 spawn_pieces(pieces)
             } else {
                 pieces()
-            }
+            };
+            // An error says which of up to thousands of ranges failed.
+            Box::pin(pieces.map_err(move |error| in_range(range, error))) as Pieces
         });
     let items = InOrder {
         waiting: Box::new(waiting),
@@ -296,44 +311,30 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
         sequence_number,
         carry: None,
         frame: Frame {
-            target_bytes,
-            ..Default::default()
+            results: Vec::new(),
+            budget: FrameBudget::new(REDUCE_BATCH_ROWS, target_bytes),
+            last_reported: None,
         },
         done: false,
     })
 }
 
-/// A frame being filled, with its byte limit.
-#[derive(Default)]
+/// A frame being filled.
 struct Frame {
     /// The frame's contents so far.
     results: Vec<ReduceManyResult>,
-    /// Scalar results, groups and empty-range reports in `results`.
-    items: usize,
-    /// Counted bytes of `results`.
-    bytes: usize,
-    /// Bytes the frame aims to stay under.
-    target_bytes: usize,
+    /// How full the frame is. A scalar result, a group and an empty-range report each count
+    /// as one item.
+    budget: FrameBudget,
     /// The range folded last, into this frame or an earlier one.
     last_reported: Option<u32>,
 }
 
 impl Frame {
-    /// A frame always takes its first item, so one large group still gets sent.
-    const fn fits(&self, bytes: usize) -> bool {
-        self.items == 0
-            || (self.items < REDUCE_BATCH_ROWS && self.bytes + bytes <= self.target_bytes)
-    }
-
-    /// Whether the frame has reached a limit and should be sent.
-    const fn is_full(&self) -> bool {
-        self.items >= REDUCE_BATCH_ROWS || self.bytes >= self.target_bytes
-    }
-
-    /// The result of `range` to add to, merging consecutive pieces of one range.
+    /// The result of `range` to add an item of `bytes` to. Consecutive pieces of one range
+    /// share a result.
     fn result(&mut self, range: u32, bytes: usize) -> &mut ReduceManyResult {
-        self.items += 1;
-        self.bytes += bytes;
+        self.budget.add(bytes);
         self.last_reported = Some(range);
         if self
             .results
@@ -354,7 +355,7 @@ impl Frame {
             Piece::End => {
                 // A range with no groups reports once, with none.
                 if self.last_reported != Some(range) {
-                    if !self.fits(RESULT_OVERHEAD_BYTES) {
+                    if !self.budget.fits(RESULT_OVERHEAD_BYTES) {
                         return Some((range, Piece::End));
                     }
                     self.result(range, RESULT_OVERHEAD_BYTES);
@@ -362,20 +363,25 @@ impl Frame {
                 None
             }
             Piece::Results(results) => {
-                let bytes = results
-                    .iter()
-                    .map(|result| result.encoded_len() as usize)
-                    .sum::<usize>()
-                    + RESULT_OVERHEAD_BYTES;
-                if !self.fits(bytes) {
-                    return Some((range, Piece::Results(results)));
+                // Sized as it is sent, so the tag and length of each reducer's result count
+                // too. They are all a null result has.
+                let result = ReduceManyResult {
+                    range,
+                    results,
+                    ..Default::default()
+                };
+                let bytes = result.encoded_len() as usize + RESULT_OVERHEAD_BYTES;
+                if !self.budget.fits(bytes) {
+                    return Some((range, Piece::Results(result.results)));
                 }
-                self.result(range, bytes).results = results;
+                self.budget.add(bytes);
+                self.last_reported = Some(range);
+                self.results.push(result);
                 None
             }
             Piece::Groups(mut groups) => {
                 while let Some(&(_, bytes)) = groups.front() {
-                    if !self.fits(bytes) {
+                    if !self.budget.fits(bytes) {
                         break;
                     }
                     let (group, _) = groups.pop_front().expect("front exists");
@@ -388,8 +394,7 @@ impl Frame {
 
     /// Take the results, leaving an empty frame.
     fn take(&mut self) -> Vec<ReduceManyResult> {
-        self.items = 0;
-        self.bytes = 0;
+        self.budget.reset();
         std::mem::take(&mut self.results)
     }
 }
@@ -407,9 +412,10 @@ impl Stream for ReduceManyFrames {
                 Some(item) => item,
                 None => match ready!(this.items.poll_next_unpin(cx)) {
                     Some(Ok(item)) => item,
-                    // The frame being built is dropped: a client discards it anyway.
+                    // The response has failed, so the frame being built is dropped.
                     Some(Err(error)) => {
                         this.done = true;
+                        this.frame.take();
                         // Stop every other reduction now rather than when the client
                         // drops the response.
                         this.items = Box::pin(stream::empty());
@@ -426,7 +432,7 @@ impl Stream for ReduceManyFrames {
                 break;
             }
             // A full frame goes out now, not when the next result arrives.
-            if this.frame.is_full() {
+            if this.frame.budget.is_full() {
                 break;
             }
         }
@@ -488,6 +494,8 @@ mod tests {
         fail: bool,
         /// Yields until this many cursors have been active at once.
         wait_for_active: usize,
+        /// Yields until this many cursors have been dropped, which is when a reduction ends.
+        wait_for_dropped: usize,
         /// Where the cursor reports its pulls and its drop.
         probe: Arc<Probe>,
         /// Whether the cursor has been pulled.
@@ -514,7 +522,9 @@ mod tests {
             }
             // The most ever active never goes back down, so a cursor that finishes early cannot
             // leave the others waiting.
-            while self.probe.max_active.load(Ordering::SeqCst) < self.wait_for_active {
+            while self.probe.max_active.load(Ordering::SeqCst) < self.wait_for_active
+                || self.probe.dropped.load(Ordering::SeqCst) < self.wait_for_dropped
+            {
                 tokio::task::yield_now().await;
             }
             assert!(!self.panic, "cursor panicked");
@@ -599,6 +609,8 @@ mod tests {
         fail: bool,
         /// How many cursors must have been active at once before this one returns a batch.
         wait_for_active: usize,
+        /// How many cursors must have been dropped before this one returns a batch.
+        wait_for_dropped: usize,
     }
 
     /// A range whose cursor returns `rows` at once.
@@ -610,6 +622,7 @@ mod tests {
             panic: false,
             fail: false,
             wait_for_active: 0,
+            wait_for_dropped: 0,
         }
     }
 
@@ -636,6 +649,7 @@ mod tests {
                     panic: spec.panic,
                     fail: spec.fail,
                     wait_for_active: spec.wait_for_active,
+                    wait_for_dropped: spec.wait_for_dropped,
                     probe: probe.clone(),
                     started: false,
                 },
@@ -702,12 +716,13 @@ mod tests {
 
     #[test]
     fn results_follow_request_order() {
-        on_both_runtimes(|_| async {
+        on_both_runtimes(|spawned| async move {
             let probe = Arc::new(Probe::default());
             let specs = vec![
-                // The slowest range comes first, so later ones finish before it.
+                // In tasks, the first range only finishes once the three started beside it
+                // have, so order is kept against the order they finish in.
                 Spec {
-                    delay: 200,
+                    wait_for_dropped: if spawned { 3 } else { 0 },
                     ..spec(count_all(), vec![row(1, "a"), row(2, "a"), row(3, "b")])
                 },
                 spec(
@@ -837,8 +852,9 @@ mod tests {
             let probe = Arc::new(Probe::default());
             // Enough ranges that tasks and inline reductions yield to the runtime part way.
             // A yield holds the frame being built. It does not send it.
-            let specs = (0..1000)
-                .map(|key| spec(count_all(), vec![row(key, "a")]))
+            let ranges = REDUCE_BATCH_ROWS / 4;
+            let specs = (0..ranges)
+                .map(|key| spec(count_all(), vec![row(key as u32, "a")]))
                 .collect();
             let frames = reduce(specs, &probe, 16, 16 << 20)
                 .collect::<Vec<_>>()
@@ -847,7 +863,7 @@ mod tests {
                 .iter()
                 .map(|frame| frame.as_ref().unwrap().results.len())
                 .collect::<Vec<_>>();
-            assert_eq!(results, [1000]);
+            assert_eq!(results, [ranges]);
         });
     }
 
@@ -982,7 +998,7 @@ mod tests {
                 panic!("expected only an error, got {frames:?}");
             };
             assert_eq!(error.code, connectrpc::ErrorCode::Internal);
-            assert!(error.message.as_deref().unwrap().contains("cursor failed"));
+            assert_eq!(error.message.as_deref(), Some("range 1: cursor failed"));
         });
     }
 
@@ -1013,6 +1029,77 @@ mod tests {
             assert_eq!(first.results[0].range, 0);
             assert_eq!(first.results[0].groups.len(), REDUCE_BATCH_ROWS);
         });
+    }
+
+    /// A scalar plan with this many reducers, each null over a range without rows.
+    fn null_results(reducers: usize) -> Arc<ReducePlan> {
+        plan_reduce(
+            RangeReduceParams {
+                reducers: vec![
+                    RangeReducerSpec {
+                        op: RangeReduceOp::MaxField,
+                        expr: Some(KvExpr::Field(KvFieldRef::Value {
+                            index: 0,
+                            kind: KvFieldKind::Utf8,
+                            nullable: true,
+                        })),
+                        filter: None,
+                    };
+                    reducers
+                ],
+                group_by: Vec::new(),
+                filter: None,
+            },
+            &TaskContext::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn scalar_results_count_the_framing_of_each_reducer() {
+        on_both_runtimes(|_| async {
+            let probe = Arc::new(Probe::default());
+            // A null result has no payload, only a tag and a length. 32 of them still make a
+            // range's result over half the byte target, so each range gets its own frame.
+            let plan = null_results(32);
+            let specs = (0..8).map(|_| spec(plan.clone(), Vec::new())).collect();
+            let target_bytes = 128;
+            let frames = reduce(specs, &probe, 4, target_bytes)
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(frames.len(), 8);
+            for frame in &frames {
+                let frame = frame.as_ref().unwrap();
+                assert_eq!(frame.results[0].results.len(), 32);
+                assert!(frame.encoded_len() as usize <= target_bytes);
+            }
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_computes_one_piece_ahead_and_no_more() {
+        let produced = Arc::new(AtomicUsize::new(0));
+        let counted = produced.clone();
+        // A grouped reduction that never runs out of groups.
+        let endless: Pieces = Box::pin(stream::repeat_with(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok((0, Piece::Groups(VecDeque::new())))
+        }));
+        let mut pieces = spawn_pieces(move || endless);
+        // The task computes a piece, queues it and waits for it to be taken. Each time one is
+        // taken it computes exactly one more.
+        for taken in 0..3 {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while produced.load(Ordering::SeqCst) <= taken {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the next piece is computed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(produced.load(Ordering::SeqCst), taken + 1);
+            assert!(pieces.next().await.unwrap().is_ok());
+        }
     }
 
     #[test]
@@ -1135,8 +1222,8 @@ mod tests {
                 spec(count_all(), vec![row(1, "a")]),
             ];
             let frames = reduce(specs, &probe, 4, 16 << 20).collect::<Vec<_>>().await;
-            // 10,001 groups and results at REDUCE_BATCH_ROWS per frame.
-            assert_eq!(frames.len(), 3);
+            // Two ranges of 5,000 groups and one scalar result.
+            assert_eq!(frames.len(), 10_001usize.div_ceil(REDUCE_BATCH_ROWS));
             let mut counts = [0usize; 3];
             let mut order = Vec::new();
             for frame in &frames {

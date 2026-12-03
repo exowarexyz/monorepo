@@ -338,6 +338,17 @@ pub fn validate_reduce_many_request(
             [("max_ranges".to_string(), MAX_REDUCE_MANY_RANGES.to_string())],
         ));
     }
+    // buf.validate: repeated.min_items = 1
+    if request.params.is_empty() {
+        return Err(field_error(
+            "store.query",
+            "params",
+            "at least one params entry is required",
+            "INVALID_BATCH",
+            "reduce_many request must contain at least one params entry",
+            [],
+        ));
+    }
     for (index, params) in request.params.iter().enumerate() {
         if params.reducers.is_empty() && params.group_by.is_empty() {
             return Err(reduce_many_params_error(
@@ -813,10 +824,9 @@ mod tests {
 
     #[test]
     fn reduce_many_rejects_empty_and_over_cap_lists() {
-        // Without params, the range's index has nothing to name.
         let range = exoware_proto::query::ReduceRangeSpec::default();
         let error = validate_reduce_many(vec![], vec![range]).unwrap_err();
-        assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
+        assert_eq!(reason(&error), "INVALID_BATCH");
         let error = validate_reduce_many(vec![count_params()], vec![]).unwrap_err();
         assert_eq!(reason(&error), "INVALID_BATCH");
 
@@ -842,19 +852,37 @@ mod tests {
 
     #[test]
     fn reduce_many_rejects_bad_params_and_ranges() {
-        let error = validate_reduce_many(
-            vec![count_params(), Default::default()],
-            vec![Default::default()],
-        )
-        .unwrap_err();
-        assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
-
-        let outside = exoware_proto::query::ReduceRangeSpec {
+        let description = |error: &ConnectError| {
+            exoware_proto::decode_connect_error(error)
+                .unwrap()
+                .bad_request
+                .unwrap()
+                .field_violations[0]
+                .description
+                .clone()
+        };
+        // Both params are used, so only the empty second one is wrong.
+        let second = exoware_proto::query::ReduceRangeSpec {
             params: 1,
             ..Default::default()
         };
-        let error = validate_reduce_many(vec![count_params()], vec![outside]).unwrap_err();
+        let error = validate_reduce_many(
+            vec![count_params(), Default::default()],
+            vec![Default::default(), second.clone()],
+        )
+        .unwrap_err();
         assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
+        assert_eq!(
+            description(&error),
+            "at least one reducer or group_by field is required"
+        );
+
+        let error = validate_reduce_many(vec![count_params()], vec![second]).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
+        assert_eq!(
+            description(&error),
+            "params index 1 is outside the 1 params of the request"
+        );
 
         let error = validate_reduce_many(
             vec![count_params(), count_params()],

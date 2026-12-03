@@ -1416,7 +1416,11 @@ export const ReduceRangeSpecSchema: GenMessage<ReduceRangeSpec> = /*@__PURE__*/
  * grouped params may spread its groups over several results and frames, and
  * reports one result with no groups when it has none. A range is complete when
  * a later range reports or the stream ends without an error. After an error,
- * the last range reported may be missing groups.
+ * the last range reported may be missing groups. Each group of a range appears
+ * exactly once.
+ *
+ * A server may hold results until a frame is full, so the first frame can
+ * arrive only when every range is done.
  *
  * @generated from message store.query.v1.ReduceManyRequest
  */
@@ -1501,7 +1505,8 @@ export type ReduceManyFrame = Message<"store.query.v1.ReduceManyFrame"> & {
   results: ReduceManyResult[];
 
   /**
-   * Carries the sequence number, the same in every frame.
+   * Carries the sequence number, the same in every frame. Unlike Reduce,
+   * `extra` is never set.
    *
    * @generated from field: store.query.v1.Detail detail = 2;
    */

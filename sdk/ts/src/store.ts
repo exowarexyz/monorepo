@@ -842,13 +842,14 @@ async function* performReduceMany(
             `rangeReduceMany needs between 1 and ${MAX_REDUCE_MANY_RANGES} ranges, got ${ranges.length}`,
         );
     }
-    // Reducers per scalar range, or undefined for a grouped one.
+    // What each range must report: how many values, and how many key slots per group, or
+    // undefined for a range without group-by.
     const shapes = ranges.map((range) => {
         const entry = params[range.params];
         if (entry === undefined) {
             throw new RangeError(`range names params ${range.params}, but only ${params.length} were given`);
         }
-        return entry.groupBy.length === 0 ? entry.reducers.length : undefined;
+        return { reducers: entry.reducers.length, keys: entry.groupBy.length || undefined };
     });
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const req = create(ReduceManyRequestSchema, {
@@ -860,28 +861,28 @@ async function* performReduceMany(
         ...(effective !== undefined ? { minSequenceNumber: effective } : {}),
     });
 
-    // The local controller ends the RPC when the consumer stops iterating, and a
-    // caller-supplied signal aborts it as well.
-    const controller = new AbortController();
-    const callerSignal = options?.signal;
-    const abortFromCaller = () => controller.abort(callerSignal?.reason);
-    if (callerSignal?.aborted) {
-        abortFromCaller();
-    } else {
-        callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
-    }
+    // Ends the RPC when the consumer stops iterating or a frame is rejected, and when the
+    // caller's signal aborts.
+    const call = linkedAbort(options?.signal);
     let last = -1;
     // The sequence number of the first frame. Every later frame must carry the same one.
     let sequence: bigint | undefined;
     try {
-        for await (const frame of client.query.reduceMany(req, { ...options, signal: controller.signal })) {
-            if (frame.detail) {
-                sequence ??= frame.detail.sequenceNumber;
-                if (frame.detail.sequenceNumber !== sequence) {
-                    throw new Error(
-                        `rangeReduceMany frame was read at sequence ${frame.detail.sequenceNumber}, but the first frame at ${sequence}`,
-                    );
-                }
+        for await (const frame of client.query.reduceMany(req, { ...options, signal: call.signal })) {
+            const frameSequence = frame.detail?.sequenceNumber;
+            if (frameSequence === undefined) {
+                throw new Error('rangeReduceMany frame carries no sequence number');
+            }
+            if (effective !== undefined && frameSequence < effective) {
+                throw new Error(
+                    `rangeReduceMany frame is at sequence number ${frameSequence}, below the requested minimum ${effective}`,
+                );
+            }
+            sequence ??= frameSequence;
+            if (frameSequence !== sequence) {
+                throw new Error(
+                    `rangeReduceMany frame is at sequence number ${frameSequence}, but an earlier frame was at ${sequence}`,
+                );
             }
             // `shapes` is the request as sent. The caller may have changed `ranges` since.
             for (const result of frame.results) {
@@ -895,14 +896,20 @@ async function* performReduceMany(
                 if (!repeat && range !== last + 1) {
                     throw new Error(`rangeReduceMany result for range ${range} arrived out of order`);
                 }
-                const reducers = shapes[range];
-                if (reducers !== undefined) {
+                const { reducers, keys } = shapes[range];
+                if (keys === undefined) {
                     if (repeat) throw new Error(`scalar range ${range} reported more than once`);
                     if (result.results.length !== reducers || result.groups.length !== 0) {
                         throw new Error(`scalar range ${range} returned an invalid result shape`);
                     }
                 } else if (result.results.length !== 0) {
                     throw new Error(`grouped range ${range} returned scalar results`);
+                } else if (
+                    result.groups.some(
+                        (group) => group.groupValuesPresent.length !== keys || group.results.length !== reducers,
+                    )
+                ) {
+                    throw new Error(`grouped range ${range} returned a group of an invalid shape`);
                 }
                 last = range;
             }
@@ -915,8 +922,7 @@ async function* performReduceMany(
     } catch (e) {
         mapConnectToHttpError(e, client.credential);
     } finally {
-        callerSignal?.removeEventListener('abort', abortFromCaller);
-        controller.abort();
+        call.abort();
     }
     if (last !== shapes.length - 1) {
         throw new Error(`rangeReduceMany stream ended after ${last + 1} of ${shapes.length} ranges`);
@@ -1211,7 +1217,8 @@ export class ReadSession {
 
     /**
      * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
-     * range names its entry of `params`, and results arrive in request order. Opening the stream
+     * range names its entry of `params`, and the server rejects a request with an entry no range
+     * names. Results arrive in request order. Opening the stream
      * and its first frame are retried, later frames are not. The server sends a frame when it is
      * full or the response ends, so every reduction of a one-frame response has finished by the
      * time that frame arrives. Only a failure while the stream then closes is left without a retry.
@@ -1411,7 +1418,8 @@ export class PrefixedStoreClient {
 
     /**
      * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
-     * range names its entry of `params`, and results arrive in request order. Opening the stream
+     * range names its entry of `params`, and the server rejects a request with an entry no range
+     * names. Results arrive in request order. Opening the stream
      * and its first frame are retried, later frames are not. The server sends a frame when it is
      * full or the response ends, so every reduction of a one-frame response has finished by the
      * time that frame arrives. Only a failure while the stream then closes is left without a retry.

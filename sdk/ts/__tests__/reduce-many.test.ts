@@ -91,6 +91,7 @@ test.each([
     ['a range outside the request', [scalar(0), grouped(2)], 'names range 2'],
     ['groups on a scalar range', [grouped(0)], 'invalid result shape'],
     ['groups beside the results of a scalar range', [scalarWithGroups(0)], 'invalid result shape'],
+    ['a group without its key slot and value', [scalar(0), { range: 1, groups: [{}] }], 'a group of an invalid shape'],
     ['scalar results on a grouped range', [scalar(0), scalar(1)], 'returned scalar results'],
     ['a missing range', [scalar(0)], 'after 1 of 2 ranges'],
 ])('rangeReduceMany rejects %s', async (_name, results, message) => {
@@ -123,9 +124,27 @@ test('rangeReduceMany rejects a frame read at another sequence number', async ()
     });
     const session = ReadSession.monotonic(new PrefixedStoreClient(client));
     await expect(drain(session.rangeReduceMany([count, countByKey], ranges))).rejects.toThrow(
-        'read at sequence 9, but the first frame at 8',
+        'is at sequence number 9, but an earlier frame was at 8',
     );
     expect(session.evaluatedSequence()).toBe(8n);
+});
+
+test('rangeReduceMany rejects a frame without a sequence number or below the requested minimum', async () => {
+    const bare = clientWithReduceMany(async function* () {
+        yield create(ReduceManyFrameSchema, { results: [scalar(0), grouped(1)] });
+    });
+    await expect(drain(new PrefixedStoreClient(bare).rangeReduceMany([count, countByKey], ranges))).rejects.toThrow(
+        'carries no sequence number',
+    );
+
+    const stale = clientWithReduceMany(async function* () {
+        yield frame([scalar(0), grouped(1)], 4n);
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(stale), 5n);
+    await expect(drain(session.rangeReduceMany([count, countByKey], ranges))).rejects.toThrow(
+        'below the requested minimum 5',
+    );
+    expect(session.evaluatedSequence()).toBeUndefined();
 });
 
 test('rangeReduceMany checks against the ranges it sent when the caller changes the array', async () => {
