@@ -238,20 +238,6 @@ fn spawn_reductions() -> bool {
     Handle::try_current().is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread)
 }
 
-/// The frame stream of one ReduceMany response.
-pub(crate) struct ReduceManyFrames {
-    /// The pieces of every range, in request order.
-    items: Pieces,
-    /// The sequence number every frame carries.
-    sequence_number: u64,
-    /// What a full frame could not take.
-    carry: Option<RangePiece>,
-    /// The frame being built, kept while the next result is pending so frames fill up.
-    frame: Frame,
-    /// Whether the last frame or an error has been sent.
-    done: bool,
-}
-
 /// Frames for the reductions of one request, one per range, at `sequence_number`. Each
 /// range is reduced with the entry of `plans` it names. At most `concurrency` ranges are
 /// started and not yet sent.
@@ -262,7 +248,7 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
     context: Arc<TaskContext>,
     concurrency: NonZeroUsize,
     target_bytes: usize,
-) -> Result<ReduceManyFrames, RangeError> {
+) -> Result<impl Stream<Item = Result<ReduceManyFrame, ConnectError>> + Send, RangeError> {
     // One range gains nothing from its own task, and the handoff costs a one-point
     // aggregate about 20 µs on a multi-thread runtime.
     let spawn = reductions.len() > 1 && spawn_reductions();
@@ -308,17 +294,55 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
         started: VecDeque::new(),
         concurrency,
     };
-    Ok(ReduceManyFrames {
-        items: Box::pin(items),
-        sequence_number,
-        carry: None,
-        frame: Frame {
-            results: Vec::new(),
-            budget: FrameBudget::new(REDUCE_BATCH_ROWS, target_bytes),
-            last_reported: None,
+    let frame = Frame {
+        results: Vec::new(),
+        budget: FrameBudget::new(REDUCE_BATCH_ROWS, target_bytes),
+        last_reported: None,
+    };
+    // The state holds the frame being built, so it keeps filling while the next result is
+    // pending. `carry` is what a full frame could not take.
+    Ok(stream::unfold(
+        Some((items, frame, None::<RangePiece>)),
+        move |state| async move {
+            let (mut items, mut frame, mut carry) = state?;
+            let mut ended = false;
+            loop {
+                let item = match carry.take() {
+                    Some(item) => item,
+                    None => match items.next().await {
+                        Some(Ok(item)) => item,
+                        // The response has failed, so the frame being built is dropped. So is
+                        // `items`, which stops every other reduction now rather than when the
+                        // client drops the response.
+                        Some(Err(error)) => return Some((Err(reduce_error(error)), None)),
+                        None => {
+                            ended = true;
+                            break;
+                        }
+                    },
+                };
+                carry = frame.fill_from(item);
+                // A full frame goes out now, not when the next result arrives.
+                if carry.is_some() || frame.budget.is_full() {
+                    break;
+                }
+            }
+            let results = frame.take();
+            if results.is_empty() {
+                return None;
+            }
+            let frame_out = ReduceManyFrame {
+                results,
+                detail: Some(Detail {
+                    sequence_number,
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            };
+            Some((Ok(frame_out), (!ended).then_some((items, frame, carry))))
         },
-        done: false,
-    })
+    ))
 }
 
 /// A frame being filled.
@@ -328,7 +352,7 @@ struct Frame {
     /// How full the frame is. A scalar result, a group and an empty-range report each count
     /// as one item.
     budget: FrameBudget,
-    /// The range folded last, into this frame or an earlier one.
+    /// The range reported last, in this frame or an earlier one.
     last_reported: Option<u32>,
 }
 
@@ -352,7 +376,7 @@ impl Frame {
     }
 
     /// Move what fits of `item` into the frame. Returns what is left.
-    fn fold(&mut self, (range, piece): RangePiece) -> Option<RangePiece> {
+    fn fill_from(&mut self, (range, piece): RangePiece) -> Option<RangePiece> {
         match piece {
             Piece::End => {
                 // A range with no groups reports once, with none.
@@ -398,59 +422,6 @@ impl Frame {
     fn take(&mut self) -> Vec<ReduceManyResult> {
         self.budget.reset();
         std::mem::take(&mut self.results)
-    }
-}
-
-impl Stream for ReduceManyFrames {
-    type Item = Result<ReduceManyFrame, ConnectError>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        if this.done {
-            return Poll::Ready(None);
-        }
-        loop {
-            let item = match this.carry.take() {
-                Some(item) => item,
-                None => match ready!(this.items.poll_next_unpin(cx)) {
-                    Some(Ok(item)) => item,
-                    // The response has failed, so the frame being built is dropped.
-                    Some(Err(error)) => {
-                        this.done = true;
-                        this.frame.take();
-                        // Stop every other reduction now rather than when the client
-                        // drops the response.
-                        this.items = Box::pin(stream::empty());
-                        return Poll::Ready(Some(Err(reduce_error(error))));
-                    }
-                    None => {
-                        this.done = true;
-                        break;
-                    }
-                },
-            };
-            if let Some(rest) = this.frame.fold(item) {
-                this.carry = Some(rest);
-                break;
-            }
-            // A full frame goes out now, not when the next result arrives.
-            if this.frame.budget.is_full() {
-                break;
-            }
-        }
-        let results = this.frame.take();
-        if results.is_empty() {
-            return Poll::Ready(None);
-        }
-        Poll::Ready(Some(Ok(ReduceManyFrame {
-            results,
-            detail: Some(Detail {
-                sequence_number: this.sequence_number,
-                ..Default::default()
-            })
-            .into(),
-            ..Default::default()
-        })))
     }
 }
 
@@ -670,9 +641,9 @@ mod tests {
         probe: &Arc<Probe>,
         concurrency: usize,
         target_bytes: usize,
-    ) -> ReduceManyFrames {
+    ) -> impl Stream<Item = Result<ReduceManyFrame, ConnectError>> + Unpin {
         let (plans, reductions) = reductions(specs, probe);
-        reduce_many_frames(
+        let frames = reduce_many_frames(
             plans,
             reductions,
             SEQUENCE,
@@ -680,7 +651,8 @@ mod tests {
             NonZeroUsize::new(concurrency).unwrap(),
             target_bytes,
         )
-        .unwrap()
+        .unwrap();
+        Box::pin(frames)
     }
 
     /// Runs `test` on a current-thread runtime, where reductions are polled inline, and on a

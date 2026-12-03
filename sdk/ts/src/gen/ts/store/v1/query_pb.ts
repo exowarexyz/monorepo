@@ -1410,18 +1410,6 @@ export const ReduceRangeSpecSchema: GenMessage<ReduceRangeSpec> = /*@__PURE__*/
  * ranges can share one params entry, so the params are sent once. Every params
  * entry must be used by at least one range.
  *
- * Results stream back in request order: every result of range 0, then of
- * range 1, and so on, never interleaved. One frame can hold results of several
- * ranges. A range with scalar params reports exactly one result. A range with
- * grouped params may spread its groups over several results and frames, and
- * reports one result with no groups when it has none. A range is complete when
- * a later range reports or the stream ends without an error. After an error,
- * the last range reported may be missing groups. Each group of a range appears
- * exactly once.
- *
- * A server may hold results until a frame is full, so the first frame can
- * arrive only when every range is done.
- *
  * @generated from message store.query.v1.ReduceManyRequest
  */
 export type ReduceManyRequest = Message<"store.query.v1.ReduceManyRequest"> & {
@@ -1440,7 +1428,7 @@ export type ReduceManyRequest = Message<"store.query.v1.ReduceManyRequest"> & {
   ranges: ReduceRangeSpec[];
 
   /**
-   * Read a state at or after this sequence number.
+   * Optional freshness gate. See service-level comment.
    *
    * @generated from field: optional uint64 min_sequence_number = 3;
    */
@@ -1491,21 +1479,29 @@ export const ReduceManyResultSchema: GenMessage<ReduceManyResult> = /*@__PURE__*
   messageDesc(file_store_v1_query, 25);
 
 /**
- * One frame of a ReduceMany response.
+ * One frame of a ReduceMany response. Results come in request order: every
+ * result of range 0, then of range 1, and so on, never interleaved. One frame
+ * can hold results of several ranges. A range with scalar params reports
+ * exactly one result. A range with grouped params may spread its groups over
+ * several results and frames, and reports one result with no groups when it
+ * has none. Each group of a range appears exactly once. A range is complete
+ * when a later range reports or the stream ends without an error. After an
+ * error, the last range reported may be missing groups. A server may hold
+ * results until a frame is full, so the first frame can arrive only when every
+ * range is done.
  *
  * @generated from message store.query.v1.ReduceManyFrame
  */
 export type ReduceManyFrame = Message<"store.query.v1.ReduceManyFrame"> & {
   /**
-   * Results in request order. A grouped range can appear in several results
-   * and frames.
+   * A grouped range can appear in several results and frames.
    *
    * @generated from field: repeated store.query.v1.ReduceManyResult results = 1;
    */
   results: ReduceManyResult[];
 
   /**
-   * Carries the sequence number, the same in every frame. Unlike Reduce,
+   * Present on every frame, with the same sequence number. Unlike Reduce,
    * `extra` is never set.
    *
    * @generated from field: store.query.v1.Detail detail = 2;

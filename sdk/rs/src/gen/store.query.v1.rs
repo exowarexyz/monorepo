@@ -9610,18 +9610,6 @@ pub const __REDUCE_RANGE_SPEC_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = :
 /// ReduceMany runs one reduction per range, all at one sequence number. Several
 /// ranges can share one params entry, so the params are sent once. Every params
 /// entry must be used by at least one range.
-///
-/// Results stream back in request order: every result of range 0, then of
-/// range 1, and so on, never interleaved. One frame can hold results of several
-/// ranges. A range with scalar params reports exactly one result. A range with
-/// grouped params may spread its groups over several results and frames, and
-/// reports one result with no groups when it has none. A range is complete when
-/// a later range reports or the stream ends without an error. After an error,
-/// the last range reported may be missing groups. Each group of a range appears
-/// exactly once.
-///
-/// A server may hold results until a frame is full, so the first frame can
-/// arrive only when every range is done.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
@@ -9644,7 +9632,7 @@ pub struct ReduceManyRequest {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub ranges: ::buffa::alloc::vec::Vec<ReduceRangeSpec>,
-    /// Read a state at or after this sequence number.
+    /// Optional freshness gate. See service-level comment.
     ///
     /// Field 3: `min_sequence_number`
     #[serde(
@@ -10048,13 +10036,21 @@ pub const __REDUCE_MANY_RESULT_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = 
     from_json: ::buffa::type_registry::any_from_json::<ReduceManyResult>,
     is_wkt: false,
 };
-/// One frame of a ReduceMany response.
+/// One frame of a ReduceMany response. Results come in request order: every
+/// result of range 0, then of range 1, and so on, never interleaved. One frame
+/// can hold results of several ranges. A range with scalar params reports
+/// exactly one result. A range with grouped params may spread its groups over
+/// several results and frames, and reports one result with no groups when it
+/// has none. Each group of a range appears exactly once. A range is complete
+/// when a later range reports or the stream ends without an error. After an
+/// error, the last range reported may be missing groups. A server may hold
+/// results until a frame is full, so the first frame can arrive only when every
+/// range is done.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
 pub struct ReduceManyFrame {
-    /// Results in request order. A grouped range can appear in several results
-    /// and frames.
+    /// A grouped range can appear in several results and frames.
     ///
     /// Field 1: `results`
     #[serde(
@@ -10063,7 +10059,7 @@ pub struct ReduceManyFrame {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub results: ::buffa::alloc::vec::Vec<ReduceManyResult>,
-    /// Carries the sequence number, the same in every frame. Unlike Reduce,
+    /// Present on every frame, with the same sequence number. Unlike Reduce,
     /// `extra` is never set.
     ///
     /// Field 2: `detail`
@@ -25489,18 +25485,6 @@ pub mod __buffa {
         /// ReduceMany runs one reduction per range, all at one sequence number. Several
         /// ranges can share one params entry, so the params are sent once. Every params
         /// entry must be used by at least one range.
-        ///
-        /// Results stream back in request order: every result of range 0, then of
-        /// range 1, and so on, never interleaved. One frame can hold results of several
-        /// ranges. A range with scalar params reports exactly one result. A range with
-        /// grouped params may spread its groups over several results and frames, and
-        /// reports one result with no groups when it has none. A range is complete when
-        /// a later range reports or the stream ends without an error. After an error,
-        /// the last range reported may be missing groups. Each group of a range appears
-        /// exactly once.
-        ///
-        /// A server may hold results until a frame is full, so the first frame can
-        /// arrive only when every range is done.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceManyRequestView<'a> {
             /// What to compute. Ranges name an entry by its index here.
@@ -25517,7 +25501,7 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::ReduceRangeSpecView<'a>,
             >,
-            /// Read a state at or after this sequence number.
+            /// Optional freshness gate. See service-level comment.
             ///
             /// Field 3: `min_sequence_number`
             pub min_sequence_number: ::core::option::Option<u64>,
@@ -25860,7 +25844,7 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().ranges
             }
-            /// Read a state at or after this sequence number.
+            /// Optional freshness gate. See service-level comment.
             ///
             /// Field 3: `min_sequence_number`
             #[must_use]
@@ -26296,18 +26280,26 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// One frame of a ReduceMany response.
+        /// One frame of a ReduceMany response. Results come in request order: every
+        /// result of range 0, then of range 1, and so on, never interleaved. One frame
+        /// can hold results of several ranges. A range with scalar params reports
+        /// exactly one result. A range with grouped params may spread its groups over
+        /// several results and frames, and reports one result with no groups when it
+        /// has none. Each group of a range appears exactly once. A range is complete
+        /// when a later range reports or the stream ends without an error. After an
+        /// error, the last range reported may be missing groups. A server may hold
+        /// results until a frame is full, so the first frame can arrive only when every
+        /// range is done.
         #[derive(Clone, Debug, Default)]
         pub struct ReduceManyFrameView<'a> {
-            /// Results in request order. A grouped range can appear in several results
-            /// and frames.
+            /// A grouped range can appear in several results and frames.
             ///
             /// Field 1: `results`
             pub results: ::buffa::RepeatedView<
                 'a,
                 super::super::__buffa::view::ReduceManyResultView<'a>,
             >,
-            /// Carries the sequence number, the same in every frame. Unlike Reduce,
+            /// Present on every frame, with the same sequence number. Unlike Reduce,
             /// `extra` is never set.
             ///
             /// Field 2: `detail`
@@ -26617,8 +26609,7 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
-            /// Results in request order. A grouped range can appear in several results
-            /// and frames.
+            /// A grouped range can appear in several results and frames.
             ///
             /// Field 1: `results`
             #[must_use]
@@ -26630,7 +26621,7 @@ pub mod __buffa {
             > {
                 &self.0.reborrow().results
             }
-            /// Carries the sequence number, the same in every frame. Unlike Reduce,
+            /// Present on every frame, with the same sequence number. Unlike Reduce,
             /// `extra` is never set.
             ///
             /// Field 2: `detail`

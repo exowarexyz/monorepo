@@ -857,7 +857,7 @@ async function* performReduceMany(
             const physicalRange = encodeStoreRange(prefix, range.start, range.end);
             return { start: physicalRange.start, end: physicalRange.end, params: range.params };
         }),
-        ...(effective !== undefined ? { minSequenceNumber: effective } : {}),
+        minSequenceNumber: effective,
     });
 
     // Ends the RPC when the consumer stops iterating or a frame is rejected, and when the
@@ -868,10 +868,11 @@ async function* performReduceMany(
     let sequence: bigint | undefined;
     try {
         for await (const frame of client.query.reduceMany(req, { ...options, signal: call.signal })) {
-            const frameSequence = frame.detail?.sequenceNumber;
-            if (frameSequence === undefined) {
+            const detail = frame.detail;
+            if (detail === undefined) {
                 throw new ExowareError('rangeReduceMany frame carries no sequence number');
             }
+            const frameSequence = detail.sequenceNumber;
             if (effective !== undefined && frameSequence < effective) {
                 throw new ExowareError(
                     `rangeReduceMany frame is at sequence number ${frameSequence}, below the requested minimum ${effective}`,
@@ -913,9 +914,7 @@ async function* performReduceMany(
                 last = range;
             }
             // Check a frame before its sequence moves a session's floor.
-            if (frame.detail) {
-                detailObserver?.(frame.detail);
-            }
+            detailObserver?.(detail);
             yield frame;
         }
     } catch (e) {
