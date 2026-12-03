@@ -4121,6 +4121,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_many_preserves_keys_on_the_last_attempt() {
+        let transport = RecordingTransport::default();
+        let client = StoreClient::builder()
+            .url("http://query.internal")
+            .retry_config(
+                RetryConfig::standard()
+                    .with_max_attempts(2)
+                    .with_initial_backoff(Duration::ZERO),
+            )
+            .client_transport(transport.clone())
+            .build()
+            .unwrap()
+            .unprefixed();
+
+        let a = Key::from_static(b"a");
+        let b = Key::from_static(b"b");
+        assert!(client.query().get_many(&[&b, &a, &b], 1).await.is_err());
+
+        let bodies = transport.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies.iter() {
+            let request = proto_query::GetManyRequest::decode_from_slice(&body[5..]).unwrap();
+            assert_eq!(request.keys, [b"b", b"a", b"b"]);
+        }
+    }
+
+    #[tokio::test]
     async fn streaming_timeout_includes_first_frame_prefetch() {
         let client = StoreClient::builder()
             .url("http://query.internal")
