@@ -1,6 +1,6 @@
 //! Response frames for `store.query.v1.RangeMany`.
 //!
-//! The server pulls a few of the cursors of one
+//! The server pulls a bounded number of the cursors of one
 //! [`Query::range_scan_many`](crate::Query::range_scan_many) call at a time and fills frames with
 //! their rows. Each result names its range. A frame is sent when it reaches `batch_size` rows or
 //! a byte target, or when the last cursor ends. Every frame carries the fixed sequence number.
@@ -17,11 +17,7 @@ use futures::{
     stream::{self, FuturesUnordered},
     FutureExt, Stream, StreamExt,
 };
-use std::collections::VecDeque;
-
-/// Most cursor pulls in flight at once. A pull can return one row of up to `MAX_VALUE_LEN`
-/// whatever its byte target, so this bounds the rows a response holds in memory.
-const MAX_PULLS_IN_FLIGHT: usize = 4;
+use std::{collections::VecDeque, num::NonZeroUsize};
 
 /// Bytes counted per row beyond its key and value, for tags and length prefixes. An empty
 /// range's report counts this much.
@@ -50,13 +46,16 @@ struct Pulled<S> {
     result: Result<RangeScanBatch, String>,
 }
 
-/// Pulls every cursor to its end, a few at a time. A cursor has at most one pull in flight, so
+/// Pulls every cursor to its end, `concurrency` at a time. A cursor has at most one pull in flight, so
 /// the rows of one range keep their order. A cursor is dropped when it reports EOF.
 struct Pulls<S> {
     /// Cursors not yet pulled, with their range index.
     waiting: std::iter::Enumerate<std::vec::IntoIter<S>>,
-    /// Pulls in flight, at most [`MAX_PULLS_IN_FLIGHT`].
+    /// Pulls in flight, at most `concurrency`.
     active: FuturesUnordered<BoxFuture<'static, Pulled<S>>>,
+    /// Most pulls in flight at once. A pull can return one row of up to `MAX_VALUE_LEN`
+    /// whatever its byte target, so this bounds the rows a response holds in memory.
+    concurrency: NonZeroUsize,
     /// The frame's row limit.
     batch_size: usize,
     /// The frame's byte target.
@@ -88,7 +87,7 @@ impl<S: RangeScan + 'static> Pulls<S> {
     async fn next(&mut self) -> Result<Option<Item>, String> {
         loop {
             let live = self.active.len() + self.waiting.len();
-            let slots = MAX_PULLS_IN_FLIGHT.min(live);
+            let slots = self.concurrency.get().min(live);
             while self.active.len() < slots {
                 let Some((index, scan)) = self.waiting.next() else {
                     break;
@@ -123,16 +122,19 @@ impl<S: RangeScan + 'static> Pulls<S> {
     }
 }
 
-/// Frames for the cursors of one `range_scan_many` call. `batch_size` must be positive.
+/// Frames for the cursors of one `range_scan_many` call, with at most `concurrency` pulls in
+/// flight. `batch_size` must be positive.
 pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     result: RangeScanManyResult<S>,
     batch_size: usize,
     target_bytes: usize,
+    concurrency: NonZeroUsize,
 ) -> impl Stream<Item = Result<RangeManyFrame, ConnectError>> + Send {
     let sequence_number = result.sequence_number;
     let pulls = Pulls {
         waiting: result.scans.into_iter().enumerate(),
         active: FuturesUnordered::new(),
+        concurrency,
         batch_size,
         target_bytes,
     };
@@ -256,7 +258,11 @@ mod tests {
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex},
+        time::Duration,
     };
+
+    /// Pulls in flight in the tests that do not set their own.
+    const PULLS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
     /// Replays scripted batches, then EOF.
     struct Script {
@@ -304,7 +310,8 @@ mod tests {
         }
     }
 
-    /// The frame stream of a RangeMany response over `scans`, at sequence number 7.
+    /// The frame stream of a RangeMany response over `scans`, at sequence number 7, with
+    /// [`PULLS`] pulls in flight.
     fn frame_stream<S: RangeScan + 'static>(
         scans: Vec<S>,
         batch_size: usize,
@@ -314,7 +321,7 @@ mod tests {
             scans,
             sequence_number: 7,
         };
-        range_many_frames(result, batch_size, target_bytes).boxed()
+        range_many_frames(result, batch_size, target_bytes, PULLS).boxed()
     }
 
     /// Every frame of a RangeMany response over `scans`.
@@ -498,19 +505,13 @@ mod tests {
             let (batch_size, target_bytes) = (4096, 16 << 20);
             let mut frames = frame_stream(scans, batch_size, target_bytes);
             // Each pull gets an equal share of the frame.
-            let share = (
-                batch_size / MAX_PULLS_IN_FLIGHT,
-                target_bytes / MAX_PULLS_IN_FLIGHT,
-            );
+            let share = (batch_size / PULLS.get(), target_bytes / PULLS.get());
             assert!(frames.next().now_or_never().is_none());
-            assert_eq!(*budgets.lock().unwrap(), vec![share; MAX_PULLS_IN_FLIGHT]);
+            assert_eq!(*budgets.lock().unwrap(), vec![share; PULLS.get()]);
             release.add_permits(1);
             // The frame waits to fill, and one completed pull admits exactly one replacement.
             assert!(frames.next().now_or_never().is_none());
-            assert_eq!(
-                *budgets.lock().unwrap(),
-                vec![share; MAX_PULLS_IN_FLIGHT + 1]
-            );
+            assert_eq!(*budgets.lock().unwrap(), vec![share; PULLS.get() + 1]);
         }
     }
 
@@ -550,5 +551,44 @@ mod tests {
         let budgets = tail_budgets.lock().unwrap();
         assert_eq!(budgets.len(), 4);
         assert_eq!(budgets[1..], [(4096, 16 << 20); 3]);
+    }
+
+    /// A cursor with one row, whose pull for it takes a millisecond. Its EOF is immediate.
+    struct Slow {
+        /// Whether the row is still to come.
+        has_row: bool,
+    }
+
+    impl RangeScan for Slow {
+        async fn next_batch_bounded(
+            &mut self,
+            _max_items: usize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
+            if !std::mem::take(&mut self.has_row) {
+                return Ok(RangeScanBatch::default());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            batch(vec![row("k", 1)])
+        }
+    }
+
+    /// A thousand one-row ranges whose pulls take a millisecond each finish in
+    /// `1000 / concurrency` milliseconds, rounded up.
+    #[tokio::test(start_paused = true)]
+    async fn one_row_ranges_take_their_pulls_concurrency_at_a_time() {
+        for (concurrency, millis) in [(4, 250), (64, 16), (1000, 1)] {
+            let result = RangeScanManyResult {
+                scans: (0..1000).map(|_| Slow { has_row: true }).collect(),
+                sequence_number: 7,
+            };
+            let concurrency = NonZeroUsize::new(concurrency).unwrap();
+            let start = tokio::time::Instant::now();
+            let frames: Vec<_> = range_many_frames(result, 4096, 16 << 20, concurrency)
+                .collect()
+                .await;
+            assert_eq!(start.elapsed(), Duration::from_millis(millis));
+            assert_eq!(frames.len(), 1);
+        }
     }
 }

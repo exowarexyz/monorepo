@@ -726,7 +726,12 @@ async function performRangeMany(
             if (!range) {
                 throw new RangeError(`rangeMany ranges[${index}] is missing`);
             }
-            specs.push({ ...range, start: range.start?.slice(), end: range.end?.slice() });
+            // `copyBytes` and not `slice`, which on a Node `Buffer` shares the caller's memory.
+            specs.push({
+                ...range,
+                start: range.start && copyBytes(range.start),
+                end: range.end && copyBytes(range.end),
+            });
             if (range.limit !== undefined) {
                 requireUint32(`rangeMany ranges[${index}].limit`, range.limit, 0);
             }

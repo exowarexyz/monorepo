@@ -76,16 +76,20 @@ pub const MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES: usize = 192 * 1024 * 1024;
 const RANGE_STREAM_MAX_FRAME_ROWS: usize = 4096;
 /// Bytes a Reduce, RangeMany or ReduceMany frame aims to stay under.
 const FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
+/// Default for [`QueryState::with_range_many_concurrency`]. It is a judgment, not a measured
+/// optimum: enough that a request of a few thousand one-row ranges takes tens of pulls in a row
+/// and not a thousand, and few enough to bound the rows one request holds.
+const RANGE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 // Per-subscription bound on concurrent subscribe log reads. Each slot can pin
 // a fully materialized batch (in flight, or completed but held for in-order
 // delivery), so server-wide memory and engine read pressure scale with this
 // bound times the subscriber count. Engines stay responsible for protecting
 // their own read path (for example via caching or request collapsing).
 const SUBSCRIBE_GET_BATCH_LOOKAHEAD: usize = 8;
-/// Default for [`QueryState::with_reduce_many_concurrency`]. It is higher than RangeMany's
-/// four live pulls because each slot does a whole reduction (reading, extracting and
-/// aggregating a range), not one cursor pull, so it sets the request's CPU parallelism. It is
-/// a fixed number, not the core count, because a reduction also waits on its backend. 16 is a
+/// Default for [`QueryState::with_reduce_many_concurrency`]. It is lower than RangeMany's
+/// default because each slot does a whole reduction (reading, extracting and aggregating a
+/// range), not one cursor pull, so it sets the request's CPU parallelism. It is a fixed
+/// number, not the core count, because a reduction also waits on its backend. 16 is a
 /// judgment, not a measured optimum: enough to use a server's cores for one request, and few
 /// enough to bound the group states one request holds.
 const REDUCE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
@@ -313,6 +317,8 @@ pub struct QueryState<Q> {
     /// Backend used for point and range reads.
     pub query: Arc<Q>,
     context: Arc<TaskContext>,
+    /// Most cursor pulls of one RangeMany request in flight at once.
+    range_many_concurrency: NonZeroUsize,
     /// Most ranges of one ReduceMany request started and not yet sent.
     reduce_many_concurrency: NonZeroUsize,
 }
@@ -322,6 +328,7 @@ impl<Q> Clone for QueryState<Q> {
         Self {
             query: self.query.clone(),
             context: self.context.clone(),
+            range_many_concurrency: self.range_many_concurrency,
             reduce_many_concurrency: self.reduce_many_concurrency,
         }
     }
@@ -337,8 +344,20 @@ impl<Q> QueryState<Q> {
         Self {
             query,
             context: Arc::default(),
+            range_many_concurrency: RANGE_MANY_CONCURRENCY,
             reduce_many_concurrency: REDUCE_MANY_CONCURRENCY,
         }
+    }
+
+    /// Sets how many cursor pulls of one RangeMany request are in flight at once (default 64).
+    /// A request of one-row ranges takes about `ranges / concurrency` pulls in a row, so raise
+    /// it for a backend whose pulls wait on storage. The pulls in flight share the frame's row
+    /// limit and byte target, so more of them means smaller ones. A pull returns at least one
+    /// row whatever its byte target, so one request can hold this many rows of up to
+    /// `MAX_VALUE_LEN` each.
+    pub const fn with_range_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
+        self.range_many_concurrency = concurrency;
+        self
     }
 
     /// Sets how many ranges of one ReduceMany request are started and not yet sent (default
@@ -675,6 +694,7 @@ where
             result,
             batch_size,
             FRAME_TARGET_BYTES,
+            self.state.range_many_concurrency,
         )))
     }
 
