@@ -1,3 +1,4 @@
+import type { DescMethod } from '@bufbuild/protobuf';
 import { createClient, type Client as ConnectClient, type Interceptor, Code, ConnectError } from '@connectrpc/connect';
 import { createConnectTransport } from '@connectrpc/connect-web';
 import { CookieJar, fetchWithCookieJar } from './cookies.js';
@@ -124,7 +125,7 @@ function waitForPutRetry(delay: number, signal: AbortSignal, deadline: number | 
 
 // Reduce and RangeMany retry until their first frame arrives. Later frames are not retried, so a
 // retry cannot repeat results already handed out.
-function retriesUntilFirstFrame(method: unknown): boolean {
+function retriesUntilFirstFrame(method: DescMethod): boolean {
     return method === QueryService.method.reduce || method === QueryService.method.rangeMany;
 }
 
@@ -159,10 +160,9 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
             try {
                 const response = await next(req);
                 if (response.stream && retriesUntilFirstFrame(response.method)) {
-                    // Before any result is exposed, a retry cannot duplicate delivered groups.
                     const iterator = response.message[Symbol.asyncIterator]();
                     const first = await iterator.next();
-                    if (first.done) throw new ConnectError('stream returned no frames', Code.Internal);
+                    if (first.done) throw new ConnectError(`${response.method.name} stream returned no frames`, Code.Internal);
                     return {
                         ...response,
                         message: (async function* () {

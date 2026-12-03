@@ -20,7 +20,8 @@ message Detail {
   map<string, google.protobuf.Value> extra = 2;
 }
 
-// Default when `RangeRequest.mode` is unset (proto3 implicit enum).
+// Default when `RangeRequest.mode` or `RangeSpec.mode` is unset (proto3
+// implicit enum).
 enum TraversalMode {
   TRAVERSAL_MODE_FORWARD = 0;
   TRAVERSAL_MODE_REVERSE = 1;
@@ -438,20 +439,14 @@ message RangeSpec {
   TraversalMode mode = 4 [(buf.validate.field).enum.defined_only = true];
 }
 
-// RangeMany reads several ranges at one sequence number. Results stream back
-// as frames. Each result names its range by index, so ranges may finish in
-// any order. The rows of one range keep that range's order. A range with no
-// rows reports exactly once with empty `entries`, so every range appears in
-// at least one result and a caller can check that none was skipped. A range
-// is complete only when the stream ends. A frame is sent when it is full or
-// the stream ends, so the first frame may arrive only at the end.
+// RangeMany reads several ranges at one sequence number.
 message RangeManyRequest {
   // The ranges to read. Results name them by their index here.
   repeated RangeSpec ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
-  // Read a state at or after this sequence number.
+  // Optional freshness gate. See service-level comment.
   optional uint64 min_sequence_number = 2;
-  // Maximum rows per frame across all ranges. An empty range's report counts
-  // as one row. The server caps this at 4,096. A smaller value sends rows
+  // Most rows per frame across all ranges. An empty range's report counts as
+  // one row. The server caps this at 4,096. A smaller value sends rows
   // sooner.
   uint32 batch_size = 3 [(buf.validate.field).uint32.gt = 0];
 }
@@ -464,11 +459,17 @@ message RangeManyResult {
   repeated common.kv.v1.Entry entries = 2;
 }
 
-// One frame of a RangeMany response.
+// One frame of a RangeMany response. Each result names its range by index, so
+// ranges may finish in any order. The rows of one range keep that range's
+// order. A range with no rows reports exactly once with empty `entries`, so
+// every range appears in at least one result and a caller can check that none
+// was skipped. A range is complete only when the stream ends without an
+// error. A frame is sent when it is full or the stream ends, so the first
+// frame may arrive only at the end.
 message RangeManyFrame {
   // A range can appear in several results and frames.
   repeated RangeManyResult results = 1;
-  // Carries the sequence number, the same in every frame.
+  // Present on every frame, with the same sequence number. `extra` is unused.
   Detail detail = 2;
 }
 

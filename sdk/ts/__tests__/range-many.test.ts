@@ -52,6 +52,25 @@ test.each([
     }
 });
 
+test('rangeMany does not resend its request once a frame has arrived', async () => {
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => response([frame(0)], 'unavailable'));
+    try {
+        await expect(store().rangeMany([{ start: key }])).rejects.toThrow('retryable failure');
+        expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+        fetch.mockRestore();
+    }
+});
+
+test('rangeMany rejects a response that ends without a frame', async () => {
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => response([]));
+    try {
+        await expect(store().rangeMany([{ start: key }])).rejects.toThrow('RangeMany stream returned no frames');
+    } finally {
+        fetch.mockRestore();
+    }
+});
+
 test('rangeMany cancels the request when it rejects a frame', async () => {
     let signal: AbortSignal | null | undefined;
     const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {

@@ -236,7 +236,7 @@ impl Query for LoadBalancedQuery {
         &self,
         ranges: Vec<ScanRange>,
     ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
-        // One routing decision covers every range, as one snapshot must.
+        // Route once, so every range reads one snapshot.
         let snapshot = self.route();
         let scans = ranges
             .iter()

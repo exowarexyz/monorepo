@@ -70,6 +70,7 @@ pub const MAX_CONNECTRPC_BODY_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_MESSAGE_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES: usize = 192 * 1024 * 1024;
 const RANGE_STREAM_MAX_FRAME_ROWS: usize = 4096;
+/// Bytes a Reduce or RangeMany frame aims to stay under.
 const FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 // Per-subscription bound on concurrent subscribe log reads. Each slot can pin
 // a fully materialized batch (in flight, or completed but held for in-order
@@ -78,7 +79,7 @@ const FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 // their own read path (for example via caching or request collapsing).
 const SUBSCRIBE_GET_BATCH_LOOKAHEAD: usize = 8;
 
-pub(crate) fn query_detail(sequence_number: u64, extra: QueryExtra) -> Detail {
+fn query_detail(sequence_number: u64, extra: QueryExtra) -> Detail {
     Detail {
         sequence_number,
         extra: extra.into_iter().collect(),
@@ -632,8 +633,7 @@ where
                 limit: range.limit.map(|v| v as usize).unwrap_or(usize::MAX),
                 forward: range.mode == exoware_proto::query::TraversalMode::TRAVERSAL_MODE_FORWARD,
             })
-            .collect::<Vec<_>>();
-        let count = ranges.len();
+            .collect();
         let batch_size = (request.batch_size as usize).min(RANGE_STREAM_MAX_FRAME_ROWS);
         let result = self
             .state
@@ -641,10 +641,11 @@ where
             .range_scan_many(ranges)
             .await
             .map_err(ConnectError::internal)?;
-        if result.scans.len() != count {
+        if result.scans.len() != request.ranges.len() {
             return Err(ConnectError::internal(format!(
-                "backend opened {} range scans for {count} ranges",
-                result.scans.len()
+                "backend returned {} cursors for {} ranges",
+                result.scans.len(),
+                request.ranges.len()
             )));
         }
         ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
@@ -3682,7 +3683,7 @@ mod tests {
             .message
             .as_deref()
             .unwrap_or_default()
-            .contains("0 range scans for 1 ranges"));
+            .contains("0 cursors for 1 ranges"));
     }
 
     #[tokio::test]
