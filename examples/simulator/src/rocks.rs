@@ -447,20 +447,26 @@ impl OwnedRocksIterator {
 struct RocksRangeScanState {
     iterator: OwnedRocksIterator,
     start: Bytes,
+    end: Bytes,
     limit: usize,
     forward: bool,
     /// Whether a reverse scan compares each key with `start`, because the iterator has no bound
     /// that stands for it.
     checks_start: bool,
-    /// Whether the iterator stands on a row that no page has returned. The seek leaves it so.
+    /// Whether the first read has sought the iterator to the first row of the range.
+    sought: bool,
+    /// Whether the iterator stands on a row that no page has returned.
     unread: bool,
     emitted: usize,
     done: bool,
 }
 
 impl RocksRangeScanState {
-    /// Creates the scan of a range and seeks its iterator to the first row. A scan with a limit
-    /// of zero does not seek.
+    /// Creates the scan of a range and its iterator. The first read seeks the iterator to the
+    /// first row, on whichever thread reads.
+    ///
+    /// Creating the iterator pins the memtables and files it reads, so a later compaction cannot
+    /// change its rows, even one that prunes them, which the snapshot alone does not prevent.
     ///
     /// ```text
     ///   stored order         e      d      c      b      a
@@ -508,32 +514,33 @@ impl RocksRangeScanState {
                 Some(_) => checks_start = true,
             }
         }
-        let mut iterator = OwnedRocksIterator::new(snapshot, options);
-        let done = limit == 0;
-        if !done {
-            if forward {
-                iterator.iter.seek_for_prev(&start);
-            } else if end.is_empty() {
-                iterator.iter.seek_to_first();
-            } else {
-                iterator.iter.seek(&end);
-            }
-        }
         Self {
-            iterator,
+            iterator: OwnedRocksIterator::new(snapshot, options),
             start,
+            end,
             limit,
             forward,
             checks_start,
-            unread: !done,
+            sought: false,
+            unread: false,
             emitted: 0,
-            done,
+            done: limit == 0,
         }
     }
 
     /// Moves the iterator onto the next row of the scan, unless it stands on a row that no page
-    /// has returned.
+    /// has returned. The first move seeks.
     fn advance(&mut self) {
+        if !std::mem::replace(&mut self.sought, true) {
+            if self.forward {
+                self.iterator.iter.seek_for_prev(&self.start);
+            } else if self.end.is_empty() {
+                self.iterator.iter.seek_to_first();
+            } else {
+                self.iterator.iter.seek(&self.end);
+            }
+            return;
+        }
         if std::mem::take(&mut self.unread) {
             return;
         }
@@ -590,24 +597,19 @@ impl RocksRangeScanState {
 }
 
 pub struct RocksRangeScanCursor {
-    /// `None` once the scan has returned its last row.
-    state: Option<CursorState>,
-}
-
-/// A cursor's scan, before and after its first read.
-enum CursorState {
-    /// A cursor creates its scan, and so seeks, on its first read. RangeMany cursors that are
-    /// waiting their turn hold no iterator, and the seek runs on the blocking pool.
-    Deferred(Arc<OwnedRocksSnapshot>, ScanRange),
-    /// The scan, once created.
-    Open(RocksRangeScanState),
+    /// `None` once the scan has no rows left to return.
+    state: Option<RocksRangeScanState>,
 }
 
 impl RocksRangeScanCursor {
+    /// Creates the scan's iterator now, so the cursor reads the files of its creation however
+    /// long it waits for its first read. That read seeks, on the blocking pool. A scan with a
+    /// limit of zero is finished and creates no iterator.
+    ///
     /// Stores scan state in an `Option` so it can be moved into `spawn_blocking` per page.
-    const fn new(snapshot: Arc<OwnedRocksSnapshot>, range: ScanRange) -> Self {
+    fn new(snapshot: Arc<OwnedRocksSnapshot>, range: ScanRange) -> Self {
         Self {
-            state: Some(CursorState::Deferred(snapshot, range)),
+            state: (range.limit != 0).then(|| RocksRangeScanState::new(snapshot, range)),
         }
     }
 }
@@ -618,18 +620,14 @@ impl RangeScan for RocksRangeScanCursor {
         max_items: usize,
         target_bytes: usize,
     ) -> Result<RangeScanBatch, String> {
-        let Some(state) = self.state.take() else {
+        let Some(mut scan) = self.state.take() else {
             return Ok(RangeScanBatch::default());
         };
         let (state, result) = tokio::task::spawn_blocking(move || {
-            let mut scan = match state {
-                CursorState::Deferred(snapshot, range) => RocksRangeScanState::new(snapshot, range),
-                CursorState::Open(scan) => scan,
-            };
             let result = scan.next_batch(max_items, target_bytes);
             // A finished scan is dropped here, so EOF is answered without a trip to the blocking
             // pool.
-            ((!scan.done).then_some(CursorState::Open(scan)), result)
+            ((!scan.done).then_some(scan), result)
         })
         .await
         .map_err(|e| format!("range scan task failed: {e}"))?;
@@ -2862,19 +2860,24 @@ impl Query for RocksStore {
         &self,
         ranges: Vec<ScanRange>,
     ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
-        let snapshot = Arc::new(OwnedRocksSnapshot::capture(
-            self.db.clone(),
-            &self.frontiers,
-        ));
-        let sequence_number = snapshot.sequence_number;
-        let scans = ranges
-            .into_iter()
-            .map(|range| RocksRangeScanCursor::new(snapshot.clone(), range))
-            .collect();
-        Ok(RangeScanManyResult {
-            scans,
-            sequence_number,
+        let (db, frontiers) = (self.db.clone(), self.frontiers.clone());
+        // Each cursor creates its iterator now, right after the snapshot, so a compaction that
+        // prunes rows cannot land between the two. Thousands of iterators take milliseconds, so
+        // they are created on the blocking pool.
+        tokio::task::spawn_blocking(move || {
+            let snapshot = Arc::new(OwnedRocksSnapshot::capture(db, &frontiers));
+            let sequence_number = snapshot.sequence_number;
+            let scans = ranges
+                .into_iter()
+                .map(|range| RocksRangeScanCursor::new(snapshot.clone(), range))
+                .collect();
+            RangeScanManyResult {
+                scans,
+                sequence_number,
+            }
         })
+        .await
+        .map_err(|e| format!("range scan task failed: {e}"))
     }
 
     async fn get_many(

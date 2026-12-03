@@ -15,7 +15,7 @@ use exoware_sdk::{
     retention::RetentionPolicy,
     selector::Selector,
 };
-use exoware_server::{Log, Prune, Query, RangeScan, Retention, Sequence};
+use exoware_server::{Log, Prune, Query, RangeScan, Retention, ScanRange, Sequence};
 use exoware_simulator::RocksStore;
 use std::future::Future;
 use tempfile::tempdir;
@@ -764,4 +764,73 @@ fn range_cursor_keeps_its_rows_across_a_pruning_compaction() {
         .rows;
     let rest: Vec<&Bytes> = rest.iter().map(|(key, _)| key).collect();
     assert_eq!(rest, [&keys[1], &keys[2]]);
+}
+
+/// Writes three versions of one key and returns their keys, in the order a forward scan of
+/// the test prefix returns them.
+fn put_three_versions(store: &RocksStore) -> Vec<Bytes> {
+    let keys: Vec<Bytes> = (1..=3)
+        .map(|version| versioned_key(b"row", version))
+        .collect();
+    put_batch(
+        store,
+        keys.iter()
+            .map(|key| (key.clone(), Bytes::from_static(b"value")))
+            .collect(),
+    );
+    keys
+}
+
+/// The keys a cursor returns from here to its end.
+fn drain(cursor: &mut impl RangeScan) -> Vec<Bytes> {
+    let rows = block_on(cursor.next_batch(usize::MAX)).expect("scan").rows;
+    rows.into_iter().map(|(key, _)| key).collect()
+}
+
+/// A range cursor that has not read its first page when a compaction prunes its rows still
+/// returns them.
+#[test]
+fn unread_range_cursor_keeps_its_rows_across_a_pruning_compaction() {
+    let dir = tempdir().expect("tempdir");
+    let store = RocksStore::open(dir.path(), None).expect("open db");
+    let keys = put_three_versions(&store);
+
+    let (start, end) = Prefix::from_byte(TEST_PREFIX).bounds();
+    let mut cursor = block_on(store.range_scan(start, end, usize::MAX, true))
+        .expect("open scan")
+        .scan;
+    apply_prune(&store, &[version_policy(RetainPolicy::DropAll)]);
+    store.compact_state();
+    assert!(get_value(&store, &keys[0]).is_none());
+
+    assert_eq!(drain(&mut cursor), keys);
+}
+
+/// The ranges of one RangeMany read the same rows, even when a compaction prunes them after
+/// one range has been read and before another is.
+#[test]
+fn range_many_cursors_keep_their_rows_across_a_pruning_compaction() {
+    let dir = tempdir().expect("tempdir");
+    let store = RocksStore::open(dir.path(), None).expect("open db");
+    let keys = put_three_versions(&store);
+
+    let (start, end) = Prefix::from_byte(TEST_PREFIX).bounds();
+    let range = ScanRange {
+        start,
+        end,
+        limit: usize::MAX,
+        forward: true,
+    };
+    let mut cursors = block_on(store.range_scan_many(vec![range.clone(), range]))
+        .expect("open scans")
+        .scans;
+    let mut second = cursors.pop().expect("second cursor");
+    let mut first = cursors.pop().expect("first cursor");
+    assert_eq!(drain(&mut first), keys);
+
+    apply_prune(&store, &[version_policy(RetainPolicy::DropAll)]);
+    store.compact_state();
+    assert!(get_value(&store, &keys[0]).is_none());
+
+    assert_eq!(drain(&mut second), keys);
 }

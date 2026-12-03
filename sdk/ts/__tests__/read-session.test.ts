@@ -152,7 +152,7 @@ test('rangeMany joins the rows one range sends in several frames', async () => {
         },
     });
     const session = ReadSession.monotonic(new PrefixedStoreClient(client));
-    const result = await session.rangeMany([{ start: key }]);
+    const result = await session.rangeMany([{ start: row(1).key }]);
     expect(result.results).toEqual([[row(1), row(2), row(3)]]);
 });
 

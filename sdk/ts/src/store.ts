@@ -677,6 +677,17 @@ async function performRange(
     }
 }
 
+/** Compares two keys in the Store's byte order. */
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+    const length = Math.min(a.length, b.length);
+    for (let i = 0; i < length; i++) {
+        if (a[i] !== b[i]) {
+            return a[i] - b[i];
+        }
+    }
+    return a.length - b.length;
+}
+
 /** Throws unless `value` is a whole number from `min` to the largest uint32. */
 function requireUint32(name: string, value: number, min: number): void {
     if (!Number.isInteger(value) || value < min || value > 0xffff_ffff) {
@@ -686,9 +697,11 @@ function requireUint32(name: string, value: number, min: number): void {
 
 /**
  * Sends one RangeMany request and collects each range's rows. Rejects a response that names a
- * range outside the request, ends without reporting every range, or has a frame whose sequence
- * number is missing, below the requested minimum, or different from an earlier frame's. A
- * rejected response is cancelled and `detailObserver` never sees it.
+ * range outside the request, ends without reporting every range, reports a range empty more than
+ * once or alongside rows, exceeds a range's limit, returns a key outside its range's bounds or out
+ * of its range's order, or has a frame whose sequence number is missing, below the requested
+ * minimum, or different from an earlier frame's. A rejected response is cancelled and
+ * `detailObserver` never sees it.
  */
 async function performRangeMany(
     client: StoreClient,
@@ -704,12 +717,15 @@ async function performRangeMany(
     }
     requireUint32('rangeMany batchSize', batchSize, 1);
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
+    // The ranges as requested, which responses are checked against even if the caller changes them.
+    const specs: RangeSpec[] = [];
     const req = create(RangeManyRequestSchema, {
         // `Array.from` visits a slot the caller never set, which `map` would skip.
         ranges: Array.from(ranges, (range, index) => {
             if (!range) {
                 throw new RangeError(`rangeMany ranges[${index}] is missing`);
             }
+            specs.push({ ...range });
             if (range.limit !== undefined) {
                 requireUint32(`rangeMany ranges[${index}].limit`, range.limit, 0);
             }
@@ -750,9 +766,30 @@ async function performRangeMany(
                         `rangeMany result names range ${range}, but the request has ${results.length} ranges`,
                     );
                 }
+                const { start, end, limit, mode } = specs[range];
+                const rows = results[range];
+                if (reported[range] && rows.length === 0) {
+                    throw new ExowareError(`rangeMany reported range ${range} again after reporting it empty`);
+                }
+                if (reported[range] && entries.length === 0) {
+                    throw new ExowareError(`rangeMany reported range ${range} empty after returning its rows`);
+                }
                 reported[range] = true;
+                if (limit !== undefined && entries.length > limit - rows.length) {
+                    throw new ExowareError(`rangeMany returned more than limit ${limit} rows for range ${range}`);
+                }
                 for (const row of entries) {
-                    results[range].push({ key: decodeStoreKey(prefix, row.key), value: row.value });
+                    // Bounds and order are checked on logical keys, after the prefix is removed.
+                    const key = decodeStoreKey(prefix, row.key);
+                    if ((start && compareBytes(key, start) < 0) || (end?.length && compareBytes(key, end) > 0)) {
+                        throw new ExowareError(`rangeMany returned a key outside range ${range}`);
+                    }
+                    const previous = rows[rows.length - 1];
+                    const order = mode === RangeMode.REVERSE ? -1 : 1;
+                    if (previous && order * compareBytes(key, previous.key) <= 0) {
+                        throw new ExowareError(`rangeMany returned a key out of order for range ${range}`);
+                    }
+                    rows.push({ key, value: row.value });
                 }
             }
         }

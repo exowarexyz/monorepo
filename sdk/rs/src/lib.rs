@@ -617,21 +617,25 @@ impl PrefixedStoreClient {
                     let response = client.range_many(request.clone()).await?;
                     let mut stream = RangeManyStream::from_connect_stream(
                         response,
-                        ranges.len(),
+                        ranges,
                         options.min_sequence_number,
                         options.observed_sequence.clone(),
                         self.prefix.clone(),
                         self.client.credential,
                     );
-                    let first = stream.read_frame().await?;
+                    // Every range reports, so a response with no frames is a failed attempt.
+                    let first = stream.read_frame().await?.ok_or_else(|| {
+                        ConnectError::new(
+                            ErrorCode::Internal,
+                            "range_many stream returned no frames",
+                        )
+                    })?;
                     Ok((stream, first))
                 })
             })
             .await?;
-        // Check the first frame before a session records its sequence number.
-        if let Some(frame) = first {
-            stream.pending = Some(stream.accept_frame(frame)?);
-        }
+        // Check the first frame outside the retry, since a malformed frame is not retried.
+        stream.pending = Some(stream.accept_frame(first)?);
         Ok(stream)
     }
 
@@ -1698,8 +1702,10 @@ pub struct RangeManyStream {
     min_sequence_number: Option<u64>,
     /// Whether the stream ended or failed.
     finished: bool,
-    /// Whether each requested range has reported, by index.
-    reported: Vec<bool>,
+    /// Whether `next_chunk` returned an error.
+    failed: bool,
+    /// Each requested range and what it has reported, by index.
+    ranges: Vec<RangeManyProgress>,
     /// Where a session records each frame's sequence number.
     observed_sequence: Option<Arc<ObservedSequence>>,
     /// Prefix removed from returned keys.
@@ -1714,7 +1720,7 @@ impl RangeManyStream {
             ProtoErasedResponseBody,
             exoware_proto::query::RangeManyFrameView<'static>,
         >,
-        range_count: usize,
+        ranges: &[RangeSpec],
         min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: StoreKeyPrefix,
@@ -1726,7 +1732,16 @@ impl RangeManyStream {
             sequence_number: None,
             min_sequence_number,
             finished: false,
-            reported: vec![false; range_count],
+            failed: false,
+            ranges: ranges
+                .iter()
+                .map(|spec| RangeManyProgress {
+                    spec: spec.clone(),
+                    rows: 0,
+                    last: None,
+                    reported: false,
+                })
+                .collect(),
             observed_sequence,
             key_prefix,
             credential,
@@ -1750,7 +1765,7 @@ impl RangeManyStream {
         }
         let chunk = match self.read_frame().await {
             Ok(Some(frame)) => self.accept_frame(frame).map(Some),
-            Ok(None) => match self.reported.iter().position(|seen| !seen) {
+            Ok(None) => match self.ranges.iter().position(|range| !range.reported) {
                 Some(range) => Err(ClientError::WireFormat(format!(
                     "range_many stream ended without reporting range {range}"
                 ))),
@@ -1759,6 +1774,7 @@ impl RangeManyStream {
             Err(err) => Err(client_error_from_connect(err, self.credential)),
         };
         self.finished = !matches!(chunk, Ok(Some(_)));
+        self.failed = chunk.is_err();
         chunk
     }
 
@@ -1791,18 +1807,13 @@ impl RangeManyStream {
         let mut results = Vec::with_capacity(frame.results.len());
         for result in frame.results {
             let range = result.range as usize;
-            if range >= self.reported.len() {
+            let Some(progress) = self.ranges.get_mut(range) else {
                 return Err(ClientError::WireFormat(format!(
                     "range_many result names range {range}, but the request has {} ranges",
-                    self.reported.len()
+                    self.ranges.len()
                 )));
-            }
-            let mut rows = Vec::with_capacity(result.entries.len());
-            for entry in result.entries {
-                let key = self.key_prefix.decode_key(&Bytes::from(entry.key))?;
-                rows.push((key, entry.value));
-            }
-            self.reported[range] = true;
+            };
+            let rows = progress.accept(range, result.entries, &self.key_prefix)?;
             results.push((range, rows));
         }
         if let Some(observed) = &self.observed_sequence {
@@ -1815,9 +1826,14 @@ impl RangeManyStream {
     }
 
     /// Each range's remaining rows, indexed like the request. Fails if the stream ends without
-    /// reporting some range.
+    /// reporting some range, or if `next_chunk` already returned an error.
     pub async fn collect(mut self) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
-        let mut ranges = vec![Vec::new(); self.reported.len()];
+        if self.failed {
+            return Err(ClientError::WireFormat(
+                "range_many stream already failed".to_string(),
+            ));
+        }
+        let mut ranges = vec![Vec::new(); self.ranges.len()];
         while let Some(chunk) = self.next_chunk().await? {
             for (range, rows) in chunk.results {
                 // A range's first rows move in without being copied.
@@ -1829,6 +1845,81 @@ impl RangeManyStream {
             }
         }
         Ok(ranges)
+    }
+}
+
+/// One range of a `RangeManyStream` and what it has reported so far.
+struct RangeManyProgress {
+    /// The range as requested, with logical keys.
+    spec: RangeSpec,
+    /// Rows received so far.
+    rows: usize,
+    /// The last key received.
+    last: Option<Key>,
+    /// Whether the range has reported, with rows or without.
+    reported: bool,
+}
+
+impl RangeManyProgress {
+    /// Checks and decodes one result for range `range`. Fails if the range already reported
+    /// no rows, reports no rows after rows, exceeds its limit, or returns a key outside its
+    /// bounds or out of its order.
+    fn accept(
+        &mut self,
+        range: usize,
+        entries: Vec<exoware_proto::common::Entry>,
+        key_prefix: &StoreKeyPrefix,
+    ) -> Result<Vec<(Key, Bytes)>, ClientError> {
+        if self.reported && self.rows == 0 {
+            return Err(ClientError::WireFormat(format!(
+                "range_many reported range {range} again after reporting it empty"
+            )));
+        }
+        if self.reported && entries.is_empty() {
+            return Err(ClientError::WireFormat(format!(
+                "range_many reported range {range} empty after returning its rows"
+            )));
+        }
+        self.reported = true;
+        let limit = self.spec.limit;
+        if entries.len() > limit - self.rows {
+            return Err(ClientError::WireFormat(format!(
+                "range_many returned more than limit {limit} rows for range {range}"
+            )));
+        }
+        self.rows += entries.len();
+        let RangeSpec {
+            start, end, mode, ..
+        } = &self.spec;
+        let mut rows: Vec<(Key, Bytes)> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let key = key_prefix.decode_key(&Bytes::from(entry.key))?;
+            let previous = rows.last().map(|(key, _)| key).or(self.last.as_ref());
+            let in_order = previous.is_none_or(|previous| match mode {
+                RangeMode::Forward => key > *previous,
+                RangeMode::Reverse => key < *previous,
+            });
+            if !in_order {
+                return Err(ClientError::WireFormat(format!(
+                    "range_many returned a key out of order for range {range}"
+                )));
+            }
+            rows.push((key, entry.value));
+        }
+        // The rows are in order, so only the first and last can fall outside the bounds.
+        if let (Some((first, _)), Some((last, _))) = (rows.first(), rows.last()) {
+            let (low, high) = match mode {
+                RangeMode::Forward => (first, last),
+                RangeMode::Reverse => (last, first),
+            };
+            if low < start || (!end.is_empty() && high > end) {
+                return Err(ClientError::WireFormat(format!(
+                    "range_many returned a key outside range {range}"
+                )));
+            }
+            self.last = Some(last.clone());
+        }
+        Ok(rows)
     }
 }
 
@@ -4841,6 +4932,8 @@ mod tests {
     struct RangeManyFrameTransport {
         /// The encoded frames and end-of-stream message.
         body: Bytes,
+        /// Requests sent so far.
+        requests: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl connectrpc::client::ClientTransport for RangeManyFrameTransport {
@@ -4856,6 +4949,8 @@ mod tests {
             Result<http::Response<Self::ResponseBody>, Self::Error>,
         > {
             assert_eq!(request.uri().path(), "/store.query.v1.Service/RangeMany");
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let body = self.body.clone();
             Box::pin(async move {
                 let body = http_body_util::BodyExt::boxed_unsync(http_body_util::Full::new(body));
@@ -4870,15 +4965,27 @@ mod tests {
     /// A client under prefix `p/` whose every RangeMany response is `frames`, then `end` as the
     /// JSON of the end-of-stream message. `{}` is a clean end.
     fn range_many_client(frames: &[proto_query::RangeManyFrame], end: &str) -> PrefixedStoreClient {
-        StoreClient::builder()
+        range_many_client_with_retry(frames, end, RetryConfig::disabled()).0
+    }
+
+    /// Like [`range_many_client`] with `retry_config`, and a count of the requests sent.
+    fn range_many_client_with_retry(
+        frames: &[proto_query::RangeManyFrame],
+        end: &str,
+        retry_config: RetryConfig,
+    ) -> (PrefixedStoreClient, Arc<std::sync::atomic::AtomicUsize>) {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = StoreClient::builder()
             .url("http://query.internal")
-            .retry_config(RetryConfig::disabled())
+            .retry_config(retry_config)
             .client_transport(RangeManyFrameTransport {
                 body: stream_body(frames, end.as_bytes()),
+                requests: requests.clone(),
             })
             .build()
             .unwrap()
-            .prefixed(StoreKeyPrefix::new("p/").unwrap())
+            .prefixed(StoreKeyPrefix::new("p/").unwrap());
+        (client, requests)
     }
 
     /// `count` copies of the range `a..z`.
@@ -5038,12 +5145,186 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn range_many_rejects_a_stream_with_no_frames() {
-        let mut stream = range_many_with_frames(Vec::new(), 1).await.unwrap();
-        assert!(
-            matches!(stream.next_chunk().await, Err(ClientError::WireFormat(message)) if message.contains("without reporting range 0"))
+    async fn range_many_retries_a_stream_with_no_frames() {
+        let retry = RetryConfig::standard()
+            .with_max_attempts(3)
+            .with_initial_backoff(Duration::from_millis(1))
+            .with_max_backoff(Duration::from_millis(1));
+        let (client, requests) = range_many_client_with_retry(&[], "{}", retry);
+        let error = client
+            .query()
+            .range_many(&range_specs(1), 10)
+            .await
+            .err()
+            .expect("a stream with no frames fails the open");
+        assert_eq!(error.rpc_code(), Some(ErrorCode::Internal));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn range_many_collect_fails_after_next_chunk_failed() {
+        let frames = vec![range_many_frame_at(7), range_many_frame_at(8)];
+        let mut stream = range_many_with_frames(frames, 1).await.unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        assert!(stream.next_chunk().await.is_err());
+        assert!(stream.collect().await.is_err());
+    }
+
+    /// Opens a `range_many` over `specs` whose response is one frame holding `results`.
+    async fn range_many_specs_with_results(
+        specs: &[RangeSpec],
+        results: Vec<proto_query::RangeManyResult>,
+    ) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
+        range_many_client(&[range_many_frame(results)], "{}")
+            .query()
+            .range_many(specs, 10)
+            .await?
+            .collect()
+            .await
+    }
+
+    /// A range from `start` to `end` of at most `limit` rows.
+    fn range_spec(
+        start: &'static [u8],
+        end: &'static [u8],
+        limit: usize,
+        mode: RangeMode,
+    ) -> RangeSpec {
+        RangeSpec {
+            start: Key::from_static(start),
+            end: Key::from_static(end),
+            limit,
+            mode,
+        }
+    }
+
+    fn assert_wire_error(result: Result<Vec<Vec<(Key, Bytes)>>, ClientError>, needle: &str) {
+        match result {
+            Err(ClientError::WireFormat(message)) => {
+                assert!(message.contains(needle), "{message:?} lacks {needle:?}")
+            }
+            other => panic!("expected a wire format error with {needle:?}, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_more_rows_than_a_range_limit() {
+        let specs = [range_spec(b"a", b"z", 1, RangeMode::Forward)];
+        // Split across two results, so no single result exceeds the limit.
+        let results = vec![
+            range_many_result(0, &[b"p/a"]),
+            range_many_result(0, &[b"p/b"]),
+        ];
+        assert_wire_error(
+            range_many_specs_with_results(&specs, results).await,
+            "limit 1",
         );
-        assert!(stream.next_chunk().await.unwrap().is_none());
+        let specs = [range_spec(b"a", b"z", 0, RangeMode::Forward)];
+        let results = vec![range_many_result(0, &[b"p/a"])];
+        assert_wire_error(
+            range_many_specs_with_results(&specs, results).await,
+            "limit 0",
+        );
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_a_result_after_an_empty_report() {
+        let specs = range_specs(1);
+        for results in [
+            vec![range_many_result(0, &[]), range_many_result(0, &[])],
+            vec![range_many_result(0, &[]), range_many_result(0, &[b"p/a"])],
+            vec![range_many_result(0, &[b"p/a"]), range_many_result(0, &[])],
+        ] {
+            assert_wire_error(
+                range_many_specs_with_results(&specs, results).await,
+                "range 0",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_keys_outside_a_range() {
+        let specs = [range_spec(b"c", b"m", usize::MAX, RangeMode::Forward)];
+        for key in [b"p/b".as_slice(), b"p/n", b"p/mm"] {
+            assert_wire_error(
+                range_many_specs_with_results(&specs, vec![range_many_result(0, &[key])]).await,
+                "outside range 0",
+            );
+        }
+        // Bounds are inclusive and compared with logical keys, after the prefix is removed.
+        let rows =
+            range_many_specs_with_results(&specs, vec![range_many_result(0, &[b"p/c", b"p/m"])])
+                .await
+                .unwrap();
+        assert_eq!(rows[0].len(), 2);
+        // An empty end is unbounded above.
+        let specs = [range_spec(b"c", b"", usize::MAX, RangeMode::Reverse)];
+        let rows = range_many_specs_with_results(
+            &specs,
+            vec![range_many_result(0, &[b"p/\xff\xff", b"p/c"])],
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0].len(), 2);
+    }
+
+    #[tokio::test]
+    async fn range_many_checks_bounds_against_an_end_longer_than_the_prefix_allows() {
+        // The request clamps this end to the longest logical key under `p/`, which sorts
+        // before it, so the longest key the server can return is still inside the range.
+        let prefix = StoreKeyPrefix::new("p/").unwrap();
+        let longest = vec![0xff; prefix.max_logical_key_len()];
+        let specs = [RangeSpec {
+            start: Key::from_static(b"a"),
+            end: Key::from(vec![0xff; limits::MAX_KEY_LEN + 1]),
+            limit: usize::MAX,
+            mode: RangeMode::Forward,
+        }];
+        let physical = [b"p/".as_slice(), &longest].concat();
+        let rows = range_many_specs_with_results(&specs, vec![range_many_result(0, &[&physical])])
+            .await
+            .unwrap();
+        assert_eq!(rows[0][0].0.as_ref(), longest.as_slice());
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_keys_out_of_a_range_order() {
+        let forward = [range_spec(b"a", b"z", usize::MAX, RangeMode::Forward)];
+        let reverse = [range_spec(b"a", b"z", usize::MAX, RangeMode::Reverse)];
+        for (specs, keys) in [
+            (&forward, [b"p/b".as_slice(), b"p/a"]),
+            (&forward, [b"p/a", b"p/a"]),
+            (&reverse, [b"p/a", b"p/b"]),
+            (&reverse, [b"p/b", b"p/b"]),
+        ] {
+            // Each key in its own result, so order is checked across results.
+            let results = keys
+                .iter()
+                .map(|key| range_many_result(0, &[*key]))
+                .collect();
+            assert_wire_error(
+                range_many_specs_with_results(specs, results).await,
+                "out of order",
+            );
+        }
+        let rows =
+            range_many_specs_with_results(&reverse, vec![range_many_result(0, &[b"p/b", b"p/a"])])
+                .await
+                .unwrap();
+        assert_eq!(rows[0].len(), 2);
+    }
+
+    #[tokio::test]
+    async fn range_many_checks_order_across_frames() {
+        let frames = vec![
+            range_many_frame(vec![range_many_result(0, &[b"p/b"])]),
+            range_many_frame(vec![range_many_result(0, &[b"p/a"])]),
+        ];
+        let mut stream = range_many_with_frames(frames, 1).await.unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        assert!(
+            matches!(stream.next_chunk().await, Err(ClientError::WireFormat(message)) if message.contains("out of order"))
+        );
     }
 
     #[tokio::test]
