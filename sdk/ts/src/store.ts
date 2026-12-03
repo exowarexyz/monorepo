@@ -916,6 +916,8 @@ async function* performReduceMany(
     // caller's signal aborts.
     const call = linkedAbort(options?.signal);
     let last = -1;
+    // Whether the last range to report reported no groups, which it may do only once.
+    let lastEmpty = false;
     // The sequence number of the first frame. Every later frame must carry the same one.
     let sequence: bigint | undefined;
     try {
@@ -956,14 +958,20 @@ async function* performReduceMany(
                     }
                 } else if (result.results.length !== 0) {
                     throw new ExowareError(`grouped range ${range} returned scalar results`);
+                } else if (repeat && (lastEmpty || result.groups.length === 0)) {
+                    throw new ExowareError(`grouped range ${range} reported no groups beside another result`);
                 } else if (
                     result.groups.some(
-                        (group) => group.groupValuesPresent.length !== keys || group.results.length !== reducers,
+                        (group) =>
+                            group.groupValuesPresent.length !== keys ||
+                            group.results.length !== reducers ||
+                            group.groupValues.length !== group.groupValuesPresent.filter(Boolean).length,
                     )
                 ) {
                     throw new ExowareError(`grouped range ${range} returned a group of an invalid shape`);
                 }
                 last = range;
+                lastEmpty = result.groups.length === 0;
             }
             // Check a frame before its sequence moves a session's floor.
             detailObserver?.(detail);

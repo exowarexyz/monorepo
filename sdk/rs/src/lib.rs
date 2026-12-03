@@ -1344,11 +1344,12 @@ pub struct ReduceRangeSpec {
 ///
 /// Results arrive in request order: every result of range 0, then of range 1, and so on.
 /// Each frame is checked against that order and against its range's params: a scalar range
-/// reports once with one result per reducer, and a grouped range reports groups only. A
-/// stream that ends before its last range reports is an error. Only opening the stream and
-/// receiving its first frame may be retried. `exoware-server` sends a frame when it is full
-/// or the response ends, so every reduction of a one-frame response has finished by the time
-/// that frame arrives. Only a failure while the stream then closes is left without a retry.
+/// reports once with one result per reducer, and a grouped range reports groups only, each
+/// with one key value per present key slot, or one result with no groups. A stream that ends
+/// before its last range reports is an error. Only opening the stream and receiving its first
+/// frame may be retried. `exoware-server` sends a frame when it is full or the response ends,
+/// so every reduction of a one-frame response has finished by the time that frame arrives.
+/// Only a failure while the stream then closes is left without a retry.
 pub type ReduceManyStream = BoxStream<
     'static,
     Result<connectrpc::StreamMessage<proto_query::ReduceManyFrame>, ClientError>,
@@ -1405,6 +1406,8 @@ struct ReduceManyOrder {
     shapes: Arc<[ReduceManyShape]>,
     /// The range that reported last.
     last: Option<usize>,
+    /// Whether the range that reported last reported no groups, which it may do only once.
+    last_empty: bool,
     /// The sequence number of the first frame. Every later frame must carry the same one.
     sequence: Option<u64>,
     /// The lowest sequence number the request accepts.
@@ -1464,9 +1467,23 @@ impl ReduceManyOrder {
                         "grouped range {range} returned scalar results"
                     )));
                 }
+                ReduceManyShape::Grouped { .. }
+                    if repeat && (self.last_empty || result.groups.is_empty()) =>
+                {
+                    return Err(ClientError::WireFormat(format!(
+                        "grouped range {range} reported no groups beside another result"
+                    )));
+                }
                 ReduceManyShape::Grouped { keys, reducers }
                     if result.groups.iter().any(|group| {
-                        group.group_values_present.len() != keys || group.results.len() != reducers
+                        group.group_values_present.len() != keys
+                            || group.results.len() != reducers
+                            || group.group_values.len()
+                                != group
+                                    .group_values_present
+                                    .iter()
+                                    .filter(|present| **present)
+                                    .count()
                     }) =>
                 {
                     return Err(ClientError::WireFormat(format!(
@@ -1476,6 +1493,7 @@ impl ReduceManyOrder {
                 _ => {}
             }
             self.last = Some(range);
+            self.last_empty = result.groups.is_empty();
         }
         Ok(())
     }
@@ -3073,6 +3091,7 @@ impl StoreClient {
         let mut order = ReduceManyOrder {
             shapes,
             last: None,
+            last_empty: false,
             sequence: None,
             min_sequence_number,
         };
@@ -4502,6 +4521,11 @@ mod tests {
             }],
             ..Default::default()
         };
+        // Range 1 reporting that it has no groups.
+        let empty_group = proto_query::ReduceManyResult {
+            range: 1,
+            ..Default::default()
+        };
         let frame = |results: Vec<proto_query::ReduceManyResult>| proto_query::ReduceManyFrame {
             results,
             ..count_many_frame(&[], 1)
@@ -4573,6 +4597,61 @@ mod tests {
             (
                 vec![frame(count_many_frame(&[0], 1).results), frame(Vec::new())],
                 "ended after 1 of 2 ranges",
+            ),
+            // A present key slot without its value, and a value without a present slot.
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    proto_query::ReduceManyResult {
+                        groups: vec![proto_query::RangeReduceGroup {
+                            group_values_present: vec![true],
+                            results: vec![proto_query::RangeReduceResult::default()],
+                            ..Default::default()
+                        }],
+                        ..group.clone()
+                    },
+                ])],
+                "a group of an invalid shape",
+            ),
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    proto_query::ReduceManyResult {
+                        groups: vec![proto_query::RangeReduceGroup {
+                            group_values: vec![Default::default()],
+                            ..group.groups[0].clone()
+                        }],
+                        ..group.clone()
+                    },
+                ])],
+                "a group of an invalid shape",
+            ),
+            // A grouped range reports no groups only once, and never beside groups.
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    empty_group.clone(),
+                    empty_group.clone(),
+                ])],
+                "reported no groups",
+            ),
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    empty_group.clone(),
+                    group.clone(),
+                ])],
+                "reported no groups",
+            ),
+            (
+                vec![
+                    frame(vec![
+                        count_many_frame(&[0], 1).results[0].clone(),
+                        group.clone(),
+                    ]),
+                    frame(vec![empty_group.clone()]),
+                ],
+                "reported no groups",
             ),
         ];
         for (frames, expected) in bad {

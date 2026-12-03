@@ -94,6 +94,19 @@ test.each([
     ['a group without its key slot and value', [scalar(0), { range: 1, groups: [{}] }], 'a group of an invalid shape'],
     ['scalar results on a grouped range', [scalar(0), scalar(1)], 'returned scalar results'],
     ['a missing range', [scalar(0)], 'after 1 of 2 ranges'],
+    [
+        'a present key slot without its value',
+        [scalar(0), { range: 1, groups: [{ groupValuesPresent: [true], results: [{}] }] }],
+        'a group of an invalid shape',
+    ],
+    [
+        'a key value without a present slot',
+        [scalar(0), { range: 1, groups: [{ groupValues: [{}], groupValuesPresent: [false], results: [{}] }] }],
+        'a group of an invalid shape',
+    ],
+    ['a second report of no groups', [scalar(0), { range: 1 }, { range: 1 }], 'reported no groups'],
+    ['groups after a report of no groups', [scalar(0), { range: 1 }, grouped(1)], 'reported no groups'],
+    ['a report of no groups after groups', [scalar(0), grouped(1), { range: 1 }], 'reported no groups'],
 ])('rangeReduceMany rejects %s', async (_name, results, message) => {
     const client = clientWithReduceMany(async function* () {
         yield frame(results);

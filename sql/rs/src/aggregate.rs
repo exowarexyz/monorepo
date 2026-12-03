@@ -1098,28 +1098,14 @@ fn reduced_count(value: Option<&query::KvReducedValueView<'_>>) -> DataFusionRes
 
 impl KvAggregateExec {
     /// One batch of partial states from `responses`, which all belong to `job`. Each scalar
-    /// response is one row, and each group of a grouped response is one row.
+    /// response is one row, and each group of a grouped response is one row. The SDK's
+    /// `ReduceMany` stream has checked each response's shape against `job`'s params.
     fn decode_reduce_batch(
         &self,
         job: &CombinedAggregateJob,
         responses: &[query::ReduceManyResultView<'_>],
     ) -> DataFusionResult<RecordBatch> {
         let scalar = self.spec.group_count == 0;
-        for response in responses {
-            if scalar
-                && (!response.groups.is_empty()
-                    || response.results.len() != job.job.request.reducers.len())
-            {
-                return Err(DataFusionError::Execution(
-                    "scalar aggregate response shape mismatch".to_string(),
-                ));
-            }
-            if !scalar && !response.results.is_empty() {
-                return Err(DataFusionError::Execution(
-                    "grouped aggregate job returned scalar reductions".to_string(),
-                ));
-            }
-        }
         let groups = responses
             .iter()
             .flat_map(|response| response.groups.iter())
@@ -1132,21 +1118,6 @@ impl KvAggregateExec {
         let schema = self.schema();
         if row_count == 0 {
             return Ok(RecordBatch::new_empty(schema));
-        }
-        for group in &groups {
-            if group.group_values_present.len() != self.spec.group_count
-                || group.results.len() != job.job.request.reducers.len()
-                || group.group_values.len()
-                    != group
-                        .group_values_present
-                        .iter()
-                        .filter(|present| **present)
-                        .count()
-            {
-                return Err(DataFusionError::Execution(
-                    "range reduction response length mismatch".to_string(),
-                ));
-            }
         }
         let mut columns = Vec::with_capacity(schema.fields().len());
 
@@ -4928,33 +4899,22 @@ mod tests {
                 _ => assert!(actual.is_err(), "count must be a present UInt64"),
             }
         }
-        for malformed in ["flags", "missing_key", "extra_key", "results", "value"] {
-            let mut group: query::RangeReduceGroup = RangeReduceGroup {
-                group_values: vec![Some(KvReducedValue::Utf8("east".to_string()))],
-                results: vec![RangeReduceResult {
-                    value: Some(KvReducedValue::UInt64(1)),
-                }],
-            }
-            .into();
-            match malformed {
-                "flags" => group.group_values_present.clear(),
-                "missing_key" => group.group_values.clear(),
-                "extra_key" => group.group_values_present[0] = false,
-                "results" => group.results.clear(),
-                "value" => group.group_values[0] = Default::default(),
-                _ => unreachable!(),
-            }
-            let result = connectrpc::StreamMessage::from_message(&query::ReduceManyResult {
-                groups: vec![group],
-                ..Default::default()
-            });
-            assert!(
-                source
-                    .decode_reduce_batch(job, std::slice::from_ref(result.view()))
-                    .is_err(),
-                "{malformed}"
-            );
+        // The SDK checks a group's shape. A key value with no value set is left to decoding.
+        let mut group: query::RangeReduceGroup = RangeReduceGroup {
+            group_values: vec![Some(KvReducedValue::Utf8("east".to_string()))],
+            results: vec![RangeReduceResult {
+                value: Some(KvReducedValue::UInt64(1)),
+            }],
         }
+        .into();
+        group.group_values[0] = Default::default();
+        let result = connectrpc::StreamMessage::from_message(&query::ReduceManyResult {
+            groups: vec![group],
+            ..Default::default()
+        });
+        assert!(source
+            .decode_reduce_batch(job, std::slice::from_ref(result.view()))
+            .is_err());
         fixture.check("SELECT region, amount, status, COUNT(*) FROM orders GROUP BY region, amount, status ORDER BY region, amount, status", 1).await;
     }
 
