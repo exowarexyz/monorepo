@@ -108,6 +108,9 @@ test.each([
     ['no params', [], [{ params: 0 }], 'names params 0, but only 0 were given'],
     ['no ranges', [count], [], 'between 1 and 4096 ranges'],
     ['too many ranges', [count], new Array(MAX_REDUCE_MANY_RANGES + 1).fill({ params: 0 }), 'got 4097'],
+    // A slot the caller never set must not be sent as an empty entry.
+    ['a ranges list with an unset slot', [count], Object.assign(new Array(2), [{ params: 0 }]), 'ranges[1] is missing'],
+    ['a params list with an unset slot', Object.assign(new Array(2), [count]), [{ params: 0 }], 'params[1] is missing'],
 ])('rangeReduceMany rejects %s before sending', async (_name, params, specs, message) => {
     const reduceMany = jest.fn();
     const client = clientWithReduceMany(reduceMany);

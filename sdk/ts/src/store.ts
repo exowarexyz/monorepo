@@ -845,9 +845,20 @@ async function* performReduceMany(
             `rangeReduceMany needs between 1 and ${MAX_REDUCE_MANY_RANGES} ranges, got ${ranges.length}`,
         );
     }
+    // `Array.from` visits a slot the caller never set, which `map` would skip. A skipped range
+    // would be sent with empty bounds and no key prefix.
+    const sent = Array.from(params, (entry, index) => {
+        if (!entry) {
+            throw new RangeError(`rangeReduceMany params[${index}] is missing`);
+        }
+        return prefixReduceParams(entry, prefix);
+    });
     // What each range must report: how many values, and how many key slots per group, or
     // undefined for a range without group-by.
-    const shapes = ranges.map((range) => {
+    const shapes = Array.from(ranges, (range, index) => {
+        if (!range) {
+            throw new RangeError(`rangeReduceMany ranges[${index}] is missing`);
+        }
         const entry = params[range.params];
         if (entry === undefined) {
             throw new RangeError(`range names params ${range.params}, but only ${params.length} were given`);
@@ -856,7 +867,7 @@ async function* performReduceMany(
     });
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const req = create(ReduceManyRequestSchema, {
-        params: params.map((entry) => prefixReduceParams(entry, prefix)),
+        params: sent,
         ranges: ranges.map((range) => {
             const physicalRange = encodeStoreRange(prefix, range.start, range.end);
             return { start: physicalRange.start, end: physicalRange.end, params: range.params };
