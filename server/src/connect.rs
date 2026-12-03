@@ -58,6 +58,7 @@ use futures::{stream as stream_util, Stream, StreamExt};
 use std::sync::atomic::Ordering;
 use std::{
     collections::HashMap,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{atomic::AtomicBool, Arc},
 };
@@ -72,6 +73,10 @@ pub const MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES: usize = 192 * 1024 * 1024;
 const RANGE_STREAM_MAX_FRAME_ROWS: usize = 4096;
 /// Bytes a Reduce or RangeMany frame aims to stay under.
 const FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
+/// Default for [`QueryState::with_range_many_concurrency`]. It is a judgment, not a measured
+/// optimum: enough that a request of a few thousand one-row ranges takes tens of pulls in a row
+/// and not a thousand, and few enough to bound the rows one request holds.
+const RANGE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 // Per-subscription bound on concurrent subscribe log reads. Each slot can pin
 // a fully materialized batch (in flight, or completed but held for in-order
 // delivery), so server-wide memory and engine read pressure scale with this
@@ -302,6 +307,8 @@ pub struct QueryState<Q> {
     /// Backend used for point and range reads.
     pub query: Arc<Q>,
     context: Arc<TaskContext>,
+    /// Most cursor pulls of one RangeMany request in flight at once.
+    range_many_concurrency: NonZeroUsize,
 }
 
 impl<Q> Clone for QueryState<Q> {
@@ -309,6 +316,7 @@ impl<Q> Clone for QueryState<Q> {
         Self {
             query: self.query.clone(),
             context: self.context.clone(),
+            range_many_concurrency: self.range_many_concurrency,
         }
     }
 }
@@ -323,7 +331,19 @@ impl<Q> QueryState<Q> {
         Self {
             query,
             context: Arc::default(),
+            range_many_concurrency: RANGE_MANY_CONCURRENCY,
         }
+    }
+
+    /// Sets how many cursor pulls of one RangeMany request are in flight at once (default 64).
+    /// A request of one-row ranges takes about `ranges / concurrency` pulls in a row, so raise
+    /// it for a backend whose pulls wait on storage. The pulls in flight share the frame's row
+    /// limit and byte target, so more of them means smaller ones. A pull returns at least one
+    /// row whatever its byte target, so one request can hold this many rows of up to
+    /// `MAX_VALUE_LEN` each.
+    pub const fn with_range_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
+        self.range_many_concurrency = concurrency;
+        self
     }
 
     /// Supplies the worker's shared native memory pool and spill configuration.
@@ -338,6 +358,7 @@ impl<E> From<AppState<E>> for QueryState<E> {
         Self {
             query: state.engine,
             context: Arc::default(),
+            range_many_concurrency: RANGE_MANY_CONCURRENCY,
         }
     }
 }
@@ -653,6 +674,7 @@ where
             result,
             batch_size,
             FRAME_TARGET_BYTES,
+            self.state.range_many_concurrency,
         )))
     }
 
