@@ -171,7 +171,7 @@ async fn killed_writer_reopens_with_every_acknowledged_row() {
             let logged: Vec<_> = logged
                 .entries
                 .into_iter()
-                .map(|entry| (Bytes::from(entry.key), entry.value))
+                .map(|entry| (entry.key, entry.value))
                 .collect();
             assert_eq!(
                 logged,

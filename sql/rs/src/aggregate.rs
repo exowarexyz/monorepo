@@ -5294,8 +5294,7 @@ mod tests {
     /// sender, so the test controls when each range responds and finishes.
     #[derive(Clone)]
     struct ControlledReduceTransport {
-        bodies:
-            Arc<Mutex<BTreeMap<Vec<u8>, futures::channel::mpsc::UnboundedReceiver<ReduceBody>>>>,
+        bodies: Arc<Mutex<BTreeMap<Bytes, futures::channel::mpsc::UnboundedReceiver<ReduceBody>>>>,
         requests: Arc<Mutex<Vec<exoware_sdk::query::ReduceRequest>>>,
     }
 
@@ -5341,7 +5340,7 @@ mod tests {
         buckets: &[i64],
     ) -> (
         ControlledReduceTransport,
-        Vec<Vec<u8>>,
+        Vec<Bytes>,
         Vec<futures::channel::mpsc::UnboundedSender<ReduceBody>>,
     ) {
         let transport = ControlledReduceTransport {
@@ -5388,8 +5387,8 @@ mod tests {
                 .bodies
                 .lock()
                 .unwrap()
-                .insert(start.to_vec(), receiver);
-            starts.push(start.to_vec());
+                .insert(start.clone(), receiver);
+            starts.push(start);
             senders.push(sender);
         }
         (transport, starts, senders)

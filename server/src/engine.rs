@@ -171,7 +171,7 @@ impl LogBatch {
             entries: kvs
                 .into_iter()
                 .map(|(key, value)| Entry {
-                    key: key.to_vec(),
+                    key,
                     value,
                     ..Default::default()
                 })
