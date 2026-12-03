@@ -241,12 +241,23 @@ function transportFactory(opts: StoreClientOptions): {
     interceptors.push(makeRetryInterceptor(retryConfig));
     const fetch = fetchWithCookieJar(new CookieJar());
     return {
-        create: (baseUrl, useBinaryFormat = true) => createConnectTransport({
-            baseUrl: baseUrl.replace(/\/$/, ''),
-            useBinaryFormat,
-            interceptors,
-            fetch,
-        }),
+        create: (baseUrl, useBinaryFormat = true) => {
+            const transport = createConnectTransport({
+                baseUrl: baseUrl.replace(/\/$/, ''),
+                useBinaryFormat,
+                interceptors,
+                fetch,
+            });
+            // Connect starts a streamed call at once and awaits it when the first message is
+            // asked for. A call that fails before then would be an unhandled rejection, so the
+            // failure is marked as handled. It is still thrown when the first message is asked for.
+            const stream: typeof transport.stream = (...args) => {
+                const response = transport.stream(...args);
+                response.catch(() => {});
+                return response;
+            };
+            return { ...transport, stream };
+        },
         credential,
     };
 }

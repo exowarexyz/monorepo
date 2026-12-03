@@ -16,7 +16,7 @@ import {
     ReduceResponseSchema,
     Service as QueryService,
 } from '../src/gen/ts/store/v1/query_pb';
-import { PrefixedStoreClient } from '../src/store';
+import { PrefixedStoreClient, type ReadSession } from '../src/store';
 
 const KEY = [1, 2, 3];
 const detail = { sequenceNumber: 7n };
@@ -33,6 +33,23 @@ function streamed(frames: Uint8Array[], code?: string): Response {
             controller.close();
         },
     }), { headers: { 'content-type': 'application/connect+proto' } });
+}
+
+/**
+ * Mocks `fetch` with a streamed response of `frames` that does not end. Its body fails once the
+ * request is aborted, as a fetched one does.
+ */
+function mockOpenStream(frames: Uint8Array[]): { restore: () => void } {
+    const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => new Response(
+        new ReadableStream<Uint8Array>({
+            start(body) {
+                for (const frame of frames) body.enqueue(encodeEnvelope(0, frame));
+                init?.signal?.addEventListener('abort', () => body.error(init.signal?.reason));
+            },
+        }),
+        { headers: { 'content-type': 'application/connect+proto' } },
+    ));
+    return { restore: () => spy.mockRestore() };
 }
 
 /** One read method, driven the same way by every test. */
@@ -65,6 +82,8 @@ const range: Read = {
     },
 };
 
+const reduceParams = create(ReduceParamsSchema);
+const reduceFrame = toBinary(ReduceResponseSchema, create(ReduceResponseSchema, { detail }));
 const reads: Read[] = [
     {
         name: 'get',
@@ -79,8 +98,8 @@ const reads: Read[] = [
     range,
     {
         name: 'rangeReduce',
-        call: (store, key, options) => store.rangeReduce(key, key, create(ReduceParamsSchema), undefined, options),
-        ok: () => streamed([toBinary(ReduceResponseSchema, create(ReduceResponseSchema, { detail }))]),
+        call: (store, key, options) => store.rangeReduce(key, key, reduceParams, undefined, options),
+        ok: () => streamed([reduceFrame]),
         keys: (body) => {
             const request = fromBinary(ReduceRequestSchema, body.subarray(5));
             return [request.start, request.end];
@@ -111,7 +130,11 @@ function mockFetch(respond: (attempt: number) => Response): { bodies: Uint8Array
 /** Expects `count` requests whose every key or bound is `KEY`. */
 function expectKeySent(read: Read, bodies: Uint8Array[], count: number): void {
     expect(bodies).toHaveLength(count);
-    for (const key of bodies.flatMap(read.keys)) expect([...key]).toEqual(KEY);
+    for (const body of bodies) {
+        const keys = read.keys(body);
+        expect(keys).not.toHaveLength(0);
+        for (const key of keys) expect([...key]).toEqual(KEY);
+    }
 }
 
 describe.each(reads)('$name', (read) => {
@@ -230,27 +253,55 @@ describe.each([
     });
 });
 
-test('getMany delivers nothing when the caller aborts before its first frame is read', async () => {
-    // The first frame has arrived. The body fails once the request is aborted, as a fetched one does.
-    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => new Response(
-        new ReadableStream<Uint8Array>({
-            start(body) {
-                body.enqueue(encodeEnvelope(0, getManyFrame));
-                init?.signal?.addEventListener('abort', () => body.error(init.signal?.reason));
-            },
-        }),
-        { headers: { 'content-type': 'application/connect+proto' } },
-    ));
+test.each<[string, Uint8Array, (session: ReadSession, key: Uint8Array, options: CallOptions) => Promise<unknown> | AsyncIterable<unknown>]>([
+    ['getMany', getManyFrame, (session, key, options) => session.getMany([key], undefined, undefined, options)],
+    ['range', rangeFrame, (session, key, options) => session.range(key, key, undefined, undefined, undefined, options)],
+    ['rangeReduce', reduceFrame, (session, key, options) => session.rangeReduce(key, key, reduceParams, options)],
+])('%s delivers nothing when the caller aborts in onHeader', async (_name, frame, call) => {
+    // The first frame has arrived, and the retry code has read it by the time Connect calls `onHeader`.
+    const fetch = mockOpenStream([frame]);
     try {
         const controller = new AbortController();
-        const onChunk = jest.fn();
-        // Connect calls `onHeader` after the retry code has read the first frame.
+        const session = store().createSession();
         const options = { signal: controller.signal, onHeader: () => controller.abort() };
-        await expect(store().getMany([Uint8Array.from(KEY)], undefined, onChunk, undefined, options))
-            .rejects.toMatchObject({ status: 499 });
-        expect(onChunk).not.toHaveBeenCalled();
+        await expect(finish(call(session, Uint8Array.from(KEY), options))).rejects.toMatchObject({ status: 499 });
+        // The session would have recorded the frame's sequence number had the frame been delivered.
+        expect(session.evaluatedSequence()).toBeUndefined();
     } finally {
-        fetch.mockRestore();
+        fetch.restore();
+    }
+});
+
+test('subscribe does not wait for a first batch', async () => {
+    // A quiet subscription sends its headers and then nothing.
+    const fetch = mockOpenStream([]);
+    const controller = new AbortController();
+    try {
+        const onHeader = jest.fn();
+        const batches = finish(store().subscribe({ selectors: [{ prefix: Uint8Array.from(KEY) }] }, { signal: controller.signal, onHeader }));
+        batches.catch(() => { /* aborted below */ });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(onHeader).toHaveBeenCalledTimes(1);
+    } finally {
+        controller.abort();
+        fetch.restore();
+    }
+});
+
+test('a raw stream that fails before it is read rejects when it is read', async () => {
+    const fetch = mockFetch(() => streamed([], 'invalid_argument'));
+    const unhandled = jest.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+        const client = new StoreClient('http://read-requests.test', { token: '' });
+        const frames = client.query.range(create(RangeRequestSchema, { batchSize: 1 }));
+        // The call has failed by now. Node reports a rejection nothing handles once its tasks have run.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(unhandled).not.toHaveBeenCalled();
+        await expect(finish(frames)).rejects.toThrow('retryable failure');
+    } finally {
+        process.off('unhandledRejection', unhandled);
+        fetch.restore();
     }
 });
 
