@@ -140,8 +140,10 @@ builds input batches of at most 16 MiB each, as one Reduce does, so a
 ReduceMany request can hold up to 16 times the input of one Reduce. A bounded
 pool lowers that: an eighth of the pool is split among the running reductions
 when that comes to less than 16 MiB each. Pages cut by bytes can batch a
-range's rows differently than Reduce does, which can change the last digits of
-a float `SUM` or `AVG`.
+range's rows differently than Reduce does, which can change a float `SUM` or
+`AVG`. The change is usually in the last digits. It is the whole result when
+large values cancel: `1e16 + 1 - 1e16` comes to 1 or 0 depending on where a
+page ends.
 
 ReduceMany results go out in request order. A frame is sent when it holds 4096
 results or groups or about 16 MiB, or when the last range ends, so results that
