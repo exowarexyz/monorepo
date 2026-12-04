@@ -95,7 +95,9 @@ mod tests {
         store::query::v1::{
             GetManyFrame as ProtoGetManyFrame, GetManyRequest as ProtoGetManyRequest,
             GetRequest as ProtoGetRequest, GetResponse as ProtoGetResponse,
-            RangeFrame as ProtoRangeFrame, RangeRequest as ProtoRangeRequest,
+            RangeFrame as ProtoRangeFrame, RangeManyFrame as ProtoRangeManyFrame,
+            RangeManyRequest as ProtoRangeManyRequest, RangeRequest as ProtoRangeRequest,
+            ReduceManyFrame as ProtoReduceManyFrame, ReduceManyRequest as ProtoReduceManyRequest,
             ReduceRequest as ProtoReduceRequest, ReduceResponse as ProtoReduceResponse,
             Service as QueryService, ServiceServer as QueryServiceServer,
         },
@@ -291,6 +293,30 @@ mod tests {
         exoware_sdk::query::ReduceRequest::decode_from_slice(&envelope.data).unwrap()
     }
 
+    /// One Reduce request per range of a ReduceMany request body, with that range's params,
+    /// so tests can check each range's reduction as they did when each was its own request.
+    pub(super) fn decode_reduce_many_request(
+        body: &[u8],
+    ) -> Vec<exoware_sdk::query::ReduceRequest> {
+        let envelope = connectrpc::envelope::Envelope::decode(&mut bytes::BytesMut::from(body))
+            .unwrap()
+            .unwrap();
+        assert!(!envelope.is_compressed());
+        let request =
+            exoware_sdk::query::ReduceManyRequest::decode_from_slice(&envelope.data).unwrap();
+        request
+            .ranges
+            .into_iter()
+            .map(|range| exoware_sdk::query::ReduceRequest {
+                start: range.start.to_vec(),
+                end: range.end.to_vec(),
+                params: Some(request.params[range.params_index as usize].clone()).into(),
+                min_sequence_number: request.min_sequence_number,
+                ..Default::default()
+            })
+            .collect()
+    }
+
     #[derive(Clone)]
     struct MockState {
         kv: Arc<Mutex<BTreeMap<Key, Bytes>>>,
@@ -310,7 +336,11 @@ mod tests {
     }
 
     impl RangeScan for MockRangeScan {
-        async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+        async fn next_batch_bounded(
+            &mut self,
+            max_items: usize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
             Ok(RangeScanBatch {
                 rows: self.rows.by_ref().take(max_items).collect(),
                 extra: QueryExtra::new(),
@@ -347,6 +377,27 @@ mod tests {
                     .collect(),
                 sequence_number,
                 extra: QueryExtra::new(),
+            })
+        }
+
+        async fn range_scan_many(
+            &self,
+            ranges: Vec<exoware_server::ScanRange>,
+        ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+            // Test data only changes between queries, so each range's own scan reads the
+            // same state. ReduceMany reaches this through the server.
+            let sequence_number = self.current_sequence();
+            let mut scans = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                scans.push(
+                    self.range_scan(range.start, range.end, range.limit, range.forward)
+                        .await?
+                        .scan,
+                );
+            }
+            Ok(exoware_server::RangeScanManyResult {
+                scans,
+                sequence_number,
             })
         }
 
@@ -456,6 +507,21 @@ mod tests {
                 state
                     .range_reduce_calls
                     .fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            // Count each range, as each was one Reduce request before ReduceMany.
+            Some("ReduceMany") => {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                state.range_reduce_calls.fetch_add(
+                    decode_reduce_many_request(&body).len(),
+                    AtomicOrdering::SeqCst,
+                );
+                return next
+                    .run(axum::extract::Request::from_parts(
+                        parts,
+                        axum::body::Body::from(body),
+                    ))
+                    .await;
             }
             _ => {}
         }
@@ -1045,7 +1111,7 @@ mod tests {
         assert!(explain.contains("exact=true, row_recheck=false"));
         assert_explain_includes_query_stats_surface(
             &explain,
-            QueryStatsExplainSurface::RangeReduceDetail,
+            QueryStatsExplainSurface::ReduceManyDetail,
         );
 
         let _ = shutdown_tx.send(());
@@ -7468,6 +7534,22 @@ mod tests {
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoReduceResponse>> {
             Err(ConnectError::unimplemented("test harness"))
         }
+
+        async fn range_many(
+            &self,
+            _ctx: Context,
+            _request: ServiceRequest<'_, ProtoRangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoRangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: Context,
+            _request: ServiceRequest<'_, ProtoReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoReduceManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
     }
 
     #[derive(Clone)]
@@ -7543,6 +7625,22 @@ mod tests {
             _ctx: Context,
             _request: ServiceRequest<'_, ProtoReduceRequest>,
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoReduceResponse>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn range_many(
+            &self,
+            _ctx: Context,
+            _request: ServiceRequest<'_, ProtoRangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoRangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: Context,
+            _request: ServiceRequest<'_, ProtoReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoReduceManyFrame>> {
             Err(ConnectError::unimplemented("test harness"))
         }
     }

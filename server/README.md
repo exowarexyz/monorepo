@@ -71,14 +71,18 @@ the [admission leases](src/ingest/admission.rs) and notifier.
 The [query and cursor contracts](src/engine.rs) require each query to return
 data from one consistent state, together with the sequence number of that
 state. A range cursor keeps that sequence fixed for its entire lifetime, and
-`get_many` preserves input order. Those contracts also define range bounds
-and end-of-stream behavior.
+`get_many` preserves input order. `range_scan_many` returns one cursor per
+range, all at one sequence number. Those contracts also define range bounds,
+end-of-stream behavior, and what the server expects of cursors it has not
+pulled yet.
 
 Custom GetMany handlers should call
 `validate_get_many_request(request.view())` before opening a snapshot, then
 check its sequence against `min_sequence_number`. Use
 `consistency_not_ready_error(required, current)` when the snapshot is behind
-to return the standard details and retry hint.
+to return the standard details and retry hint. Custom RangeMany handlers should
+likewise call `validate_range_many_request(request.view())` first, and custom
+ReduceMany handlers `validate_reduce_many_request(request.view())`.
 
 ## Configure limits and resources
 
@@ -115,6 +119,15 @@ overhead, and storage-engine memory separately. The simulator's native SST stagi
 and direct `put_batch` calls have separate resource needs and budgets defined
 by [its backend configuration](../examples/simulator/src/rocks.rs).
 
+### RangeMany reads
+
+One RangeMany request reads up to 64 cursors at once. A read returns its first
+row whatever its byte budget, so one request can hold that many rows of up to
+`MAX_VALUE_LEN` each. Change the number with
+[QueryState::with_range_many_concurrency](src/connect.rs). Raise it for a
+backend whose reads wait on storage, since a request of one-row ranges takes
+about its range count divided by this number of reads in a row.
+
 ### Reduce memory
 
 The Reduce RPC uses DataFusion aggregation. By default, group state stays in
@@ -122,6 +135,29 @@ memory, and unordered aggregation consumes its input before returning results.
 To bound that state, use [QueryState::with_runtime_env](src/connect.rs) to supply
 a `RuntimeEnv` with a bounded memory pool and spill storage. The pool excludes
 backend, transient input, transport, and client buffers.
+
+On a multi-thread tokio runtime, one ReduceMany request runs up to 16 reductions
+at once, each in its own task, so it can use up to 16 times the CPU and
+group-state memory of one Reduce request. A cap on concurrent requests therefore
+no longer caps either. Change the number with
+[QueryState::with_reduce_many_concurrency](src/connect.rs). On other runtimes,
+and for a request with one range, reductions run one after another on the
+request's task.
+
+Input stays outside the pool. Each running reduction reads cursor pages and
+builds input batches of at most 16 MiB each, as one Reduce does, so a
+ReduceMany request can hold up to 16 times the input of one Reduce. A bounded
+pool lowers that: an eighth of the pool is split among the running reductions
+when that comes to less than 16 MiB each. Pages cut by bytes can batch a
+range's rows differently than Reduce does, which can change a float `SUM` or
+`AVG`. The change is usually in the last digits. It is the whole result when
+large values cancel: `1e16 + 1 - 1e16` comes to 1 or 0 depending on where a
+page ends.
+
+ReduceMany results go out in request order. A frame is sent when it holds 4096
+results or groups or about 16 MiB, or when the last range ends, so results that
+fit one frame arrive together when the request is done. A client timeout on the
+first frame therefore has to cover that whole request.
 
 ## Status
 

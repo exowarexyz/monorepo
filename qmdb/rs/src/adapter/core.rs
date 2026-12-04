@@ -19,7 +19,10 @@ use commonware_parallel::Strategy;
 use commonware_storage::merkle::{
     hasher::Hasher as MerkleHasher, mem::Mem, Family, Location, Position,
 };
-use exoware_sdk::{keys::Key, RangeMode, ReadSession};
+use exoware_sdk::{
+    keys::Key, limits::MAX_RANGE_MANY_RANGES, PrefixedStoreClient, RangeManyRange, RangeMode,
+    ReadSession,
+};
 use std::{collections::BTreeSet, sync::Mutex};
 
 pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
@@ -54,7 +57,7 @@ pub(crate) trait LatestValueResolver<F: Family, K, V> {
         &self,
         location: Location<F>,
         requested_key: &[u8],
-        op_bytes: Vec<u8>,
+        op_bytes: &[u8],
     ) -> Result<VersionedValue<K, V, F>, QmdbError>;
 }
 
@@ -178,12 +181,23 @@ pub(crate) async fn load_latest_update_row<F: Family>(
     Ok(rows.into_iter().next())
 }
 
-/// Loads each key's latest operation at `tip` and decodes it with `resolver`.
-/// The session must require the watermark sequence.
+/// Most operations one `GetMany` request fetches. At the maximum encoded operation size that
+/// is about 64 MiB, which bounds the raw operation bytes held at once.
+const OPERATIONS_PER_REQUEST: usize = 1024;
+/// Most rows one frame of either response holds. The Rust SDK's deadline covers the wait for the
+/// first frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait
+/// short. A `GetMany` frame of operations is about 16 MiB at the maximum operation size.
+const FRAME_ROWS: usize = 256;
+
+/// Loads each key's latest operation at `resolved.tip` and decodes it with `resolver`.
+/// The reads are at or after the sequence that made the watermark visible.
+///
+/// RangeMany locates the latest updates. GetMany requests of bounded size then
+/// fetch the operations, one request after another.
 pub(crate) async fn get_many_at<F, K, V, Q, R>(
-    session: &ReadSession,
+    store: &PrefixedStoreClient,
     keys: &[Q],
-    tip: Location<F>,
+    resolved: ResolvedTip<F>,
     resolver: &R,
 ) -> Result<Vec<Option<VersionedValue<K, V, F>>>, QmdbError>
 where
@@ -191,22 +205,96 @@ where
     Q: AsRef<[u8]>,
     R: LatestValueResolver<F, K, V>,
 {
-    let futs = keys.iter().map(|key| {
-        let key_bytes = key.as_ref();
-        async move {
-            let Some((row_key, _row_value)) =
-                load_latest_update_row(session, tip, key_bytes).await?
-            else {
-                return Ok(None);
-            };
-            let location = decode_update_location(&row_key)?;
-            let op_bytes = load_operation_bytes_at(session, location).await?;
-            Ok(Some(
-                resolver.resolve_latest_value(location, key_bytes, op_bytes)?,
-            ))
+    let session = ReadSession::fixed(store.clone(), Some(resolved.sequence_number));
+    let mut values = Vec::new();
+    values.resize_with(keys.len(), || None);
+    let chunks = keys
+        .chunks(MAX_RANGE_MANY_RANGES)
+        .zip(values.chunks_mut(MAX_RANGE_MANY_RANGES));
+    for (keys, values) in chunks {
+        fill_chunk_at(&session, keys, resolved.tip, resolver, values).await?;
+    }
+    Ok(values)
+}
+
+/// A requested key whose latest update was found.
+struct Hit<F: Family> {
+    /// Position of the key in the input.
+    index: usize,
+    /// Location of the key's latest operation.
+    location: Location<F>,
+    /// Store key of that operation's row.
+    operation_key: Key,
+}
+
+/// [`get_many_at`] for at most [`MAX_RANGE_MANY_RANGES`] keys. Writes each found key's value
+/// into its slot of `values`, which holds one `None` per key.
+async fn fill_chunk_at<F, K, V, Q, R>(
+    session: &ReadSession,
+    keys: &[Q],
+    tip: Location<F>,
+    resolver: &R,
+    values: &mut [Option<VersionedValue<K, V, F>>],
+) -> Result<(), QmdbError>
+where
+    F: Family,
+    Q: AsRef<[u8]>,
+    R: LatestValueResolver<F, K, V>,
+{
+    let ranges = keys
+        .iter()
+        .map(|key| {
+            Ok(RangeManyRange {
+                start: encode_update_key(key.as_ref(), Location::<F>::new(0))?,
+                end: encode_update_key(key.as_ref(), tip)?,
+                limit: 1,
+                mode: RangeMode::Reverse,
+            })
+        })
+        .collect::<Result<Vec<_>, QmdbError>>()?;
+    let rows = session
+        .range_many(&ranges, FRAME_ROWS)
+        .await?
+        .collect()
+        .await?;
+
+    let mut hits = Vec::new();
+    // Each range's rows are dropped here, before the operations are fetched.
+    for (index, rows) in rows.into_iter().enumerate() {
+        if let Some((row_key, _)) = rows.first() {
+            let location = decode_update_location::<F>(row_key)?;
+            hits.push(Hit {
+                index,
+                location,
+                operation_key: encode_operation_key(location),
+            });
         }
-    });
-    futures::future::join_all(futs).await.into_iter().collect()
+    }
+    for hits in hits.chunks(OPERATIONS_PER_REQUEST) {
+        let operation_keys = hits
+            .iter()
+            .map(|hit| &hit.operation_key)
+            .collect::<Vec<_>>();
+        let operations = session
+            .get_many(&operation_keys, FRAME_ROWS)
+            .await?
+            .collect()
+            .await?;
+        for hit in hits {
+            let op_bytes = operations.get(&hit.operation_key).ok_or_else(|| {
+                QmdbError::CorruptData(format!(
+                    "missing operation row at location {}",
+                    hit.location
+                ))
+            })?;
+            values[hit.index] = Some(resolver.resolve_latest_value(
+                hit.location,
+                keys[hit.index].as_ref(),
+                op_bytes,
+            )?);
+        }
+    }
+    Ok(())
 }
 
 /// Most per-key proofs one request builds at once.

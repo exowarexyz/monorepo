@@ -341,6 +341,8 @@ pub struct StoreCalls {
     pub get: usize,
     pub get_many: usize,
     pub range: usize,
+    /// `RangeMany` requests, each counted once whatever its number of ranges.
+    pub range_many: usize,
 }
 
 impl CountingQuery {
@@ -350,6 +352,23 @@ impl CountingQuery {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
+    }
+
+    /// Record a scan that starts at `start`. Returns the update-row counter when it scans the
+    /// update index.
+    fn record_scan(&self, start: &[u8]) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+        // A chunk row key is the chunk family byte, the u64 chunk index, then the u64 boundary location
+        if start.first() == Some(&exoware_qmdb::CHUNK_FAMILY) && start.len() == 17 {
+            self.bitmap_chunks
+                .lock()
+                .unwrap()
+                .insert(u64::from_be_bytes(start[1..9].try_into().unwrap()));
+        }
+        (start.first() == Some(&UPDATE_FAMILY)).then(|| {
+            self.update_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.update_rows.clone()
+        })
     }
 
     /// Reset the update-index counters.
@@ -414,11 +433,15 @@ pub struct CountingScan {
 }
 
 impl exoware_server::RangeScan for CountingScan {
-    async fn next_batch(
+    async fn next_batch_bounded(
         &mut self,
         max_items: usize,
+        target_bytes: usize,
     ) -> Result<exoware_server::RangeScanBatch, String> {
-        let batch = self.inner.next_batch(max_items).await?;
+        let batch = self
+            .inner
+            .next_batch_bounded(max_items, target_bytes)
+            .await?;
         if let Some(rows) = &self.update_rows {
             rows.fetch_add(batch.rows.len(), std::sync::atomic::Ordering::Relaxed);
         }
@@ -469,18 +492,7 @@ impl exoware_server::Query for CountingQuery {
         if let Some(barrier) = self.overlap_barrier(false, start.first().copied()) {
             barrier.wait().await;
         }
-        // A chunk row key is the chunk family byte, the u64 chunk index, then the u64 boundary location
-        if start.first() == Some(&exoware_qmdb::CHUNK_FAMILY) && start.len() == 17 {
-            self.bitmap_chunks
-                .lock()
-                .unwrap()
-                .insert(u64::from_be_bytes(start[1..9].try_into().unwrap()));
-        }
-        let update_rows = (start.first() == Some(&UPDATE_FAMILY)).then(|| {
-            self.update_scans
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.update_rows.clone()
-        });
+        let update_rows = self.record_scan(&start);
         let result =
             exoware_server::Query::range_scan(self.store.as_ref(), start, end, limit, forward)
                 .await?;
@@ -492,6 +504,46 @@ impl exoware_server::Query for CountingQuery {
             sequence_number: result.sequence_number,
         })
     }
+
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<exoware_server::ScanRange>,
+    ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+        self.calls.lock().unwrap().range_many += 1;
+        self.apply_delay().await;
+        let update_rows = ranges
+            .iter()
+            .map(|range| self.record_scan(&range.start))
+            .collect::<Vec<_>>();
+        let result = exoware_server::Query::range_scan_many(self.store.as_ref(), ranges).await?;
+        Ok(exoware_server::RangeScanManyResult {
+            scans: result
+                .scans
+                .into_iter()
+                .zip(update_rows)
+                .map(|(inner, update_rows)| CountingScan { inner, update_rows })
+                .collect(),
+            sequence_number: result.sequence_number,
+        })
+    }
+}
+
+/// The rows `range` selects from `rows`, in its traversal order and up to its limit.
+#[allow(dead_code)]
+pub fn rows_in_range(
+    rows: &std::collections::BTreeMap<bytes::Bytes, bytes::Bytes>,
+    range: &exoware_server::ScanRange,
+) -> Vec<(bytes::Bytes, bytes::Bytes)> {
+    let mut selected = rows
+        .range(range.start.clone()..)
+        .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    if !range.forward {
+        selected.reverse();
+    }
+    selected.truncate(range.limit);
+    selected
 }
 
 /// A store whose queries go through a [`CountingQuery`].
