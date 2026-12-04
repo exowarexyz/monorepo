@@ -365,10 +365,10 @@ impl Frame {
         if self
             .results
             .last()
-            .is_none_or(|result| result.range != range)
+            .is_none_or(|result| result.range_index != range)
         {
             self.results.push(ReduceManyResult {
-                range,
+                range_index: range,
                 ..Default::default()
             });
         }
@@ -392,7 +392,7 @@ impl Frame {
                 // Sized as it is sent, so the tag and length of each reducer's result count
                 // too. They are all a null result has.
                 let result = ReduceManyResult {
-                    range,
+                    range_index: range,
                     results,
                     ..Default::default()
                 };
@@ -722,13 +722,13 @@ mod tests {
                 let detail = frame.detail.as_option().unwrap();
                 assert_eq!(detail.sequence_number, SEQUENCE);
                 for result in &frame.results {
-                    order.push(result.range);
+                    order.push(result.range_index);
                     if !result.results.is_empty() {
                         assert!(result.groups.is_empty());
-                        scalars.push((result.range, count(&result.results[0])));
+                        scalars.push((result.range_index, count(&result.results[0])));
                     }
                     for group in &result.groups {
-                        groups.push((result.range, count(&group.results[0])));
+                        groups.push((result.range_index, count(&group.results[0])));
                     }
                 }
             }
@@ -779,7 +779,7 @@ mod tests {
                         .results
                         .iter()
                         .chain(result.groups.iter().flat_map(|group| group.results.iter()));
-                    (result.range, counted.map(count).collect::<Vec<_>>())
+                    (result.range_index, counted.map(count).collect::<Vec<_>>())
                 })
                 .collect::<Vec<_>>();
             assert_eq!(
@@ -903,7 +903,7 @@ mod tests {
             let reported = frames
                 .iter()
                 .flat_map(|frame| frame.as_ref().unwrap().results.iter())
-                .map(|result| result.range as usize)
+                .map(|result| result.range_index as usize)
                 .collect::<Vec<_>>();
             assert_eq!(reported, (0..REDUCE_BATCH_ROWS + 2).collect::<Vec<_>>());
             assert_eq!(frames.len(), 2);
@@ -1004,7 +1004,7 @@ mod tests {
                 );
             };
             assert_eq!(first.results.len(), 1);
-            assert_eq!(first.results[0].range, 0);
+            assert_eq!(first.results[0].range_index, 0);
             assert_eq!(first.results[0].groups.len(), REDUCE_BATCH_ROWS);
         });
     }
@@ -1093,7 +1093,7 @@ mod tests {
                 .map(|frame| {
                     let results = &frame.as_ref().unwrap().results;
                     assert_eq!(results.len(), 1);
-                    results[0].range
+                    results[0].range_index
                 })
                 .collect::<Vec<_>>();
             assert_eq!(ranges, [0, 1, 2]);
@@ -1215,8 +1215,9 @@ mod tests {
                         <= REDUCE_BATCH_ROWS
                 );
                 for result in &frame.results {
-                    order.push(result.range);
-                    counts[result.range as usize] += result.groups.len().max(result.results.len());
+                    order.push(result.range_index);
+                    counts[result.range_index as usize] +=
+                        result.groups.len().max(result.results.len());
                 }
             }
             assert!(order.is_sorted(), "{order:?}");

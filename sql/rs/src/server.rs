@@ -1837,7 +1837,7 @@ mod tests {
                             };
                             let (results, groups) = exoware_sdk::to_proto_reduce_response(response);
                             exoware_sdk::query::ReduceManyResult {
-                                range: range as u32,
+                                range_index: range as u32,
                                 results,
                                 groups,
                                 ..Default::default()

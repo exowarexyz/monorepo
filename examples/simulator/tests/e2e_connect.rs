@@ -13,8 +13,8 @@ use exoware_sdk::{
     },
     prune_policy,
     selector::Selector as DomainSelector,
-    PreferZstdHttpClient, PrefixedStoreClient, RangeMode, RangeReduceOp, RangeReduceParams,
-    RangeReducerSpec, RangeSpec, ReduceRangeSpec, RetryConfig, StoreClient, StoreKeyPrefix,
+    PreferZstdHttpClient, PrefixedStoreClient, RangeManyRange, RangeMode, RangeReduceOp,
+    RangeReduceParams, RangeReducerSpec, ReduceManyRange, RetryConfig, StoreClient, StoreKeyPrefix,
 };
 use exoware_simulator::RocksStore;
 use futures::StreamExt;
@@ -329,7 +329,7 @@ async fn range_many_reads_each_range_through_a_prefix() {
         .await
         .expect("put");
 
-    let range = |start: &[u8], end: &[u8], limit: usize, mode: RangeMode| RangeSpec {
+    let range = |start: &[u8], end: &[u8], limit: usize, mode: RangeMode| RangeManyRange {
         start: key(start),
         end: key(end),
         limit,
@@ -417,10 +417,10 @@ async fn reduce_many_reduces_each_range_through_a_prefix() {
         })],
         ..count.clone()
     };
-    let range = |start: &[u8], end: &[u8], params: usize| ReduceRangeSpec {
+    let range = |start: &[u8], end: &[u8], params: usize| ReduceManyRange {
         start: key(start),
         end: key(end),
-        params,
+        params_index: params,
     };
     let ranges = [
         range(b"a", b"c", 0),
@@ -445,13 +445,13 @@ async fn reduce_many_reduces_each_range_through_a_prefix() {
     while let Some(frame) = stream.next().await {
         let frame = frame.expect("frame");
         for result in frame.view().results.iter() {
-            reported.push(result.range);
+            reported.push(result.range_index);
             for scalar in result.results.iter() {
-                scalars.push((result.range, value(scalar.value.as_option().cloned())));
+                scalars.push((result.range_index, value(scalar.value.as_option().cloned())));
             }
             for group in result.groups.iter() {
                 groups.push((
-                    result.range,
+                    result.range_index,
                     value(group.group_values.first().cloned()),
                     value(group.results[0].value.as_option().cloned()),
                 ));

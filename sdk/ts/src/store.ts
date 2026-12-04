@@ -76,7 +76,7 @@ export interface RangeResult {
 }
 
 /** One range of a `rangeMany` read. */
-export interface RangeSpec {
+export interface RangeManyRange {
     /** Lower bound, inclusive. Absent means from the first key. */
     start?: Uint8Array;
     /** Upper bound, inclusive. Absent or empty means unbounded above. */
@@ -88,13 +88,13 @@ export interface RangeSpec {
 }
 
 /** One range of a `rangeReduceMany` read. */
-export interface ReduceRangeSpec {
+export interface ReduceManyRange {
     /** Lower bound, inclusive. Absent means from the first key. */
     start?: Uint8Array;
     /** Upper bound, inclusive. Absent or empty means unbounded above. */
     end?: Uint8Array;
     /** Index of the params to reduce this range with. */
-    params: number;
+    paramsIndex: number;
 }
 
 /** The collected rows of a `rangeMany` read. */
@@ -705,7 +705,7 @@ function requireUint32(name: string, value: number, min: number): void {
  */
 async function performRangeMany(
     client: StoreClient,
-    ranges: readonly RangeSpec[],
+    ranges: readonly RangeManyRange[],
     batchSize: number = 4096,
     minSequenceNumber?: bigint,
     detailObserver?: DetailObserver,
@@ -720,7 +720,7 @@ async function performRangeMany(
     // The ranges as requested, bounds copied. The request is built from them and responses are
     // checked against them, so a retry sends and checks the same bounds even if the caller
     // changes a range or reuses its buffers.
-    const specs: RangeSpec[] = [];
+    const specs: RangeManyRange[] = [];
     const req = create(RangeManyRequestSchema, {
         // `Array.from` visits a slot the caller never set, which `map` would skip.
         ranges: Array.from(ranges, (range, index) => {
@@ -728,7 +728,7 @@ async function performRangeMany(
                 throw new RangeError(`rangeMany ranges[${index}] is missing`);
             }
             // `copyBytes` and not `slice`, which on a Node `Buffer` shares the caller's memory.
-            const spec: RangeSpec = {
+            const spec: RangeManyRange = {
                 ...range,
                 start: range.start && copyBytes(range.start),
                 end: range.end && copyBytes(range.end),
@@ -768,7 +768,7 @@ async function performRangeMany(
                     `rangeMany frame is at sequence number ${at}, but an earlier frame was at ${first.sequenceNumber}`,
                 );
             }
-            for (const { range, entries } of frame.results) {
+            for (const { rangeIndex: range, entries } of frame.results) {
                 if (range >= results.length) {
                     throw new ExowareError(
                         `rangeMany result names range ${range}, but the request has ${results.length} ranges`,
@@ -879,7 +879,7 @@ async function* performReduce(
 async function* performReduceMany(
     client: StoreClient,
     params: readonly ReduceParams[],
-    ranges: readonly ReduceRangeSpec[],
+    ranges: readonly ReduceManyRange[],
     minSequenceNumber?: bigint,
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
@@ -904,9 +904,9 @@ async function* performReduceMany(
         if (!range) {
             throw new RangeError(`rangeReduceMany ranges[${index}] is missing`);
         }
-        const entry = params[range.params];
+        const entry = params[range.paramsIndex];
         if (entry === undefined) {
-            throw new RangeError(`range names params ${range.params}, but only ${params.length} were given`);
+            throw new RangeError(`range names params ${range.paramsIndex}, but only ${params.length} were given`);
         }
         return { reducers: entry.reducers.length, keys: entry.groupBy.length || undefined };
     });
@@ -921,7 +921,7 @@ async function* performReduceMany(
                 range.start && copyBytes(range.start),
                 range.end && copyBytes(range.end),
             );
-            return { start: physicalRange.start, end: physicalRange.end, params: range.params };
+            return { start: physicalRange.start, end: physicalRange.end, paramsIndex: range.paramsIndex };
         }),
         minSequenceNumber: effective,
     });
@@ -954,7 +954,7 @@ async function* performReduceMany(
             }
             // `shapes` is the request as sent. The caller may have changed `ranges` since.
             for (const result of frame.results) {
-                const range = result.range;
+                const range = result.rangeIndex;
                 if (range >= shapes.length) {
                     throw new ExowareError(
                         `rangeReduceMany result names range ${range}, but the request has ${shapes.length} ranges`,
@@ -1260,7 +1260,7 @@ export class ReadSession {
      * lowers it to 4,096 if it is larger. It does not limit the rows returned.
      */
     async rangeMany(
-        ranges: readonly RangeSpec[],
+        ranges: readonly RangeManyRange[],
         batchSize: number = 4096,
         options?: CallOptions,
     ): Promise<RangeManyResponse> {
@@ -1303,7 +1303,7 @@ export class ReadSession {
      */
     async *rangeReduceMany(
         params: readonly ReduceParams[],
-        ranges: readonly ReduceRangeSpec[],
+        ranges: readonly ReduceManyRange[],
         options?: CallOptions,
     ): AsyncIterable<ReduceManyFrame> {
         yield* performReduceMany(
@@ -1449,7 +1449,7 @@ export class PrefixedStoreClient {
      * @param minSequenceNumber Read a state at or after this sequence number.
      */
     async rangeMany(
-        ranges: readonly RangeSpec[],
+        ranges: readonly RangeManyRange[],
         batchSize: number = 4096,
         minSequenceNumber?: bigint,
         options?: CallOptions,
@@ -1511,7 +1511,7 @@ export class PrefixedStoreClient {
      */
     rangeReduceMany(
         params: readonly ReduceParams[],
-        ranges: readonly ReduceRangeSpec[],
+        ranges: readonly ReduceManyRange[],
         minSequenceNumber?: bigint,
         options?: CallOptions,
     ): AsyncIterable<ReduceManyFrame> {

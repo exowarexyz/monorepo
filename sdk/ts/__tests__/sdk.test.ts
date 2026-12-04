@@ -397,19 +397,19 @@ describe('Exoware TS SDK', () => {
             for await (const frame of store.rangeReduceMany(
                 [count, countByKey],
                 [
-                    { start: encoder.encode('a'), end: encoder.encode('c'), params: 0 },
-                    { start: encoder.encode('b'), end: encoder.encode('d'), params: 1 },
-                    { start: encoder.encode('x'), end: encoder.encode('y'), params: 1 },
-                    { start: encoder.encode('c'), params: 0 },
+                    { start: encoder.encode('a'), end: encoder.encode('c'), paramsIndex: 0 },
+                    { start: encoder.encode('b'), end: encoder.encode('d'), paramsIndex: 1 },
+                    { start: encoder.encode('x'), end: encoder.encode('y'), paramsIndex: 1 },
+                    { start: encoder.encode('c'), paramsIndex: 0 },
                 ],
                 sequenceNumber,
             )) {
                 observed = frame.detail!.sequenceNumber;
                 for (const result of frame.results) {
                     // A grouped range may continue into a later result.
-                    if (reported[reported.length - 1] !== result.range) reported.push(result.range);
-                    for (const value of result.results) counts.push([result.range, value.value?.value.value]);
-                    for (const group of result.groups) groups.push([result.range, group.results[0].value?.value.value]);
+                    if (reported[reported.length - 1] !== result.rangeIndex) reported.push(result.rangeIndex);
+                    for (const value of result.results) counts.push([result.rangeIndex, value.value?.value.value]);
+                    for (const group of result.groups) groups.push([result.rangeIndex, group.results[0].value?.value.value]);
                 }
             }
             expect(observed).toBeGreaterThanOrEqual(sequenceNumber);

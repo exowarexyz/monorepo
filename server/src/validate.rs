@@ -367,13 +367,13 @@ pub fn validate_reduce_many_request(
             range.start,
         )?;
         validate_key_field("store.query", || format!("ranges[{index}].end"), range.end)?;
-        let Some(used) = used.get_mut(range.params as usize) else {
+        let Some(used) = used.get_mut(range.params_index as usize) else {
             return Err(field_error(
                 "store.query",
-                format!("ranges[{index}].params"),
+                format!("ranges[{index}].params_index"),
                 format!(
                     "params index {} is outside the {} params of the request",
-                    range.params,
+                    range.params_index,
                     request.params.len()
                 ),
                 "INVALID_REDUCE_PARAMS",
@@ -725,7 +725,7 @@ mod tests {
 
     /// Validates a RangeMany request holding `ranges` and `batch_size`.
     fn validate_range_many(
-        ranges: Vec<exoware_proto::query::RangeSpec>,
+        ranges: Vec<exoware_proto::query::RangeManyRange>,
         batch_size: u32,
     ) -> Result<(), ConnectError> {
         use buffa::Message;
@@ -755,7 +755,7 @@ mod tests {
         assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
         assert_eq!(reason(&error), "INVALID_BATCH");
 
-        let spec = exoware_proto::query::RangeSpec::default();
+        let spec = exoware_proto::query::RangeManyRange::default();
         validate_range_many(vec![spec.clone(); MAX_RANGE_MANY_RANGES], 10)
             .expect("a request at the cap is valid");
         let error = validate_range_many(vec![spec; MAX_RANGE_MANY_RANGES + 1], 10).unwrap_err();
@@ -764,14 +764,14 @@ mod tests {
 
     #[test]
     fn range_many_rejects_a_long_key_an_unknown_mode_and_a_zero_batch_size() {
-        let oversized = exoware_proto::query::RangeSpec {
+        let oversized = exoware_proto::query::RangeManyRange {
             end: vec![0u8; 255].into(),
             ..Default::default()
         };
         let error = validate_range_many(vec![Default::default(), oversized], 10).unwrap_err();
         assert_eq!(reason(&error), "INVALID_KEY_LENGTH");
 
-        let unknown_mode = exoware_proto::query::RangeSpec {
+        let unknown_mode = exoware_proto::query::RangeManyRange {
             mode: buffa::EnumValue::<exoware_proto::query::TraversalMode>::Unknown(99),
             ..Default::default()
         };
@@ -798,7 +798,7 @@ mod tests {
     /// Validates a ReduceMany request with these params and ranges.
     fn validate_reduce_many(
         params: Vec<exoware_proto::query::ReduceParams>,
-        ranges: Vec<exoware_proto::query::ReduceRangeSpec>,
+        ranges: Vec<exoware_proto::query::ReduceManyRange>,
     ) -> Result<(), ConnectError> {
         use buffa::Message;
         let bytes = exoware_proto::query::ReduceManyRequest {
@@ -814,7 +814,7 @@ mod tests {
 
     #[test]
     fn reduce_many_rejects_empty_and_over_cap_lists() {
-        let range = exoware_proto::query::ReduceRangeSpec::default();
+        let range = exoware_proto::query::ReduceManyRange::default();
         let error = validate_reduce_many(vec![], vec![range]).unwrap_err();
         assert_eq!(reason(&error), "INVALID_BATCH");
         let error = validate_reduce_many(vec![count_params()], vec![]).unwrap_err();
@@ -823,8 +823,8 @@ mod tests {
         // The most a request can hold: one params entry for each of the most ranges.
         let params = vec![count_params(); MAX_REDUCE_MANY_RANGES];
         let ranges = (0..MAX_REDUCE_MANY_RANGES)
-            .map(|index| exoware_proto::query::ReduceRangeSpec {
-                params: index as u32,
+            .map(|index| exoware_proto::query::ReduceManyRange {
+                params_index: index as u32,
                 ..Default::default()
             })
             .collect::<Vec<_>>();
@@ -852,8 +852,8 @@ mod tests {
                 .clone()
         };
         // Both params are used, so only the empty second one is wrong.
-        let second = exoware_proto::query::ReduceRangeSpec {
-            params: 1,
+        let second = exoware_proto::query::ReduceManyRange {
+            params_index: 1,
             ..Default::default()
         };
         let error = validate_reduce_many(
@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(violation.field, "params[1]");
         assert_eq!(violation.description, "no range uses these params");
 
-        let oversized = exoware_proto::query::ReduceRangeSpec {
+        let oversized = exoware_proto::query::ReduceManyRange {
             start: vec![0u8; 255].into(),
             ..Default::default()
         };

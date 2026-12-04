@@ -54,9 +54,9 @@ use exoware_proto::{
         prune::v1::PruneRequest as ProtoPruneRequest,
         query::v1::{
             GetManyRequest as ProtoGetManyRequest, GetRequest as ProtoGetRequest,
-            RangeManyRequest as ProtoRangeManyRequest, RangeRequest as ProtoRangeRequest,
-            RangeSpec as ProtoRangeSpec, ReduceManyRequest as ProtoReduceManyRequest,
-            ReduceRangeSpec as ProtoReduceRangeSpec, ReduceRequest as ProtoWireReduceRequest,
+            RangeManyRange as ProtoRangeManyRange, RangeManyRequest as ProtoRangeManyRequest,
+            RangeRequest as ProtoRangeRequest, ReduceManyRange as ProtoReduceManyRange,
+            ReduceManyRequest as ProtoReduceManyRequest, ReduceRequest as ProtoWireReduceRequest,
         },
     },
     to_domain_reduce_response as proto_to_domain_reduce_response,
@@ -572,7 +572,7 @@ impl PrefixedStoreClient {
     /// the stream and reading its first frame are retried.
     pub(crate) async fn range_many_internal(
         &self,
-        ranges: &[RangeSpec],
+        ranges: &[RangeManyRange],
         batch_size: usize,
         options: QueryStreamReadOptions,
     ) -> Result<RangeManyStream, ClientError> {
@@ -595,7 +595,7 @@ impl PrefixedStoreClient {
         let mut physical = Vec::with_capacity(ranges.len());
         for range in ranges {
             let (start, end) = self.encode_store_range(&range.start, &range.end)?;
-            physical.push(ProtoRangeSpec {
+            physical.push(ProtoRangeManyRange {
                 start,
                 end,
                 limit: (range.limit != usize::MAX)
@@ -824,7 +824,7 @@ impl PrefixedStoreClient {
     pub(crate) async fn range_reduce_many_stream_internal(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRangeSpec],
+        ranges: &[ReduceManyRange],
         options: QueryStreamReadOptions,
     ) -> Result<ReduceManyStream, ClientError> {
         let shapes = reduce_many_shapes(params, ranges)?;
@@ -841,12 +841,12 @@ impl PrefixedStoreClient {
                 .iter()
                 .map(|range| {
                     let (start, end) = self.encode_store_range(&range.start, &range.end)?;
-                    Ok(ProtoReduceRangeSpec {
+                    Ok(ProtoReduceManyRange {
                         start,
                         end,
                         // `reduce_many_shapes` checked the index. The server allows no more
                         // params than ranges.
-                        params: range.params as u32,
+                        params_index: range.params_index as u32,
                         ..Default::default()
                     })
                 })
@@ -1331,13 +1331,13 @@ pub type ReduceStream =
 
 /// One range of a `ReduceMany` read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReduceRangeSpec {
+pub struct ReduceManyRange {
     /// Lower bound, inclusive.
     pub start: Key,
     /// Upper bound, inclusive. Empty means unbounded above.
     pub end: Key,
     /// Index of the params to reduce this range with.
-    pub params: usize,
+    pub params_index: usize,
 }
 
 /// Stream of `ReduceMany` frames.
@@ -1367,7 +1367,7 @@ enum ReduceManyShape {
 /// Checks a request's range count and params indexes, and returns the shape of each range.
 fn reduce_many_shapes(
     params: &[DomainRangeReduceParams],
-    ranges: &[ReduceRangeSpec],
+    ranges: &[ReduceManyRange],
 ) -> Result<Arc<[ReduceManyShape]>, ClientError> {
     if !(1..=limits::MAX_REDUCE_MANY_RANGES).contains(&ranges.len()) {
         return Err(ClientError::WireFormat(format!(
@@ -1379,10 +1379,10 @@ fn reduce_many_shapes(
     ranges
         .iter()
         .map(|range| {
-            let params = params.get(range.params).ok_or_else(|| {
+            let params = params.get(range.params_index).ok_or_else(|| {
                 ClientError::WireFormat(format!(
                     "range names params {}, but only {} were given",
-                    range.params,
+                    range.params_index,
                     params.len()
                 ))
             })?;
@@ -1435,7 +1435,7 @@ impl ReduceManyOrder {
             )));
         }
         for result in frame.results.iter() {
-            let range = result.range as usize;
+            let range = result.range_index as usize;
             let shape = *self.shapes.get(range).ok_or_else(|| {
                 ClientError::WireFormat(format!(
                     "range_reduce_many result names range {range}, but the request has {} ranges",
@@ -1685,7 +1685,7 @@ impl GetManyStream {
 
 /// One range of a `range_many` read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RangeSpec {
+pub struct RangeManyRange {
     /// Lower bound, inclusive.
     pub start: Key,
     /// Upper bound, inclusive. Empty means unbounded above.
@@ -1738,7 +1738,7 @@ impl RangeManyStream {
             ProtoErasedResponseBody,
             exoware_proto::query::RangeManyFrameView<'static>,
         >,
-        ranges: &[RangeSpec],
+        ranges: &[RangeManyRange],
         min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: StoreKeyPrefix,
@@ -1830,7 +1830,7 @@ impl RangeManyStream {
         }
         let mut results = Vec::with_capacity(frame.results.len());
         for result in frame.results {
-            let range = result.range as usize;
+            let range = result.range_index as usize;
             let Some(progress) = self.ranges.get_mut(range) else {
                 return Err(ClientError::WireFormat(format!(
                     "range_many result names range {range}, but the request has {} ranges",
@@ -1870,7 +1870,7 @@ impl RangeManyStream {
 /// One range of a `RangeManyStream` and what it has reported so far.
 struct RangeManyProgress {
     /// The range as requested, with logical keys.
-    spec: RangeSpec,
+    spec: RangeManyRange,
     /// Rows received so far.
     rows: usize,
     /// The last key received.
@@ -1907,7 +1907,7 @@ impl RangeManyProgress {
             )));
         }
         self.rows += entries.len();
-        let RangeSpec {
+        let RangeManyRange {
             start, end, mode, ..
         } = &self.spec;
         let mut rows: Vec<(Key, Bytes)> = Vec::with_capacity(entries.len());
@@ -3322,7 +3322,7 @@ impl<'a> Query<'a> {
     /// `batch_size` caps the rows per frame across all ranges.
     pub async fn range_many(
         &self,
-        ranges: &[RangeSpec],
+        ranges: &[RangeManyRange],
         batch_size: usize,
     ) -> Result<RangeManyStream, ClientError> {
         self.c
@@ -3333,7 +3333,7 @@ impl<'a> Query<'a> {
     /// Like [`Self::range_many`], reading a store state at or after `min_sequence_number`.
     pub async fn range_many_with_min_sequence_number(
         &self,
-        ranges: &[RangeSpec],
+        ranges: &[RangeManyRange],
         batch_size: usize,
         min_sequence_number: u64,
     ) -> Result<RangeManyStream, ClientError> {
@@ -3523,7 +3523,7 @@ impl<'a> Query<'a> {
     pub async fn range_reduce_many_stream(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRangeSpec],
+        ranges: &[ReduceManyRange],
     ) -> Result<ReduceManyStream, ClientError> {
         self.c
             .range_reduce_many_stream_internal(params, ranges, QueryStreamReadOptions::default())
@@ -3535,7 +3535,7 @@ impl<'a> Query<'a> {
     pub async fn range_reduce_many_stream_with_min_sequence_number(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRangeSpec],
+        ranges: &[ReduceManyRange],
         min_sequence_number: u64,
     ) -> Result<ReduceManyStream, ClientError> {
         self.c
@@ -3555,7 +3555,7 @@ impl<'a> Query<'a> {
     pub async fn range_reduce_many(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRangeSpec],
+        ranges: &[ReduceManyRange],
     ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
         ensure_scalar_params(params)?;
         scalar_reduce_many_results(self.range_reduce_many_stream(params, ranges).await?).await
@@ -3566,7 +3566,7 @@ impl<'a> Query<'a> {
     pub async fn range_reduce_many_with_min_sequence_number(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRangeSpec],
+        ranges: &[ReduceManyRange],
         min_sequence_number: u64,
     ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
         ensure_scalar_params(params)?;
@@ -3758,7 +3758,7 @@ impl ReadSession {
     /// Read several ranges at one sequence number, at or after the session's floor.
     pub async fn range_many(
         &self,
-        ranges: &[RangeSpec],
+        ranges: &[RangeManyRange],
         batch_size: usize,
     ) -> Result<RangeManyStream, ClientError> {
         self.client
@@ -3839,7 +3839,7 @@ impl ReadSession {
     pub async fn range_reduce_many_stream(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRangeSpec],
+        ranges: &[ReduceManyRange],
     ) -> Result<ReduceManyStream, ClientError> {
         self.client
             .range_reduce_many_stream_internal(params, ranges, self.read_options())
@@ -3851,7 +3851,7 @@ impl ReadSession {
     pub async fn range_reduce_many(
         &self,
         params: &[DomainRangeReduceParams],
-        ranges: &[ReduceRangeSpec],
+        ranges: &[ReduceManyRange],
     ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
         ensure_scalar_params(params)?;
         scalar_reduce_many_results(self.range_reduce_many_stream(params, ranges).await?).await
@@ -4420,7 +4420,7 @@ mod tests {
             results: ranges
                 .iter()
                 .map(|&range| proto_query::ReduceManyResult {
-                    range,
+                    range_index: range,
                     results: count_frame(None).results,
                     ..Default::default()
                 })
@@ -4435,13 +4435,13 @@ mod tests {
     }
 
     /// One range from `a` to `z` for each params index given.
-    fn reduce_ranges(params: &[usize]) -> Vec<ReduceRangeSpec> {
+    fn reduce_ranges(params: &[usize]) -> Vec<ReduceManyRange> {
         params
             .iter()
-            .map(|&params| ReduceRangeSpec {
+            .map(|&params| ReduceManyRange {
                 start: Bytes::from_static(b"a"),
                 end: Bytes::from_static(b"z"),
-                params,
+                params_index: params,
             })
             .collect()
     }
@@ -4493,7 +4493,7 @@ mod tests {
             requests[1]
                 .ranges
                 .iter()
-                .map(|range| (&range.start[..], &range.end[..], range.params))
+                .map(|range| (&range.start[..], &range.end[..], range.params_index))
                 .collect::<Vec<_>>(),
             [
                 (&b"tenant/a"[..], &b"tenant/z"[..], 0),
@@ -4514,7 +4514,7 @@ mod tests {
         };
         // One group with a null key and one value, as `grouped` asks for.
         let group = proto_query::ReduceManyResult {
-            range: 1,
+            range_index: 1,
             groups: vec![proto_query::RangeReduceGroup {
                 group_values_present: vec![false],
                 results: vec![proto_query::RangeReduceResult::default()],
@@ -4524,7 +4524,7 @@ mod tests {
         };
         // Range 1 reporting that it has no groups.
         let empty_group = proto_query::ReduceManyResult {
-            range: 1,
+            range_index: 1,
             ..Default::default()
         };
         let frame = |results: Vec<proto_query::ReduceManyResult>| proto_query::ReduceManyFrame {
@@ -4546,7 +4546,7 @@ mod tests {
             ),
             (
                 vec![frame(vec![proto_query::ReduceManyResult {
-                    range: 0,
+                    range_index: 0,
                     ..group.clone()
                 }])],
                 "invalid result shape",
@@ -4554,7 +4554,7 @@ mod tests {
             // The right number of results, but groups as well.
             (
                 vec![frame(vec![proto_query::ReduceManyResult {
-                    range: 0,
+                    range_index: 0,
                     results: count_many_frame(&[0], 1).results[0].results.clone(),
                     ..group.clone()
                 }])],
@@ -4583,7 +4583,7 @@ mod tests {
                 vec![frame(vec![
                     count_many_frame(&[0], 1).results[0].clone(),
                     proto_query::ReduceManyResult {
-                        range: 1,
+                        range_index: 1,
                         groups: vec![proto_query::RangeReduceGroup::default()],
                         ..Default::default()
                     },
@@ -4820,10 +4820,10 @@ mod tests {
 
     #[test]
     fn reduce_many_checks_the_range_count_and_params_indexes() {
-        let range = |params| ReduceRangeSpec {
+        let range = |params| ReduceManyRange {
             start: Bytes::new(),
             end: Bytes::new(),
-            params,
+            params_index: params,
         };
         let message = |result: Result<Arc<[ReduceManyShape]>, ClientError>| match result {
             Err(ClientError::WireFormat(message)) => message,
@@ -4961,7 +4961,7 @@ mod tests {
                     "/store.query.v1.Service/RangeMany" => proto_query::RangeManyFrame {
                         results: (0..range_count)
                             .map(|range| proto_query::RangeManyResult {
-                                range: u32::try_from(range).unwrap(),
+                                range_index: u32::try_from(range).unwrap(),
                                 ..Default::default()
                             })
                             .collect(),
@@ -5069,8 +5069,8 @@ mod tests {
     }
 
     /// `count` copies of the range `a..z`.
-    fn range_specs(count: usize) -> Vec<RangeSpec> {
-        let range = RangeSpec {
+    fn many_ranges(count: usize) -> Vec<RangeManyRange> {
+        let range = RangeManyRange {
             start: Key::from_static(b"a"),
             end: Key::from_static(b"z"),
             limit: usize::MAX,
@@ -5086,7 +5086,7 @@ mod tests {
     ) -> Result<RangeManyStream, ClientError> {
         range_many_client(&frames, "{}")
             .query()
-            .range_many(&range_specs(range_count), 10)
+            .range_many(&many_ranges(range_count), 10)
             .await
     }
 
@@ -5114,7 +5114,7 @@ mod tests {
     /// A result for `range` with one entry per key.
     fn range_many_result(range: u32, keys: &[&[u8]]) -> proto_query::RangeManyResult {
         proto_query::RangeManyResult {
-            range,
+            range_index: range,
             entries: keys
                 .iter()
                 .map(|key| exoware_proto::common::Entry {
@@ -5164,7 +5164,7 @@ mod tests {
 
         let error = range_many_client(&[range_many_frame_at(4)], "{}")
             .query()
-            .range_many_with_min_sequence_number(&range_specs(1), 10, 10)
+            .range_many_with_min_sequence_number(&many_ranges(1), 10, 10)
             .await
             .err()
             .expect("a frame must meet the requested minimum");
@@ -5196,7 +5196,7 @@ mod tests {
         let session = range_many_client(&[bad], "{}").create_session();
         // The first frame is checked while the stream opens.
         let error = session
-            .range_many(&range_specs(1), 10)
+            .range_many(&many_ranges(1), 10)
             .await
             .err()
             .expect("a bad first frame fails the open");
@@ -5204,7 +5204,7 @@ mod tests {
         assert_eq!(session.evaluated_sequence(), None);
 
         let session = range_many_client(&[range_many_frame_at(9)], "{}").create_session();
-        session.range_many(&range_specs(1), 10).await.unwrap();
+        session.range_many(&many_ranges(1), 10).await.unwrap();
         assert_eq!(session.evaluated_sequence(), Some(9));
     }
 
@@ -5236,7 +5236,7 @@ mod tests {
         let (client, requests) = range_many_client_with_retry(&[], "{}", retry);
         let error = client
             .query()
-            .range_many(&range_specs(1), 10)
+            .range_many(&many_ranges(1), 10)
             .await
             .err()
             .expect("a stream with no frames fails the open");
@@ -5255,7 +5255,7 @@ mod tests {
 
     /// Opens a `range_many` over `specs` whose response is one frame holding `results`.
     async fn range_many_specs_with_results(
-        specs: &[RangeSpec],
+        specs: &[RangeManyRange],
         results: Vec<proto_query::RangeManyResult>,
     ) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
         range_many_client(&[range_many_frame(results)], "{}")
@@ -5267,13 +5267,13 @@ mod tests {
     }
 
     /// A range from `start` to `end` of at most `limit` rows.
-    fn range_spec(
+    fn many_range(
         start: &'static [u8],
         end: &'static [u8],
         limit: usize,
         mode: RangeMode,
-    ) -> RangeSpec {
-        RangeSpec {
+    ) -> RangeManyRange {
+        RangeManyRange {
             start: Key::from_static(start),
             end: Key::from_static(end),
             limit,
@@ -5292,7 +5292,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_many_rejects_more_rows_than_a_range_limit() {
-        let specs = [range_spec(b"a", b"z", 1, RangeMode::Forward)];
+        let specs = [many_range(b"a", b"z", 1, RangeMode::Forward)];
         // Split across two results, so no single result exceeds the limit.
         let results = vec![
             range_many_result(0, &[b"p/a"]),
@@ -5302,7 +5302,7 @@ mod tests {
             range_many_specs_with_results(&specs, results).await,
             "limit 1",
         );
-        let specs = [range_spec(b"a", b"z", 0, RangeMode::Forward)];
+        let specs = [many_range(b"a", b"z", 0, RangeMode::Forward)];
         let results = vec![range_many_result(0, &[b"p/a"])];
         assert_wire_error(
             range_many_specs_with_results(&specs, results).await,
@@ -5312,7 +5312,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_many_rejects_a_result_after_an_empty_report() {
-        let specs = range_specs(1);
+        let specs = many_ranges(1);
         for results in [
             vec![range_many_result(0, &[]), range_many_result(0, &[])],
             vec![range_many_result(0, &[]), range_many_result(0, &[b"p/a"])],
@@ -5327,7 +5327,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_many_rejects_keys_outside_a_range() {
-        let specs = [range_spec(b"c", b"m", usize::MAX, RangeMode::Forward)];
+        let specs = [many_range(b"c", b"m", usize::MAX, RangeMode::Forward)];
         for key in [b"p/b".as_slice(), b"p/n", b"p/mm"] {
             assert_wire_error(
                 range_many_specs_with_results(&specs, vec![range_many_result(0, &[key])]).await,
@@ -5341,7 +5341,7 @@ mod tests {
                 .unwrap();
         assert_eq!(rows[0].len(), 2);
         // An empty end is unbounded above.
-        let specs = [range_spec(b"c", b"", usize::MAX, RangeMode::Reverse)];
+        let specs = [many_range(b"c", b"", usize::MAX, RangeMode::Reverse)];
         let rows = range_many_specs_with_results(
             &specs,
             vec![range_many_result(0, &[b"p/\xff\xff", b"p/c"])],
@@ -5357,7 +5357,7 @@ mod tests {
         // before it, so the longest key the server can return is still inside the range.
         let prefix = StoreKeyPrefix::new("p/").unwrap();
         let longest = vec![0xff; prefix.max_logical_key_len()];
-        let specs = [RangeSpec {
+        let specs = [RangeManyRange {
             start: Key::from_static(b"a"),
             end: Key::from(vec![0xff; limits::MAX_KEY_LEN + 1]),
             limit: usize::MAX,
@@ -5372,8 +5372,8 @@ mod tests {
 
     #[tokio::test]
     async fn range_many_rejects_keys_out_of_a_range_order() {
-        let forward = [range_spec(b"a", b"z", usize::MAX, RangeMode::Forward)];
-        let reverse = [range_spec(b"a", b"z", usize::MAX, RangeMode::Reverse)];
+        let forward = [many_range(b"a", b"z", usize::MAX, RangeMode::Forward)];
+        let reverse = [many_range(b"a", b"z", usize::MAX, RangeMode::Reverse)];
         for (specs, keys) in [
             (&forward, [b"p/b".as_slice(), b"p/a"]),
             (&forward, [b"p/a", b"p/a"]),
@@ -5420,7 +5420,7 @@ mod tests {
         }
         let zero_batch = range_many_client(&[], "{}")
             .query()
-            .range_many(&range_specs(1), 0)
+            .range_many(&many_ranges(1), 0)
             .await;
         assert!(matches!(
             zero_batch,
@@ -5433,7 +5433,7 @@ mod tests {
         let end = r#"{"error":{"code":"internal","message":"cursor failed"}}"#;
         let stream = range_many_client(&[range_many_frame_at(7)], end)
             .query()
-            .range_many(&range_specs(1), 10)
+            .range_many(&many_ranges(1), 10)
             .await
             .unwrap();
         // The first frame held every range's rows, and the error still wins.
@@ -5877,7 +5877,7 @@ mod tests {
         let range_many_session = client.create_session();
         let _stream = range_many_session
             .range_many(
-                &[RangeSpec {
+                &[RangeManyRange {
                     start,
                     end,
                     limit: 1,
@@ -5954,7 +5954,7 @@ mod tests {
             .range_reduce_stream_with_min_sequence_number(&start, &end, &reduction, 0)
             .await
             .unwrap();
-        let ranges = [RangeSpec {
+        let ranges = [RangeManyRange {
             start: start.clone(),
             end: end.clone(),
             limit: 1,

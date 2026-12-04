@@ -2,12 +2,12 @@ import { create, toBinary } from '@bufbuild/protobuf';
 import { encodeEnvelope } from '@connectrpc/connect/protocol';
 import { StoreClient } from '../src/client';
 import { RangeManyFrameSchema, type RangeManyFrame } from '../src/gen/ts/store/v1/query_pb';
-import { PrefixedStoreClient, RangeMode, StoreKeyPrefix, type RangeSpec } from '../src/store';
+import { PrefixedStoreClient, RangeMode, StoreKeyPrefix, type RangeManyRange } from '../src/store';
 
 const key = new Uint8Array([3]);
 
 function frame(range: number, sequenceNumber: bigint = 7n): RangeManyFrame {
-    return create(RangeManyFrameSchema, { results: [{ range, entries: [] }], detail: { sequenceNumber } });
+    return create(RangeManyFrameSchema, { results: [{ rangeIndex: range, entries: [] }], detail: { sequenceNumber } });
 }
 
 /** A RangeMany response of `frames`, ending cleanly or with error `code`. `open` leaves the body unfinished. */
@@ -90,7 +90,7 @@ test('rangeMany cancels the request when it rejects a frame', async () => {
 function rows(...results: Array<[number, number[][]]>): RangeManyFrame {
     return create(RangeManyFrameSchema, {
         results: results.map(([range, keys]) => ({
-            range,
+            rangeIndex: range,
             entries: keys.map((k) => ({ key: new Uint8Array(k), value: new Uint8Array([1]) })),
         })),
         detail: { sequenceNumber: 7n },
@@ -98,7 +98,7 @@ function rows(...results: Array<[number, number[][]]>): RangeManyFrame {
 }
 
 /** Reads `ranges`, with keys under `prefix`, from a response of `frames`. */
-async function rangeManyWith(ranges: RangeSpec[], frames: RangeManyFrame[], prefix?: StoreKeyPrefix) {
+async function rangeManyWith(ranges: RangeManyRange[], frames: RangeManyFrame[], prefix?: StoreKeyPrefix) {
     const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => response(frames));
     try {
         const client = new StoreClient('http://range-many.test', {
@@ -112,9 +112,9 @@ async function rangeManyWith(ranges: RangeSpec[], frames: RangeManyFrame[], pref
     }
 }
 
-const oneToNine: RangeSpec = { start: new Uint8Array([1]), end: new Uint8Array([9]) };
+const oneToNine: RangeManyRange = { start: new Uint8Array([1]), end: new Uint8Array([9]) };
 
-test.each<[string, RangeSpec[], RangeManyFrame[], string]>([
+test.each<[string, RangeManyRange[], RangeManyFrame[], string]>([
     ['more rows than its limit', [{ ...oneToNine, limit: 1 }], [rows([0, [[2]]], [0, [[3]]])], 'limit 1'],
     ['a second empty report', [oneToNine], [rows([0, []], [0, []])], 'range 0'],
     ['rows after an empty report', [oneToNine], [rows([0, []]), rows([0, [[2]]])], 'range 0'],
@@ -130,7 +130,7 @@ test.each<[string, RangeSpec[], RangeManyFrame[], string]>([
 
 test('rangeMany checks bounds and order on logical keys under a prefix', async () => {
     const prefix = new StoreKeyPrefix(new Uint8Array([5]));
-    const ranges: RangeSpec[] = [oneToNine, { start: new Uint8Array([1]), mode: RangeMode.REVERSE }];
+    const ranges: RangeManyRange[] = [oneToNine, { start: new Uint8Array([1]), mode: RangeMode.REVERSE }];
     const result = await rangeManyWith(ranges, [rows([0, [[5, 1], [5, 9]]], [1, [[5, 255, 255], [5, 1]]])], prefix);
     expect(result.results.map((range) => range.map(({ key }) => Array.from(key)))).toEqual([[[1], [9]], [[255, 255], [1]]]);
     await expect(rangeManyWith([oneToNine], [rows([0, [[5, 9, 1]]])], prefix)).rejects.toThrow('outside range 0');
