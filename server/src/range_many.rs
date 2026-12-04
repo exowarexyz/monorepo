@@ -200,10 +200,10 @@ impl Frame {
     fn push(&mut self, range: u32, entry: Option<Entry>, bytes: usize) {
         self.budget.add(bytes);
         let result = match self.results.last_mut() {
-            Some(result) if result.range == range => result,
+            Some(result) if result.range_index == range => result,
             _ => {
                 self.results.push(RangeManyResult {
-                    range,
+                    range_index: range,
                     ..Default::default()
                 });
                 self.results.last_mut().expect("just pushed")
@@ -338,7 +338,7 @@ mod tests {
         let mut out: HashMap<u32, Vec<String>> = HashMap::new();
         for frame in frames {
             for result in &frame.as_ref().expect("frame").results {
-                let rows = out.entry(result.range).or_default();
+                let rows = out.entry(result.range_index).or_default();
                 rows.extend(
                     result
                         .entries
@@ -370,7 +370,7 @@ mod tests {
         let empty_reports = frames
             .iter()
             .flat_map(|frame| &frame.as_ref().unwrap().results)
-            .filter(|result| result.range == 1)
+            .filter(|result| result.range_index == 1)
             .map(|result| result.entries.len())
             .collect::<Vec<_>>();
         assert_eq!(empty_reports, [0]);
@@ -442,7 +442,7 @@ mod tests {
         let results = frames
             .iter()
             .flat_map(|frame| &frame.as_ref().unwrap().results)
-            .map(|result| (result.range, result.entries.len()))
+            .map(|result| (result.range_index, result.entries.len()))
             .collect::<Vec<_>>();
         assert_eq!(frames.len(), 2);
         assert_eq!(results, [(0, 1), (1, 0)]);

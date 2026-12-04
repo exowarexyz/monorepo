@@ -20,7 +20,7 @@ use commonware_storage::merkle::{
     hasher::Hasher as MerkleHasher, mem::Mem, Family, Location, Position,
 };
 use exoware_sdk::{
-    keys::Key, limits::MAX_RANGE_MANY_RANGES, PrefixedStoreClient, RangeMode, RangeSpec,
+    keys::Key, limits::MAX_RANGE_MANY_RANGES, PrefixedStoreClient, RangeManyRange, RangeMode,
     ReadSession,
 };
 use std::sync::Mutex;
@@ -247,7 +247,7 @@ where
     let ranges = keys
         .iter()
         .map(|key| {
-            Ok(RangeSpec {
+            Ok(RangeManyRange {
                 start: encode_update_key(key.as_ref(), Location::<F>::new(0))?,
                 end: encode_update_key(key.as_ref(), tip)?,
                 limit: 1,

@@ -787,7 +787,7 @@ where
             .into_iter()
             .zip(request.ranges.iter())
             .map(|(scan, range)| Reduction {
-                plan: range.params as usize,
+                plan: range.params_index as usize,
                 scan,
             })
             .collect();
@@ -2695,7 +2695,7 @@ mod tests {
     /// An encoded RangeMany request for one unbounded range.
     fn range_many_request_bytes(limit: Option<u32>, min_sequence_number: Option<u64>) -> Vec<u8> {
         exoware_proto::query::RangeManyRequest {
-            ranges: vec![exoware_proto::query::RangeSpec {
+            ranges: vec![exoware_proto::query::RangeManyRange {
                 limit,
                 ..Default::default()
             }],
@@ -3787,7 +3787,7 @@ mod tests {
         );
         let connect = QueryConnect::new(QueryState::new(engine));
         let range = |start: &[u8], end: &[u8], limit: Option<u32>, reverse: bool| {
-            exoware_proto::query::RangeSpec {
+            exoware_proto::query::RangeManyRange {
                 start: Bytes::copy_from_slice(start),
                 end: Bytes::copy_from_slice(end),
                 limit,
@@ -3825,8 +3825,8 @@ mod tests {
                 .sum();
             assert!(units <= 2, "frame holds {units} rows");
             for result in &frame.results {
-                reports[result.range as usize] += 1;
-                rows[result.range as usize]
+                reports[result.range_index as usize] += 1;
+                rows[result.range_index as usize]
                     .extend(result.entries.iter().map(|entry| entry.key.as_slice()));
             }
         }
@@ -3852,10 +3852,10 @@ mod tests {
         let connect = QueryConnect::new(
             QueryState::new(engine.clone()).with_reduce_many_concurrency(NonZeroUsize::MAX),
         );
-        let range = |start: &[u8], end: &[u8], params| exoware_proto::query::ReduceRangeSpec {
+        let range = |start: &[u8], end: &[u8], params| exoware_proto::query::ReduceManyRange {
             start: Bytes::copy_from_slice(start),
             end: Bytes::copy_from_slice(end),
-            params,
+            params_index: params,
             ..Default::default()
         };
         // The second params counts twice, so each result shows which params it used.
@@ -3895,7 +3895,7 @@ mod tests {
                     .into_iter()
                     .map(|result| result.value)
                     .collect::<Vec<_>>();
-                counts.push((result.range, values));
+                counts.push((result.range_index, values));
             }
         }
         let count = |n| Some(KvReducedValue::UInt64(n));
@@ -3927,8 +3927,8 @@ mod tests {
             params: vec![count_all_params(), sum_without_expr],
             ranges: vec![
                 Default::default(),
-                exoware_proto::query::ReduceRangeSpec {
-                    params: 1,
+                exoware_proto::query::ReduceManyRange {
+                    params_index: 1,
                     ..Default::default()
                 },
             ],

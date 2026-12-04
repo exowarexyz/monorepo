@@ -20,7 +20,7 @@ message Detail {
   map<string, google.protobuf.Value> extra = 2;
 }
 
-// Default when `RangeRequest.mode` or `RangeSpec.mode` is unset (proto3
+// Default when `RangeRequest.mode` or `RangeManyRange.mode` is unset (proto3
 // implicit enum).
 enum TraversalMode {
   TRAVERSAL_MODE_FORWARD = 0;
@@ -433,7 +433,7 @@ message RangeFrame {
 
 // One range of a RangeMany request. Its fields mean what they mean in
 // `RangeRequest`.
-message RangeSpec {
+message RangeManyRange {
   // Lower bound of the range, inclusive.
   bytes start = 1 [(buf.validate.field).bytes.max_len = 254];
   // Upper bound of the range, inclusive. Empty means unbounded above.
@@ -447,7 +447,7 @@ message RangeSpec {
 // RangeMany reads several ranges at one sequence number.
 message RangeManyRequest {
   // The ranges to read. Results name them by their index here.
-  repeated RangeSpec ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
+  repeated RangeManyRange ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
   // Optional freshness gate. See service-level comment.
   optional uint64 min_sequence_number = 2;
   // Most rows per frame across all ranges. An empty range's report counts as
@@ -459,7 +459,7 @@ message RangeManyRequest {
 // Rows read from one range of a RangeMany request.
 message RangeManyResult {
   // Index of the range in `RangeManyRequest.ranges`.
-  uint32 range = 1;
+  uint32 range_index = 1;
   // Rows of the range, in its traversal order.
   repeated common.kv.v1.Entry entries = 2;
 }
@@ -489,15 +489,29 @@ message ReduceRequest {
   optional uint64 min_sequence_number = 4;
 }
 
+// A frame from a Reduce RPC. Scalar reductions return exactly one frame.
+// Grouped reductions emit each final group exactly once across batches.
+// An empty grouped reduction returns one frame containing only `detail`.
+message ReduceResponse {
+  // Scalar reducer results (one per `ReduceParams.reducers` entry). Populated
+  // only when `group_by` is empty.
+  repeated RangeReduceResult results = 1;
+  // Per-group reducer results. Populated only when `group_by` is non-empty.
+  repeated RangeReduceGroup groups = 2;
+  // Query sequence and server-defined metadata for this reduction.
+  // Present on every frame, including reductions over empty input.
+  Detail detail = 3;
+}
+
 // One range of a ReduceMany request. `start` and `end` mean what they mean in
 // `ReduceRequest`.
-message ReduceRangeSpec {
+message ReduceManyRange {
   // Lower bound of the range, inclusive.
   bytes start = 1 [(buf.validate.field).bytes.max_len = 254];
   // Upper bound of the range, inclusive. Empty means unbounded above.
   bytes end = 2 [(buf.validate.field).bytes.max_len = 254];
   // Index of the params in `ReduceManyRequest.params` to reduce this range with.
-  uint32 params = 3;
+  uint32 params_index = 3;
 }
 
 // ReduceMany runs one reduction per range, all at one sequence number. Several
@@ -507,7 +521,7 @@ message ReduceManyRequest {
   // What to compute. Ranges name an entry by its index here.
   repeated ReduceParams params = 1 [(buf.validate.field).repeated.min_items = 1];
   // The ranges to reduce. Results name them by their index here.
-  repeated ReduceRangeSpec ranges = 2 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
+  repeated ReduceManyRange ranges = 2 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
   // Optional freshness gate. See service-level comment.
   optional uint64 min_sequence_number = 3;
 }
@@ -515,7 +529,7 @@ message ReduceManyRequest {
 // Results of one range of a ReduceMany request.
 message ReduceManyResult {
   // Index of the range in `ReduceManyRequest.ranges`.
-  uint32 range = 1;
+  uint32 range_index = 1;
   // Scalar reducer results, one per reducer of the range's params. Set only
   // when the params have no `group_by`.
   repeated RangeReduceResult results = 2;
@@ -539,18 +553,4 @@ message ReduceManyFrame {
   // Present on every frame, with the same sequence number. `extra` may be
   // empty.
   Detail detail = 2;
-}
-
-// A frame from a Reduce RPC. Scalar reductions return exactly one frame.
-// Grouped reductions emit each final group exactly once across batches.
-// An empty grouped reduction returns one frame containing only `detail`.
-message ReduceResponse {
-  // Scalar reducer results (one per `ReduceParams.reducers` entry). Populated
-  // only when `group_by` is empty.
-  repeated RangeReduceResult results = 1;
-  // Per-group reducer results. Populated only when `group_by` is non-empty.
-  repeated RangeReduceGroup groups = 2;
-  // Query sequence and server-defined metadata for this reduction.
-  // Present on every frame, including reductions over empty input.
-  Detail detail = 3;
 }

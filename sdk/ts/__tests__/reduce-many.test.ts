@@ -12,35 +12,35 @@ import {
 } from '../src/gen/ts/store/v1/query_pb';
 import { Code } from '@connectrpc/connect';
 import { MAX_REDUCE_MANY_RANGES } from '../src/limits';
-import { PrefixedStoreClient, ReadSession, StoreKeyPrefix, type ReduceRangeSpec } from '../src/store';
+import { PrefixedStoreClient, ReadSession, StoreKeyPrefix, type ReduceManyRange } from '../src/store';
 
 const count = create(ReduceParamsSchema, { reducers: [{ op: RangeReduceOp.COUNT_ALL }] });
 const countByKey = create(ReduceParamsSchema, {
     reducers: [{ op: RangeReduceOp.COUNT_ALL }],
     groupBy: [{ expr: { case: 'field', value: { field: { case: 'key', value: { byteOffset: 1 } } } } }],
 });
-const ranges: ReduceRangeSpec[] = [
-    { start: new Uint8Array([1]), end: new Uint8Array([2]), params: 0 },
-    { start: new Uint8Array([3]), params: 1 },
+const ranges: ReduceManyRange[] = [
+    { start: new Uint8Array([1]), end: new Uint8Array([2]), paramsIndex: 0 },
+    { start: new Uint8Array([3]), paramsIndex: 1 },
 ];
 
 type ResultInit = MessageInitShape<typeof ReduceManyResultSchema>;
 
 function scalar(range: number): ResultInit {
-    return { range, results: [{ value: { value: { case: 'uint64Value' as const, value: 3n } } }] };
+    return { rangeIndex: range, results: [{ value: { value: { case: 'uint64Value' as const, value: 3n } } }] };
 }
 
 /** A result with the right scalar results, and groups it must not have. */
 function scalarWithGroups(range: number): ResultInit {
     return {
-        range,
+        rangeIndex: range,
         results: [{ value: { value: { case: 'uint64Value' as const, value: 3n } } }],
         groups: [{ groupValuesPresent: [false], results: [{}] }],
     };
 }
 
 function grouped(range: number): ResultInit {
-    return { range, groups: [{ groupValuesPresent: [false], results: [{}] }] };
+    return { rangeIndex: range, groups: [{ groupValuesPresent: [false], results: [{}] }] };
 }
 
 function frame(results: ResultInit[], sequenceNumber = 9n): ReduceManyFrame {
@@ -78,8 +78,8 @@ test('rangeReduceMany prefixes each params once, sends the session floor and obs
         value: { field: { case: 'key', value: { byteOffset: 3 } } },
     });
     const [first, second] = received!.ranges;
-    expect([Array.from(first.start), Array.from(first.end), first.params]).toEqual([[7, 7, 1], [7, 7, 2], 0]);
-    expect([Array.from(second.start), second.params]).toEqual([[7, 7, 3], 1]);
+    expect([Array.from(first.start), Array.from(first.end), first.paramsIndex]).toEqual([[7, 7, 1], [7, 7, 2], 0]);
+    expect([Array.from(second.start), second.paramsIndex]).toEqual([[7, 7, 3], 1]);
     // An absent end becomes the prefix's largest key, so it stays inside the prefix.
     expect(Array.from(second.end.subarray(0, 2))).toEqual([7, 7]);
     expect(second.end.subarray(2).every((byte) => byte === 0xff)).toBe(true);
@@ -91,22 +91,22 @@ test.each([
     ['a range outside the request', [scalar(0), grouped(2)], 'names range 2'],
     ['groups on a scalar range', [grouped(0)], 'invalid result shape'],
     ['groups beside the results of a scalar range', [scalarWithGroups(0)], 'invalid result shape'],
-    ['a group without its key slot and value', [scalar(0), { range: 1, groups: [{}] }], 'a group of an invalid shape'],
+    ['a group without its key slot and value', [scalar(0), { rangeIndex: 1, groups: [{}] }], 'a group of an invalid shape'],
     ['scalar results on a grouped range', [scalar(0), scalar(1)], 'returned scalar results'],
     ['a missing range', [scalar(0)], 'after 1 of 2 ranges'],
     [
         'a present key slot without its value',
-        [scalar(0), { range: 1, groups: [{ groupValuesPresent: [true], results: [{}] }] }],
+        [scalar(0), { rangeIndex: 1, groups: [{ groupValuesPresent: [true], results: [{}] }] }],
         'a group of an invalid shape',
     ],
     [
         'a key value without a present slot',
-        [scalar(0), { range: 1, groups: [{ groupValues: [{}], groupValuesPresent: [false], results: [{}] }] }],
+        [scalar(0), { rangeIndex: 1, groups: [{ groupValues: [{}], groupValuesPresent: [false], results: [{}] }] }],
         'a group of an invalid shape',
     ],
-    ['a second report of no groups', [scalar(0), { range: 1 }, { range: 1 }], 'reported no groups'],
-    ['groups after a report of no groups', [scalar(0), { range: 1 }, grouped(1)], 'reported no groups'],
-    ['a report of no groups after groups', [scalar(0), grouped(1), { range: 1 }], 'reported no groups'],
+    ['a second report of no groups', [scalar(0), { rangeIndex: 1 }, { rangeIndex: 1 }], 'reported no groups'],
+    ['groups after a report of no groups', [scalar(0), { rangeIndex: 1 }, grouped(1)], 'reported no groups'],
+    ['a report of no groups after groups', [scalar(0), grouped(1), { rangeIndex: 1 }], 'reported no groups'],
 ])('rangeReduceMany rejects %s', async (_name, results, message) => {
     const client = clientWithReduceMany(async function* () {
         yield frame(results);
@@ -117,17 +117,17 @@ test.each([
 });
 
 test.each([
-    ['a range naming missing params', [count], [{ params: 1 }], 'names params 1'],
-    ['no params', [], [{ params: 0 }], 'names params 0, but only 0 were given'],
+    ['a range naming missing params', [count], [{ paramsIndex: 1 }], 'names params 1'],
+    ['no params', [], [{ paramsIndex: 0 }], 'names params 0, but only 0 were given'],
     ['no ranges', [count], [], 'between 1 and 4096 ranges'],
-    ['too many ranges', [count], new Array(MAX_REDUCE_MANY_RANGES + 1).fill({ params: 0 }), 'got 4097'],
+    ['too many ranges', [count], new Array(MAX_REDUCE_MANY_RANGES + 1).fill({ paramsIndex: 0 }), 'got 4097'],
     // A slot the caller never set must not be sent as an empty entry.
-    ['a ranges list with an unset slot', [count], Object.assign(new Array(2), [{ params: 0 }]), 'ranges[1] is missing'],
-    ['a params list with an unset slot', Object.assign(new Array(2), [count]), [{ params: 0 }], 'params[1] is missing'],
+    ['a ranges list with an unset slot', [count], Object.assign(new Array(2), [{ paramsIndex: 0 }]), 'ranges[1] is missing'],
+    ['a params list with an unset slot', Object.assign(new Array(2), [count]), [{ paramsIndex: 0 }], 'params[1] is missing'],
 ])('rangeReduceMany rejects %s before sending', async (_name, params, specs, message) => {
     const reduceMany = jest.fn();
     const client = clientWithReduceMany(reduceMany);
-    const call = drain(new PrefixedStoreClient(client).rangeReduceMany(params, specs as ReduceRangeSpec[]));
+    const call = drain(new PrefixedStoreClient(client).rangeReduceMany(params, specs as ReduceManyRange[]));
     await expect(call).rejects.toThrow(RangeError);
     await expect(call).rejects.toThrow(message);
     expect(reduceMany).not.toHaveBeenCalled();
@@ -256,7 +256,7 @@ test('rangeReduceMany resends the bounds it first sent when the caller reuses a 
             useBinaryFormat: true,
             retry: { maxAttempts: 3, initialBackoffMs: 0, maxBackoffMs: 0 },
         });
-        const sent = [{ start, end: new Uint8Array([9]), params: 0 }];
+        const sent = [{ start, end: new Uint8Array([9]), paramsIndex: 0 }];
         const frames = await drain(new PrefixedStoreClient(client).rangeReduceMany([count], sent));
         expect(frames).toEqual([frame([scalar(0)])]);
         expect(requests).toHaveLength(2);

@@ -19,10 +19,10 @@ const SDK_BYTES_FIELDS: &[&str] = &[
     ".store.query.v1.KvPredicateConstraint.FixedSizeBinaryIn.values",
     ".store.query.v1.GetResponse.value",
     ".store.query.v1.GetManyEntry.value",
-    ".store.query.v1.RangeSpec.start",
-    ".store.query.v1.RangeSpec.end",
-    ".store.query.v1.ReduceRangeSpec.start",
-    ".store.query.v1.ReduceRangeSpec.end",
+    ".store.query.v1.RangeManyRange.start",
+    ".store.query.v1.RangeManyRange.end",
+    ".store.query.v1.ReduceManyRange.start",
+    ".store.query.v1.ReduceManyRange.end",
 ];
 
 fn main() {

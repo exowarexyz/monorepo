@@ -295,7 +295,7 @@ impl Service for Store {
                 .iter()
                 .enumerate()
                 .map(|(index, range)| RangeManyResult {
-                    range: index as u32,
+                    range_index: index as u32,
                     entries: rows_in(
                         &state.rows,
                         &range.start,

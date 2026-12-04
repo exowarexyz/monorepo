@@ -51,7 +51,7 @@ use exoware_sdk::{
         KvReducedValue,
     },
     limits::MAX_REDUCE_MANY_RANGES,
-    PrefixedStoreClient, ReadSession, ReduceRangeSpec,
+    PrefixedStoreClient, ReadSession, ReduceManyRange,
 };
 use futures::{stream::BoxStream, StreamExt, TryStreamExt};
 use std::{
@@ -948,8 +948,8 @@ pub(crate) fn cast_scalar_value(
 struct PlannedReduceMany {
     /// The jobs whose params the request sends, in that order.
     jobs: Vec<Arc<CombinedAggregateJob>>,
-    /// The request's ranges. Each one's `params` indexes `jobs`.
-    ranges: Vec<ReduceRangeSpec>,
+    /// The request's ranges. Each one's `params_index` indexes `jobs`.
+    ranges: Vec<ReduceManyRange>,
 }
 
 /// Puts every job's ranges, in job and then range order, into ReduceMany requests of at most
@@ -979,10 +979,10 @@ fn reduce_many_requests(
                 request.jobs.push(job.clone());
                 request.jobs.len() - 1
             });
-            request.ranges.push(ReduceRangeSpec {
+            request.ranges.push(ReduceManyRange {
                 start: range.start.clone(),
                 end: range.end.clone(),
-                params,
+                params_index: params,
             });
         }
     }
@@ -1006,7 +1006,7 @@ async fn execute_reduce_many(
         request
             .ranges
             .iter()
-            .map(|range| range.params)
+            .map(|range| range.params_index)
             .collect::<Vec<_>>(),
     );
     let jobs = Arc::new(request.jobs);
@@ -1057,7 +1057,7 @@ async fn execute_reduce_many(
                 // Consecutive results of one job are decoded as one batch. The grouped final
                 // aggregate merges rows one at a time in order, so a grouped batch is always
                 // handed on whole.
-                let job_of = |index: usize| range_jobs[results[index].range as usize];
+                let job_of = |index: usize| range_jobs[results[index].range_index as usize];
                 let end = (start + 1..results.len())
                     .find(|&index| job_of(index) != job_of(start))
                     .unwrap_or(results.len());
@@ -2430,7 +2430,7 @@ mod tests {
                         .iter()
                         .map(|range| {
                             (
-                                request.jobs[range.params].job.request.reducers.len(),
+                                request.jobs[range.params_index].job.request.reducers.len(),
                                 range.start[0],
                             )
                         })
@@ -5720,7 +5720,7 @@ mod tests {
             });
             let frame = exoware_sdk::query::ReduceManyFrame {
                 results: vec![exoware_sdk::query::ReduceManyResult {
-                    range,
+                    range_index: range,
                     groups,
                     ..Default::default()
                 }],
@@ -5764,7 +5764,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 starts.iter().map(|start| &start[..]).collect::<Vec<_>>()
             );
-            assert!(ranges.iter().all(|range| range.params == 0));
+            assert!(ranges.iter().all(|range| range.params_index == 0));
         }
 
         // Results reach the session and the final aggregate before the response ends.
@@ -5815,7 +5815,7 @@ mod tests {
                 requests[0]
                     .ranges
                     .iter()
-                    .map(|range| (&range.start[..], range.params))
+                    .map(|range| (&range.start[..], range.params_index))
                     .collect::<Vec<_>>(),
                 [
                     (&starts[0][..], 0),
