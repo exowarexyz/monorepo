@@ -45,3 +45,7 @@ path = "src/main.rs"
 [[bench]]
 name = "ingest"
 harness = false
+
+[[bench]]
+name = "range_many"
+harness = false

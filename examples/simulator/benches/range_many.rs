@@ -1,6 +1,8 @@
-//! Timing for RangeMany requests of one-row ranges through the simulator. Ignored by default.
-//! Run with `cargo test --release -p exoware-simulator --test range_many_timing -- --ignored
-//! --nocapture` and compare the printed times across commits.
+//! Timing for RangeMany requests of one-row ranges through the simulator.
+//!
+//! Run with `cargo bench -p exoware-simulator --bench range_many` and compare the printed
+//! times across commits. `BENCH_WORKER_THREADS` sets the runtime's worker threads, shared by
+//! the client and the simulator, 8 by default.
 
 use bytes::Bytes;
 use exoware_sdk::{PrefixedStoreClient, RangeManyRange, RangeMode, RetryConfig, StoreClient};
@@ -32,9 +34,22 @@ async fn request(client: PrefixedStoreClient, ranges: Vec<RangeManyRange>) {
     assert!(rows.iter().all(|rows| rows.len() == 1));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "timing, run by hand"]
-async fn range_many_one_row_ranges() {
+fn main() {
+    let worker_threads = match std::env::var("BENCH_WORKER_THREADS") {
+        Ok(raw) => raw
+            .parse()
+            .unwrap_or_else(|_| panic!("BENCH_WORKER_THREADS must be a number, not {raw}")),
+        Err(_) => 8,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    runtime.block_on(run());
+}
+
+async fn run() {
     let (_task, url) = exoware_simulator::open_temp().await.expect("open_temp");
     let client = StoreClient::builder()
         .url(&url)

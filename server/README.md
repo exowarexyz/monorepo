@@ -128,6 +128,13 @@ row whatever its byte budget, so one request can hold that many rows of up to
 backend whose reads wait on storage, since a request of one-row ranges takes
 about its range count divided by this number of reads in a row.
 
+On a multi-thread tokio runtime, each read in flight runs in its own task, so a
+backend whose reads use CPU spreads one request over cores as separate Range
+requests would. One request can then use as many cores as it has reads in
+flight, so a cap on concurrent requests no longer caps CPU, and raising the
+number above also raises the CPU one request can use. On other runtimes, and
+for a request with one range, reads run on the request's task.
+
 ### Reduce memory
 
 The Reduce RPC uses DataFusion aggregation. By default, group state stays in
@@ -143,12 +150,6 @@ no longer caps either. Change the number with
 [QueryState::with_reduce_many_concurrency](src/connect.rs). On other runtimes,
 and for a request with one range, reductions run one after another on the
 request's task.
-
-Likewise, a RangeMany request runs each of its pulls in flight in its own task,
-up to 64 at once, so a backend whose pulls use CPU spreads one request over
-cores as separate Range requests would. Change the number with
-[QueryState::with_range_many_concurrency](src/connect.rs). On other runtimes,
-and for a request with one range, pulls run on the request's task.
 
 Input stays outside the pool. Each running reduction reads cursor pages and
 builds input batches of at most 16 MiB each, as one Reduce does, so a
