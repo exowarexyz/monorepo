@@ -174,7 +174,7 @@ async fn measure<C, Fut>(
         call(client).await;
         times.push(start.elapsed());
         let calls = query.take_calls();
-        queries.push(calls.get + calls.get_many + calls.range);
+        queries.push(calls.get + calls.get_many + calls.range + calls.range_many);
     }
     times.sort();
     queries.sort();

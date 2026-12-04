@@ -562,9 +562,8 @@ where
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
         // Keys are independent at a fixed session and tip, so prove them together.
-        let proofs = core::try_join_bounded(keys, core::PROOF_CONCURRENCY, async |key| {
-            let result = self.key_value_proof(&session, &tip, key.as_ref()).await;
-            match result {
+        let proofs = core::try_join_bounded(keys, async |key| {
+            match self.key_value_proof(&session, &tip, key.as_ref()).await {
                 Ok(proof) => Ok(Some(proof)),
                 Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => Ok(None),
                 Err(err) => Err(err),

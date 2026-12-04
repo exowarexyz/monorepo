@@ -5,7 +5,7 @@ use crate::{
     adapter::codec::{
         decode_operation_location_key, decode_update_location, decode_watermark_location,
         encode_node_key, encode_operation_key, encode_update_key, ensure_encoded_value_size,
-        merkle_size_for_tip, op_count_for_tip, WATERMARK_PREFIX,
+        merkle_size_for_tip, op_count_for_tip, update_key_payload_len, WATERMARK_PREFIX,
     },
     decode_digest,
     error::{error_key, QmdbError},
@@ -298,15 +298,17 @@ where
 }
 
 /// Most per-key proofs one request builds at once.
-pub(crate) const PROOF_CONCURRENCY: usize = 16;
+const PROOF_CONCURRENCY: usize = 16;
 
-/// A GetMany request must name at least one key, and each key must be unique.
+/// A GetMany request must name at least one key, and each key must be unique and fit an
+/// update row. Checking length here fails a bad request before any proof starts.
 pub(crate) fn validate_get_many_keys<Q: AsRef<[u8]>>(keys: &[Q]) -> Result<(), QmdbError> {
     if keys.is_empty() {
         return Err(QmdbError::EmptyProofRequest);
     }
     let mut seen = BTreeSet::new();
     for key in keys {
+        update_key_payload_len(key.as_ref())?;
         if !seen.insert(key.as_ref()) {
             return Err(QmdbError::DuplicateRequestedKey {
                 key: error_key(key),
@@ -316,58 +318,27 @@ pub(crate) fn validate_get_many_keys<Q: AsRef<[u8]>>(keys: &[Q]) -> Result<(), Q
     Ok(())
 }
 
-/// Runs `run` on each input with at most `limit` in flight and returns the outputs in input
-/// order. A future is built only when a slot opens. On failure it returns the error a serial
-/// loop would, the earliest failing input's, once every input before it has finished, and
-/// drops the rest.
-///
-/// `StreamExt::buffered` keeps a finished output in its slot until every earlier input has
-/// finished, so one slow input stalls the rest. Here a slot frees as soon as its input does.
+/// Runs `run` on each input with at most [`PROOF_CONCURRENCY`] in flight and returns the
+/// outputs in input order. A future is built only when a slot opens, and a slot frees as soon
+/// as its input finishes, so one slow input does not hold up the rest. The first error to
+/// arrive is returned at once and the inputs still running are dropped.
 pub(crate) async fn try_join_bounded<I, T, Fut>(
     inputs: I,
-    limit: usize,
     run: impl Fn(I::Item) -> Fut,
 ) -> Result<Vec<T>, QmdbError>
 where
     I: IntoIterator,
     Fut: std::future::Future<Output = Result<T, QmdbError>>,
 {
-    use futures::StreamExt as _;
+    use futures::{StreamExt as _, TryFutureExt as _, TryStreamExt as _};
 
-    assert!(limit > 0, "try_join_bounded needs a nonzero limit");
-    let mut pending = inputs.into_iter().enumerate();
-    let mut running = futures::stream::FuturesUnordered::new();
-    let mut results: Vec<Option<Result<T, QmdbError>>> = Vec::with_capacity(pending.size_hint().0);
-    // Every input before `next_unresolved` has succeeded.
-    let mut next_unresolved = 0;
-    let mut failed = false;
-    loop {
-        // Inputs start in order, so after a failure no unstarted input can fail earlier.
-        while !failed && running.len() < limit {
-            let Some((index, input)) = pending.next() else {
-                break;
-            };
-            results.push(None);
-            let fut = run(input);
-            running.push(async move { (index, fut.await) });
-        }
-        let Some((index, result)) = running.next().await else {
-            break;
-        };
-        failed |= result.is_err();
-        results[index] = Some(result);
-        while let Some(Some(result)) = results.get(next_unresolved) {
-            if result.is_err() {
-                let error = results.swap_remove(next_unresolved).and_then(Result::err);
-                return Err(error.expect("checked above"));
-            }
-            next_unresolved += 1;
-        }
-    }
-    results
-        .into_iter()
-        .map(|result| result.expect("every input finished"))
-        .collect()
+    let mut outputs: Vec<(usize, T)> = futures::stream::iter(inputs.into_iter().enumerate())
+        .map(|(index, input)| run(input).map_ok(move |output| (index, output)))
+        .buffer_unordered(PROOF_CONCURRENCY)
+        .try_collect()
+        .await?;
+    outputs.sort_unstable_by_key(|(index, _)| *index);
+    Ok(outputs.into_iter().map(|(_, output)| output).collect())
 }
 
 pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(

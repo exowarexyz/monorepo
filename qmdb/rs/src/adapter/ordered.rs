@@ -32,7 +32,6 @@ use commonware_storage::{
 };
 use commonware_utils::range::contains_cyclic;
 use exoware_sdk::{keys::Key, PrefixedStoreClient, RangeMode, ReadSession};
-use futures::FutureExt as _;
 use std::sync::Arc;
 
 /// Maximum number of entries in one key range proof request.
@@ -969,7 +968,7 @@ where
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
         // Keys are independent at a fixed session and tip, so prove them together.
-        core::try_join_bounded(keys, core::PROOF_CONCURRENCY, async |key| {
+        core::try_join_bounded(keys, async |key| {
             match self.key_value_proof(&session, &tip, key.as_ref()).await {
                 Ok(proof) => Ok(KeyLookupProof::Hit(proof)),
                 Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => self
@@ -1047,11 +1046,10 @@ where
         .await?;
         // The walk found each entry's location, so entries skip the key lookup. The entry
         // proofs and the start proof need only the session and tip, so they run together.
-        let entries =
-            core::try_join_bounded(&active, core::PROOF_CONCURRENCY, async |(key, location)| {
-                let reads = self.proof_reads(&session, &tip, *location).await?;
-                Self::active_key_proof(&self.op_cfg, &tip, reads, key.as_slice(), *location)
-            });
+        let entries = core::try_join_bounded(&active, async |(key, location)| {
+            let reads = self.proof_reads(&session, &tip, *location).await?;
+            Self::active_key_proof(&self.op_cfg, &tip, reads, key.as_slice(), *location)
+        });
         let start_proof = async {
             // An entry's proof checks that its operation holds the walked key.
             if active
@@ -1064,10 +1062,7 @@ where
                 .await
                 .map(Some)
         };
-        // An entry error cancels the start proof. Report a start error only after all entries succeed.
-        let (entries, start_proof) =
-            futures::future::try_join(entries, start_proof.map(Ok)).await?;
-        let start_proof = start_proof?;
+        let (entries, start_proof) = futures::future::try_join(entries, start_proof).await?;
 
         Ok(KeyRangeProof {
             tip: resolved.tip,
