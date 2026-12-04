@@ -221,6 +221,7 @@ const FRAME_ROWS: usize = 256;
 ///
 /// One `RangeMany` reads the ranges together. More than [`MAX_RANGE_MANY_RANGES`] ranges go
 /// in further requests, one after another. Empty `bounds` send no request.
+#[boxed]
 pub(crate) async fn load_last_rows(
     session: &ReadSession,
     bounds: impl IntoIterator<Item = (Key, Key)>,
