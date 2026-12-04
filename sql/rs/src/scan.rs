@@ -1391,6 +1391,12 @@ async fn stream_range_scan(
                         &mut output,
                         &mut remaining,
                     )?;
+
+                    // A frame can hold this range's entries in several runs. The scan stops at
+                    // the run that meets the limit and evaluates no entry after it.
+                    if remaining == 0 {
+                        break;
+                    }
                 }
                 if output.row_count() >= flush_threshold
                     && !flush_projected_batch(tx, ctx, &mut output).await?
@@ -4699,10 +4705,51 @@ mod tests {
     /// batch held for the second meet the limit, so the scan never evaluates it.
     #[tokio::test]
     async fn limited_scan_does_not_filter_entries_read_ahead_past_its_limit() {
-        let rows = 1 + MIN_FETCH_BATCH_ROWS + 1;
-        let mut text = vec!["1"; rows];
-        *text.last_mut().unwrap() = "bad";
-        let fixture = Fixture::new(
+        let mut a = vec!["z"; 1 + MIN_FETCH_BATCH_ROWS + 1];
+        a[0] = "x";
+        let mut s = vec!["1"; a.len()];
+        *s.last_mut().unwrap() = "bad";
+        let fixture = cast_orders(a, s).await;
+        let found = values(fixture.context.datafusion(), CAST_LIMIT_2)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            range_many_and_store_requests(&fixture, CAST_LIMIT_2).await,
+            (1, 1)
+        );
+    }
+
+    /// A limited scan stops at the run of entries that meets its limit. One frame carries the
+    /// first range in two runs, around the row of the second range. The second run holds an entry
+    /// that fails its cast. The first run meets the limit, so the scan never evaluates the second.
+    #[tokio::test]
+    async fn limited_scan_does_not_filter_a_later_run_of_the_frame_that_met_its_limit() {
+        // The two ranges share a frame of one fetch batch, so each pull returns half of one.
+        let first = MIN_FETCH_BATCH_ROWS / 2 + 1;
+        let mut a = vec!["x"; first + 1];
+        *a.last_mut().unwrap() = "z";
+        let mut s = vec!["1"; a.len()];
+        s[first - 1] = "bad";
+        let fixture = cast_orders(a, s).await;
+        let found = values(fixture.context.datafusion(), CAST_LIMIT_2)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            range_many_and_store_requests(&fixture, CAST_LIMIT_2).await,
+            (1, 1)
+        );
+    }
+
+    /// A scan of groups `x` and `z` that stops at two rows whose text casts to a positive number.
+    const CAST_LIMIT_2: &str =
+        "SELECT a, b FROM orders WHERE a IN ('x', 'z') AND CAST(s AS BIGINT) > 0 LIMIT 2";
+
+    /// A table with a row for each group in `a`, numbered in order, and its text in `s`.
+    async fn cast_orders(a: Vec<&str>, s: Vec<&str>) -> Fixture {
+        let rows = a.len() as i64;
+        Fixture::new(
             vec![
                 column("a", DataType::Utf8, false),
                 column("b", DataType::Int64, false),
@@ -4711,21 +4758,12 @@ mod tests {
             &["a", "b"],
             vec![],
             vec![
-                Arc::new(StringArray::from_iter_values((0..rows).map(|row| {
-                    if row == 0 {
-                        "x"
-                    } else {
-                        "z"
-                    }
-                }))),
-                Arc::new(Int64Array::from_iter_values(0..rows as i64)),
-                Arc::new(StringArray::from(text)),
+                Arc::new(StringArray::from(a)),
+                Arc::new(Int64Array::from_iter_values(0..rows)),
+                Arc::new(StringArray::from(s)),
             ],
         )
-        .await;
-        let sql = "SELECT a, b FROM orders WHERE a IN ('x', 'z') AND CAST(s AS BIGINT) > 0 LIMIT 2";
-        let found = values(fixture.context.datafusion(), sql).await.unwrap();
-        assert_eq!(found.len(), 2);
+        .await
     }
 
     /// More ranges than one request holds go in a second request, and no range is lost at the
