@@ -19,6 +19,7 @@ use crate::{
     request::{validate_key_range, OperationLocations},
     ResolvedTip, VersionedValue,
 };
+use bytes::Bytes;
 use commonware_codec::{Codec, Copying, Decode, Encode};
 use commonware_cryptography::Hasher;
 use commonware_storage::{
@@ -500,13 +501,15 @@ where
         current::load_proof_reads::<F, H, N>(session, &self.read_cache, tip, location).await
     }
 
+    /// Current proof for `key`, given `row`, its latest update row at the tip.
     async fn key_value_proof<Q: AsRef<[u8]>>(
         &self,
         session: &ReadSession,
         tip: &CurrentTip<F, H::Digest>,
         key: Q,
+        row: Option<(Key, Bytes)>,
     ) -> Result<KeyValueProof<H::Digest, ordered::Operation<F, K, E>, N, F>, QmdbError> {
-        let location = current::locate_active_key(session, tip, key.as_ref()).await?;
+        let location = current::active_location(tip, key.as_ref(), row)?;
         let reads = self.proof_reads(session, tip, location).await?;
         Self::active_key_proof(&self.op_cfg, tip, reads, key, location)
     }
@@ -554,7 +557,8 @@ where
     ) -> Result<KeyValueProof<H::Digest, ordered::Operation<F, K, E>, N, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
-        self.key_value_proof(&session, &tip, key).await
+        let row = core::load_latest_update_row(&session, tip.tip, key.as_ref()).await?;
+        self.key_value_proof(&session, &tip, key, row).await
     }
 
     /// Verified current-state proof for a single key.
@@ -968,9 +972,12 @@ where
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
+        let rows = core::load_latest_update_rows(&session, tip.tip, keys).await?;
         // Keys are independent at a fixed session and tip, so prove them together.
-        core::try_join_bounded(keys, core::PROOF_CONCURRENCY, async |key| {
-            match self.key_value_proof(&session, &tip, key.as_ref()).await {
+        let located = keys.iter().zip(rows);
+        core::try_join_bounded(located, core::PROOF_CONCURRENCY, async |(key, row)| {
+            let proof = self.key_value_proof(&session, &tip, key.as_ref(), row);
+            match proof.await {
                 Ok(proof) => Ok(KeyLookupProof::Hit(proof)),
                 Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => self
                     .key_exclusion_proof(&session, &tip, key)

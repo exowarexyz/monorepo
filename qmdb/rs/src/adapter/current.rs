@@ -25,7 +25,7 @@ use commonware_storage::{
     merkle::{ElementPlan, Family, Graftable, Location, Position, RangePlan},
     qmdb::current::proof::{constant::OperationProof, required_chunks, OpsRootWitness, RangeProof},
 };
-use exoware_sdk::{RangeMode, ReadSession};
+use exoware_sdk::{keys::Key, RangeMode, ReadSession};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -96,17 +96,13 @@ async fn load_current_tip<F: Graftable, H: Hasher, const N: usize>(
         .collect::<Vec<_>>();
 
     // Tail chunks lie beyond the graftable prefix, so pruning cannot change
-    // their indices. Their reads can run alongside the metadata read.
+    // their indices. Their read can run alongside the metadata read.
     let leaves = op_count_for_tip(tip)?;
     let indices = required_chunks::<F, N>(leaves, leaves.as_u64(), 0, None)
         .map_err(crate::error::current_proof_error)?;
-    let load_tail = futures::future::try_join_all(indices.map(|index| async move {
-        let chunk = load_chunk_row::<F, N>(session, tip, index).await?;
-        Ok::<_, QmdbError>((index, chunk))
-    }));
     let (mut rows, tail) = futures::try_join!(
         async { Ok::<_, QmdbError>(session.get_many(&keys, keys.len()).await?.collect().await?) },
-        load_tail,
+        load_chunk_rows::<F, N>(session, tip, indices),
     )?;
 
     // A tip exists only at a published batch boundary with stored metadata,
@@ -180,18 +176,21 @@ async fn load_chunk<F: Family, D, const N: usize>(
     Ok(chunk)
 }
 
-#[boxed]
-async fn load_chunk_row<F: Family, const N: usize>(
-    session: &ReadSession,
+/// Store keys bounding every version of bitmap chunk `index` at or below `tip`.
+fn chunk_row_bounds<F: Family>(index: u64, tip: Location<F>) -> (Key, Key) {
+    (
+        encode_chunk_key(index, Location::<F>::new(0)),
+        encode_chunk_key(index, tip),
+    )
+}
+
+/// Decode bitmap chunk `index` from `row`, its latest version at or below `tip`.
+fn decode_chunk_row<F: Family, const N: usize>(
     tip: Location<F>,
     index: u64,
+    row: Option<(Key, Bytes)>,
 ) -> Result<[u8; N], QmdbError> {
-    let start = encode_chunk_key(index, Location::<F>::new(0));
-    let end = encode_chunk_key(index, tip);
-    let rows = session
-        .range_with_mode(&start, &end, 1, RangeMode::Reverse)
-        .await?;
-    let Some((_, bytes)) = rows.into_iter().next() else {
+    let Some((_, bytes)) = row else {
         return Err(QmdbError::CorruptData(format!(
             "missing bitmap chunk {index} at tip {tip}"
         )));
@@ -200,7 +199,40 @@ async fn load_chunk_row<F: Family, const N: usize>(
         .map_err(|e| QmdbError::CorruptData(format!("bitmap chunk {index} decode error: {e}")))
 }
 
-/// Bitmap chunks covering `[start, end)`.
+/// Bitmap chunk `index`, its latest version at or below `tip`.
+#[boxed]
+async fn load_chunk_row<F: Family, const N: usize>(
+    session: &ReadSession,
+    tip: Location<F>,
+    index: u64,
+) -> Result<[u8; N], QmdbError> {
+    let (start, end) = chunk_row_bounds(index, tip);
+    let rows = session
+        .range_with_mode(&start, &end, 1, RangeMode::Reverse)
+        .await?;
+    decode_chunk_row(tip, index, rows.into_iter().next())
+}
+
+/// Each of the bitmap chunks `indices` with its index, its latest version at
+/// or below `tip`, read together.
+async fn load_chunk_rows<F: Family, const N: usize>(
+    session: &ReadSession,
+    tip: Location<F>,
+    indices: impl IntoIterator<Item = u64>,
+) -> Result<Vec<(u64, [u8; N])>, QmdbError> {
+    let indices = indices.into_iter().collect::<Vec<_>>();
+    let bounds = indices.iter().map(|&index| chunk_row_bounds(index, tip));
+    let rows = core::load_last_rows(session, bounds).await?;
+    indices
+        .into_iter()
+        .zip(rows)
+        .map(|(index, row)| Ok((index, decode_chunk_row(tip, index, row)?)))
+        .collect()
+}
+
+/// Bitmap chunks covering `[start, end)`, with bits below the floor cleared.
+/// Chunks of the cached tail are not read again, and the others are read
+/// together.
 pub(crate) async fn load_chunks<F: Family, D, const N: usize>(
     session: &ReadSession,
     tip: &CurrentTip<F, D>,
@@ -209,10 +241,21 @@ pub(crate) async fn load_chunks<F: Family, D, const N: usize>(
 ) -> Result<Vec<[u8; N]>, QmdbError> {
     let first = chunk_index_for_location::<F, N>(start);
     let last = chunk_index_for_location::<F, N>(end - 1);
-    futures::future::try_join_all(
-        (first..=last).map(|index| load_chunk::<F, D, N>(session, tip, index)),
-    )
-    .await
+    let mut chunks = BTreeMap::new();
+    let mut uncached = Vec::new();
+    for index in first..=last {
+        match tip.tail.get(&index) {
+            Some(chunk) => {
+                chunks.insert(index, tail_chunk(chunk)?);
+            }
+            None => uncached.push(index),
+        }
+    }
+    for (index, mut chunk) in load_chunk_rows::<F, N>(session, tip.tip, uncached).await? {
+        clear_below_floor::<F, N>(&mut chunk, index, tip.inactivity_floor);
+        chunks.insert(index, chunk);
+    }
+    Ok(chunks.into_values().collect())
 }
 
 /// The operation row, bitmap chunks and proof nodes for a current proof of one
@@ -228,16 +271,16 @@ pub(crate) struct ProofReads<F: Family, const N: usize> {
     nodes: ProofNodes<F>,
 }
 
-/// Location of `key`'s latest update at the tip, which must hold a value.
-/// An update that holds a value below the inactivity floor contradicts the
-/// tip, so the index is corrupt.
-pub(crate) async fn locate_active_key<F: Family, D>(
-    session: &ReadSession,
+/// Location of `key`'s latest update at the tip, read from `row`, its latest
+/// update row at the tip. The update must hold a value. An update that holds
+/// a value below the inactivity floor contradicts the tip, so the index is
+/// corrupt.
+pub(crate) fn active_location<F: Family, D>(
     tip: &CurrentTip<F, D>,
     key: &[u8],
+    row: Option<(Key, Bytes)>,
 ) -> Result<Location<F>, QmdbError> {
-    let Some((row_key, row_value)) = core::load_latest_update_row(session, tip.tip, key).await?
-    else {
+    let Some((row_key, row_value)) = row else {
         return Err(QmdbError::KeyNotFound {
             tip: tip.tip.as_u64(),
             key: key.to_vec(),
