@@ -45,7 +45,7 @@ pub(crate) const PRIMARY_KEY_POINTS_MODE: &str = "primary_key_points";
 
 /// Store response surface whose metadata is described in explain output.
 pub(crate) enum QueryStatsExplainSurface {
-    /// Detail metadata attached to streamed range responses.
+    /// Streamed range responses, whose detail carries server-defined metadata.
     StreamedRange,
     /// RangeMany responses, whose detail carries no server metadata.
     RangeMany,
