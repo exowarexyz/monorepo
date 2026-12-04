@@ -6,7 +6,6 @@
 //! fewest and most store queries one call sent. Each run uses a new client, so no read is
 //! cached.
 
-#[allow(dead_code, unused_imports)]
 #[path = "../tests/common/mod.rs"]
 mod common;
 
@@ -69,7 +68,7 @@ type UnorderedSourceDb = UnorderedDb<
 /// A store whose writes are immediate and whose queries each wait `delay`.
 async fn delayed_store(delay: Duration) -> (Arc<CountingQuery>, StoreClient) {
     let (query, client, _servers) = common::counting_store().await;
-    query.set_delay(delay);
+    *query.delay.lock().unwrap() = delay;
     (query, client)
 }
 

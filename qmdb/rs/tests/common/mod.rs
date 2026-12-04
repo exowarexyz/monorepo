@@ -140,6 +140,7 @@ pub fn immutable_variable_config<C>(
 }
 
 /// Spawns a local simulator and returns a client for it.
+#[allow(dead_code)]
 pub async fn local_store_client() -> StoreClient {
     let (_task, url) = exoware_simulator::open_temp()
         .await
@@ -330,7 +331,8 @@ pub struct CountingQuery {
     /// Store requests of each kind.
     pub calls: std::sync::Mutex<StoreCalls>,
     overlap: std::sync::Mutex<Option<OverlapGate>>,
-    delay: std::sync::Mutex<std::time::Duration>,
+    /// Wait before answering each query.
+    pub delay: std::sync::Mutex<std::time::Duration>,
 }
 
 /// Store requests served by a [`CountingQuery`], by kind.
@@ -342,12 +344,6 @@ pub struct StoreCalls {
 }
 
 impl CountingQuery {
-    /// Wait `delay` before answering each query.
-    #[allow(dead_code)]
-    pub fn set_delay(&self, delay: std::time::Duration) {
-        *self.delay.lock().unwrap() = delay;
-    }
-
     async fn apply_delay(&self) {
         let delay = *self.delay.lock().unwrap();
         // A zero sleep still waits for a timer tick.
