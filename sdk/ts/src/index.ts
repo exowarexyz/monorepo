@@ -69,6 +69,7 @@ export type {
     KvReducedValue,
     RangeReduceResult,
     RangeReduceGroup,
+    ReduceManyResult,
     KvPredicate,
     KvPredicateCheck,
     KvPredicateConstraint,

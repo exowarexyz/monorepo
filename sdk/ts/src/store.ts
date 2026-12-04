@@ -906,7 +906,9 @@ async function* performReduceMany(
         }
         const entry = params[range.paramsIndex];
         if (entry === undefined) {
-            throw new RangeError(`range names params ${range.paramsIndex}, but only ${params.length} were given`);
+            throw new RangeError(
+                `rangeReduceMany range ${index} names params ${range.paramsIndex}, but only ${params.length} were given`,
+            );
         }
         return { reducers: entry.reducers.length, keys: entry.groupBy.length || undefined };
     });
@@ -962,18 +964,20 @@ async function* performReduceMany(
                 }
                 const repeat = range === last;
                 if (!repeat && range !== last + 1) {
-                    throw new ExowareError(`rangeReduceMany result for range ${range} arrived out of order`);
+                    throw new ExowareError(
+                        `rangeReduceMany result for range ${range} arrived out of order, expected ${last + 1}`,
+                    );
                 }
                 const { reducers, keys } = shapes[range];
                 if (keys === undefined) {
-                    if (repeat) throw new ExowareError(`scalar range ${range} reported more than once`);
+                    if (repeat) throw new ExowareError(`rangeReduceMany scalar range ${range} reported more than once`);
                     if (result.results.length !== reducers || result.groups.length !== 0) {
-                        throw new ExowareError(`scalar range ${range} returned an invalid result shape`);
+                        throw new ExowareError(`rangeReduceMany scalar range ${range} returned an invalid result shape`);
                     }
                 } else if (result.results.length !== 0) {
-                    throw new ExowareError(`grouped range ${range} returned scalar results`);
+                    throw new ExowareError(`rangeReduceMany grouped range ${range} returned scalar results`);
                 } else if (repeat && (lastEmpty || result.groups.length === 0)) {
-                    throw new ExowareError(`grouped range ${range} reported no groups beside another result`);
+                    throw new ExowareError(`rangeReduceMany grouped range ${range} reported no groups beside another result`);
                 } else if (
                     result.groups.some(
                         (group) =>
@@ -982,7 +986,7 @@ async function* performReduceMany(
                             group.groupValues.length !== group.groupValuesPresent.filter(Boolean).length,
                     )
                 ) {
-                    throw new ExowareError(`grouped range ${range} returned a group of an invalid shape`);
+                    throw new ExowareError(`rangeReduceMany grouped range ${range} returned a group of an invalid shape`);
                 }
                 last = range;
                 lastEmpty = result.groups.length === 0;

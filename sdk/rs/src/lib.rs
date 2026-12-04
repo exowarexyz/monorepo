@@ -1329,7 +1329,7 @@ impl RangeStream {
 pub type ReduceStream =
     BoxStream<'static, Result<connectrpc::StreamMessage<proto_query::ReduceResponse>, ClientError>>;
 
-/// One range of a `ReduceMany` read.
+/// One range of a `range_reduce_many` read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReduceManyRange {
     /// Lower bound, inclusive.
@@ -1347,7 +1347,7 @@ pub struct ReduceManyRange {
 /// reports once with one result per reducer, and a grouped range reports groups only, each
 /// with one key value per present key slot, or one result with no groups. A stream that ends
 /// before its last range reports is an error. Only opening the stream and receiving its first
-/// frame may be retried. `exoware-server` sends a frame when it is full or the response ends,
+/// frame may be retried. The server sends a frame when it is full or the response ends,
 /// so every reduction of a one-frame response has finished by the time that frame arrives.
 /// Only a failure while the stream then closes is left without a retry.
 pub type ReduceManyStream = BoxStream<
@@ -1378,10 +1378,11 @@ fn reduce_many_shapes(
     }
     ranges
         .iter()
-        .map(|range| {
+        .enumerate()
+        .map(|(index, range)| {
             let params = params.get(range.params_index).ok_or_else(|| {
                 ClientError::WireFormat(format!(
-                    "range names params {}, but only {} were given",
+                    "range_reduce_many range {index} names params {}, but only {} were given",
                     range.params_index,
                     params.len()
                 ))
@@ -1452,26 +1453,26 @@ impl ReduceManyOrder {
             match shape {
                 ReduceManyShape::Scalar { .. } if repeat => {
                     return Err(ClientError::WireFormat(format!(
-                        "scalar range {range} reported more than once"
+                        "range_reduce_many scalar range {range} reported more than once"
                     )));
                 }
                 ReduceManyShape::Scalar { reducers }
                     if result.results.len() != reducers || !result.groups.is_empty() =>
                 {
                     return Err(ClientError::WireFormat(format!(
-                        "scalar range {range} returned an invalid result shape"
+                        "range_reduce_many scalar range {range} returned an invalid result shape"
                     )));
                 }
                 ReduceManyShape::Grouped { .. } if !result.results.is_empty() => {
                     return Err(ClientError::WireFormat(format!(
-                        "grouped range {range} returned scalar results"
+                        "range_reduce_many grouped range {range} returned scalar results"
                     )));
                 }
                 ReduceManyShape::Grouped { .. }
                     if repeat && (self.last_empty || result.groups.is_empty()) =>
                 {
                     return Err(ClientError::WireFormat(format!(
-                        "grouped range {range} reported no groups beside another result"
+                        "range_reduce_many grouped range {range} reported no groups beside another result"
                     )));
                 }
                 ReduceManyShape::Grouped { keys, reducers }
@@ -1487,7 +1488,7 @@ impl ReduceManyOrder {
                     }) =>
                 {
                     return Err(ClientError::WireFormat(format!(
-                        "grouped range {range} returned a group of an invalid shape"
+                        "range_reduce_many grouped range {range} returned a group of an invalid shape"
                     )));
                 }
                 _ => {}
@@ -3083,7 +3084,7 @@ impl StoreClient {
                         .ok_or_else(|| {
                             ConnectError::new(
                                 ErrorCode::Internal,
-                                "reduction stream returned no frames",
+                                "range_reduce_many stream returned no frames",
                             )
                         })?;
                     Ok((stream, first))

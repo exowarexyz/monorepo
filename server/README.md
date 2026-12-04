@@ -119,6 +119,15 @@ overhead, and storage-engine memory separately. The simulator's native SST stagi
 and direct `put_batch` calls have separate resource needs and budgets defined
 by [its backend configuration](../examples/simulator/src/rocks.rs).
 
+### RangeMany reads
+
+One RangeMany request reads up to 64 cursors at once. A read returns its first
+row whatever its byte budget, so one request can hold that many rows of up to
+`MAX_VALUE_LEN` each. Change the number with
+[QueryState::with_range_many_concurrency](src/connect.rs). Raise it for a
+backend whose reads wait on storage, since a request of one-row ranges takes
+about its range count divided by this number of reads in a row.
+
 ### Reduce memory
 
 The Reduce RPC uses DataFusion aggregation. By default, group state stays in

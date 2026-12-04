@@ -1,4 +1,4 @@
-//! Put validation limits and shared transport budgets.
+//! Request validation limits and shared transport budgets.
 
 pub use crate::keys::MAX_KEY_LEN;
 use buffa::{encoding::varint_len, types::bytes_encoded_len};
