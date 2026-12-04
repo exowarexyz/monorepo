@@ -36,13 +36,15 @@ key order matches a requested order that the primary key cannot serve, so
 `Float64` zero matches both signed zeros, so it does not fix a prefix.
 
 A scan over several primary-key or covering-index ranges can read them with `RangeMany`.
-With no `LIMIT` and no pushed-down order, one request reads up to 4,096 ranges at one
-Store state, and rows of different ranges interleave. With a `LIMIT` or a pushed-down
-order, each request reads the range being emitted as far as the `LIMIT` allows and reads
-ahead up to 63 ranges after it, never more ranges than rows still needed and at most one
-output batch of entries in all. A range read ahead that is shorter than its share needs
-no request of its own. A scan for one row, and a scan through a non-covering index, read
-their ranges one at a time.
+With no `LIMIT` and no pushed-down order, one request reads up to 4096 ranges at one
+Store sequence, and rows of different ranges interleave. A scan with more ranges sends
+several requests, one after another, and each reads its own sequence. With a `LIMIT` or
+a pushed-down order, each request reads the range being emitted as far as the `LIMIT`
+allows and reads ahead up to 63 ranges after it. It reads ahead fewer ranges than rows
+still needed, and the scan holds at most one output batch of entries read ahead. A range
+read ahead that returns fewer entries than it was asked for needs no request of its own.
+A scan for one row and a scan through a non-covering index read their ranges one at a
+time.
 
 ## Predicate pushdown
 
