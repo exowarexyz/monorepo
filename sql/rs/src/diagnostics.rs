@@ -46,20 +46,20 @@ pub(crate) const PRIMARY_KEY_POINTS_MODE: &str = "primary_key_points";
 /// Store response surface whose metadata is described in explain output.
 pub(crate) enum QueryStatsExplainSurface {
     /// Detail metadata attached to streamed range responses.
-    StreamedRangeDetail,
+    StreamedRange,
     /// RangeMany responses, whose detail carries no server metadata.
-    RangeManyDetail,
+    RangeMany,
     /// ReduceMany responses, whose detail carries no server metadata.
-    ReduceManyDetail,
+    ReduceMany,
 }
 
 pub(crate) const fn format_query_stats_explain(surface: QueryStatsExplainSurface) -> &'static str {
     match surface {
-        QueryStatsExplainSurface::StreamedRangeDetail => {
+        QueryStatsExplainSurface::StreamedRange => {
             "streamed_range(detail.extra: server-defined metadata)"
         }
-        QueryStatsExplainSurface::RangeManyDetail => "range_many(detail.extra: none)",
-        QueryStatsExplainSurface::ReduceManyDetail => "reduce_many(detail.extra: none)",
+        QueryStatsExplainSurface::RangeMany => "range_many(detail.extra: none)",
+        QueryStatsExplainSurface::ReduceMany => "reduce_many(detail.extra: none)",
     }
 }
 

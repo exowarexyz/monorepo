@@ -526,9 +526,9 @@ impl KvScanExec {
             && ranged
             && ranges_per_request(diag.range_count, limit) > 1
         {
-            QueryStatsExplainSurface::RangeManyDetail
+            QueryStatsExplainSurface::RangeMany
         } else {
-            QueryStatsExplainSurface::StreamedRangeDetail
+            QueryStatsExplainSurface::StreamedRange
         }
     }
 
