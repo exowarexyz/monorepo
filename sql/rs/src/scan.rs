@@ -1,6 +1,7 @@
 use crate::{
     builder::*, codec::*, diagnostics::*, filter::*, predicate::*, session::read_session, types::*,
 };
+use bytes::Bytes;
 use datafusion::{
     arrow::{
         array::{as_boolean_array, Array},
@@ -33,7 +34,8 @@ use datafusion::{
 use exoware_sdk::{
     keys::Key,
     kv_codec::{decode_stored_row, StoredRow},
-    PrefixedStoreClient, RangeMode, RangeStream, ReadSession, StoreKeyPrefix,
+    limits::MAX_RANGE_MANY_RANGES,
+    PrefixedStoreClient, RangeManyRange, RangeMode, RangeStream, ReadSession, StoreKeyPrefix,
 };
 use futures::{stream, StreamExt};
 use std::{
@@ -502,6 +504,31 @@ impl KvScanExec {
             })
     }
 
+    /// The EXPLAIN label for the Store responses of the scan. It names RangeMany exactly when
+    /// [`stream_kv_scan`] reads several primary-key or covering-index ranges together, and
+    /// the streamed range surface for every other scan.
+    fn query_stats(&self, diag: &AccessPathDiagnostics) -> QueryStatsExplainSurface {
+        // A lookup through a non-covering index reads one range at a time, and an index whose
+        // key predicate is impossible reads nothing.
+        let ranged = self.plan.index.as_ref().is_none_or(|index| {
+            let spec = &self.index_specs[index.spec_idx];
+            let access = &self.plan.access;
+            access.index_covers_required_non_pk(spec)
+                && !access
+                    .compile_index_predicate_plan(&self.model, spec)
+                    .is_impossible()
+        });
+        if reads_ranges_together(self.fetch, self.direction)
+            && diag.mode != PRIMARY_KEY_POINTS_MODE
+            && ranged
+            && diag.range_count > 1
+        {
+            QueryStatsExplainSurface::RangeManyDetail
+        } else {
+            QueryStatsExplainSurface::StreamedRangeDetail
+        }
+    }
+
     pub(crate) fn plan_diagnostics(&self) -> DataFusionResult<AccessPathDiagnostics> {
         build_scan_access_path_diagnostics(
             &self.model,
@@ -518,7 +545,8 @@ impl KvScanExec {
 impl DisplayAs for KvScanExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let diagnostics = self.plan_diagnostics();
-        let query_stats = format_query_stats_explain(QueryStatsExplainSurface::StreamedRangeDetail);
+        let query_stats =
+            |diag: &AccessPathDiagnostics| format_query_stats_explain(self.query_stats(diag));
 
         // The tree format reads one `key=value` pair per line, so each value is escaped to stay
         // on its line. The pairs repeat the facts of the one-line format and omit an absent fetch
@@ -539,7 +567,7 @@ impl DisplayAs for KvScanExec {
                     for (name, value) in access_path_fields(&diag) {
                         pair(name, &value)?;
                     }
-                    pair("query_stats", &query_stats)
+                    pair("query_stats", &query_stats(&diag))
                 }
                 Err(err) => pair("diagnostics_error", &err),
             };
@@ -551,7 +579,7 @@ impl DisplayAs for KvScanExec {
                 self.fetch,
                 self.direction,
                 format_access_path_diagnostics(&diag),
-                query_stats
+                query_stats(&diag)
             ),
             Err(err) => write!(
                 f,
@@ -621,7 +649,7 @@ impl ExecutionPlan for KvScanExec {
         let index_specs = self.index_specs.clone();
         let predicate = self.predicate.clone();
         let fetch = self.fetch;
-        let direction = self.scan_direction();
+        let direction = self.direction;
         let projected_schema = self.schema();
         let plan = self.plan.clone();
         let filter = self.filter.clone();
@@ -782,8 +810,8 @@ pub(crate) struct ScanCtx<'a> {
     filter: Option<&'a ScanFilter>,
     /// Predicate applied to index entries before base-row lookups.
     cover_filter: Option<&'a ScanFilter>,
-    /// Counts each Store read the scan starts, a lookup or a range read. A retry that the SDK
-    /// makes inside one read is not counted.
+    /// Counts each Store read the scan starts, whether a lookup, a range read or one read of
+    /// several ranges. A retry that the SDK makes inside one read is not counted.
     store_requests: &'a Count,
 }
 
@@ -869,6 +897,13 @@ pub(crate) async fn flush_projected_batch<'a>(
     Ok(tx.send(Ok(batch)).await.is_ok())
 }
 
+/// Whether a scan over several primary-key or covering-index ranges reads them together. A
+/// scan with no row limit and no promised order reads all of its ranges and may emit their
+/// rows in any order.
+const fn reads_ranges_together(limit: Option<usize>, direction: Option<RangeMode>) -> bool {
+    limit.is_none() && direction.is_none()
+}
+
 /// Streams matching rows through point reads, a secondary index, or primary-key ranges.
 pub(crate) async fn stream_kv_scan(
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
@@ -876,7 +911,7 @@ pub(crate) async fn stream_kv_scan(
     index_specs: &[ResolvedIndexSpec],
     index_plan: Option<&IndexPlan>,
     limit: Option<usize>,
-    direction: RangeMode,
+    direction: Option<RangeMode>,
 ) -> DataFusionResult<()> {
     // A contradiction or a zero limit yields no rows. Otherwise output batches flush at
     // the smaller of the limit and `BATCH_FLUSH_ROWS`.
@@ -888,6 +923,8 @@ pub(crate) async fn stream_kv_scan(
     }
     let target_rows = limit.unwrap_or(usize::MAX);
     let flush_threshold = limit.unwrap_or(BATCH_FLUSH_ROWS).min(BATCH_FLUSH_ROWS);
+    let together = reads_ranges_together(limit, direction);
+    let direction = direction.unwrap_or(RangeMode::Forward);
 
     // Complete primary-key constraints permit direct reads. Keep their sorted
     // order aligned with the requested traversal direction.
@@ -916,7 +953,7 @@ pub(crate) async fn stream_kv_scan(
                 Some(&index_specs[plan.spec_idx]),
                 flush_threshold,
                 target_rows,
-                direction,
+                (!together).then_some(direction),
             )
             .await;
         }
@@ -935,7 +972,7 @@ pub(crate) async fn stream_kv_scan(
         None,
         flush_threshold,
         target_rows,
-        direction,
+        (!together).then_some(direction),
     )
     .await
 }
@@ -1156,7 +1193,9 @@ pub(crate) async fn stream_index_lookup_scan(
     Ok(())
 }
 
-/// Streams primary-key or covering-index ranges up to the matching-row limit.
+/// Streams primary-key or covering-index ranges up to the matching-row limit, one range after
+/// another in `direction`. Without a direction the limit is unset, and several ranges are read
+/// by [`stream_ranges_together`].
 async fn stream_range_scan(
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
     ctx: &ScanCtx<'_>,
@@ -1164,7 +1203,7 @@ async fn stream_range_scan(
     index: Option<&ResolvedIndexSpec>,
     flush_threshold: usize,
     target_rows: usize,
-    direction: RangeMode,
+    direction: Option<RangeMode>,
 ) -> DataFusionResult<()> {
     let key_predicate = index.map(|spec| {
         ctx.access_plan
@@ -1187,6 +1226,12 @@ async fn stream_range_scan(
                     .predicate_fully_enforced_by_index_key(ctx.model, spec)
             },
         );
+    if direction.is_none() && ranges.len() > 1 {
+        let key_predicate = key_predicate.as_ref();
+        return stream_ranges_together(tx, ctx, ranges, index, key_predicate, flush_threshold)
+            .await;
+    }
+    let direction = direction.unwrap_or(RangeMode::Forward);
     let mut remaining = target_rows;
     let mut output = ProjectedBatchBuilder::from_access_plan(ctx.model, ctx.access_plan);
     for range in ordered_ranges(ranges, direction) {
@@ -1219,41 +1264,14 @@ async fn stream_range_scan(
                 if let Some((key, _)) = chunk.rows.last() {
                     last_key = Some(key.clone());
                 }
-                let mut rows = Vec::new();
-                for (key, value) in &chunk.rows {
-                    let row = if let (Some(spec), Some(key_predicate)) = (index, &key_predicate) {
-                        if !key_predicate.matches_key(key) {
-                            continue;
-                        }
-                        let Some(decoded) = decode_secondary_index_key_with_masks(
-                            ctx.model.table_prefix,
-                            spec,
-                            ctx.model,
-                            key,
-                            Some(&[]),
-                            Some(&ctx.access_plan.required_pk_mask),
-                        ) else {
-                            continue;
-                        };
-                        if value.is_empty() {
-                            return Err(DataFusionError::Execution(
-                                "secondary index entry missing covering payload".into(),
-                            ));
-                        }
-                        ctx.decode_value(decoded.primary_key_values, value, true)?
-                    } else {
-                        ctx.decode_row(key, value)?
-                    };
-                    let Some(row) = row else { continue };
-                    if ctx.filter.is_some() {
-                        rows.push(row);
-                    } else if remaining > 0 && output.append_archived_row(&row.0, &row.1)? {
-                        remaining -= 1;
-                    }
-                }
-                if ctx.filter.is_some() {
-                    ctx.append_rows(&rows, &mut output, &mut remaining)?;
-                }
+                append_range_rows(
+                    ctx,
+                    index,
+                    key_predicate.as_ref(),
+                    &chunk.rows,
+                    &mut output,
+                    &mut remaining,
+                )?;
                 if output.row_count() >= flush_threshold
                     && !flush_projected_batch(tx, ctx, &mut output).await?
                 {
@@ -1289,6 +1307,115 @@ async fn stream_range_scan(
         }
         if remaining == 0 {
             break;
+        }
+    }
+    let _ = flush_projected_batch(tx, ctx, &mut output).await?;
+    Ok(())
+}
+
+/// Decodes `entries` read from a primary-key range, or from the covering index `index` with its
+/// `key_predicate`, and appends the rows that match until `remaining` reaches zero.
+fn append_range_rows(
+    ctx: &ScanCtx<'_>,
+    index: Option<&ResolvedIndexSpec>,
+    key_predicate: Option<&IndexPredicatePlan>,
+    entries: &[(Key, Bytes)],
+    output: &mut ProjectedBatchBuilder<'_>,
+    remaining: &mut usize,
+) -> DataFusionResult<()> {
+    let mut rows = Vec::new();
+    for (key, value) in entries {
+        let row = if let (Some(spec), Some(key_predicate)) = (index, key_predicate) {
+            if !key_predicate.matches_key(key) {
+                continue;
+            }
+            let Some(decoded) = decode_secondary_index_key_with_masks(
+                ctx.model.table_prefix,
+                spec,
+                ctx.model,
+                key,
+                Some(&[]),
+                Some(&ctx.access_plan.required_pk_mask),
+            ) else {
+                continue;
+            };
+            if value.is_empty() {
+                return Err(DataFusionError::Execution(
+                    "secondary index entry missing covering payload".into(),
+                ));
+            }
+            ctx.decode_value(decoded.primary_key_values, value, true)?
+        } else {
+            ctx.decode_row(key, value)?
+        };
+        let Some(row) = row else { continue };
+        if ctx.filter.is_some() {
+            rows.push(row);
+        } else if *remaining > 0 && output.append_archived_row(&row.0, &row.1)? {
+            *remaining -= 1;
+        }
+    }
+    if ctx.filter.is_some() {
+        ctx.append_rows(&rows, output, remaining)?;
+    }
+    Ok(())
+}
+
+/// Streams every matching row of several primary-key or covering-index ranges. A response
+/// frame mixes the ranges in the order the Store returns them, so only a scan with no row
+/// limit and no promised order reads this way.
+///
+/// ```text
+///   ranges     r0  r1  ...  r4095 | r4096  ...
+///   requests   [    RangeMany    ]  [ RangeMany ]
+/// ```
+///
+/// One `RangeMany` reads up to [`MAX_RANGE_MANY_RANGES`] ranges at one sequence number. More
+/// ranges go in further requests, one after another, and each of those reads its own.
+async fn stream_ranges_together(
+    tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
+    ctx: &ScanCtx<'_>,
+    ranges: &[KeyRange],
+    index: Option<&ResolvedIndexSpec>,
+    key_predicate: Option<&IndexPredicatePlan>,
+    flush_threshold: usize,
+) -> DataFusionResult<()> {
+    let external = |error| DataFusionError::External(Box::new(error));
+    let ranges = ranges
+        .iter()
+        .filter(|range| range.start <= range.end)
+        .map(|range| RangeManyRange {
+            start: range.start.clone(),
+            end: range.end.clone(),
+            limit: usize::MAX,
+            mode: RangeMode::Forward,
+        })
+        .collect::<Vec<_>>();
+    let mut remaining = usize::MAX;
+    let mut output = ProjectedBatchBuilder::from_access_plan(ctx.model, ctx.access_plan);
+    for request in ranges.chunks(MAX_RANGE_MANY_RANGES) {
+        ctx.store_requests.add(1);
+        let mut stream = ctx
+            .session
+            .range_many(request, flush_threshold.max(MIN_FETCH_BATCH_ROWS))
+            .await
+            .map_err(external)?;
+        while let Some(chunk) = stream.next_chunk().await.map_err(external)? {
+            let entries = chunk.results.into_iter().flat_map(|(_, rows)| rows);
+            let entries = entries.collect::<Vec<_>>();
+            append_range_rows(
+                ctx,
+                index,
+                key_predicate,
+                &entries,
+                &mut output,
+                &mut remaining,
+            )?;
+            if output.row_count() >= flush_threshold
+                && !flush_projected_batch(tx, ctx, &mut output).await?
+            {
+                return Ok(());
+            }
         }
     }
     let _ = flush_projected_batch(tx, ctx, &mut output).await?;
@@ -1403,6 +1530,9 @@ mod tests {
         returned_bytes: Arc<AtomicUsize>,
         /// Range requests still to fail with a transient error after being recorded.
         failing_ranges: Mutex<usize>,
+        /// Requests that read several ranges together. Each of their ranges is also recorded
+        /// in `requests` as a range read.
+        range_many: AtomicUsize,
     }
 
     impl Sequence for Rows {
@@ -1495,7 +1625,8 @@ mod tests {
             ranges: Vec<exoware_server::ScanRange>,
         ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
             // Test data only changes between queries, so each range's own scan reads the
-            // same state. ReduceMany reaches this through the server.
+            // same state. RangeMany and ReduceMany reach this through the server.
+            self.range_many.fetch_add(1, Ordering::SeqCst);
             let sequence_number = self.current_sequence();
             let mut scans = Vec::with_capacity(ranges.len());
             for range in ranges {
@@ -4188,6 +4319,137 @@ mod tests {
             Some(1),
             "store_requests must count the one read started"
         );
+    }
+
+    /// Rows in three groups of the leading key column, with a tag index that covers the amount.
+    async fn grouped_orders() -> Fixture {
+        Fixture::new(
+            vec![
+                column("a", DataType::Utf8, false),
+                column("b", DataType::Int64, false),
+                column("tag", DataType::Int64, false),
+                column("amount", DataType::Int64, false),
+                column("note", DataType::Utf8, false),
+            ],
+            &["a", "b"],
+            vec![index("tag", &["tag"], &["amount"])],
+            vec![
+                Arc::new(StringArray::from(vec![
+                    "x", "x", "x", "y", "y", "y", "z", "z", "z",
+                ])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 1, 2, 3, 1, 2, 3])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 1, 2, 3, 1, 2, 3])),
+                Arc::new(Int64Array::from_iter_values((0..9).map(|row| row * 10))),
+                Arc::new(StringArray::from_iter_values(
+                    (0..9).map(|row| format!("n{row}")),
+                )),
+            ],
+        )
+        .await
+    }
+
+    /// The query's rows as text, sorted so that two results compare in any order.
+    async fn sorted_rows(ctx: &DataFusionSessionContext, sql: &str) -> Vec<String> {
+        let mut rows = values(ctx, sql)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| format!("{row:?}"))
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    }
+
+    /// Runs `sql` and returns the requests for several ranges that the Store saw, with the
+    /// reads the scan started.
+    async fn range_many_and_store_requests(fixture: &Fixture, sql: &str) -> (usize, usize) {
+        fixture.rows.range_many.store(0, Ordering::SeqCst);
+        let metrics = fixture.scan_metrics(sql).await;
+        (
+            fixture.rows.range_many.load(Ordering::SeqCst),
+            metrics.sum_by_name("store_requests").unwrap().as_usize(),
+        )
+    }
+
+    /// A scan of two primary-key or covering-index ranges with no row limit and no promised
+    /// order reads both with one request, and EXPLAIN names that request.
+    #[tokio::test]
+    async fn unordered_scan_without_a_limit_reads_its_ranges_together() {
+        let fixture = grouped_orders().await;
+        for sql in [
+            // Primary-key ranges
+            "SELECT a, b, note FROM orders WHERE a IN ('x', 'z')",
+            // Covering-index ranges
+            "SELECT a, amount FROM orders WHERE tag IN (1, 3)",
+            // A row filter the ranges do not enforce
+            "SELECT a, b FROM orders WHERE a IN ('x', 'z') AND amount % 20 = 0",
+        ] {
+            assert_eq!(
+                sorted_rows(fixture.context.datafusion(), sql).await,
+                sorted_rows(&fixture.native, sql).await,
+                "{sql}"
+            );
+            assert_eq!(
+                range_many_and_store_requests(&fixture, sql).await,
+                (1, 1),
+                "{sql}"
+            );
+            let (_, rendered) = fixture.scan(sql).await;
+            assert!(
+                rendered.contains("query_stats=range_many(detail.extra: none)"),
+                "{sql}
+{rendered}"
+            );
+        }
+    }
+
+    /// A range scan with a row limit, a promised order, or a single range sends no request for
+    /// several ranges. Neither does a scan that looks up base rows through an index.
+    #[tokio::test]
+    async fn limited_ordered_single_range_and_lookup_scans_read_one_range_at_a_time() {
+        let fixture = grouped_orders().await;
+        for (sql, store_requests) in [
+            ("SELECT a, b FROM orders WHERE a IN ('x', 'z') LIMIT 4", 2),
+            (
+                "SELECT a, b FROM orders WHERE a IN ('x', 'z') ORDER BY a, b",
+                2,
+            ),
+            ("SELECT a, b FROM orders WHERE a = 'y'", 1),
+            ("SELECT note FROM orders WHERE tag IN (1, 3)", 4),
+        ] {
+            assert_eq!(
+                range_many_and_store_requests(&fixture, sql).await,
+                (0, store_requests),
+                "{sql}"
+            );
+            let (_, rendered) = fixture.scan(sql).await;
+            assert!(
+                rendered.contains("query_stats=streamed_range("),
+                "{sql}
+{rendered}"
+            );
+        }
+    }
+
+    /// More ranges than one request holds go in a second request, and no range is lost at the
+    /// split.
+    #[tokio::test]
+    async fn ranges_past_the_request_cap_go_in_further_requests() {
+        let fixture = grouped_orders().await;
+        let mut groups = (0..=exoware_sdk::limits::MAX_RANGE_MANY_RANGES)
+            .map(|group| format!("'g{group:05}'"))
+            .collect::<Vec<_>>();
+        *groups.first_mut().unwrap() = "'x'".to_string();
+        *groups.last_mut().unwrap() = "'z'".to_string();
+        let sql = format!(
+            "SELECT a, b, note FROM orders WHERE a IN ({})",
+            groups.join(", ")
+        );
+        assert_eq!(
+            sorted_rows(fixture.context.datafusion(), &sql).await,
+            sorted_rows(&fixture.native, &sql).await,
+        );
+        assert_eq!(range_many_and_store_requests(&fixture, &sql).await, (2, 2));
     }
 
     /// EXPLAIN ANALYZE shows the rows a scan emitted and the Store reads it started.
