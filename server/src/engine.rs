@@ -39,6 +39,30 @@ pub struct RangeScanResult<S> {
     pub sequence_number: u64,
 }
 
+/// One range of [`Query::range_scan_many`], with the bounds, limit and direction
+/// of [`Query::range_scan`].
+#[derive(Clone, Debug)]
+pub struct ScanRange {
+    /// Lower bound, inclusive.
+    pub start: Bytes,
+    /// Upper bound, inclusive. Empty means unbounded above.
+    pub end: Bytes,
+    /// Most rows the cursor yields. `usize::MAX` means no limit.
+    pub limit: usize,
+    /// Whether rows come in ascending key order.
+    pub forward: bool,
+}
+
+/// Range cursors opened at one sequence number.
+#[derive(Debug)]
+pub struct RangeScanManyResult<S> {
+    /// One cursor per requested range, in request order.
+    pub scans: Vec<S>,
+    /// Store sequence at which every cursor is evaluated. It must remain fixed
+    /// for the cursors' lifetime.
+    pub sequence_number: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RangeScanBatch {
     /// Rows read by this cursor pull.
@@ -52,13 +76,30 @@ pub struct RangeScanBatch {
 /// Implementations own any state needed to produce batches, allowing query
 /// handlers to pull rows lazily without borrowing the engine.
 pub trait RangeScan: Send {
-    /// Pull up to `max_items` rows. Returning an empty `rows` batch marks EOF.
-    /// EOF may carry non-empty `extra` with final query metadata.
-    /// `extra` is emitted with the response frame built from the same batch.
+    /// Pull up to `max_items` rows whose keys and values total at most
+    /// `target_bytes`, which can be `usize::MAX`. The first row is the
+    /// exception. It is always returned, however large, because an empty `rows`
+    /// batch always marks EOF. EOF may carry non-empty `extra` with final query
+    /// metadata.
+    ///
+    /// RangeMany and ReduceMany rely on the target to bound their memory, so a
+    /// backend that cannot see row sizes before reading should still return
+    /// small batches.
+    fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        target_bytes: usize,
+    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
+
+    /// Pull up to `max_items` rows with no byte target. `Range` forwards each
+    /// batch's `extra` with its frame. `Reduce` attaches the latest scan
+    /// metadata when it emits aggregate results.
     fn next_batch(
         &mut self,
         max_items: usize,
-    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
+    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send {
+        self.next_batch_bounded(max_items, usize::MAX)
+    }
 }
 
 /// Local sequence frontier visible to this process.
@@ -126,6 +167,22 @@ pub trait Query: Sequence {
         limit: usize,
         forward: bool,
     ) -> impl Future<Output = Result<RangeScanResult<Self::RangeScan>, String>> + Send;
+
+    /// One cursor per range, all evaluated at one sequence number. Serves
+    /// `store.query.v1.RangeMany` and `store.query.v1.ReduceMany`. ReduceMany
+    /// asks for forward ranges with no limit and reads them with
+    /// `next_batch_bounded`.
+    ///
+    /// The server holds every cursor but pulls only a few at once, so defer
+    /// expensive per-cursor work to the first pull. ReduceMany reads each
+    /// cursor it has started to its end. The server drops a cursor at EOF.
+    /// If the response fails or the client leaves, it drops the rest, some
+    /// never pulled. RangeMany and ReduceMany frames carry the sequence
+    /// number but no `extra`.
+    fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> impl Future<Output = Result<RangeScanManyResult<Self::RangeScan>, String>> + Send;
 
     /// Batch-get plus backend-specific query metadata. Returns `(key, Option<value>)`
     /// for each input key, preserving order.

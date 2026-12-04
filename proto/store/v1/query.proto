@@ -20,7 +20,8 @@ message Detail {
   map<string, google.protobuf.Value> extra = 2;
 }
 
-// Default when `RangeRequest.mode` is unset (proto3 implicit enum).
+// Default when `RangeRequest.mode` or `RangeManyRange.mode` is unset (proto3
+// implicit enum).
 enum TraversalMode {
   TRAVERSAL_MODE_FORWARD = 0;
   TRAVERSAL_MODE_REVERSE = 1;
@@ -344,9 +345,18 @@ service Service {
   rpc Range(RangeRequest) returns (stream RangeFrame) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // Several range scans read at one sequence number, streamed back in frames.
+  rpc RangeMany(RangeManyRequest) returns (stream RangeManyFrame) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
   // Server-side aggregation over a key range with optional grouping and
   // filtering.
   rpc Reduce(ReduceRequest) returns (stream ReduceResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Several aggregations, each over its own key range, read at one sequence
+  // number and streamed back in request order.
+  rpc ReduceMany(ReduceManyRequest) returns (stream ReduceManyFrame) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 }
@@ -421,6 +431,54 @@ message RangeFrame {
   Detail detail = 2;
 }
 
+// One range of a RangeMany request. Its fields mean what they mean in
+// `RangeRequest`.
+message RangeManyRange {
+  // Lower bound of the range, inclusive.
+  bytes start = 1 [(buf.validate.field).bytes.max_len = 254];
+  // Upper bound of the range, inclusive. Empty means unbounded above.
+  bytes end = 2 [(buf.validate.field).bytes.max_len = 254];
+  // Most rows to return from this range. Unset means no limit.
+  optional uint32 limit = 3;
+  // Order in which the range's rows are returned.
+  TraversalMode mode = 4 [(buf.validate.field).enum.defined_only = true];
+}
+
+// RangeMany reads several ranges at one sequence number.
+message RangeManyRequest {
+  // The ranges to read. Results name them by their index here.
+  repeated RangeManyRange ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
+  // Optional freshness gate. See service-level comment.
+  optional uint64 min_sequence_number = 2;
+  // Most rows per frame across all ranges. An empty range's report counts as
+  // one row. The server caps this at 4,096. A smaller value sends rows
+  // sooner.
+  uint32 batch_size = 3 [(buf.validate.field).uint32.gt = 0];
+}
+
+// Rows read from one range of a RangeMany request.
+message RangeManyResult {
+  // Index of the range in `RangeManyRequest.ranges`.
+  uint32 range_index = 1;
+  // Rows of the range, in its traversal order.
+  repeated common.kv.v1.Entry entries = 2;
+}
+
+// One frame of a RangeMany response. Each result names its range by index, so
+// ranges may finish in any order. The rows of one range keep that range's
+// order. A range with no rows reports exactly once with empty `entries`, so
+// every range appears in at least one result and a caller can check that none
+// was skipped. A range is complete only when the stream ends without an
+// error. A server may hold a frame until it is full, so the first frame may
+// arrive only at the end.
+message RangeManyFrame {
+  // A range can appear in several results and frames.
+  repeated RangeManyResult results = 1;
+  // Present on every frame, with the same sequence number. `extra` may be
+  // empty.
+  Detail detail = 2;
+}
+
 // Same key-range semantics as `RangeRequest`: inclusive `[start, end]` over raw bytes when `end` is
 // non-empty; empty `end` means unbounded above.
 message ReduceRequest {
@@ -443,4 +501,56 @@ message ReduceResponse {
   // Query sequence and server-defined metadata for this reduction.
   // Present on every frame, including reductions over empty input.
   Detail detail = 3;
+}
+
+// One range of a ReduceMany request. `start` and `end` mean what they mean in
+// `ReduceRequest`.
+message ReduceManyRange {
+  // Lower bound of the range, inclusive.
+  bytes start = 1 [(buf.validate.field).bytes.max_len = 254];
+  // Upper bound of the range, inclusive. Empty means unbounded above.
+  bytes end = 2 [(buf.validate.field).bytes.max_len = 254];
+  // Index of the params in `ReduceManyRequest.params` to reduce this range with.
+  uint32 params_index = 3;
+}
+
+// ReduceMany runs one reduction per range, all at one sequence number. Several
+// ranges can share one params entry, so the params are sent once. Every params
+// entry must be used by at least one range.
+message ReduceManyRequest {
+  // What to compute. Ranges name an entry by its index here.
+  repeated ReduceParams params = 1 [(buf.validate.field).repeated.min_items = 1];
+  // The ranges to reduce. Results name them by their index here.
+  repeated ReduceManyRange ranges = 2 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
+  // Optional freshness gate. See service-level comment.
+  optional uint64 min_sequence_number = 3;
+}
+
+// Results of one range of a ReduceMany request.
+message ReduceManyResult {
+  // Index of the range in `ReduceManyRequest.ranges`.
+  uint32 range_index = 1;
+  // Scalar reducer results, one per reducer of the range's params. Set only
+  // when the params have no `group_by`.
+  repeated RangeReduceResult results = 2;
+  // Groups, set only when the params have a `group_by`.
+  repeated RangeReduceGroup groups = 3;
+}
+
+// One frame of a ReduceMany response. Results come in request order: every
+// result of range 0, then of range 1, and so on, never interleaved. One frame
+// can hold results of several ranges. A range with scalar params reports
+// exactly one result. A range with grouped params may spread its groups over
+// several results and frames, and reports one result with no groups when it
+// has none. Each group of a range appears exactly once. A range is complete
+// when a later range reports or the stream ends without an error. After an
+// error, the last range reported may be missing groups. A server may hold
+// results until a frame is full, so the first frame can arrive only when every
+// range is done.
+message ReduceManyFrame {
+  // A grouped range can appear in several results and frames.
+  repeated ReduceManyResult results = 1;
+  // Present on every frame, with the same sequence number. `extra` may be
+  // empty.
+  Detail detail = 2;
 }

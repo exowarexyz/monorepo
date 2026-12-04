@@ -40,7 +40,8 @@ use exoware_sdk::{
     proto::PreferZstdHttpClient, PrefixedStoreClient, RetryConfig, StoreClient, StoreWriteBatch,
 };
 use exoware_server::{
-    Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanResult, Sequence,
+    Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanManyResult,
+    RangeScanResult, ScanRange, Sequence,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -279,7 +280,11 @@ struct RoutedCursor {
 }
 
 impl RangeScan for RoutedCursor {
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        _target_bytes: usize,
+    ) -> Result<RangeScanBatch, String> {
         Ok(RangeScanBatch {
             rows: (0..max_items)
                 .map_while(|_| self.rows.pop_front())
@@ -321,6 +326,16 @@ impl RoutedCurrentQuery {
     fn read_count(&self) -> usize {
         self.reads.lock().unwrap().len()
     }
+
+    /// A cursor over `range`, counting publication reads.
+    fn cursor(&self, range: &ScanRange) -> RoutedCursor {
+        if range.start <= self.publication_key && self.publication_key <= range.end {
+            *self.publication_reads.lock().unwrap() += 1;
+        }
+        RoutedCursor {
+            rows: common::rows_in_range(&self.rows, range).into(),
+        }
+    }
 }
 
 impl Sequence for RoutedCurrentQuery {
@@ -348,23 +363,27 @@ impl Query for RoutedCurrentQuery {
         limit: usize,
         forward: bool,
     ) -> Result<RangeScanResult<Self::RangeScan>, String> {
-        if start <= self.publication_key && self.publication_key <= end {
-            *self.publication_reads.lock().unwrap() += 1;
-        }
-        let sequence_number = self.route();
-        let mut rows = self
-            .rows
-            .range(start..)
-            .take_while(|(key, _)| end.is_empty() || *key <= &end)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<Vec<_>>();
-        if !forward {
-            rows.reverse();
-        }
-        rows.truncate(limit);
+        let scan = self.cursor(&ScanRange {
+            start,
+            end,
+            limit,
+            forward,
+        });
         Ok(RangeScanResult {
-            scan: RoutedCursor { rows: rows.into() },
-            sequence_number,
+            scan,
+            sequence_number: self.route(),
+        })
+    }
+
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
+        // Route once, so every range reads one snapshot.
+        let scans = ranges.iter().map(|range| self.cursor(range)).collect();
+        Ok(RangeScanManyResult {
+            scans,
+            sequence_number: self.route(),
         })
     }
 

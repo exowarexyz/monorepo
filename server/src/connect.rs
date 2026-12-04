@@ -4,11 +4,15 @@
 #![allow(refining_impl_trait)]
 
 use crate::{
-    reduce::{decode_group, execute_reduce, RangeError, ReduceExecution, REDUCE_BATCH_ROWS},
+    range_many::range_many_frames,
+    reduce::{
+        decode_group, execute_reduce, plan_reduce, RangeError, ReduceExecution, REDUCE_BATCH_ROWS,
+    },
+    reduce_many::{reduce_many_frames, Reduction},
     stream::{StreamHub, StreamNotifier},
     validate::{self, IngestLimits},
     FilteredBatch, Ingest, IngestError, Log, LogBatch, Prune, Query, QueryExtra, RangeScan,
-    RangeScanResult, Retention, StoreEngine,
+    RangeScanResult, Retention, ScanRange, StoreEngine,
 };
 use buffa::Message;
 use bytes::Bytes;
@@ -38,8 +42,8 @@ use exoware_proto::{
     },
     prune::{PruneResponse, Service as PruneApi, ServiceServer as PruneServiceServer},
     query::{
-        Detail, GetManyEntry, GetManyFrame, GetResponse, RangeFrame, ReduceResponse,
-        Service as QueryApi, ServiceServer as QueryServiceServer,
+        Detail, GetManyEntry, GetManyFrame, GetResponse, RangeFrame, RangeManyFrame,
+        ReduceManyFrame, ReduceResponse, Service as QueryApi, ServiceServer as QueryServiceServer,
     },
     stream_filter::{Filter, StreamFilter},
     to_domain_reduce_params_from_view, with_error_info_detail, with_query_detail,
@@ -57,6 +61,7 @@ use futures::{stream as stream_util, Stream, StreamExt};
 use std::sync::atomic::Ordering;
 use std::{
     collections::HashMap,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{atomic::AtomicBool, Arc},
 };
@@ -69,13 +74,25 @@ pub const MAX_CONNECTRPC_BODY_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_MESSAGE_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES: usize = 192 * 1024 * 1024;
 const RANGE_STREAM_MAX_FRAME_ROWS: usize = 4096;
-const REDUCE_FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes a Reduce, RangeMany or ReduceMany frame aims to stay under.
+const FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
+/// Default for [`QueryState::with_range_many_concurrency`]. It is a judgment, not a measured
+/// optimum: enough that a request of a few thousand one-row ranges takes tens of pulls in a row
+/// and not a thousand, and few enough to bound the rows one request holds.
+const RANGE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 // Per-subscription bound on concurrent subscribe log reads. Each slot can pin
 // a fully materialized batch (in flight, or completed but held for in-order
 // delivery), so server-wide memory and engine read pressure scale with this
 // bound times the subscriber count. Engines stay responsible for protecting
 // their own read path (for example via caching or request collapsing).
 const SUBSCRIBE_GET_BATCH_LOOKAHEAD: usize = 8;
+/// Default for [`QueryState::with_reduce_many_concurrency`]. It is lower than RangeMany's
+/// default because each slot does a whole reduction (reading, extracting and aggregating a
+/// range), not one cursor pull, so it sets the request's CPU parallelism. It is a fixed
+/// number, not the core count, because a reduction also waits on its backend. 16 is a
+/// judgment, not a measured optimum: enough to use a server's cores for one request, and few
+/// enough to bound the group states one request holds.
+const REDUCE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 fn query_detail(sequence_number: u64, extra: QueryExtra) -> Detail {
     Detail {
@@ -300,6 +317,10 @@ pub struct QueryState<Q> {
     /// Backend used for point and range reads.
     pub query: Arc<Q>,
     context: Arc<TaskContext>,
+    /// Most cursor pulls of one RangeMany request in flight at once.
+    range_many_concurrency: NonZeroUsize,
+    /// Most ranges of one ReduceMany request started and not yet sent.
+    reduce_many_concurrency: NonZeroUsize,
 }
 
 impl<Q> Clone for QueryState<Q> {
@@ -307,6 +328,8 @@ impl<Q> Clone for QueryState<Q> {
         Self {
             query: self.query.clone(),
             context: self.context.clone(),
+            range_many_concurrency: self.range_many_concurrency,
+            reduce_many_concurrency: self.reduce_many_concurrency,
         }
     }
 }
@@ -321,7 +344,30 @@ impl<Q> QueryState<Q> {
         Self {
             query,
             context: Arc::default(),
+            range_many_concurrency: RANGE_MANY_CONCURRENCY,
+            reduce_many_concurrency: REDUCE_MANY_CONCURRENCY,
         }
+    }
+
+    /// Sets how many cursor pulls of one RangeMany request are in flight at once (default 64).
+    /// A request of one-row ranges takes about `ranges / concurrency` pulls in a row, so raise
+    /// it for a backend whose pulls wait on storage. The pulls in flight share the frame's row
+    /// limit and byte target, so more of them means smaller ones. A pull returns at least one
+    /// row whatever its byte target, so one request can hold this many rows of up to
+    /// `MAX_VALUE_LEN` each.
+    pub const fn with_range_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
+        self.range_many_concurrency = concurrency;
+        self
+    }
+
+    /// Sets how many ranges of one ReduceMany request are started and not yet sent (default
+    /// 16). On a multi-thread runtime that many reductions run at once. Each holds its own
+    /// group state, so one request can use this many times the CPU and group-state memory of
+    /// one Reduce request. Each also reads input batches of up to 16 MiB, or less when a
+    /// bounded memory pool is small.
+    pub const fn with_reduce_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
+        self.reduce_many_concurrency = concurrency;
+        self
     }
 
     /// Supplies the worker's shared native memory pool and spill configuration.
@@ -333,10 +379,7 @@ impl<Q> QueryState<Q> {
 
 impl<E> From<AppState<E>> for QueryState<E> {
     fn from(state: AppState<E>) -> Self {
-        Self {
-            query: state.engine,
-            context: Arc::default(),
-        }
+        Self::new(state.engine)
     }
 }
 
@@ -611,6 +654,50 @@ where
         )))
     }
 
+    async fn range_many(
+        &self,
+        _ctx: Context,
+        request: ServiceRequest<'_, exoware_proto::store::query::v1::RangeManyRequest>,
+    ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+        validate::validate_range_many_request(request.view())?;
+        ensure_min_sequence_number(
+            request.min_sequence_number,
+            self.state.query.current_sequence(),
+        )?;
+        let wire = request.bytes();
+        let ranges = request
+            .ranges
+            .iter()
+            .map(|range| ScanRange {
+                start: wire.slice_ref(range.start),
+                end: wire.slice_ref(range.end),
+                limit: range.limit.map(|v| v as usize).unwrap_or(usize::MAX),
+                forward: range.mode == exoware_proto::query::TraversalMode::TRAVERSAL_MODE_FORWARD,
+            })
+            .collect();
+        let batch_size = (request.batch_size as usize).min(RANGE_STREAM_MAX_FRAME_ROWS);
+        let result = self
+            .state
+            .query
+            .range_scan_many(ranges)
+            .await
+            .map_err(ConnectError::internal)?;
+        if result.scans.len() != request.ranges.len() {
+            return Err(ConnectError::internal(format!(
+                "backend returned {} cursors for {} ranges",
+                result.scans.len(),
+                request.ranges.len()
+            )));
+        }
+        ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
+        Ok(connectrpc::Response::stream(range_many_frames(
+            result,
+            batch_size,
+            FRAME_TARGET_BYTES,
+            self.state.range_many_concurrency,
+        )))
+    }
+
     async fn reduce(
         &self,
         _ctx: Context,
@@ -641,9 +728,83 @@ where
         ensure_min_sequence_number(request.min_sequence_number, execution.sequence_number)?;
         Ok(connectrpc::Response::stream(reduce_frames(execution)))
     }
+
+    async fn reduce_many(
+        &self,
+        _ctx: Context,
+        request: ServiceRequest<'_, exoware_proto::store::query::v1::ReduceManyRequest>,
+    ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
+        validate::validate_reduce_many_request(request.view())?;
+        // Plan every params before checking the frontier or opening a snapshot. Bad params then
+        // fail as such, not as a retryable stale read. Validation checked that a range uses
+        // each one.
+        let plans = request
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, params)| {
+                let domain = to_domain_reduce_params_from_view(params)
+                    .map_err(|error| validate::reduce_many_params_error(index, error))?;
+                plan_reduce(domain, &self.state.context).map_err(|error| match error {
+                    RangeError::Reduce(message) => {
+                        validate::reduce_many_params_error(index, message)
+                    }
+                    error => reduce_error(error),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        ensure_min_sequence_number(
+            request.min_sequence_number,
+            self.state.query.current_sequence(),
+        )?;
+        let wire = request.bytes();
+        let ranges = request
+            .ranges
+            .iter()
+            .map(|range| ScanRange {
+                start: wire.slice_ref(range.start),
+                end: wire.slice_ref(range.end),
+                limit: usize::MAX,
+                forward: true,
+            })
+            .collect();
+        let result = self
+            .state
+            .query
+            .range_scan_many(ranges)
+            .await
+            .map_err(ConnectError::internal)?;
+        if result.scans.len() != request.ranges.len() {
+            return Err(ConnectError::internal(format!(
+                "backend returned {} cursors for {} ranges",
+                result.scans.len(),
+                request.ranges.len()
+            )));
+        }
+        ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
+        let reductions = result
+            .scans
+            .into_iter()
+            .zip(request.ranges.iter())
+            .map(|(scan, range)| Reduction {
+                plan: range.params_index as usize,
+                scan,
+            })
+            .collect();
+        let frames = reduce_many_frames(
+            plans,
+            reductions,
+            result.sequence_number,
+            self.state.context.clone(),
+            self.state.reduce_many_concurrency,
+            FRAME_TARGET_BYTES,
+        )
+        .map_err(reduce_error)?;
+        Ok(connectrpc::Response::stream(frames))
+    }
 }
 
-fn reduce_error(error: RangeError) -> ConnectError {
+pub(crate) fn reduce_error(error: RangeError) -> ConnectError {
     match error {
         RangeError::Resources(message) => ConnectError::resource_exhausted(message),
         RangeError::Backend(message) => ConnectError::internal(message),
@@ -712,7 +873,7 @@ fn reduce_frames(
                 }
                 let group_bytes = group.encoded_len() as usize + 16;
                 if !response.groups.is_empty()
-                    && frame_bytes.saturating_add(group_bytes) > REDUCE_FRAME_TARGET_BYTES
+                    && frame_bytes.saturating_add(group_bytes) > FRAME_TARGET_BYTES
                 {
                     break;
                 }
@@ -1332,7 +1493,8 @@ mod tests {
     use super::*;
     use crate::{
         Ingest, IngestError, Log, LogBatch, Prune, Query, QueryExtra, QueryResult, RangeScan,
-        RangeScanBatch, Retention, Sequence, StreamNotification, StreamNotifier,
+        RangeScanBatch, RangeScanManyResult, Retention, Sequence, StreamNotification,
+        StreamNotifier,
     };
     use buffa::Message;
     use exoware_proto::{
@@ -1383,7 +1545,7 @@ mod tests {
     struct FakeEngineState {
         current_sequence: u64,
         query_sequence: Option<u64>,
-        query_calls: [usize; 3],
+        query_calls: [usize; 4],
         batches: BTreeMap<u64, Option<Vec<(Bytes, Bytes)>>>,
         oldest_retained: Option<u64>,
         publish_on_get_batch: Option<PublishDuringReplay>,
@@ -1391,6 +1553,8 @@ mod tests {
         range_eof_extra: QueryExtra,
         range_next_count: usize,
         range_batch_limit: Option<usize>,
+        /// Makes `range_scan_many` open one cursor fewer than asked.
+        range_many_drops_a_scan: bool,
         query_extra: QueryExtra,
         prune_policy_counts: Vec<usize>,
         put_error: Option<IngestError>,
@@ -1410,7 +1574,11 @@ mod tests {
     }
 
     impl RangeScan for IteratorRangeScan {
-        async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+        async fn next_batch_bounded(
+            &mut self,
+            max_items: usize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
             if let Some(remaining) = &mut self.remaining_batches {
                 if *remaining == 0 {
                     futures::future::pending::<()>().await;
@@ -1636,6 +1804,39 @@ mod tests {
                 }
             });
             cursor
+        }
+
+        async fn range_scan_many(
+            &self,
+            ranges: Vec<ScanRange>,
+        ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
+            let mut state = self.state.lock().map_err(|e| e.to_string())?;
+            state.query_calls[3] += 1;
+            let mut scans = ranges
+                .into_iter()
+                .map(|range| {
+                    let mut rows = state
+                        .range_rows
+                        .iter()
+                        .filter(|(key, _)| {
+                            *key >= range.start && (range.end.is_empty() || *key <= range.end)
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if !range.forward {
+                        rows.reverse();
+                    }
+                    rows.truncate(range.limit);
+                    range_scan_from_iter(rows.into_iter().map(Ok))
+                })
+                .collect::<Vec<_>>();
+            if state.range_many_drops_a_scan {
+                scans.pop();
+            }
+            Ok(RangeScanManyResult {
+                scans,
+                sequence_number: state.query_sequence.unwrap_or(state.current_sequence),
+            })
         }
     }
 
@@ -2050,6 +2251,19 @@ mod tests {
         ) -> Result<RangeScanResult<Self::RangeScan>, String> {
             Ok(RangeScanResult {
                 scan: range_scan_from_iter(std::iter::empty()),
+                sequence_number: self.sequence_number,
+            })
+        }
+
+        async fn range_scan_many(
+            &self,
+            ranges: Vec<ScanRange>,
+        ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
+            Ok(RangeScanManyResult {
+                scans: ranges
+                    .iter()
+                    .map(|_| range_scan_from_iter(std::iter::empty()))
+                    .collect(),
                 sequence_number: self.sequence_number,
             })
         }
@@ -2478,10 +2692,78 @@ mod tests {
         );
     }
 
+    /// An encoded RangeMany request for one unbounded range.
+    fn range_many_request_bytes(limit: Option<u32>, min_sequence_number: Option<u64>) -> Vec<u8> {
+        exoware_proto::query::RangeManyRequest {
+            ranges: vec![exoware_proto::query::RangeManyRange {
+                limit,
+                ..Default::default()
+            }],
+            min_sequence_number,
+            batch_size: 1,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    /// Calls the RangeMany handler with an encoded request and collects its frames.
+    async fn send_range_many<Q: Query>(
+        connect: &QueryConnect<Q>,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<Result<RangeManyFrame, ConnectError>>, ConnectError> {
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::RangeManyRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode range_many request");
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let frames = QueryApi::range_many(connect, Context::default(), request)
+            .await?
+            .body;
+        Ok(frames.collect().await)
+    }
+
+    /// Reduce params that count every row.
+    fn count_all_params() -> exoware_proto::query::ReduceParams {
+        exoware_proto::query::ReduceParams {
+            reducers: vec![exoware_proto::query::RangeReducerSpec {
+                op: exoware_proto::query::RangeReduceOp::RANGE_REDUCE_OP_COUNT_ALL.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// An encoded ReduceMany request that counts one unbounded range.
+    fn reduce_many_request_bytes(min_sequence_number: Option<u64>) -> Vec<u8> {
+        exoware_proto::query::ReduceManyRequest {
+            params: vec![count_all_params()],
+            ranges: vec![Default::default()],
+            min_sequence_number,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    /// Calls the ReduceMany handler with an encoded request and collects its frames.
+    async fn send_reduce_many<Q: Query>(
+        connect: &QueryConnect<Q>,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<Result<ReduceManyFrame, ConnectError>>, ConnectError> {
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::ReduceManyRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode reduce_many request");
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let frames = QueryApi::reduce_many(connect, Context::default(), request)
+            .await?
+            .body;
+        Ok(frames.collect().await)
+    }
+
     async fn query_rpc_sequences(
         connect: &QueryConnect<FakeEngine>,
         min_sequence_number: Option<u64>,
-    ) -> [u64; 4] {
+    ) -> [u64; 6] {
         let bytes = exoware_proto::query::GetRequest {
             key: b"k".to_vec(),
             min_sequence_number,
@@ -2589,7 +2871,28 @@ mod tests {
             .unwrap()
             .sequence_number;
 
-        [get, get_many, range, reduce]
+        let range_many =
+            send_range_many(connect, range_many_request_bytes(None, min_sequence_number))
+                .await
+                .unwrap()[0]
+                .as_ref()
+                .unwrap()
+                .detail
+                .as_option()
+                .unwrap()
+                .sequence_number;
+
+        let reduce_many = send_reduce_many(connect, reduce_many_request_bytes(min_sequence_number))
+            .await
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .detail
+            .as_option()
+            .unwrap()
+            .sequence_number;
+
+        [get, get_many, range, reduce, range_many, reduce_many]
     }
 
     #[tokio::test]
@@ -2598,16 +2901,16 @@ mod tests {
         engine.set_current_sequence(100);
         engine.set_query_sequence(7);
         let connect = QueryConnect::new(AppState::new(engine.clone()));
-        assert_eq!(query_rpc_sequences(&connect, None).await, [7; 4]);
+        assert_eq!(query_rpc_sequences(&connect, None).await, [7; 6]);
 
-        assert_eq!(query_rpc_sequences(&connect, Some(5)).await, [7; 4]);
-        assert_eq!(query_rpc_sequences(&connect, Some(7)).await, [7; 4]);
+        assert_eq!(query_rpc_sequences(&connect, Some(5)).await, [7; 6]);
+        assert_eq!(query_rpc_sequences(&connect, Some(7)).await, [7; 6]);
     }
 
     async fn query_rpc_errors(
         connect: &QueryConnect<FakeEngine>,
         empty: bool,
-    ) -> [ConnectError; 4] {
+    ) -> [ConnectError; 6] {
         let bytes = exoware_proto::query::GetRequest {
             key: b"k".to_vec(),
             min_sequence_number: Some(8),
@@ -2679,7 +2982,16 @@ mod tests {
             .await
             .err()
             .expect("reject before returning the stream");
-        [get, get_many, range, reduce]
+        let range_many = send_range_many(
+            connect,
+            range_many_request_bytes(empty.then_some(0), Some(8)),
+        )
+        .await
+        .expect_err("reject before returning the stream");
+        let reduce_many = send_reduce_many(connect, reduce_many_request_bytes(Some(8)))
+            .await
+            .expect_err("reject before returning the stream");
+        [get, get_many, range, reduce, range_many, reduce_many]
     }
 
     fn assert_consistency_not_ready(error: ConnectError) {
@@ -2702,7 +3014,7 @@ mod tests {
         for error in query_rpc_errors(&connect, false).await {
             assert_consistency_not_ready(error);
         }
-        assert_eq!(engine.state.lock().unwrap().query_calls, [0; 3]);
+        assert_eq!(engine.state.lock().unwrap().query_calls, [0; 4]);
     }
 
     #[tokio::test]
@@ -2718,7 +3030,7 @@ mod tests {
             for error in query_rpc_errors(&connect, empty).await {
                 assert_consistency_not_ready(error);
             }
-            assert_eq!(engine.state.lock().unwrap().query_calls, [1, 1, 2]);
+            assert_eq!(engine.state.lock().unwrap().query_calls, [1, 1, 2, 2]);
             assert_eq!(engine.range_next_count(), 0);
         }
     }
@@ -3312,7 +3624,7 @@ mod tests {
         while let Some(frame) = frames.next().await {
             let frame = frame.unwrap();
             assert!(frame.groups.len() <= REDUCE_BATCH_ROWS);
-            assert!(frame.encoded_len() as usize <= REDUCE_FRAME_TARGET_BYTES);
+            assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
             assert_eq!(frame.detail.as_option().unwrap().sequence_number, 9);
             assert_eq!(
                 frame.detail.as_option().unwrap().extra["final_rows"].as_number(),
@@ -3356,7 +3668,7 @@ mod tests {
         let mut frame_count = 0;
         while let Some(frame) = frames.next().await {
             let frame = frame.unwrap();
-            assert!(frame.encoded_len() as usize <= REDUCE_FRAME_TARGET_BYTES);
+            assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
             count += frame.groups.len();
             frame_count += 1;
         }
@@ -3378,7 +3690,7 @@ mod tests {
             .unwrap();
         let mut frames = Box::pin(reduce_frames(execution));
         let frame = frames.next().await.unwrap().unwrap();
-        assert!(frame.encoded_len() as usize > REDUCE_FRAME_TARGET_BYTES);
+        assert!(frame.encoded_len() as usize > FRAME_TARGET_BYTES);
         assert!((frame.encoded_len() as usize) < MAX_CONNECTRPC_BODY_BYTES);
         let response =
             to_domain_reduce_response(connectrpc::StreamMessage::from_message(&frame).view())
@@ -3461,6 +3773,213 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(engine.range_next_count(), consumed);
         assert_eq!(consumed, REDUCE_BATCH_ROWS * 2);
+    }
+
+    #[tokio::test]
+    async fn range_many_reads_every_range_at_one_sequence() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(9);
+        engine.set_range_rows(
+            [b"a", b"b", b"c", b"d"]
+                .into_iter()
+                .map(|key| (Bytes::from_static(key), Bytes::from_static(b"v")))
+                .collect(),
+        );
+        let connect = QueryConnect::new(QueryState::new(engine));
+        let range = |start: &[u8], end: &[u8], limit: Option<u32>, reverse: bool| {
+            exoware_proto::query::RangeManyRange {
+                start: Bytes::copy_from_slice(start),
+                end: Bytes::copy_from_slice(end),
+                limit,
+                mode: if reverse {
+                    exoware_proto::query::TraversalMode::TRAVERSAL_MODE_REVERSE
+                } else {
+                    exoware_proto::query::TraversalMode::TRAVERSAL_MODE_FORWARD
+                }
+                .into(),
+                ..Default::default()
+            }
+        };
+        let bytes = exoware_proto::query::RangeManyRequest {
+            ranges: vec![
+                range(b"a", b"c", None, false),
+                range(b"b", b"d", Some(2), true),
+                range(b"x", b"z", None, false),
+                range(b"c", b"", None, false),
+            ],
+            batch_size: 2,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let frames = send_range_many(&connect, bytes).await.expect("range_many");
+
+        let mut rows: Vec<Vec<&[u8]>> = vec![Vec::new(); 4];
+        let mut reports = [0usize; 4];
+        for frame in &frames {
+            let frame = frame.as_ref().expect("frame");
+            assert_eq!(frame.detail.as_option().unwrap().sequence_number, 9);
+            let units: usize = frame
+                .results
+                .iter()
+                .map(|result| result.entries.len().max(1))
+                .sum();
+            assert!(units <= 2, "frame holds {units} rows");
+            for result in &frame.results {
+                reports[result.range_index as usize] += 1;
+                rows[result.range_index as usize]
+                    .extend(result.entries.iter().map(|entry| entry.key.as_slice()));
+            }
+        }
+        assert_eq!(rows[0], [b"a", b"b", b"c"]);
+        assert_eq!(rows[1], [b"d", b"c"]);
+        assert!(rows[2].is_empty());
+        assert_eq!(reports[2], 1, "an empty range reports exactly once");
+        assert_eq!(rows[3], [b"c", b"d"]);
+    }
+
+    // Several ranges on a multi-thread runtime, so each reduction runs in its own task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reduce_many_reduces_every_range_at_one_sequence() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(9);
+        engine.set_range_rows(
+            [b"a", b"b", b"c", b"d"]
+                .into_iter()
+                .map(|key| (Bytes::from_static(key), Bytes::from_static(b"v")))
+                .collect(),
+        );
+        // The largest setting works too.
+        let connect = QueryConnect::new(
+            QueryState::new(engine.clone()).with_reduce_many_concurrency(NonZeroUsize::MAX),
+        );
+        let range = |start: &[u8], end: &[u8], params| exoware_proto::query::ReduceManyRange {
+            start: Bytes::copy_from_slice(start),
+            end: Bytes::copy_from_slice(end),
+            params_index: params,
+            ..Default::default()
+        };
+        // The second params counts twice, so each result shows which params it used.
+        let mut count_twice = count_all_params();
+        count_twice.reducers.push(count_twice.reducers[0].clone());
+        let bytes = exoware_proto::query::ReduceManyRequest {
+            params: vec![count_all_params(), count_twice],
+            // The first range repeats, as SQL sends a job's ranges once per job.
+            ranges: vec![
+                range(b"a", b"c", 0),
+                range(b"x", b"z", 1),
+                range(b"c", b"", 0),
+                range(b"a", b"c", 1),
+            ],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let frames = send_reduce_many(&connect, bytes)
+            .await
+            .expect("reduce_many");
+
+        let mut counts = Vec::new();
+        for frame in &frames {
+            let frame = frame.as_ref().expect("frame");
+            assert_eq!(frame.detail.as_option().unwrap().sequence_number, 9);
+            for result in &frame.results {
+                let response = to_domain_reduce_response(
+                    connectrpc::StreamMessage::from_message(&ReduceResponse {
+                        results: result.results.clone(),
+                        ..Default::default()
+                    })
+                    .view(),
+                )
+                .unwrap();
+                let values = response
+                    .results
+                    .into_iter()
+                    .map(|result| result.value)
+                    .collect::<Vec<_>>();
+                counts.push((result.range_index, values));
+            }
+        }
+        let count = |n| Some(KvReducedValue::UInt64(n));
+        assert_eq!(
+            counts,
+            [
+                (0, vec![count(3)]),
+                (1, vec![count(0), count(0)]),
+                (2, vec![count(2)]),
+                (3, vec![count(3), count(3)]),
+            ]
+        );
+        assert_eq!(engine.state.lock().unwrap().query_calls[3], 1);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_rejects_bad_params_before_the_frontier_check() {
+        let engine = Arc::new(FakeEngine::default());
+        let connect = QueryConnect::new(QueryState::new(engine.clone()));
+        // SUM needs an expression.
+        let sum_without_expr = exoware_proto::query::ReduceParams {
+            reducers: vec![exoware_proto::query::RangeReducerSpec {
+                op: exoware_proto::query::RangeReduceOp::RANGE_REDUCE_OP_SUM_FIELD.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = exoware_proto::query::ReduceManyRequest {
+            params: vec![count_all_params(), sum_without_expr],
+            ranges: vec![
+                Default::default(),
+                exoware_proto::query::ReduceManyRange {
+                    params_index: 1,
+                    ..Default::default()
+                },
+            ],
+            // Ahead of the store, so a frontier check that ran first would answer ABORTED.
+            min_sequence_number: Some(u64::MAX),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let error = send_reduce_many(&connect, bytes)
+            .await
+            .expect_err("bad params");
+        assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
+        let details = decode_connect_error(&error).unwrap();
+        assert_eq!(details.error_info.unwrap().reason, "INVALID_REDUCE_PARAMS");
+        assert_eq!(
+            details.bad_request.unwrap().field_violations[0].field,
+            "params[1]"
+        );
+        assert_eq!(engine.state.lock().unwrap().query_calls[3], 0);
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_a_backend_that_opens_the_wrong_number_of_scans() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.state.lock().unwrap().range_many_drops_a_scan = true;
+        let connect = QueryConnect::new(QueryState::new(engine));
+        let error = send_range_many(&connect, range_many_request_bytes(None, None))
+            .await
+            .expect_err("a missing scan is an internal error");
+        assert_eq!(error.code, connectrpc::ErrorCode::Internal);
+        assert!(error
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("0 cursors for 1 ranges"));
+    }
+
+    #[tokio::test]
+    async fn reduce_many_rejects_a_backend_that_opens_the_wrong_number_of_scans() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.state.lock().unwrap().range_many_drops_a_scan = true;
+        let connect = QueryConnect::new(QueryState::new(engine));
+        let error = send_reduce_many(&connect, reduce_many_request_bytes(None))
+            .await
+            .expect_err("a missing scan is an internal error");
+        assert_eq!(error.code, connectrpc::ErrorCode::Internal);
+        assert!(error
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("0 cursors for 1 ranges"));
     }
 
     #[tokio::test]
