@@ -27,7 +27,7 @@ use datafusion::{
 use exoware_sdk::{transport::set_tcp_nodelay, StoreClient};
 use exoware_server::{
     Ingest, IngestState, PutError, PutInput, Query, QueryExtra, QueryResult, QueryState, RangeScan,
-    RangeScanBatch, RangeScanResult, Sequence,
+    RangeScanBatch, RangeScanManyResult, RangeScanResult, ScanRange, Sequence,
 };
 use exoware_sql::{CellValue, IndexSpec, KvSchema, SqlContext, TableColumnConfig};
 use std::{
@@ -151,12 +151,40 @@ impl Ingest for MemStore {
 struct MemScan(std::vec::IntoIter<(Bytes, Bytes)>);
 
 impl RangeScan for MemScan {
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        _target_bytes: usize,
+    ) -> Result<RangeScanBatch, String> {
         Ok(RangeScanBatch {
             rows: self.0.by_ref().take(max_items).collect(),
             extra: QueryExtra::new(),
         })
     }
+}
+
+/// Copies the rows of one range out of `kv`, with `Query::range_scan`'s bounds,
+/// limit and direction.
+fn scan_rows(
+    kv: &BTreeMap<Bytes, Bytes>,
+    start: &Bytes,
+    end: &Bytes,
+    limit: usize,
+    forward: bool,
+) -> MemScan {
+    let end = if end.is_empty() {
+        Unbounded
+    } else {
+        Included(end)
+    };
+    let range = kv.range::<Bytes, _>((Included(start), end));
+    let clone = |(key, value): (&Bytes, &Bytes)| (key.clone(), value.clone());
+    let rows: Vec<_> = if forward {
+        range.take(limit).map(clone).collect()
+    } else {
+        range.rev().take(limit).map(clone).collect()
+    };
+    MemScan(rows.into_iter())
 }
 
 impl Query for MemStore {
@@ -194,20 +222,21 @@ impl Query for MemStore {
         forward: bool,
     ) -> Result<RangeScanResult<MemScan>, String> {
         let kv = self.kv.lock().unwrap();
-        let end = if end.is_empty() {
-            Unbounded
-        } else {
-            Included(&end)
-        };
-        let range = kv.range::<Bytes, _>((Included(&start), end));
-        let clone = |(key, value): (&Bytes, &Bytes)| (key.clone(), value.clone());
-        let rows: Vec<_> = if forward {
-            range.take(limit).map(clone).collect()
-        } else {
-            range.rev().take(limit).map(clone).collect()
-        };
         Ok(RangeScanResult {
-            scan: MemScan(rows.into_iter()),
+            scan: scan_rows(&kv, &start, &end, limit, forward),
+            sequence_number: self.current_sequence(),
+        })
+    }
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> Result<RangeScanManyResult<MemScan>, String> {
+        let kv = self.kv.lock().unwrap();
+        Ok(RangeScanManyResult {
+            scans: ranges
+                .iter()
+                .map(|r| scan_rows(&kv, &r.start, &r.end, r.limit, r.forward))
+                .collect(),
             sequence_number: self.current_sequence(),
         })
     }
