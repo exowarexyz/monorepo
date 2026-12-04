@@ -40,10 +40,15 @@ pub(crate) struct AggregatePushdownDiagnostics {
 /// Selected ranges, access path, and optional index constraint count used in diagnostics.
 pub(crate) type ChosenAggregateAccessPath = (Vec<KeyRange>, AggregateAccessPath, Option<usize>);
 
+/// The `mode` of a scan that looks up primary keys and reads no key range.
+pub(crate) const PRIMARY_KEY_POINTS_MODE: &str = "primary_key_points";
+
 /// Store response surface whose metadata is described in explain output.
 pub(crate) enum QueryStatsExplainSurface {
     /// Detail metadata attached to streamed range responses.
     StreamedRangeDetail,
+    /// RangeMany responses, whose detail carries no server metadata.
+    RangeManyDetail,
     /// ReduceMany responses, whose detail carries no server metadata.
     ReduceManyDetail,
 }
@@ -53,6 +58,7 @@ pub(crate) const fn format_query_stats_explain(surface: QueryStatsExplainSurface
         QueryStatsExplainSurface::StreamedRangeDetail => {
             "streamed_range(detail.extra: server-defined metadata)"
         }
+        QueryStatsExplainSurface::RangeManyDetail => "range_many(detail.extra: none)",
         QueryStatsExplainSurface::ReduceManyDetail => "reduce_many(detail.extra: none)",
     }
 }
@@ -131,7 +137,7 @@ pub(crate) fn build_scan_access_path_diagnostics(
         keys.retain(|key| key.len() <= max_logical_key_len);
         let exact = complete_ranges && access_plan.predicate_fully_enforced_by_primary_key_points();
         return Ok(AccessPathDiagnostics {
-            mode: "primary_key_points".to_string(),
+            mode: PRIMARY_KEY_POINTS_MODE.to_string(),
             predicate: predicate.describe(model),
             exact,
             row_recheck: row_recheck && !keys.is_empty(),
