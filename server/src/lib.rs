@@ -14,6 +14,7 @@ mod frame;
 pub mod ingest;
 mod range_many;
 mod reduce;
+mod reduce_many;
 mod stream;
 mod validate;
 
@@ -48,5 +49,5 @@ pub use stream::{
 };
 pub use validate::{
     put_too_large_error, validate_get_many_request, validate_put_count, validate_put_entry,
-    validate_range_many_request, IngestLimits,
+    validate_range_many_request, validate_reduce_many_request, IngestLimits,
 };

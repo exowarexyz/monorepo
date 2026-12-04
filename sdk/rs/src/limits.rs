@@ -9,6 +9,8 @@ pub const MAX_VALUE_LEN: usize = 32 * 1024 * 1024;
 /// Most ranges one `RangeMany` request may read. The cap bounds the size of a request and the
 /// cursors a server holds for it.
 pub const MAX_RANGE_MANY_RANGES: usize = 4096;
+/// Most ranges one `ReduceMany` request may reduce.
+pub const MAX_REDUCE_MANY_RANGES: usize = 4096;
 
 // A stored batch adds sequence metadata to a full-size request. JSON reads also add
 // base64 expansion, so responses get double the request budget.

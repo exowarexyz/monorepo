@@ -375,6 +375,49 @@ describe('Exoware TS SDK', () => {
             expect(keys(3)).toEqual(['c', 'd']);
         });
 
+        it('should rangeReduceMany over several ranges at one sequence number', async () => {
+            const store = client.prefixed(new StoreKeyPrefix(new TextEncoder().encode('reduce-many/')));
+            const encoder = new TextEncoder();
+            const sequenceNumber = await store.putMany(
+                ['a', 'b', 'c', 'd'].map((k) => ({ key: encoder.encode(k), value: Buffer.from(`v${k}`) })),
+            );
+            const count = create(ReduceParamsSchema, {
+                reducers: [create(RangeReducerSpecSchema, { op: RangeReduceOp.COUNT_ALL })],
+            });
+            // One group per non-empty range.
+            const countByKey = create(ReduceParamsSchema, {
+                reducers: [create(RangeReducerSpecSchema, { op: RangeReduceOp.COUNT_ALL })],
+                groupBy: [{ expr: { case: 'literal', value: { value: { case: 'uint64Value', value: 1n } } } }],
+            });
+
+            const counts: Array<[number, unknown]> = [];
+            const groups: Array<[number, unknown]> = [];
+            const reported: number[] = [];
+            let observed = 0n;
+            for await (const frame of store.rangeReduceMany(
+                [count, countByKey],
+                [
+                    { start: encoder.encode('a'), end: encoder.encode('c'), params: 0 },
+                    { start: encoder.encode('b'), end: encoder.encode('d'), params: 1 },
+                    { start: encoder.encode('x'), end: encoder.encode('y'), params: 1 },
+                    { start: encoder.encode('c'), params: 0 },
+                ],
+                sequenceNumber,
+            )) {
+                observed = frame.detail!.sequenceNumber;
+                for (const result of frame.results) {
+                    // A grouped range may continue into a later result.
+                    if (reported[reported.length - 1] !== result.range) reported.push(result.range);
+                    for (const value of result.results) counts.push([result.range, value.value?.value.value]);
+                    for (const group of result.groups) groups.push([result.range, group.results[0].value?.value.value]);
+                }
+            }
+            expect(observed).toBeGreaterThanOrEqual(sequenceNumber);
+            expect(reported).toEqual([0, 1, 2, 3]);
+            expect(counts).toEqual([[0, 3n], [3, 2n]]);
+            expect(groups).toEqual([[1, 3n]]);
+        });
+
         it('should reduce with COUNT_ALL', async () => {
             const store = client.unprefixed();
             const encoder = new TextEncoder();

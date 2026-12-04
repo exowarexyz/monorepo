@@ -123,10 +123,14 @@ function waitForPutRetry(delay: number, signal: AbortSignal, deadline: number | 
     });
 }
 
-// Reduce and RangeMany retry until their first frame arrives. Later frames are not retried, so a
-// retry cannot repeat results already handed out.
+// Reduce, RangeMany and ReduceMany retry until their first frame arrives. Later frames are not
+// retried, so a retry cannot repeat results already handed out.
 function retriesUntilFirstFrame(method: DescMethod): boolean {
-    return method === QueryService.method.reduce || method === QueryService.method.rangeMany;
+    return (
+        method === QueryService.method.reduce ||
+        method === QueryService.method.rangeMany ||
+        method === QueryService.method.reduceMany
+    );
 }
 
 function makeRetryInterceptor(config: RetryConfig): Interceptor {

@@ -21,6 +21,8 @@ const SDK_BYTES_FIELDS: &[&str] = &[
     ".store.query.v1.GetManyEntry.value",
     ".store.query.v1.RangeSpec.start",
     ".store.query.v1.RangeSpec.end",
+    ".store.query.v1.ReduceRangeSpec.start",
+    ".store.query.v1.ReduceRangeSpec.end",
 ];
 
 fn main() {

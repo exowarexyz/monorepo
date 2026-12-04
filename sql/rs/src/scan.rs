@@ -1492,9 +1492,23 @@ mod tests {
 
         async fn range_scan_many(
             &self,
-            _ranges: Vec<exoware_server::ScanRange>,
+            ranges: Vec<exoware_server::ScanRange>,
         ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
-            Err("SQL never sends RangeMany".to_string())
+            // Test data only changes between queries, so each range's own scan reads the
+            // same state. ReduceMany reaches this through the server.
+            let sequence_number = self.current_sequence();
+            let mut scans = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                scans.push(
+                    self.range_scan(range.start, range.end, range.limit, range.forward)
+                        .await?
+                        .scan,
+                );
+            }
+            Ok(exoware_server::RangeScanManyResult {
+                scans,
+                sequence_number,
+            })
         }
 
         async fn range_scan(

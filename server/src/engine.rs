@@ -82,8 +82,9 @@ pub trait RangeScan: Send {
     /// batch always marks EOF. EOF may carry non-empty `extra` with final query
     /// metadata.
     ///
-    /// RangeMany relies on the target to bound its memory, so a backend that
-    /// cannot see row sizes before reading should still return small batches.
+    /// RangeMany and ReduceMany rely on the target to bound their memory, so a
+    /// backend that cannot see row sizes before reading should still return
+    /// small batches.
     fn next_batch_bounded(
         &mut self,
         max_items: usize,
@@ -168,12 +169,16 @@ pub trait Query: Sequence {
     ) -> impl Future<Output = Result<RangeScanResult<Self::RangeScan>, String>> + Send;
 
     /// One cursor per range, all evaluated at one sequence number. Serves
-    /// `store.query.v1.RangeMany`.
+    /// `store.query.v1.RangeMany` and `store.query.v1.ReduceMany`. ReduceMany
+    /// asks for forward ranges with no limit and reads them with
+    /// `next_batch_bounded`.
     ///
     /// The server holds every cursor but pulls only a few at once, so defer
-    /// expensive per-cursor work to the first pull. It drops a cursor at EOF.
+    /// expensive per-cursor work to the first pull. ReduceMany reads each
+    /// cursor it has started to its end. The server drops a cursor at EOF.
     /// If the response fails or the client leaves, it drops the rest, some
-    /// never pulled. RangeMany frames carry the sequence number but no `extra`.
+    /// never pulled. RangeMany and ReduceMany frames carry the sequence
+    /// number but no `extra`.
     fn range_scan_many(
         &self,
         ranges: Vec<ScanRange>,

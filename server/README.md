@@ -81,7 +81,8 @@ Custom GetMany handlers should call
 check its sequence against `min_sequence_number`. Use
 `consistency_not_ready_error(required, current)` when the snapshot is behind
 to return the standard details and retry hint. Custom RangeMany handlers should
-likewise call `validate_range_many_request(request.view())` first.
+likewise call `validate_range_many_request(request.view())` first, and custom
+ReduceMany handlers `validate_reduce_many_request(request.view())`.
 
 ## Configure limits and resources
 
@@ -125,6 +126,29 @@ memory, and unordered aggregation consumes its input before returning results.
 To bound that state, use [QueryState::with_runtime_env](src/connect.rs) to supply
 a `RuntimeEnv` with a bounded memory pool and spill storage. The pool excludes
 backend, transient input, transport, and client buffers.
+
+On a multi-thread tokio runtime, one ReduceMany request runs up to 16 reductions
+at once, each in its own task, so it can use up to 16 times the CPU and
+group-state memory of one Reduce request. A cap on concurrent requests therefore
+no longer caps either. Change the number with
+[QueryState::with_reduce_many_concurrency](src/connect.rs). On other runtimes,
+and for a request with one range, reductions run one after another on the
+request's task.
+
+Input stays outside the pool. Each running reduction reads cursor pages and
+builds input batches of at most 16 MiB each, as one Reduce does, so a
+ReduceMany request can hold up to 16 times the input of one Reduce. A bounded
+pool lowers that: an eighth of the pool is split among the running reductions
+when that comes to less than 16 MiB each. Pages cut by bytes can batch a
+range's rows differently than Reduce does, which can change a float `SUM` or
+`AVG`. The change is usually in the last digits. It is the whole result when
+large values cancel: `1e16 + 1 - 1e16` comes to 1 or 0 depending on where a
+page ends.
+
+ReduceMany results go out in request order. A frame is sent when it holds 4096
+results or groups or about 16 MiB, or when the last range ends, so results that
+fit one frame arrive together when the request is done. A client timeout on the
+first frame therefore has to cover that whole request.
 
 ## Status
 

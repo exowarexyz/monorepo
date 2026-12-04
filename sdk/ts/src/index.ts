@@ -13,6 +13,8 @@ export {
     type RangeResult,
     type RangeResultItem,
     type RangeSpec,
+    type ReduceManyFrame,
+    type ReduceRangeSpec,
     type ReduceParams,
     type ReduceResponse,
     type StoreBatch,
@@ -26,6 +28,7 @@ export {
     MAX_VALUE_LEN,
     MAX_KEY_LEN,
     MAX_RANGE_MANY_RANGES,
+    MAX_REDUCE_MANY_RANGES,
     type PutLimits,
 } from './limits.js';
 export {

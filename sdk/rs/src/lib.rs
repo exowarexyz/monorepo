@@ -55,7 +55,8 @@ use exoware_proto::{
         query::v1::{
             GetManyRequest as ProtoGetManyRequest, GetRequest as ProtoGetRequest,
             RangeManyRequest as ProtoRangeManyRequest, RangeRequest as ProtoRangeRequest,
-            RangeSpec as ProtoRangeSpec, ReduceRequest as ProtoWireReduceRequest,
+            RangeSpec as ProtoRangeSpec, ReduceManyRequest as ProtoReduceManyRequest,
+            ReduceRangeSpec as ProtoReduceRangeSpec, ReduceRequest as ProtoWireReduceRequest,
         },
     },
     to_domain_reduce_response as proto_to_domain_reduce_response,
@@ -818,6 +819,45 @@ impl PrefixedStoreClient {
             .await
     }
 
+    /// Opens a `ReduceMany` stream over `ranges`, with keys and params under this client's
+    /// prefix.
+    pub(crate) async fn range_reduce_many_stream_internal(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceRangeSpec],
+        options: QueryStreamReadOptions,
+    ) -> Result<ReduceManyStream, ClientError> {
+        let shapes = reduce_many_shapes(params, ranges)?;
+        let request = ProtoReduceManyRequest {
+            params: params
+                .iter()
+                .map(|params| {
+                    Ok(proto_to_proto_reduce_params(
+                        self.prefix_reduce_params(params)?,
+                    ))
+                })
+                .collect::<Result<_, ClientError>>()?,
+            ranges: ranges
+                .iter()
+                .map(|range| {
+                    let (start, end) = self.encode_store_range(&range.start, &range.end)?;
+                    Ok(ProtoReduceRangeSpec {
+                        start,
+                        end,
+                        // `reduce_many_shapes` checked the index. The server allows no more
+                        // params than ranges.
+                        params: range.params as u32,
+                        ..Default::default()
+                    })
+                })
+                .collect::<Result<_, ClientError>>()?,
+            ..Default::default()
+        };
+        self.client
+            .range_reduce_many_stream_internal(request, shapes, options)
+            .await
+    }
+
     pub(crate) async fn apply_prune_policies(
         &self,
         policies: &[crate::prune_policy::PrunePolicy],
@@ -1288,6 +1328,236 @@ impl RangeStream {
 /// its first frame may be retried. Errors after that frame are returned to the caller.
 pub type ReduceStream =
     BoxStream<'static, Result<connectrpc::StreamMessage<proto_query::ReduceResponse>, ClientError>>;
+
+/// One range of a `ReduceMany` read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReduceRangeSpec {
+    /// Lower bound, inclusive.
+    pub start: Key,
+    /// Upper bound, inclusive. Empty means unbounded above.
+    pub end: Key,
+    /// Index of the params to reduce this range with.
+    pub params: usize,
+}
+
+/// Stream of `ReduceMany` frames.
+///
+/// Results arrive in request order: every result of range 0, then of range 1, and so on.
+/// Each frame is checked against that order and against its range's params: a scalar range
+/// reports once with one result per reducer, and a grouped range reports groups only, each
+/// with one key value per present key slot, or one result with no groups. A stream that ends
+/// before its last range reports is an error. Only opening the stream and receiving its first
+/// frame may be retried. `exoware-server` sends a frame when it is full or the response ends,
+/// so every reduction of a one-frame response has finished by the time that frame arrives.
+/// Only a failure while the stream then closes is left without a retry.
+pub type ReduceManyStream = BoxStream<
+    'static,
+    Result<connectrpc::StreamMessage<proto_query::ReduceManyFrame>, ClientError>,
+>;
+
+/// What one range of a `ReduceMany` request must report.
+#[derive(Clone, Copy, Debug)]
+enum ReduceManyShape {
+    /// One result with this many values, one per reducer.
+    Scalar { reducers: usize },
+    /// Groups, in any number of results. Each has this many key slots and values.
+    Grouped { keys: usize, reducers: usize },
+}
+
+/// Checks a request's range count and params indexes, and returns the shape of each range.
+fn reduce_many_shapes(
+    params: &[DomainRangeReduceParams],
+    ranges: &[ReduceRangeSpec],
+) -> Result<Arc<[ReduceManyShape]>, ClientError> {
+    if !(1..=limits::MAX_REDUCE_MANY_RANGES).contains(&ranges.len()) {
+        return Err(ClientError::WireFormat(format!(
+            "range_reduce_many needs between 1 and {} ranges, got {}",
+            limits::MAX_REDUCE_MANY_RANGES,
+            ranges.len()
+        )));
+    }
+    ranges
+        .iter()
+        .map(|range| {
+            let params = params.get(range.params).ok_or_else(|| {
+                ClientError::WireFormat(format!(
+                    "range names params {}, but only {} were given",
+                    range.params,
+                    params.len()
+                ))
+            })?;
+            Ok(if params.group_by.is_empty() {
+                ReduceManyShape::Scalar {
+                    reducers: params.reducers.len(),
+                }
+            } else {
+                ReduceManyShape::Grouped {
+                    keys: params.group_by.len(),
+                    reducers: params.reducers.len(),
+                }
+            })
+        })
+        .collect()
+}
+
+/// Checks that `ReduceMany` results follow request order and each range's shape.
+struct ReduceManyOrder {
+    /// The shape of each requested range, by index.
+    shapes: Arc<[ReduceManyShape]>,
+    /// The range that reported last.
+    last: Option<usize>,
+    /// Whether the range that reported last reported no groups, which it may do only once.
+    last_empty: bool,
+    /// The sequence number of the first frame. Every later frame must carry the same one.
+    sequence: Option<u64>,
+    /// The lowest sequence number the request accepts.
+    min_sequence_number: Option<u64>,
+}
+
+impl ReduceManyOrder {
+    /// Checks the sequence number and results of one frame.
+    fn check(&mut self, frame: &proto_query::ReduceManyFrameView<'_>) -> Result<(), ClientError> {
+        let Some(detail) = frame.detail.as_option() else {
+            return Err(ClientError::WireFormat(
+                "range_reduce_many frame carries no sequence number".to_string(),
+            ));
+        };
+        let sequence = detail.sequence_number;
+        if let Some(min) = self.min_sequence_number.filter(|min| sequence < *min) {
+            return Err(ClientError::WireFormat(format!(
+                "range_reduce_many frame is at sequence number {sequence}, below the requested minimum {min}"
+            )));
+        }
+        let first = *self.sequence.get_or_insert(sequence);
+        if sequence != first {
+            return Err(ClientError::WireFormat(format!(
+                "range_reduce_many frame is at sequence number {sequence}, but an earlier frame was at {first}"
+            )));
+        }
+        for result in frame.results.iter() {
+            let range = result.range as usize;
+            let shape = *self.shapes.get(range).ok_or_else(|| {
+                ClientError::WireFormat(format!(
+                    "range_reduce_many result names range {range}, but the request has {} ranges",
+                    self.shapes.len()
+                ))
+            })?;
+            let expected = self.last.map_or(0, |last| last + 1);
+            let repeat = self.last == Some(range);
+            if range != expected && !repeat {
+                return Err(ClientError::WireFormat(format!(
+                    "range_reduce_many result for range {range} arrived out of order, expected {expected}"
+                )));
+            }
+            match shape {
+                ReduceManyShape::Scalar { .. } if repeat => {
+                    return Err(ClientError::WireFormat(format!(
+                        "scalar range {range} reported more than once"
+                    )));
+                }
+                ReduceManyShape::Scalar { reducers }
+                    if result.results.len() != reducers || !result.groups.is_empty() =>
+                {
+                    return Err(ClientError::WireFormat(format!(
+                        "scalar range {range} returned an invalid result shape"
+                    )));
+                }
+                ReduceManyShape::Grouped { .. } if !result.results.is_empty() => {
+                    return Err(ClientError::WireFormat(format!(
+                        "grouped range {range} returned scalar results"
+                    )));
+                }
+                ReduceManyShape::Grouped { .. }
+                    if repeat && (self.last_empty || result.groups.is_empty()) =>
+                {
+                    return Err(ClientError::WireFormat(format!(
+                        "grouped range {range} reported no groups beside another result"
+                    )));
+                }
+                ReduceManyShape::Grouped { keys, reducers }
+                    if result.groups.iter().any(|group| {
+                        group.group_values_present.len() != keys
+                            || group.results.len() != reducers
+                            || group.group_values.len()
+                                != group
+                                    .group_values_present
+                                    .iter()
+                                    .filter(|present| **present)
+                                    .count()
+                    }) =>
+                {
+                    return Err(ClientError::WireFormat(format!(
+                        "grouped range {range} returned a group of an invalid shape"
+                    )));
+                }
+                _ => {}
+            }
+            self.last = Some(range);
+            self.last_empty = result.groups.is_empty();
+        }
+        Ok(())
+    }
+
+    /// Checks that every range reported, once the stream has ended.
+    fn finish(&self) -> Result<(), ClientError> {
+        let reported = self.last.map_or(0, |last| last + 1);
+        if reported != self.shapes.len() {
+            return Err(ClientError::WireFormat(format!(
+                "range_reduce_many stream ended after {reported} of {} ranges",
+                self.shapes.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Records a frame's sequence number in a session, if there is one.
+fn observe_reduce_many_sequence(
+    observed: Option<&ObservedSequence>,
+    frame: &connectrpc::StreamMessage<proto_query::ReduceManyFrame>,
+) {
+    if let (Some(sequence), Some(detail)) = (observed, frame.view().detail.as_option()) {
+        sequence.observe(detail.sequence_number);
+    }
+}
+
+/// Rejects params with a group-by, which the scalar `range_reduce_many` calls cannot return.
+/// Called before the request is sent, so a mistaken call reads nothing and leaves a session's
+/// floor alone.
+fn ensure_scalar_params(params: &[DomainRangeReduceParams]) -> Result<(), ClientError> {
+    if params.iter().any(|params| !params.group_by.is_empty()) {
+        return Err(ClientError::WireFormat(
+            "grouped reductions require range_reduce_many_stream".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Every range's reducer results of a scalar-only `ReduceMany` stream, indexed like the
+/// request. The stream checks order and shape, so each range has exactly one result.
+async fn scalar_reduce_many_results(
+    mut stream: ReduceManyStream,
+) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
+    let mut ranges = Vec::new();
+    while let Some(frame) = stream.next().await.transpose()? {
+        for result in frame.view().results.iter() {
+            let values = result
+                .results
+                .iter()
+                .map(|result| {
+                    result
+                        .value
+                        .as_option()
+                        .map(exoware_proto::to_domain_reduced_value_from_view)
+                        .transpose()
+                        .map_err(ClientError::WireFormat)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            ranges.push(values);
+        }
+    }
+    Ok(ranges)
+}
 
 pub struct GetManyStream {
     stream: ConnectServerStream<
@@ -2786,6 +3056,76 @@ impl StoreClient {
         )
     }
 
+    /// Physical `ReduceMany`, with `request`'s params prefixed and ranges encoded.
+    async fn range_reduce_many_stream_internal(
+        &self,
+        request: ProtoReduceManyRequest,
+        shapes: Arc<[ReduceManyShape]>,
+        options: QueryStreamReadOptions,
+    ) -> Result<ReduceManyStream, ClientError> {
+        let config = self.streaming_client_config(self.query_uri.clone());
+        let client = QueryServiceClient::new(self.connect_http.clone(), config);
+        let min_sequence_number = options.min_sequence_number;
+        // As for Reduce: retry opening the stream and its first frame only.
+        let (stream, first) = self
+            .send_with_retry(|| {
+                self.with_streaming_timeout(async {
+                    let mut stream = client
+                        .reduce_many(ProtoReduceManyRequest {
+                            min_sequence_number,
+                            ..request.clone()
+                        })
+                        .await?;
+                    let first = stream
+                        .message::<proto_query::ReduceManyFrame>()
+                        .await?
+                        .ok_or_else(|| {
+                            ConnectError::new(
+                                ErrorCode::Internal,
+                                "reduction stream returned no frames",
+                            )
+                        })?;
+                    Ok((stream, first))
+                })
+            })
+            .await?;
+        let mut order = ReduceManyOrder {
+            shapes,
+            last: None,
+            last_empty: false,
+            sequence: None,
+            min_sequence_number,
+        };
+        // Check a frame before its sequence moves a session's floor.
+        order.check(first.view())?;
+        let observed_sequence = options.observed_sequence;
+        observe_reduce_many_sequence(observed_sequence.as_deref(), &first);
+        let credential = self.credential;
+        Ok(futures::stream::try_unfold(
+            (stream, Some(first), order),
+            move |(mut stream, first, mut order)| {
+                let observed_sequence = observed_sequence.clone();
+                async move {
+                    if let Some(frame) = first {
+                        return Ok(Some((frame, (stream, None, order))));
+                    }
+                    let Some(frame) = stream
+                        .message()
+                        .await
+                        .map_err(|err| client_error_from_connect(err, credential))?
+                    else {
+                        order.finish()?;
+                        return Ok(None);
+                    };
+                    order.check(frame.view())?;
+                    observe_reduce_many_sequence(observed_sequence.as_deref(), &frame);
+                    Ok(Some((frame, (stream, None, order))))
+                }
+            },
+        )
+        .boxed())
+    }
+
     async fn send_with_retry<F, Fut, T>(&self, mut make_request: F) -> Result<T, ClientError>
     where
         F: FnMut() -> Fut,
@@ -3176,6 +3516,70 @@ impl<'a> Query<'a> {
             )
             .await
     }
+
+    /// Run one reduction per range, all at one sequence number, in one `ReduceMany`
+    /// request. Each range names its entry of `params`, and the server rejects a request
+    /// with an entry no range names. Results arrive in request order.
+    pub async fn range_reduce_many_stream(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceRangeSpec],
+    ) -> Result<ReduceManyStream, ClientError> {
+        self.c
+            .range_reduce_many_stream_internal(params, ranges, QueryStreamReadOptions::default())
+            .await
+    }
+
+    /// Like [`Self::range_reduce_many_stream`], reading a store state at or after
+    /// `min_sequence_number`.
+    pub async fn range_reduce_many_stream_with_min_sequence_number(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceRangeSpec],
+        min_sequence_number: u64,
+    ) -> Result<ReduceManyStream, ClientError> {
+        self.c
+            .range_reduce_many_stream_internal(
+                params,
+                ranges,
+                QueryStreamReadOptions {
+                    min_sequence_number: Some(min_sequence_number),
+                    observed_sequence: None,
+                },
+            )
+            .await
+    }
+
+    /// Scalar results of one reduction per range, indexed like `ranges`, from one
+    /// `ReduceMany` request. Every params entry must be scalar.
+    pub async fn range_reduce_many(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceRangeSpec],
+    ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
+        ensure_scalar_params(params)?;
+        scalar_reduce_many_results(self.range_reduce_many_stream(params, ranges).await?).await
+    }
+
+    /// Like [`Self::range_reduce_many`], reading a store state at or after
+    /// `min_sequence_number`.
+    pub async fn range_reduce_many_with_min_sequence_number(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceRangeSpec],
+        min_sequence_number: u64,
+    ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
+        ensure_scalar_params(params)?;
+        scalar_reduce_many_results(
+            self.range_reduce_many_stream_with_min_sequence_number(
+                params,
+                ranges,
+                min_sequence_number,
+            )
+            .await?,
+        )
+        .await
+    }
 }
 
 impl<'a> Prune<'a> {
@@ -3358,14 +3762,7 @@ impl ReadSession {
         batch_size: usize,
     ) -> Result<RangeManyStream, ClientError> {
         self.client
-            .range_many_internal(
-                ranges,
-                batch_size,
-                QueryStreamReadOptions {
-                    min_sequence_number: self.min_sequence_number(),
-                    observed_sequence: Some(self.observed_sequence.clone()),
-                },
-            )
+            .range_many_internal(ranges, batch_size, self.read_options())
             .await
     }
 
@@ -3412,17 +3809,7 @@ impl ReadSession {
         mode: RangeMode,
     ) -> Result<RangeStream, ClientError> {
         self.client
-            .range_stream_internal(
-                start,
-                end,
-                limit,
-                batch_size,
-                mode,
-                QueryStreamReadOptions {
-                    min_sequence_number: self.min_sequence_number(),
-                    observed_sequence: Some(self.observed_sequence.clone()),
-                },
-            )
+            .range_stream_internal(start, end, limit, batch_size, mode, self.read_options())
             .await
     }
 
@@ -3442,16 +3829,40 @@ impl ReadSession {
         params: &DomainRangeReduceParams,
     ) -> Result<ReduceStream, ClientError> {
         self.client
-            .range_reduce_stream_internal(
-                start,
-                end,
-                params,
-                QueryStreamReadOptions {
-                    min_sequence_number: self.min_sequence_number(),
-                    observed_sequence: Some(self.observed_sequence.clone()),
-                },
-            )
+            .range_reduce_stream_internal(start, end, params, self.read_options())
             .await
+    }
+
+    /// Run one reduction per range, all at one sequence number, in one `ReduceMany`
+    /// request. Each range names its entry of `params`, and the server rejects a request
+    /// with an entry no range names. Results arrive in request order.
+    pub async fn range_reduce_many_stream(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceRangeSpec],
+    ) -> Result<ReduceManyStream, ClientError> {
+        self.client
+            .range_reduce_many_stream_internal(params, ranges, self.read_options())
+            .await
+    }
+
+    /// Scalar results of one reduction per range, indexed like `ranges`, from one
+    /// `ReduceMany` request. Every params entry must be scalar.
+    pub async fn range_reduce_many(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceRangeSpec],
+    ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
+        ensure_scalar_params(params)?;
+        scalar_reduce_many_results(self.range_reduce_many_stream(params, ranges).await?).await
+    }
+
+    /// Options for a read in this session: its floor, and where to record sequence numbers.
+    fn read_options(&self) -> QueryStreamReadOptions {
+        QueryStreamReadOptions {
+            min_sequence_number: self.min_sequence_number(),
+            observed_sequence: Some(self.observed_sequence.clone()),
+        }
     }
 }
 
@@ -3667,22 +4078,50 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
-    struct ReduceTransport {
+    /// Answers each request to `path` with the next scripted body and records the
+    /// decoded requests.
+    struct ReduceTransport<R = proto_query::ReduceRequest> {
+        /// The RPC path every request must have.
+        path: &'static str,
         bodies: Arc<std::sync::Mutex<std::collections::VecDeque<Bytes>>>,
-        requests: Arc<std::sync::Mutex<Vec<proto_query::ReduceRequest>>>,
+        requests: Arc<std::sync::Mutex<Vec<R>>>,
+    }
+
+    impl<R> Clone for ReduceTransport<R> {
+        fn clone(&self) -> Self {
+            Self {
+                path: self.path,
+                bodies: self.bodies.clone(),
+                requests: self.requests.clone(),
+            }
+        }
     }
 
     impl ReduceTransport {
         fn new(bodies: impl IntoIterator<Item = Bytes>) -> Self {
+            Self::for_path("/store.query.v1.Service/Reduce", bodies)
+        }
+    }
+
+    impl ReduceTransport<proto_query::ReduceManyRequest> {
+        fn reduce_many(bodies: impl IntoIterator<Item = Bytes>) -> Self {
+            Self::for_path("/store.query.v1.Service/ReduceMany", bodies)
+        }
+    }
+
+    impl<R> ReduceTransport<R> {
+        fn for_path(path: &'static str, bodies: impl IntoIterator<Item = Bytes>) -> Self {
             Self {
+                path,
                 bodies: Arc::new(std::sync::Mutex::new(bodies.into_iter().collect())),
                 requests: Arc::default(),
             }
         }
     }
 
-    impl connectrpc::client::ClientTransport for ReduceTransport {
+    impl<R: buffa::Message + Send + 'static> connectrpc::client::ClientTransport
+        for ReduceTransport<R>
+    {
         type ResponseBody = http_body_util::Full<Bytes>;
         type Error = ConnectError;
 
@@ -3693,12 +4132,11 @@ mod tests {
             'static,
             Result<http::Response<Self::ResponseBody>, Self::Error>,
         > {
-            use buffa::Message;
             use http_body_util::BodyExt;
 
             let transport = self.clone();
             Box::pin(async move {
-                assert_eq!(request.uri().path(), "/store.query.v1.Service/Reduce");
+                assert_eq!(request.uri().path(), transport.path);
                 let body = request.into_body().collect().await.unwrap().to_bytes();
                 let mut body = bytes::BytesMut::from(body.as_ref());
                 let envelope = connectrpc::envelope::Envelope::decode(&mut body)
@@ -3706,8 +4144,7 @@ mod tests {
                     .unwrap();
                 assert!(!envelope.is_compressed());
                 assert!(body.is_empty());
-                let request =
-                    proto_query::ReduceRequest::decode_from_slice(&envelope.data).unwrap();
+                let request = R::decode_from_slice(&envelope.data).unwrap();
                 transport.requests.lock().unwrap().push(request);
                 let body = transport
                     .bodies
@@ -3835,7 +4272,9 @@ mod tests {
         }
     }
 
-    fn reduce_test_client(transport: ReduceTransport) -> PrefixedStoreClient {
+    fn reduce_test_client<R: buffa::Message + Send + 'static>(
+        transport: ReduceTransport<R>,
+    ) -> PrefixedStoreClient {
         StoreClient::builder()
             .url("http://query.internal")
             .retry_config(RetryConfig {
@@ -3972,6 +4411,435 @@ mod tests {
                 .unwrap_err()
                 .rpc_code(),
             Some(ErrorCode::Unavailable)
+        );
+    }
+
+    /// One ReduceMany frame holding a count of 3 for each of `ranges`.
+    fn count_many_frame(ranges: &[u32], sequence: u64) -> proto_query::ReduceManyFrame {
+        proto_query::ReduceManyFrame {
+            results: ranges
+                .iter()
+                .map(|&range| proto_query::ReduceManyResult {
+                    range,
+                    results: count_frame(None).results,
+                    ..Default::default()
+                })
+                .collect(),
+            detail: Some(proto_query::Detail {
+                sequence_number: sequence,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    /// One range from `a` to `z` for each params index given.
+    fn reduce_ranges(params: &[usize]) -> Vec<ReduceRangeSpec> {
+        params
+            .iter()
+            .map(|&params| ReduceRangeSpec {
+                start: Bytes::from_static(b"a"),
+                end: Bytes::from_static(b"z"),
+                params,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn reduce_many_prefixes_once_and_retries_before_the_first_frame() {
+        let unavailable = br#"{"error":{"code":"unavailable","message":"retry open"}}"#;
+        let transport = ReduceTransport::reduce_many([
+            stream_body::<proto_query::ReduceManyFrame>(&[], unavailable),
+            stream_body(
+                &[count_many_frame(&[0, 1], 48), count_many_frame(&[2], 48)],
+                b"{}",
+            ),
+        ]);
+        let session = reduce_test_client(transport.clone()).create_session();
+        // A key expression shows the prefix shift is applied exactly once.
+        let sum_key = DomainRangeReduceParams {
+            reducers: vec![RangeReducerSpec {
+                filter: None,
+                op: RangeReduceOp::SumField,
+                expr: Some(KvExpr::Field(KvFieldRef::Key {
+                    byte_offset: 1,
+                    kind: kv_codec::KvFieldKind::UInt64,
+                })),
+            }],
+            ..count_request()
+        };
+        let params = [count_request(), sum_key.clone()];
+        let results = session
+            .range_reduce_many(&params, &reduce_ranges(&[0, 1, 1]))
+            .await
+            .unwrap();
+        let three = vec![Some(KvReducedValue::UInt64(3))];
+        assert_eq!(results, [three.clone(), three.clone(), three]);
+        assert_eq!(session.min_sequence_number(), Some(48));
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "a failed open is retried");
+        let mut shifted = sum_key;
+        shift_reduce_params_key_offsets(b"tenant/".len(), &mut shifted).unwrap();
+        assert_ne!(shifted, params[1]);
+        assert_eq!(
+            requests[1].params,
+            [
+                proto_to_proto_reduce_params(params[0].clone()),
+                proto_to_proto_reduce_params(shifted)
+            ]
+        );
+        assert_eq!(
+            requests[1]
+                .ranges
+                .iter()
+                .map(|range| (&range.start[..], &range.end[..], range.params))
+                .collect::<Vec<_>>(),
+            [
+                (&b"tenant/a"[..], &b"tenant/z"[..], 0),
+                (b"tenant/a", b"tenant/z", 1),
+                (b"tenant/a", b"tenant/z", 1)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reduce_many_rejects_frames_out_of_order_or_out_of_shape() {
+        let grouped = DomainRangeReduceParams {
+            group_by: vec![KvExpr::Field(KvFieldRef::Key {
+                byte_offset: 0,
+                kind: kv_codec::KvFieldKind::UInt64,
+            })],
+            ..count_request()
+        };
+        // One group with a null key and one value, as `grouped` asks for.
+        let group = proto_query::ReduceManyResult {
+            range: 1,
+            groups: vec![proto_query::RangeReduceGroup {
+                group_values_present: vec![false],
+                results: vec![proto_query::RangeReduceResult::default()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Range 1 reporting that it has no groups.
+        let empty_group = proto_query::ReduceManyResult {
+            range: 1,
+            ..Default::default()
+        };
+        let frame = |results: Vec<proto_query::ReduceManyResult>| proto_query::ReduceManyFrame {
+            results,
+            ..count_many_frame(&[], 1)
+        };
+        let bad = [
+            (
+                vec![frame(count_many_frame(&[1, 0], 1).results)],
+                "arrived out of order",
+            ),
+            (
+                vec![frame(count_many_frame(&[0, 0, 1], 1).results)],
+                "reported more than once",
+            ),
+            (
+                vec![frame(count_many_frame(&[0, 2], 1).results)],
+                "the request has 2 ranges",
+            ),
+            (
+                vec![frame(vec![proto_query::ReduceManyResult {
+                    range: 0,
+                    ..group.clone()
+                }])],
+                "invalid result shape",
+            ),
+            // The right number of results, but groups as well.
+            (
+                vec![frame(vec![proto_query::ReduceManyResult {
+                    range: 0,
+                    results: count_many_frame(&[0], 1).results[0].results.clone(),
+                    ..group.clone()
+                }])],
+                "invalid result shape",
+            ),
+            // The second frame names another sequence number.
+            (
+                vec![
+                    count_many_frame(&[0], 1),
+                    proto_query::ReduceManyFrame {
+                        results: vec![group.clone()],
+                        ..count_many_frame(&[], 2)
+                    },
+                ],
+                "is at sequence number 2, but an earlier frame was at 1",
+            ),
+            (
+                vec![proto_query::ReduceManyFrame {
+                    results: count_many_frame(&[0], 1).results,
+                    ..Default::default()
+                }],
+                "carries no sequence number",
+            ),
+            // A group without the key slot and value the params call for.
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    proto_query::ReduceManyResult {
+                        range: 1,
+                        groups: vec![proto_query::RangeReduceGroup::default()],
+                        ..Default::default()
+                    },
+                ])],
+                "a group of an invalid shape",
+            ),
+            (
+                vec![frame(count_many_frame(&[0, 1], 1).results)],
+                "returned scalar results",
+            ),
+            // A frame without results passes, then the stream ends early.
+            (
+                vec![frame(count_many_frame(&[0], 1).results), frame(Vec::new())],
+                "ended after 1 of 2 ranges",
+            ),
+            // A present key slot without its value, and a value without a present slot.
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    proto_query::ReduceManyResult {
+                        groups: vec![proto_query::RangeReduceGroup {
+                            group_values_present: vec![true],
+                            results: vec![proto_query::RangeReduceResult::default()],
+                            ..Default::default()
+                        }],
+                        ..group.clone()
+                    },
+                ])],
+                "a group of an invalid shape",
+            ),
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    proto_query::ReduceManyResult {
+                        groups: vec![proto_query::RangeReduceGroup {
+                            group_values: vec![Default::default()],
+                            ..group.groups[0].clone()
+                        }],
+                        ..group.clone()
+                    },
+                ])],
+                "a group of an invalid shape",
+            ),
+            // A grouped range reports no groups only once, and never beside groups.
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    empty_group.clone(),
+                    empty_group.clone(),
+                ])],
+                "reported no groups",
+            ),
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    empty_group.clone(),
+                    group.clone(),
+                ])],
+                "reported no groups",
+            ),
+            (
+                vec![
+                    frame(vec![
+                        count_many_frame(&[0], 1).results[0].clone(),
+                        group.clone(),
+                    ]),
+                    frame(vec![empty_group.clone()]),
+                ],
+                "reported no groups",
+            ),
+        ];
+        for (frames, expected) in bad {
+            let transport = ReduceTransport::reduce_many([stream_body(&frames, b"{}")]);
+            let client = reduce_test_client(transport);
+            // A bad first frame fails the call, a later one fails the stream.
+            let error = match client
+                .query()
+                .range_reduce_many_stream(
+                    &[count_request(), grouped.clone()],
+                    &reduce_ranges(&[0, 1]),
+                )
+                .await
+            {
+                Err(error) => error,
+                Ok(stream) => stream
+                    .collect::<Vec<_>>()
+                    .await
+                    .pop()
+                    .unwrap()
+                    .expect_err("the stream must fail"),
+            };
+            assert!(
+                matches!(&error, ClientError::WireFormat(message) if message.contains(expected)),
+                "{expected}: {error:?}"
+            );
+        }
+
+        // A grouped range may spread its groups over several results and frames.
+        let frames = [
+            frame(vec![
+                count_many_frame(&[0], 1).results[0].clone(),
+                group.clone(),
+            ]),
+            frame(vec![group.clone()]),
+        ];
+        let transport = ReduceTransport::reduce_many([stream_body(&frames, b"{}")]);
+        let stream = reduce_test_client(transport)
+            .query()
+            .range_reduce_many_stream(&[count_request(), grouped], &reduce_ranges(&[0, 1]))
+            .await
+            .unwrap();
+        assert!(stream.collect::<Vec<_>>().await.iter().all(Result::is_ok));
+    }
+
+    #[tokio::test]
+    async fn reduce_many_errors_after_the_first_frame_reach_the_caller() {
+        let unavailable = br#"{"error":{"code":"unavailable","message":"after results"}}"#;
+        // A stream hands its error to the caller and sends no second request.
+        let transport =
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[0], 1)], unavailable)]);
+        let items = reduce_test_client(transport.clone())
+            .query()
+            .range_reduce_many_stream(&[count_request()], &reduce_ranges(&[0, 0]))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(items[0].is_ok());
+        assert_eq!(
+            items[1].as_ref().unwrap_err().rpc_code(),
+            Some(ErrorCode::Unavailable)
+        );
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+
+        // So does a scalar read, which collects the same stream.
+        let transport =
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[0], 1)], unavailable)]);
+        let error = reduce_test_client(transport.clone())
+            .query()
+            .range_reduce_many(&[count_request()], &reduce_ranges(&[0, 0]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.rpc_code(), Some(ErrorCode::Unavailable));
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_rejects_a_frame_before_it_moves_the_session_floor() {
+        // Range 1 before range 0, at sequence 50.
+        let transport =
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[1, 0], 50)], b"{}")]);
+        let session = reduce_test_client(transport).create_session();
+        let error = session
+            .range_reduce_many(&[count_request()], &reduce_ranges(&[0, 0]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::WireFormat(message) if message.contains("out of order"))
+        );
+        assert_eq!(session.min_sequence_number(), None);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_rejects_a_frame_below_the_requested_minimum() {
+        let transport =
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[0], 4)], b"{}")]);
+        let error = reduce_test_client(transport)
+            .query()
+            .range_reduce_many_with_min_sequence_number(&[count_request()], &reduce_ranges(&[0]), 5)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::WireFormat(message) if message.contains("below the requested minimum 5")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scalar_reduce_many_rejects_grouped_params_before_sending() {
+        let grouped = DomainRangeReduceParams {
+            group_by: vec![KvExpr::Field(KvFieldRef::Key {
+                byte_offset: 0,
+                kind: kv_codec::KvFieldKind::UInt64,
+            })],
+            ..count_request()
+        };
+        // No scripted response: a request would panic in the transport.
+        let transport = ReduceTransport::reduce_many([]);
+        let session = reduce_test_client(transport.clone()).create_session();
+        let error = session
+            .range_reduce_many(&[grouped], &reduce_ranges(&[0]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::WireFormat(message) if message.contains("grouped reductions")),
+            "{error:?}"
+        );
+        assert!(transport.requests.lock().unwrap().is_empty());
+        assert_eq!(session.min_sequence_number(), None);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_sends_a_given_minimum_sequence_number() {
+        let body = || stream_body(&[count_many_frame(&[0], 9)], b"{}");
+        let transport = ReduceTransport::reduce_many([body(), body()]);
+        let client = reduce_test_client(transport.clone());
+        let results = client
+            .query()
+            .range_reduce_many_with_min_sequence_number(&[count_request()], &reduce_ranges(&[0]), 5)
+            .await
+            .unwrap();
+        assert_eq!(results, [vec![Some(KvReducedValue::UInt64(3))]]);
+        let frames = client
+            .query()
+            .range_reduce_many_stream_with_min_sequence_number(
+                &[count_request()],
+                &reduce_ranges(&[0]),
+                7,
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(frames.iter().all(Result::is_ok));
+        let floors = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.min_sequence_number)
+            .collect::<Vec<_>>();
+        assert_eq!(floors, [Some(5), Some(7)]);
+    }
+
+    #[test]
+    fn reduce_many_checks_the_range_count_and_params_indexes() {
+        let range = |params| ReduceRangeSpec {
+            start: Bytes::new(),
+            end: Bytes::new(),
+            params,
+        };
+        let message = |result: Result<Arc<[ReduceManyShape]>, ClientError>| match result {
+            Err(ClientError::WireFormat(message)) => message,
+            other => panic!("{other:?}"),
+        };
+        assert!(message(reduce_many_shapes(&[], &[range(0)])).contains("params"));
+        assert!(message(reduce_many_shapes(&[count_request()], &[])).contains("ranges"));
+        let ranges = vec![range(0); limits::MAX_REDUCE_MANY_RANGES + 1];
+        assert!(message(reduce_many_shapes(&[count_request()], &ranges)).contains("ranges"));
+        assert!(message(reduce_many_shapes(&[count_request()], &[range(1)])).contains("params 1"));
+        let ranges = vec![range(0); limits::MAX_REDUCE_MANY_RANGES];
+        assert_eq!(
+            reduce_many_shapes(&[count_request()], &ranges)
+                .unwrap()
+                .len(),
+            limits::MAX_REDUCE_MANY_RANGES
         );
     }
 

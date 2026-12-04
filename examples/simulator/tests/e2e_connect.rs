@@ -14,7 +14,7 @@ use exoware_sdk::{
     prune_policy,
     selector::Selector as DomainSelector,
     PreferZstdHttpClient, PrefixedStoreClient, RangeMode, RangeReduceOp, RangeReduceParams,
-    RangeReducerSpec, RangeSpec, RetryConfig, StoreClient, StoreKeyPrefix,
+    RangeReducerSpec, RangeSpec, ReduceRangeSpec, RetryConfig, StoreClient, StoreKeyPrefix,
 };
 use exoware_simulator::RocksStore;
 use futures::StreamExt;
@@ -362,6 +362,134 @@ async fn range_many_reads_each_range_through_a_prefix() {
     assert_eq!(keys(&ranges[3]), [b"c".to_vec(), b"d".to_vec()]);
     assert_eq!(ranges[1][0].1.as_ref(), b"4");
     assert!(session.evaluated_sequence() >= Some(sequence));
+}
+
+// -- reduce_many --
+
+// A multi-thread runtime, so the server runs each reduction in its own task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reduce_many_reduces_each_range_through_a_prefix() {
+    let (_task, url) = exoware_simulator::open_temp().await.expect("open_temp");
+    let store = StoreClient::builder()
+        .url(&url)
+        .retry_config(RetryConfig::disabled())
+        .build()
+        .expect("build client");
+    let client = store.prefixed(StoreKeyPrefix::new("ns/").expect("prefix"));
+    let row = |v: i64| {
+        StoredRow {
+            values: vec![Some(StoredValue::Int64(v))],
+        }
+        .encode()
+        .to_vec()
+    };
+    store
+        .unprefixed()
+        .ingest()
+        .put(&key(b"zz"), &row(9))
+        .await
+        .expect("put outside the prefix");
+    let sequence = client
+        .ingest()
+        .put_many(&[
+            (&key(b"a"), row(1).as_slice()),
+            (&key(b"b"), row(1).as_slice()),
+            (&key(b"c"), row(2).as_slice()),
+            (&key(b"d"), row(2).as_slice()),
+        ])
+        .await
+        .expect("put");
+
+    let count = RangeReduceParams {
+        reducers: vec![RangeReducerSpec {
+            filter: None,
+            op: RangeReduceOp::CountAll,
+            expr: None,
+        }],
+        group_by: vec![],
+        filter: None,
+    };
+    let count_by_value = RangeReduceParams {
+        group_by: vec![KvExpr::Field(KvFieldRef::Value {
+            index: 0,
+            kind: KvFieldKind::Int64,
+            nullable: true,
+        })],
+        ..count.clone()
+    };
+    let range = |start: &[u8], end: &[u8], params: usize| ReduceRangeSpec {
+        start: key(start),
+        end: key(end),
+        params,
+    };
+    let ranges = [
+        range(b"a", b"c", 0),
+        range(b"a", b"d", 1),
+        range(b"x", b"y", 1),
+        // An empty end stays inside the prefix.
+        range(b"c", b"", 0),
+        // The same range again, as SQL sends a job's ranges once per job.
+        range(b"a", b"c", 0),
+    ];
+    let session = client.create_session();
+    let mut stream = session
+        .range_reduce_many_stream(&[count.clone(), count_by_value], &ranges)
+        .await
+        .expect("range_reduce_many_stream");
+    let value = |value: Option<exoware_sdk::query::KvReducedValueView<'_>>| {
+        exoware_sdk::to_domain_reduced_value_from_view(&value.expect("value")).unwrap()
+    };
+    let mut scalars = Vec::new();
+    let mut groups = Vec::new();
+    let mut reported = Vec::new();
+    while let Some(frame) = stream.next().await {
+        let frame = frame.expect("frame");
+        for result in frame.view().results.iter() {
+            reported.push(result.range);
+            for scalar in result.results.iter() {
+                scalars.push((result.range, value(scalar.value.as_option().cloned())));
+            }
+            for group in result.groups.iter() {
+                groups.push((
+                    result.range,
+                    value(group.group_values.first().cloned()),
+                    value(group.results[0].value.as_option().cloned()),
+                ));
+            }
+        }
+    }
+    reported.dedup();
+    assert_eq!(reported, [0, 1, 2, 3, 4]);
+    assert_eq!(
+        scalars,
+        [
+            (0, KvReducedValue::UInt64(3)),
+            (3, KvReducedValue::UInt64(2)),
+            (4, KvReducedValue::UInt64(3)),
+        ]
+    );
+    groups.sort_by_key(|(_, group, _)| format!("{group:?}"));
+    assert_eq!(
+        groups,
+        [
+            (1, KvReducedValue::Int64(1), KvReducedValue::UInt64(2)),
+            (1, KvReducedValue::Int64(2), KvReducedValue::UInt64(2)),
+        ]
+    );
+    assert!(session.evaluated_sequence() >= Some(sequence));
+
+    let counts = client
+        .query()
+        .range_reduce_many(&[count], &[range(b"a", b"b", 0), range(b"b", b"", 0)])
+        .await
+        .expect("range_reduce_many");
+    assert_eq!(
+        counts,
+        [
+            vec![Some(KvReducedValue::UInt64(2))],
+            vec![Some(KvReducedValue::UInt64(3))],
+        ]
+    );
 }
 
 // -- reduce (count_all) --

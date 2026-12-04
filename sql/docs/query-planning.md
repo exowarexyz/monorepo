@@ -85,7 +85,7 @@ Store.
 
 ## Aggregate pushdown
 
-Supported single-table aggregates run through the Store's `Reduce` RPC. Store workers
+Supported single-table aggregates run through the Store's `ReduceMany` RPC. Store workers
 return partial aggregate states or distinct group keys instead of input rows, and
 DataFusion's final aggregate merges them. Use `EXPLAIN` to confirm the plan contains a
 `KvAggregateExec`. Any shape outside the rules below uses the normal scan and
@@ -145,48 +145,71 @@ DataFusion semantics:
 - `AVG` converts each integer input to a double before accumulating. NULLs follow SQL
   aggregate rules.
 - Floating-point results, including `NaN` extrema, follow DataFusion's partial and
-  final aggregation and can vary with range partitioning and merge order.
+  final aggregation and can vary with range partitioning and merge order. A float `SUM`
+  or `AVG` also depends on how the Store pages a range's rows, since each page is summed
+  on its own.
 - A pushed aggregate reports payload decoding and expression errors as query errors.
   Requests without value-dependent expressions skip payload decoding. A plain base-row
   scan skips undecodable payloads, so queries over corrupt data can behave differently
   across plans.
 - Aggregates with native `FILTER` clauses keep every group, even groups where no row
-  passes a filter. When every aggregate has a `CASE` guard, a request that lists every
+  passes a filter. When every aggregate has a `CASE` guard, a job that lists every
   group keeps the groups that no guard selects, and a guarded aggregate can share that
-  request.
+  job.
 
 ### Execution
 
-Aggregates that share ranges, grouping expressions, and a row filter share one
-`Reduce` request, including grouped aggregates with different native filters. Output
-columns keep their original order. A group-only query uses one request per range.
+Each aggregate runs one or more Reduce jobs. A job is one set of reducers, group keys and
+row filter, reduced over each of the job's key ranges. Aggregates that share ranges,
+grouping expressions, and a row filter share one job, including grouped aggregates with
+different native filters. Output columns keep their original order. A group-only query
+uses one job.
 
-A guarded aggregate can also join a request that its query sends anyway, either for an
+A guarded aggregate can also join a job that its query runs anyway, either for an
 unguarded aggregate or to list the groups, and apply its guard as its own filter. It
-joins only when the worker can evaluate the guard on that request's access path and the
-request's key ranges, group keys, and row filter stay the same. Under those conditions a
+joins only when the worker can evaluate the guard on that job's access path and the
+job's key ranges, group keys, and row filter stay the same. Under those conditions a
 scalar `FILTER` qualifies with any argument, because the worker applies it before
 evaluating the argument. A `CASE` guard qualifies when its value is a column, a literal,
 or a row count. A grouped aggregate would evaluate any other value on rows the guard
-excludes. Every other guard keeps a request of its own over the ranges it selects. A
+excludes. Every other guard keeps a job of its own over the ranges it selects. A
 `FILTER` on a text key column is one of them, because the worker has no field reference
 for that column.
 
-All requests for a query use its read session. Range requests run concurrently up to
-the query's DataFusion `target_partitions` setting, each with the session's current
-minimum sequence, and their results merge in range order. Workers stream completed
-groups in batches, and the coordinator's final aggregate uses the query's memory pool
-and spill configuration. Both stages keep groups in memory by default. Workers
-configure their own memory pool and spilling through `QueryState::with_runtime_env` in
-[`exoware-server`](../../server/README.md).
+An aggregate sends every range of every job in one `ReduceMany` request through the
+query's read session, so all of its jobs read one Store sequence. A request lists a
+job's params once, and the job's ranges refer to them. Results come back in request
+order, job by job and range by range, and merge in that order. A request holds at most
+4096 ranges. An aggregate with more sends several requests, one after another. Each of
+those reads its own sequence, so such an aggregate can mix Store states. A job whose
+ranges fall in two requests has its params in both.
+
+The Store decides how many ranges it reduces at once (16 by default on a multi-thread
+runtime, set with `QueryState::with_reduce_many_concurrency` in
+[`exoware-server`](../../server/README.md)), so `target_partitions` does not limit
+pushed reductions, and one aggregate runs on one Store server. The Store sends a
+response frame when it holds 4096 results or groups or about 16 MiB, or when the last
+range ends. Opening the request and reading its first frame are retried on transient
+errors. When an aggregate's results fit one frame, every range has been reduced by the
+time that frame arrives, so only a failure while the response then closes is left without
+a retry. A larger aggregate fails on an error after its first frame. The Store client's
+request timeout covers the wait for the first frame, which for a one-frame aggregate is
+the whole aggregate. When a range fails, the query fails once the ranges before it have
+finished.
+
+Workers stream completed groups in batches, and the coordinator's final aggregate uses
+the query's memory pool and spill configuration. Both stages keep groups in memory by
+default. Workers configure their own memory pool and spilling through
+`QueryState::with_runtime_env` in [`exoware-server`](../../server/README.md).
 
 `EXPLAIN ANALYZE` reports metrics on each `KvAggregateExec`. Its `output_rows` counts the
-partial-state rows it hands to the final aggregate, one per group in each `Reduce`
-response, so the count can exceed the number of result rows. `store_requests` counts the
-`Reduce` requests it started. `elapsed_compute` covers decoding their responses and
-excludes time spent waiting for the Store.
+partial-state rows it hands to the final aggregate: one per scalar range, and one per
+group of each grouped range, so the count can exceed the number of result rows.
+`store_requests` counts the `ReduceMany` requests it sent and `store_ranges` the ranges
+those requests carried. `elapsed_compute` covers decoding their responses and excludes
+time spent waiting for the Store.
 
-In `EXPLAIN FORMAT TREE`, a `jobs` line in the `KvAggregateExec` box names its Reduce
+In `EXPLAIN FORMAT TREE`, a `jobs` line in the `KvAggregateExec` box names its
 jobs. When there are several, each field lists one value per job in that order,
 separated by semicolons.
 
@@ -231,7 +254,7 @@ A pushed grouped aggregate, for
 `SELECT status, SUM(amount_cents) ... WHERE status = 'open' GROUP BY status`:
 
 ```text
-KvAggregateExec: grouped=true, seed_job=none, aggregate_jobs=[job0{mode=secondary_index(status_idx, lexicographic), predicate=status = 'open', exact=true, row_recheck=false, ranges=1, full_scan_like=false, constrained_prefix=1}], query_stats=range_reduce(detail.extra: server-defined metadata)
+KvAggregateExec: grouped=true, seed_job=none, aggregate_jobs=[job0{mode=secondary_index(status_idx, lexicographic), predicate=status = 'open', exact=true, row_recheck=false, ranges=1, full_scan_like=false, constrained_prefix=1}], query_stats=reduce_many(detail.extra: none)
 ```
 
 Here the worker reads only the `status_idx` range, which holds exactly the open rows,

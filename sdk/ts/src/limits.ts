@@ -7,6 +7,8 @@ export const MAX_KEY_LEN = 254;
  * cursors a server holds for it.
  */
 export const MAX_RANGE_MANY_RANGES = 4096;
+/** Most ranges one `ReduceMany` request may reduce. */
+export const MAX_REDUCE_MANY_RANGES = 4096;
 
 export interface PutLimits {
     maxEntries?: number;
