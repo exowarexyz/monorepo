@@ -2,6 +2,13 @@ export const MAX_PUT_ENTRIES = 2_000_000;
 export const MAX_REQUEST_MESSAGE_BYTES = 256 * 1024 * 1024;
 export const MAX_VALUE_LEN = 32 * 1024 * 1024;
 export const MAX_KEY_LEN = 254;
+/**
+ * Most ranges one `RangeMany` request may read. The cap bounds the size of a request and the
+ * cursors a server holds for it.
+ */
+export const MAX_RANGE_MANY_RANGES = 4096;
+/** Most ranges one `ReduceMany` request may reduce. */
+export const MAX_REDUCE_MANY_RANGES = 4096;
 
 export interface PutLimits {
     maxEntries?: number;
