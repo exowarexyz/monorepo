@@ -1200,7 +1200,8 @@ async fn test_ordered_current_proofs_store_calls() {
         range,
         range_many,
     };
-    // The first proof loads the tip, whose tail chunks share one RangeMany. Later proofs read
+
+    // The first proof loads the tip and reads its tail chunks with one RangeMany. Later proofs read
     // only their own rows and nodes.
     assert_eq!(
         store_calls(&query, client.get_proof(tip, &key(7), None)).await,
@@ -1210,7 +1211,8 @@ async fn test_ordered_current_proofs_store_calls() {
         store_calls(&query, client.get_proof(tip, &key(7), None)).await,
         calls(1, 2, 0),
     );
-    // One RangeMany locates every key, and another reads the one grafted node these proofs need
+
+    // One RangeMany locates every key, and another reads the one grafted node these proofs need.
     assert_eq!(
         store_calls(&query, client.get_many_proofs(tip, &present, None)).await,
         calls(3, 2, 2),
@@ -1277,7 +1279,8 @@ async fn test_ordered_range_proof_reads_its_chunks_in_one_request() {
         key_cfg(),
     );
     let tip = source.latest_location;
-    // Load the tip first, so the counted reads are the range proof's own
+
+    // Load the tip first, so the counted reads are the range proof's own.
     let warm = client
         .get_proof(tip, &b"k-00000007".to_vec(), None)
         .await

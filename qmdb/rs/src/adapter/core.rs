@@ -302,8 +302,8 @@ where
 {
     let rows = load_latest_update_rows(session, tip, keys).await?;
 
-    let mut hits = Vec::new();
     // Each key's row is dropped here, before the operations are fetched.
+    let mut hits = Vec::new();
     for (index, row) in rows.into_iter().enumerate() {
         if let Some((row_key, _)) = row {
             let location = decode_update_location::<F>(&row_key)?;

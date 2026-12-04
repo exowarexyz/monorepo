@@ -435,7 +435,7 @@ where
         .await
     }
 
-    /// Current proof for `key`, given `row`, its latest update row at the tip.
+    /// Current proof for `key`. `row` is its latest update row at the tip.
     async fn key_value_proof<Q: AsRef<[u8]>>(
         &self,
         session: &ReadSession,

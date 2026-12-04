@@ -1593,7 +1593,8 @@ async fn test_unordered_current_proofs_store_calls() {
         range,
         range_many,
     };
-    // The first proof loads the tip, whose tail chunks share one RangeMany. Later proofs read
+
+    // The first proof loads the tip and reads its tail chunks with one RangeMany. Later proofs read
     // only their own rows and nodes.
     assert_eq!(
         store_calls(&query, client.get_proof(tip, &source.alpha, None)).await,
@@ -1603,7 +1604,8 @@ async fn test_unordered_current_proofs_store_calls() {
         store_calls(&query, client.get_proof(tip, &source.alpha, None)).await,
         calls(1, 1, 0),
     );
-    // One RangeMany locates every key
+
+    // One RangeMany locates every key.
     assert_eq!(
         store_calls(
             &query,
