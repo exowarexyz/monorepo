@@ -568,16 +568,15 @@ where
         let rows = core::load_latest_update_rows(&session, tip.tip, keys).await?;
         // Keys are independent at a fixed session and tip, so prove them together.
         let located = keys.iter().zip(rows);
-        let proofs =
-            core::try_join_bounded(located, core::PROOF_CONCURRENCY, async |(key, row)| {
-                let proof = self.key_value_proof(&session, &tip, key.as_ref(), row);
-                match proof.await {
-                    Ok(proof) => Ok(Some(proof)),
-                    Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => Ok(None),
-                    Err(err) => Err(err),
-                }
-            })
-            .await?;
+        let proofs = core::try_join_bounded(located, async |(key, row)| {
+            let proof = self.key_value_proof(&session, &tip, key.as_ref(), row);
+            match proof.await {
+                Ok(proof) => Ok(Some(proof)),
+                Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
+        .await?;
         Ok(proofs.into_iter().flatten().collect())
     }
 }
