@@ -1365,8 +1365,14 @@ async fn stream_range_scan(
                         mode: direction,
                     })
                     .collect::<Vec<_>>();
+
+                // The server shares a request's batch size among the cursors it pulls at once.
+                // The request asks for a fetch batch for each of its ranges, up to one output
+                // batch, so each pull asks for at least a fetch batch or a range's read-ahead
+                // share.
+                let request_batch = (batch_size * request.len()).min(BATCH_FLUSH_ROWS);
                 ctx.store_requests.add(1);
-                let stream = ctx.session.range_many(&request, batch_size).await;
+                let stream = ctx.session.range_many(&request, request_batch).await;
                 RangeFrames::Many(stream.map_err(external)?)
             };
 
@@ -1702,6 +1708,8 @@ mod tests {
         returned_rows: Arc<AtomicUsize>,
         /// Key and value bytes returned by batch lookups and range cursors.
         returned_bytes: Arc<AtomicUsize>,
+        /// Fewest entries one pull of a range cursor asked for since the last `Fixture::check`.
+        smallest_pull: Arc<AtomicUsize>,
         /// Range requests still to fail with a transient error after being recorded.
         failing_ranges: Mutex<usize>,
         /// Requests that read several ranges together. Each of their ranges is also recorded
@@ -1723,6 +1731,8 @@ mod tests {
         returned_rows: Arc<AtomicUsize>,
         /// Shared count of returned key and value bytes.
         returned_bytes: Arc<AtomicUsize>,
+        /// Shared fewest entries one pull asked for.
+        smallest_pull: Arc<AtomicUsize>,
     }
 
     impl RangeScan for Cursor {
@@ -1731,6 +1741,7 @@ mod tests {
             max_items: usize,
             _target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
+            self.smallest_pull.fetch_min(max_items, Ordering::SeqCst);
             let rows: Vec<_> = self.rows.by_ref().take(max_items).collect();
             self.returned_rows.fetch_add(rows.len(), Ordering::SeqCst);
             self.returned_bytes.fetch_add(
@@ -1854,6 +1865,7 @@ mod tests {
                     rows: rows.into_iter(),
                     returned_rows: self.returned_rows.clone(),
                     returned_bytes: self.returned_bytes.clone(),
+                    smallest_pull: self.smallest_pull.clone(),
                 },
                 sequence_number,
             })
@@ -1942,6 +1954,7 @@ mod tests {
             self.rows.requests.lock().unwrap().clear();
             self.rows.returned_rows.store(0, Ordering::SeqCst);
             self.rows.returned_bytes.store(0, Ordering::SeqCst);
+            self.rows.smallest_pull.store(usize::MAX, Ordering::SeqCst);
             let actual = values(self.context.datafusion(), sql).await.unwrap();
             assert_eq!(actual, expected, "{sql}");
             let requests = self.rows.requests.lock().unwrap().clone();
@@ -4700,6 +4713,24 @@ mod tests {
         assert_eq!(fixture.rows.range_many.load(Ordering::SeqCst), 0);
     }
 
+    /// The server shares a request's batch size among the cursors it pulls at once. A scan with a
+    /// small limit over many ranges still asks each pull for a range's whole read-ahead share.
+    #[tokio::test]
+    async fn limited_scan_over_many_ranges_pulls_a_share_at_a_time() {
+        let fixture = uneven_groups().await;
+        let groups = (0..70)
+            .map(|group| format!("'g{group:02}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT a, b FROM orders WHERE a IN ({groups}) ORDER BY a, b LIMIT 65");
+        fixture.check(&sql).await;
+        assert!(
+            fixture.rows.smallest_pull.load(Ordering::SeqCst)
+                >= super::BATCH_FLUSH_ROWS / super::RANGES_PER_REQUEST,
+            "every pull must ask for a range's read-ahead share"
+        );
+    }
+
     /// A limited scan filters the entries it read ahead a fetch batch at a time and stops at the
     /// batch that meets its limit. The last entry fails its cast. The first range and the first
     /// batch held for the second meet the limit, so the scan never evaluates it.
@@ -4725,8 +4756,8 @@ mod tests {
     /// that fails its cast. The first run meets the limit, so the scan never evaluates the second.
     #[tokio::test]
     async fn limited_scan_does_not_filter_a_later_run_of_the_frame_that_met_its_limit() {
-        // The two ranges share a frame of one fetch batch, so each pull returns half of one.
-        let first = MIN_FETCH_BATCH_ROWS / 2 + 1;
+        // The request asks for a fetch batch for each of its two ranges, so a pull returns one.
+        let first = MIN_FETCH_BATCH_ROWS + 1;
         let mut a = vec!["x"; first + 1];
         *a.last_mut().unwrap() = "z";
         let mut s = vec!["1"; a.len()];
