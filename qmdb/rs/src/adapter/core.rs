@@ -297,11 +297,15 @@ where
     Ok(())
 }
 
-/// Most per-key proofs one request builds at once.
+/// Most proofs [`try_join_bounded`] builds at once. Each proof sends several Store queries
+/// together, so a request has several times this many queries in flight. GetRange builds one
+/// more proof, for its start key, alongside these.
 const PROOF_CONCURRENCY: usize = 16;
 
-/// A GetMany request must name at least one key, and each key must be unique and fit an
-/// update row. Checking length here fails a bad request before any proof starts.
+/// A GetMany request must name at least one key, and each key must be unique and within the
+/// update-row length limit. Checking here fails such a request before any Store read. A Store
+/// key prefix lowers the length limit, and a key over only that lower limit fails when its
+/// proof starts.
 pub(crate) fn validate_get_many_keys<Q: AsRef<[u8]>>(keys: &[Q]) -> Result<(), QmdbError> {
     if keys.is_empty() {
         return Err(QmdbError::EmptyProofRequest);
