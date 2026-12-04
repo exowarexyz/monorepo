@@ -269,7 +269,7 @@ async fn seed(
         StoreClient::new(store_url).prefixed(StoreKeyPrefix::new(store_prefix)?),
     );
     let schemes = demo_schemes();
-    let verification_material = schemes[0].identity().encode().to_vec();
+    let verification_material = schemes[0].identity().encode();
     let leader = schemes
         .first()
         .and_then(|scheme| scheme.participants().iter().next().cloned())

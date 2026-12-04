@@ -573,7 +573,7 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
                 if batch.rows.is_empty() {
                     return Ok(None);
                 }
-                state.pending.extend(batch.rows);
+                state.pending = batch.rows.into();
             }
             // Input batches remain transient so their reservation cannot prevent the aggregate from spilling
             let mut rows = Vec::new();
