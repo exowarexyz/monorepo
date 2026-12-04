@@ -1701,8 +1701,9 @@ pub struct RangeManyRange {
 pub struct RangeManyChunk {
     /// Rows returned in this stream frame, by index into the requested ranges.
     pub results: Vec<(usize, Vec<(Key, Bytes)>)>,
-    /// The sequence number every range is read at.
-    pub sequence_number: u64,
+    /// Query detail reported with this chunk. Every chunk carries one, with the sequence number
+    /// every range is read at.
+    pub detail: Option<proto_query::Detail>,
 }
 
 /// The results of a `RangeMany` request, read one frame at a time.
@@ -1845,7 +1846,7 @@ impl RangeManyStream {
         }
         Ok(RangeManyChunk {
             results,
-            sequence_number,
+            detail: Some(detail.clone()),
         })
     }
 
