@@ -19,6 +19,7 @@ use crate::{
     request::{validate_key_range, OperationLocations},
     ResolvedTip, VersionedValue,
 };
+use bytes::Bytes;
 use commonware_codec::{Codec, Copying, Decode, Encode};
 use commonware_cryptography::Hasher;
 use commonware_storage::{
@@ -499,13 +500,15 @@ where
         current::load_proof_reads::<F, H, N>(session, &self.read_cache, tip, location).await
     }
 
+    /// Current proof for `key`. `row` is its latest update row at the tip.
     async fn key_value_proof<Q: AsRef<[u8]>>(
         &self,
         session: &ReadSession,
         tip: &CurrentTip<F, H::Digest>,
         key: Q,
+        row: Option<(Key, Bytes)>,
     ) -> Result<KeyValueProof<H::Digest, ordered::Operation<F, K, E>, N, F>, QmdbError> {
-        let location = current::locate_active_key(session, tip, key.as_ref()).await?;
+        let location = current::active_location(tip, key.as_ref(), row)?;
         let reads = self.proof_reads(session, tip, location).await?;
         Self::active_key_proof(&self.op_cfg, tip, reads, key, location)
     }
@@ -553,7 +556,8 @@ where
     ) -> Result<KeyValueProof<H::Digest, ordered::Operation<F, K, E>, N, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
-        self.key_value_proof(&session, &tip, key).await
+        let row = core::load_latest_update_row(&session, tip.tip, key.as_ref()).await?;
+        self.key_value_proof(&session, &tip, key, row).await
     }
 
     /// Verified current-state proof for a single key.
@@ -969,14 +973,16 @@ where
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
+        let rows = core::load_latest_update_rows(&session, tip.tip, keys).await?;
         let mut seen = BTreeSet::<Vec<u8>>::new();
         let mut proofs = Vec::with_capacity(keys.len());
-        for key in keys {
+        for (key, row) in keys.iter().zip(rows) {
             let key_bytes = error_key(key);
             if !seen.insert(key_bytes.clone()) {
                 return Err(QmdbError::DuplicateRequestedKey { key: key_bytes });
             }
-            match self.key_value_proof(&session, &tip, key.as_ref()).await {
+            let proof = self.key_value_proof(&session, &tip, key.as_ref(), row);
+            match proof.await {
                 Ok(proof) => proofs.push(KeyLookupProof::Hit(proof)),
                 Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => {
                     let proof = self.key_exclusion_proof(&session, &tip, key).await?;
