@@ -5,10 +5,10 @@ use crate::{
     adapter::codec::{
         decode_operation_location_key, decode_update_location, decode_watermark_location,
         encode_node_key, encode_operation_key, encode_update_key, ensure_encoded_value_size,
-        merkle_size_for_tip, op_count_for_tip, WATERMARK_PREFIX,
+        merkle_size_for_tip, op_count_for_tip, update_key_payload_len, WATERMARK_PREFIX,
     },
     decode_digest,
-    error::QmdbError,
+    error::{error_key, QmdbError},
     ResolvedTip, VersionedValue,
 };
 use bytes::Bytes;
@@ -23,7 +23,7 @@ use exoware_sdk::{
     keys::Key, limits::MAX_RANGE_MANY_RANGES, ClientError, PrefixedStoreClient, RangeManyRange,
     RangeMode, ReadSession,
 };
-use std::sync::Mutex;
+use std::{collections::BTreeSet, sync::Mutex};
 
 pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
     session: &ReadSession,
@@ -339,6 +339,53 @@ where
         }
     }
     Ok(())
+}
+
+/// Most proofs [`try_join_bounded`] builds at once. Each proof sends several Store queries
+/// together, so a request has several times this many queries in flight.
+const PROOF_CONCURRENCY: usize = 16;
+
+/// A GetMany request must name at least one key, and each key must be unique and within the
+/// update-row length limit. Checking here fails such a request before any Store read. A Store key
+/// prefix lowers the length limit, and a key over only that lower limit fails later, when the Store
+/// client encodes it.
+pub(crate) fn validate_get_many_keys<Q: AsRef<[u8]>>(keys: &[Q]) -> Result<(), QmdbError> {
+    if keys.is_empty() {
+        return Err(QmdbError::EmptyProofRequest);
+    }
+    let mut seen = BTreeSet::new();
+    for key in keys {
+        update_key_payload_len(key.as_ref())?;
+        if !seen.insert(key.as_ref()) {
+            return Err(QmdbError::DuplicateRequestedKey {
+                key: error_key(key),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Runs `run` on each input with at most [`PROOF_CONCURRENCY`] in flight and returns the
+/// outputs in input order. A future is built only when a slot opens, and a slot frees as soon
+/// as its input finishes, so one slow input does not hold up the rest. The first error to
+/// arrive is returned at once and the inputs still running are dropped.
+pub(crate) async fn try_join_bounded<I, T, Fut>(
+    inputs: I,
+    run: impl Fn(I::Item) -> Fut,
+) -> Result<Vec<T>, QmdbError>
+where
+    I: IntoIterator,
+    Fut: std::future::Future<Output = Result<T, QmdbError>>,
+{
+    use futures::{StreamExt as _, TryFutureExt as _, TryStreamExt as _};
+
+    let mut outputs: Vec<(usize, T)> = futures::stream::iter(inputs.into_iter().enumerate())
+        .map(|(index, input)| run(input).map_ok(move |output| (index, output)))
+        .buffer_unordered(PROOF_CONCURRENCY)
+        .try_collect()
+        .await?;
+    outputs.sort_unstable_by_key(|(index, _)| *index);
+    Ok(outputs.into_iter().map(|(_, output)| output).collect())
 }
 
 pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(
