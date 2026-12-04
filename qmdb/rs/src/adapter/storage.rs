@@ -168,8 +168,8 @@ pub(crate) struct ProofNodes<F: Family> {
 /// Each round reads operation-tree nodes in one batch through the node cache,
 /// alongside one batch of the round's grafted nodes. `keys` join the first
 /// round's node batch. A node that spans the pruning boundary is rebuilt from
-/// its children, which join the same round. A parent whose stored grafted row
-/// is absent is rebuilt too, and its children go in the next round.
+/// its children, and they join the same round. A parent whose stored grafted
+/// row is absent is rebuilt too, and its children join the next round.
 pub(crate) async fn load_proof_nodes<F: Graftable, D: Digest, const N: usize>(
     session: &ReadSession,
     cache: &Arc<ReadCache<F, D>>,
@@ -228,8 +228,9 @@ fn children<F: Family>(position: Position<F>) -> [Position<F>; 2] {
     [left, right]
 }
 
-/// The stored grafted node at each of `grafted_positions`, latest version at
-/// or below `tip`, read together. `None` where no version is stored.
+/// Each grafted node's latest stored version at or below `tip`, in the order
+/// of `grafted_positions`, or `None` where none is stored. [`load_last_rows`]
+/// reads them together.
 async fn load_grafted_nodes<F: Family>(
     session: &ReadSession,
     tip: Location<F>,
@@ -611,8 +612,10 @@ mod tests {
     struct NodeQueries {
         rows: BTreeMap<Key, Bytes>,
         calls: Arc<Mutex<Vec<(&'static str, usize)>>>,
+
         /// Holds a `GetMany` and a `RangeMany` until both have started.
         overlap: Option<Arc<tokio::sync::Barrier>>,
+
         requests: Arc<Mutex<Vec<GetManyRequest>>>,
         sequence: Option<u64>,
         fail_stream: bool,
@@ -718,7 +721,8 @@ mod tests {
                 overlap.wait().await;
             }
 
-            // Every range of these tests asks for its last row
+            // Every range these tests send asks for its last row, so the mock ignores each
+            // range's limit and mode.
             let results = request
                 .ranges
                 .iter()
@@ -881,7 +885,7 @@ mod tests {
                     (key, Bytes::copy_from_slice(digest.as_ref()))
                 })
                 .collect(),
-            // A round that sends both batches must have them in flight together
+            // A round that sends both batches must have them in flight together.
             overlap: (expected_calls.len() == 2).then(|| Arc::new(tokio::sync::Barrier::new(2))),
             ..Default::default()
         };

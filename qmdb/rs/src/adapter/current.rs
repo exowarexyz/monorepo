@@ -142,7 +142,7 @@ async fn load_current_tip<F: Graftable, H: Hasher, const N: usize>(
     };
 
     // Tail chunks are cleared below the floor before caching, as [`load_chunk`]
-    // clears every other chunk.
+    // and [`load_chunks`] clear every other chunk.
     let tail = tail
         .into_iter()
         .map(|(index, mut chunk)| {
@@ -213,8 +213,8 @@ async fn load_chunk_row<F: Family, const N: usize>(
     decode_chunk_row(tip, index, rows.into_iter().next())
 }
 
-/// Each of the bitmap chunks `indices` with its index, its latest version at
-/// or below `tip`, read together.
+/// Each bitmap chunk in `indices` with its index, in order, at its latest
+/// version at or below `tip`. [`core::load_last_rows`] reads them together.
 async fn load_chunk_rows<F: Family, const N: usize>(
     session: &ReadSession,
     tip: Location<F>,
@@ -271,10 +271,10 @@ pub(crate) struct ProofReads<F: Family, const N: usize> {
     nodes: ProofNodes<F>,
 }
 
-/// Location of `key`'s latest update at the tip, read from `row`, its latest
-/// update row at the tip. The update must hold a value. An update that holds
-/// a value below the inactivity floor contradicts the tip, so the index is
-/// corrupt.
+/// Location of `key`'s latest update at the tip. `row` is the key's latest
+/// update row at the tip, or `None` when it has none. The update must hold a
+/// value. An update that holds a value below the inactivity floor contradicts
+/// the tip, so the index is corrupt.
 pub(crate) fn active_location<F: Family, D>(
     tip: &CurrentTip<F, D>,
     key: &[u8],
