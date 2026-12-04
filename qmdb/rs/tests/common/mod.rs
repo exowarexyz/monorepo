@@ -348,6 +348,7 @@ pub struct StoreCalls {
 impl CountingQuery {
     async fn apply_delay(&self) {
         let delay = *self.delay.lock().unwrap();
+
         // A zero sleep still waits for a timer tick.
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;

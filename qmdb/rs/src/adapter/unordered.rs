@@ -566,6 +566,7 @@ where
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
         let rows = core::load_latest_update_rows(&session, tip.tip, keys).await?;
+
         // Keys are independent at a fixed session and tip, so prove them together.
         let located = keys.iter().zip(rows);
         let proofs = core::try_join_bounded(located, async |(key, row)| {

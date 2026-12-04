@@ -911,7 +911,7 @@ async fn test_ordered_connect_get_many_returns_miss_proofs_and_rejects_duplicate
             ..Default::default()
         })
         .await
-        .expect_err("the server should reject duplicate keys");
+        .expect_err("the server must reject duplicate keys");
     assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
 }
 

@@ -777,6 +777,7 @@ fn validate_get_many_keys_rejects_empty_duplicate_and_overlong_keys() {
         validate_get_many_keys(&keys),
         Err(QmdbError::DuplicateRequestedKey { key }) if key == b"a"
     ));
+
     // The overlong key fails the whole request even though it is not first.
     let keys = [b"a".to_vec(), vec![1; 244]];
     assert!(matches!(
@@ -789,6 +790,7 @@ fn validate_get_many_keys_rejects_empty_duplicate_and_overlong_keys() {
 #[tokio::test(start_paused = true)]
 async fn try_join_bounded_keeps_order_and_bound() {
     let input_count = 4 * PROOF_CONCURRENCY as u64;
+
     // Later inputs finish first, no more than the bound run at once, and a future is
     // built only when a slot opens.
     let running = Arc::new(AtomicUsize::new(0));
@@ -822,7 +824,7 @@ async fn try_join_bounded_refills_slots_while_the_first_input_is_pending() {
     let completed = std::cell::Cell::new(0);
     let outputs = try_join_bounded(0..input_count, async |index| {
         if index == 0 {
-            // Paused time advances only after the other runnable proofs finish.
+            // Paused time advances only after the other runnable inputs finish.
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             assert_eq!(completed.get(), input_count - 1);
         }
@@ -865,6 +867,7 @@ async fn try_join_bounded_returns_the_first_error_and_drops_the_rest() {
     .await
     .expect("an error must not wait on other inputs");
     assert!(matches!(result, Err(QmdbError::CorruptData(message)) if message == "1"));
+
     // No input starts after the error, and the ones still running are dropped.
     assert_eq!(built.load(Ordering::SeqCst), PROOF_CONCURRENCY);
     assert_eq!(live.load(Ordering::SeqCst), 0);

@@ -972,6 +972,7 @@ where
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
         let rows = core::load_latest_update_rows(&session, tip.tip, keys).await?;
+
         // Keys are independent at a fixed session and tip, so prove them together.
         let located = keys.iter().zip(rows);
         core::try_join_bounded(located, async |(key, row)| {
@@ -1051,6 +1052,7 @@ where
             },
         )
         .await?;
+
         // The walk found each entry's location, so entries skip the key lookup. The entry
         // proofs and the start proof need only the session and tip, so they run together.
         let entries = core::try_join_bounded(&active, async |(key, location)| {
@@ -1058,7 +1060,8 @@ where
             Self::active_key_proof(&self.op_cfg, &tip, reads, key.as_slice(), *location)
         });
         let start_proof = async {
-            // An entry's proof checks that its operation holds the walked key.
+            // A start key the walk found needs no exclusion proof. Its entry's proof checks that
+            // the operation holds that key.
             if active
                 .first()
                 .is_some_and(|(key, _)| key.as_slice() == start_key.as_ref())

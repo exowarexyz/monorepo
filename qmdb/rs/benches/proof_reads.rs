@@ -2,9 +2,9 @@
 //! store that delays every query, so the time mostly counts serial store round trips.
 //!
 //! `QMDB_PROOF_BENCH_DELAY_MS` sets the delay (default 10). `QMDB_PROOF_BENCH_RUNS` sets
-//! the runs per case (default 5, at least 1). Each line reports the median time and the
-//! fewest and most store queries one call sent. Each run uses a new client, so no read is
-//! cached.
+//! the runs per case (default 5, at least 1). Each line reports the median, fastest and
+//! slowest time and the fewest and most store queries one call sent. Each run uses a new
+//! client, so no read is cached.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -33,9 +33,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Bitmap chunk size in bytes.
 const N: usize = 32;
+
+/// Keys written to each source database.
 const KEYS: usize = 2048;
+
+/// Keys or range entries requested by each multi-key benchmark case.
 const BATCH: usize = 100;
+
+/// First key index sampled by the benchmark cases.
 const FIRST: usize = 500;
 
 type Family = mmr::Family;
@@ -154,8 +161,8 @@ async fn unordered_source() -> Source<UnorderedPublication> {
     .unwrap()
 }
 
-/// Times one call per run on a client from `client` and prints the median and the
-/// fewest and most queries one call sent.
+/// Times one call per run on a client from `client` and prints the median, fastest and
+/// slowest time and the fewest and most queries one call sent.
 async fn measure<C, Fut>(
     name: &str,
     runs: usize,
