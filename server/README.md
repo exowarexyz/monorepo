@@ -144,6 +144,12 @@ no longer caps either. Change the number with
 and for a request with one range, reductions run one after another on the
 request's task.
 
+Likewise, a RangeMany request runs each of its pulls in flight in its own task,
+up to 64 at once, so a backend whose pulls use CPU spreads one request over
+cores as separate Range requests would. Change the number with
+[QueryState::with_range_many_concurrency](src/connect.rs). On other runtimes,
+and for a request with one range, pulls run on the request's task.
+
 Input stays outside the pool. Each running reduction reads cursor pages and
 builds input batches of at most 16 MiB each, as one Reduce does, so a
 ReduceMany request can hold up to 16 times the input of one Reduce. A bounded

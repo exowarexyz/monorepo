@@ -4,10 +4,15 @@
 //! [`Query::range_scan_many`](crate::Query::range_scan_many) call at a time and fills frames with
 //! their rows. Each result names its range. A frame is sent when it reaches `batch_size` rows or
 //! a byte target, or when the last cursor ends. Every frame carries the fixed sequence number.
+//! On a multi-thread runtime each pull runs in its own task, so pulls that use CPU spread over
+//! cores as separate Range requests do.
 
-use crate::{frame::FrameBudget, RangeScan, RangeScanBatch, RangeScanManyResult};
+use crate::{
+    frame::FrameBudget, tasks::spawn_tasks, RangeScan, RangeScanBatch, RangeScanManyResult,
+};
 use bytes::Bytes;
 use connectrpc::ConnectError;
+use datafusion::common::runtime::SpawnedTask;
 use exoware_sdk::{
     common::Entry,
     query::{Detail, RangeManyFrame, RangeManyResult},
@@ -51,8 +56,8 @@ struct Pulled<S> {
 struct Pulls<S> {
     /// Cursors not yet pulled, with their range index.
     waiting: std::iter::Enumerate<std::vec::IntoIter<S>>,
-    /// Pulls in flight, at most `concurrency`.
-    active: FuturesUnordered<BoxFuture<'static, Pulled<S>>>,
+    /// Pulls in flight, at most `concurrency`. A pull fails if its task died.
+    active: FuturesUnordered<BoxFuture<'static, Result<Pulled<S>, String>>>,
     /// Most pulls in flight at once. A pull can return one row of up to `MAX_VALUE_LEN`
     /// whatever its byte target, so this bounds the rows a response holds in memory.
     concurrency: NonZeroUsize,
@@ -60,6 +65,8 @@ struct Pulls<S> {
     batch_size: usize,
     /// The frame's byte target.
     target_bytes: usize,
+    /// Whether each pull runs in its own task. Dropping a pull's future aborts its task.
+    spawn: bool,
 }
 
 impl<S: RangeScan + 'static> Pulls<S> {
@@ -68,15 +75,29 @@ impl<S: RangeScan + 'static> Pulls<S> {
     fn launch(&mut self, range: u32, mut scan: S, had_rows: bool, slots: usize) {
         let rows = (self.batch_size / slots).max(1);
         let bytes = self.target_bytes / slots;
+        let pull = async move {
+            let result = scan.next_batch_bounded(rows, bytes).await;
+            Pulled {
+                range,
+                scan,
+                had_rows,
+                result,
+            }
+        };
+        if !self.spawn {
+            self.active.push(pull.map(Ok).boxed());
+            return;
+        }
+        let task = SpawnedTask::spawn(pull);
         self.active.push(
             async move {
-                let result = scan.next_batch_bounded(rows, bytes).await;
-                Pulled {
-                    range,
-                    scan,
-                    had_rows,
-                    result,
-                }
+                task.await.map_err(|error| {
+                    if error.is_panic() {
+                        format!("range {range}: pull task panicked")
+                    } else {
+                        format!("range {range}: pull task was cancelled")
+                    }
+                })
             }
             .boxed(),
         );
@@ -95,15 +116,15 @@ impl<S: RangeScan + 'static> Pulls<S> {
                 // The server accepts at most MAX_RANGE_MANY_RANGES ranges, so indexes fit.
                 self.launch(index as u32, scan, false, slots);
             }
-            let Some(Pulled {
+            let Some(pulled) = self.active.next().await else {
+                return Ok(None);
+            };
+            let Pulled {
                 range,
                 scan,
                 had_rows,
                 result,
-            }) = self.active.next().await
-            else {
-                return Ok(None);
-            };
+            } = pulled?;
             let batch = result?;
             if batch.rows.is_empty() {
                 // A range that sent rows ends silently.
@@ -131,12 +152,15 @@ pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     concurrency: NonZeroUsize,
 ) -> impl Stream<Item = Result<RangeManyFrame, ConnectError>> + Send {
     let sequence_number = result.sequence_number;
+    // One cursor gains nothing from a task of its own.
+    let spawn = result.scans.len() > 1 && spawn_tasks();
     let pulls = Pulls {
         waiting: result.scans.into_iter().enumerate(),
         active: FuturesUnordered::new(),
         concurrency,
         batch_size,
         target_bytes,
+        spawn,
     };
     let frame = Frame {
         results: Vec::new(),
@@ -571,6 +595,152 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
             batch(vec![row("k", 1)])
         }
+    }
+
+    /// A multi-thread runtime, where a response with several cursors runs each pull in its
+    /// own task.
+    fn spawning_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A cursor whose pulls each spin for a millisecond, note the thread they ran on, and
+    /// return the next of its rows.
+    struct Busy {
+        /// Rows still to return, one per pull.
+        rows: VecDeque<(Bytes, Bytes)>,
+        /// Threads that ran a pull.
+        threads: Arc<Mutex<std::collections::HashSet<std::thread::ThreadId>>>,
+    }
+
+    impl RangeScan for Busy {
+        async fn next_batch_bounded(
+            &mut self,
+            _max_items: usize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(1) {
+                std::hint::spin_loop();
+            }
+            self.threads
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id());
+            batch(self.rows.pop_front().into_iter().collect())
+        }
+    }
+
+    #[test]
+    fn spawned_pulls_keep_each_range_in_order_and_use_several_threads() {
+        let threads = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let scans = (0..16)
+            .map(|range| Busy {
+                rows: (0..4)
+                    .map(|row| self::row(&format!("{range}-{row}"), 1))
+                    .collect(),
+                threads: threads.clone(),
+            })
+            .collect();
+        // The stream is built inside the runtime, as the server builds it.
+        let frames: Vec<_> = spawning_runtime()
+            .block_on(async { frame_stream(scans, 4096, usize::MAX).collect().await });
+        let rows = rows_by_range(&frames);
+        for range in 0..16 {
+            let expected: Vec<_> = (0..4).map(|row| format!("{range}-{row}")).collect();
+            assert_eq!(rows[&range], expected);
+        }
+        assert!(threads.lock().unwrap().len() > 1, "pulls ran on one thread");
+    }
+
+    /// A cursor whose pulls never finish. Dropping it counts one in `dropped`.
+    struct Stuck {
+        /// Cursors dropped so far.
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl RangeScan for Stuck {
+        async fn next_batch_bounded(
+            &mut self,
+            _max_items: usize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
+            futures::future::pending().await
+        }
+    }
+
+    #[test]
+    fn dropping_the_response_aborts_spawned_pulls() {
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runtime = spawning_runtime();
+        runtime.block_on(async {
+            let mut frames = frame_stream(
+                (0..8)
+                    .map(|_| Stuck {
+                        dropped: dropped.clone(),
+                    })
+                    .collect(),
+                4096,
+                usize::MAX,
+            );
+            // Start the first PULLS pulls, which never finish.
+            let polled = tokio::time::timeout(Duration::from_millis(20), frames.next()).await;
+            assert!(polled.is_err());
+            drop(frames);
+            // Each aborted task drops its cursor. The others were never pulled.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while dropped.load(std::sync::atomic::Ordering::SeqCst) < 8 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "pulls still running"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+    }
+
+    /// A cursor whose pull panics.
+    struct Panics;
+
+    impl RangeScan for Panics {
+        async fn next_batch_bounded(
+            &mut self,
+            _max_items: usize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
+            panic!("cursor bug")
+        }
+    }
+
+    #[test]
+    fn a_panicking_spawned_pull_fails_the_response() {
+        let result = RangeScanManyResult {
+            scans: vec![Panics, Panics],
+            sequence_number: 7,
+        };
+        let frames: Vec<_> = spawning_runtime().block_on(async {
+            range_many_frames(result, 4096, usize::MAX, PULLS)
+                .collect()
+                .await
+        });
+        assert_eq!(frames.len(), 1);
+        let error = frames[0].as_ref().unwrap_err();
+        assert_eq!(error.code, connectrpc::ErrorCode::Internal);
+        assert!(error
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("panicked"));
     }
 
     /// A thousand one-row ranges whose pulls take a millisecond each finish in
