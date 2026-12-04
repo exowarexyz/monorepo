@@ -347,6 +347,34 @@ describe('Exoware TS SDK', () => {
             );
         });
 
+        it('should rangeMany over several ranges at one sequence number', async () => {
+            const store = client.prefixed(new StoreKeyPrefix(new TextEncoder().encode('range-many/')));
+            const encoder = new TextEncoder();
+            const sequenceNumber = await store.putMany(
+                ['a', 'b', 'c', 'd'].map((k) => ({ key: encoder.encode(k), value: Buffer.from(`v${k}`) })),
+            );
+
+            const result = await store.rangeMany(
+                [
+                    { start: encoder.encode('a'), end: encoder.encode('c') },
+                    { start: encoder.encode('a'), end: encoder.encode('d'), limit: 1, mode: RangeMode.REVERSE },
+                    { start: encoder.encode('x'), end: encoder.encode('y') },
+                    { start: encoder.encode('c') },
+                ],
+                2,
+                sequenceNumber,
+            );
+
+            const keys = (index: number) =>
+                result.results[index].map((row) => new TextDecoder().decode(row.key));
+            expect(result.sequenceNumber).toBeGreaterThanOrEqual(sequenceNumber);
+            expect(keys(0)).toEqual(['a', 'b', 'c']);
+            expect(keys(1)).toEqual(['d']);
+            expect(Buffer.from(result.results[1][0].value)).toEqual(Buffer.from('vd'));
+            expect(keys(2)).toEqual([]);
+            expect(keys(3)).toEqual(['c', 'd']);
+        });
+
         it('should reduce with COUNT_ALL', async () => {
             const store = client.unprefixed();
             const encoder = new TextEncoder();

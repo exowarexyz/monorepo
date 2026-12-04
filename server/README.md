@@ -71,14 +71,17 @@ the [admission leases](src/ingest/admission.rs) and notifier.
 The [query and cursor contracts](src/engine.rs) require each query to return
 data from one consistent state, together with the sequence number of that
 state. A range cursor keeps that sequence fixed for its entire lifetime, and
-`get_many` preserves input order. Those contracts also define range bounds
-and end-of-stream behavior.
+`get_many` preserves input order. `range_scan_many` returns one cursor per
+range, all at one sequence number. Those contracts also define range bounds,
+end-of-stream behavior, and what the server expects of cursors it has not
+pulled yet.
 
 Custom GetMany handlers should call
 `validate_get_many_request(request.view())` before opening a snapshot, then
 check its sequence against `min_sequence_number`. Use
 `consistency_not_ready_error(required, current)` when the snapshot is behind
-to return the standard details and retry hint.
+to return the standard details and retry hint. Custom RangeMany handlers should
+likewise call `validate_range_many_request(request.view())` first.
 
 ## Configure limits and resources
 

@@ -1422,7 +1422,11 @@ mod tests {
     }
 
     impl RangeScan for Cursor {
-        async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+        async fn next_batch_bounded(
+            &mut self,
+            max_items: usize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
             let rows: Vec<_> = self.rows.by_ref().take(max_items).collect();
             self.returned_rows.fetch_add(rows.len(), Ordering::SeqCst);
             self.returned_bytes.fetch_add(
@@ -1484,6 +1488,13 @@ mod tests {
                 sequence_number,
                 extra: QueryExtra::new(),
             })
+        }
+
+        async fn range_scan_many(
+            &self,
+            _ranges: Vec<exoware_server::ScanRange>,
+        ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+            Err("SQL never sends RangeMany".to_string())
         }
 
         async fn range_scan(

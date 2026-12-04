@@ -1800,9 +1800,10 @@ mod tests {
         #[derive(Clone)]
         struct Rows(Vec<(Bytes, Bytes)>);
         impl RangeScan for Rows {
-            async fn next_batch(
+            async fn next_batch_bounded(
                 &mut self,
                 max_items: usize,
+                _target_bytes: usize,
             ) -> Result<crate::RangeScanBatch, String> {
                 Ok(crate::RangeScanBatch {
                     rows: self.0.drain(..max_items.min(self.0.len())).collect(),

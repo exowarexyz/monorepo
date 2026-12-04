@@ -6,6 +6,9 @@ use buffa::{encoding::varint_len, types::bytes_encoded_len};
 pub const MAX_PUT_ENTRIES: usize = 2_000_000;
 pub const MAX_REQUEST_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_VALUE_LEN: usize = 32 * 1024 * 1024;
+/// Most ranges one `RangeMany` request may read. The cap bounds the size of a request and the
+/// cursors a server holds for it.
+pub const MAX_RANGE_MANY_RANGES: usize = 4096;
 
 // A stored batch adds sequence metadata to a full-size request. JSON reads also add
 // base64 expansion, so responses get double the request budget.

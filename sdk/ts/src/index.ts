@@ -9,8 +9,10 @@ export {
     RangeMode,
     type GetResult,
     type GetManyResultItem,
+    type RangeManyResponse,
     type RangeResult,
     type RangeResultItem,
+    type RangeSpec,
     type ReduceParams,
     type ReduceResponse,
     type StoreBatch,
@@ -23,6 +25,7 @@ export {
     MAX_REQUEST_MESSAGE_BYTES,
     MAX_VALUE_LEN,
     MAX_KEY_LEN,
+    MAX_RANGE_MANY_RANGES,
     type PutLimits,
 } from './limits.js';
 export {

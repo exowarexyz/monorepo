@@ -20,7 +20,8 @@ message Detail {
   map<string, google.protobuf.Value> extra = 2;
 }
 
-// Default when `RangeRequest.mode` is unset (proto3 implicit enum).
+// Default when `RangeRequest.mode` or `RangeSpec.mode` is unset (proto3
+// implicit enum).
 enum TraversalMode {
   TRAVERSAL_MODE_FORWARD = 0;
   TRAVERSAL_MODE_REVERSE = 1;
@@ -344,6 +345,10 @@ service Service {
   rpc Range(RangeRequest) returns (stream RangeFrame) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // Several range scans read at one sequence number, streamed back in frames.
+  rpc RangeMany(RangeManyRequest) returns (stream RangeManyFrame) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
   // Server-side aggregation over a key range with optional grouping and
   // filtering.
   rpc Reduce(ReduceRequest) returns (stream ReduceResponse) {
@@ -418,6 +423,54 @@ message RangeFrame {
   // The sequence number is the same in every frame. The metadata reflects the
   // query after this frame's rows have been read. For a successful stream,
   // the last detail observed by the client contains the final metadata summary.
+  Detail detail = 2;
+}
+
+// One range of a RangeMany request. Its fields mean what they mean in
+// `RangeRequest`.
+message RangeSpec {
+  // Lower bound of the range, inclusive.
+  bytes start = 1 [(buf.validate.field).bytes.max_len = 254];
+  // Upper bound of the range, inclusive. Empty means unbounded above.
+  bytes end = 2 [(buf.validate.field).bytes.max_len = 254];
+  // Most rows to return from this range. Unset means no limit.
+  optional uint32 limit = 3;
+  // Order in which the range's rows are returned.
+  TraversalMode mode = 4 [(buf.validate.field).enum.defined_only = true];
+}
+
+// RangeMany reads several ranges at one sequence number.
+message RangeManyRequest {
+  // The ranges to read. Results name them by their index here.
+  repeated RangeSpec ranges = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 4096}];
+  // Optional freshness gate. See service-level comment.
+  optional uint64 min_sequence_number = 2;
+  // Most rows per frame across all ranges. An empty range's report counts as
+  // one row. The server caps this at 4,096. A smaller value sends rows
+  // sooner.
+  uint32 batch_size = 3 [(buf.validate.field).uint32.gt = 0];
+}
+
+// Rows read from one range of a RangeMany request.
+message RangeManyResult {
+  // Index of the range in `RangeManyRequest.ranges`.
+  uint32 range = 1;
+  // Rows of the range, in its traversal order.
+  repeated common.kv.v1.Entry entries = 2;
+}
+
+// One frame of a RangeMany response. Each result names its range by index, so
+// ranges may finish in any order. The rows of one range keep that range's
+// order. A range with no rows reports exactly once with empty `entries`, so
+// every range appears in at least one result and a caller can check that none
+// was skipped. A range is complete only when the stream ends without an
+// error. A server may hold a frame until it is full, so the first frame may
+// arrive only at the end.
+message RangeManyFrame {
+  // A range can appear in several results and frames.
+  repeated RangeManyResult results = 1;
+  // Present on every frame, with the same sequence number. `extra` may be
+  // empty.
   Detail detail = 2;
 }
 

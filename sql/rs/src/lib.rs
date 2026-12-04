@@ -95,7 +95,8 @@ mod tests {
         store::query::v1::{
             GetManyFrame as ProtoGetManyFrame, GetManyRequest as ProtoGetManyRequest,
             GetRequest as ProtoGetRequest, GetResponse as ProtoGetResponse,
-            RangeFrame as ProtoRangeFrame, RangeRequest as ProtoRangeRequest,
+            RangeFrame as ProtoRangeFrame, RangeManyFrame as ProtoRangeManyFrame,
+            RangeManyRequest as ProtoRangeManyRequest, RangeRequest as ProtoRangeRequest,
             ReduceRequest as ProtoReduceRequest, ReduceResponse as ProtoReduceResponse,
             Service as QueryService, ServiceServer as QueryServiceServer,
         },
@@ -310,7 +311,11 @@ mod tests {
     }
 
     impl RangeScan for MockRangeScan {
-        async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+        async fn next_batch_bounded(
+            &mut self,
+            max_items: usize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
             Ok(RangeScanBatch {
                 rows: self.rows.by_ref().take(max_items).collect(),
                 extra: QueryExtra::new(),
@@ -348,6 +353,13 @@ mod tests {
                 sequence_number,
                 extra: QueryExtra::new(),
             })
+        }
+
+        async fn range_scan_many(
+            &self,
+            _ranges: Vec<exoware_server::ScanRange>,
+        ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+            Err("SQL never sends RangeMany".to_string())
         }
 
         async fn range_scan(
@@ -7468,6 +7480,14 @@ mod tests {
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoReduceResponse>> {
             Err(ConnectError::unimplemented("test harness"))
         }
+
+        async fn range_many(
+            &self,
+            _ctx: Context,
+            _request: ServiceRequest<'_, ProtoRangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoRangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
     }
 
     #[derive(Clone)]
@@ -7543,6 +7563,14 @@ mod tests {
             _ctx: Context,
             _request: ServiceRequest<'_, ProtoReduceRequest>,
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoReduceResponse>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn range_many(
+            &self,
+            _ctx: Context,
+            _request: ServiceRequest<'_, ProtoRangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoRangeManyFrame>> {
             Err(ConnectError::unimplemented("test harness"))
         }
     }

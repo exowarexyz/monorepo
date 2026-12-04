@@ -261,7 +261,11 @@ struct Cursor {
 }
 
 impl RangeScan for Cursor {
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        _target_bytes: usize,
+    ) -> Result<RangeScanBatch, String> {
         let rows = self
             .rows
             .by_ref()
@@ -319,6 +323,13 @@ impl Query for Backend {
             extra: QueryExtra::new(),
         })
     }
+    async fn range_scan_many(
+        &self,
+        _ranges: Vec<exoware_server::ScanRange>,
+    ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+        Err("SQL never sends RangeMany".to_string())
+    }
+
     async fn range_scan(
         &self,
         start: Bytes,
