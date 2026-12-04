@@ -1,7 +1,7 @@
 use crate::{builder::archived_non_pk_value_is_valid, codec::*, types::*};
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
-use commonware_codec::{Encode, EncodeSize, Write};
+use bytes::Bytes;
+use commonware_codec::Encode;
 #[cfg(test)]
 use datafusion::arrow::datatypes::i256;
 use datafusion::{
@@ -530,20 +530,7 @@ pub(crate) fn encode_base_row_value(row: &KvRow, model: &TableModel) -> DataFusi
 /// slot per table column. Columns the index doesn't cover are left null, so
 /// readers find covered values at their table positions.
 pub(crate) fn encode_index_value(base: &StoredRow, spec: &ResolvedIndexSpec) -> Bytes {
-    let width = base.values.len();
-    assert_eq!(width, spec.value_column_mask.len());
-    let slots = base
-        .values
-        .iter()
-        .zip(&spec.value_column_mask)
-        .map(|(value, &covered)| if covered { value } else { &None });
-    let size = width.encode_size() + slots.clone().map(EncodeSize::encode_size).sum::<usize>();
-    let mut buf = BytesMut::with_capacity(size);
-    width.write(&mut buf);
-    for slot in slots {
-        slot.write(&mut buf);
-    }
-    buf.freeze()
+    base.encode_masked(&spec.value_column_mask)
 }
 
 #[cfg(test)]
