@@ -697,7 +697,7 @@ mod tests {
         assert!(explain.contains("full_scan_like=true"));
         assert_explain_includes_query_stats_surface(
             &explain,
-            QueryStatsExplainSurface::StreamedRangeDetail,
+            QueryStatsExplainSurface::StreamedRange,
         );
 
         let _ = shutdown_tx.send(());
@@ -1015,7 +1015,7 @@ mod tests {
         assert!(explain.contains("full_scan_like=false"));
         assert_explain_includes_query_stats_surface(
             &explain,
-            QueryStatsExplainSurface::StreamedRangeDetail,
+            QueryStatsExplainSurface::StreamedRange,
         );
 
         let _ = shutdown_tx.send(());
@@ -1109,10 +1109,7 @@ mod tests {
         assert!(explain.contains("job0{mode=secondary_index(status_idx, lexicographic)"));
         assert!(explain.contains("predicate=status = 'open'"));
         assert!(explain.contains("exact=true, row_recheck=false"));
-        assert_explain_includes_query_stats_surface(
-            &explain,
-            QueryStatsExplainSurface::ReduceManyDetail,
-        );
+        assert_explain_includes_query_stats_surface(&explain, QueryStatsExplainSurface::ReduceMany);
 
         let _ = shutdown_tx.send(());
     }
