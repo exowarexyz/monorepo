@@ -128,11 +128,12 @@ row whatever its byte budget, so one request can hold that many rows of up to
 backend whose reads wait on storage, since a request of one-row ranges takes
 about its range count divided by this number of reads in a row.
 
-On a multi-thread tokio runtime, each read in flight runs in its own task, so a
-backend whose reads use CPU spreads one request over cores as separate Range
-requests would. One request can then use as many cores as it has reads in
-flight, so a cap on concurrent requests no longer caps CPU, and raising the
-number above also raises the CPU one request can use. On other runtimes, and
+On a multi-thread tokio runtime, a request with more than one range runs each
+read in its own task, so a backend whose reads use CPU spreads one request over
+cores as separate Range requests would. The number above is then also how many
+of a request's reads can run in parallel, so a cap on concurrent requests no
+longer caps CPU. Reads in flight finish even while the client is not reading,
+and their results hold their slots until it reads again. On other runtimes, and
 for a request with one range, reads run on the request's task.
 
 ### Reduce memory

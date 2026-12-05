@@ -20,7 +20,7 @@ fn key(index: u32) -> Bytes {
     Bytes::from(format!("key-{index:08}"))
 }
 
-/// Sends one RangeMany request for `ranges` and checks that each range returned its row.
+/// Sends one RangeMany request for `ranges` and checks that each range returned one row.
 async fn request(client: PrefixedStoreClient, ranges: Vec<RangeManyRange>) {
     let session = client.create_session();
     let rows = session

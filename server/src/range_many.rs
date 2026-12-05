@@ -4,8 +4,8 @@
 //! [`Query::range_scan_many`](crate::Query::range_scan_many) call at a time and fills frames with
 //! their rows. Each result names its range. A frame is sent when it reaches `batch_size` rows or
 //! a byte target, or when the last cursor ends. Every frame carries the fixed sequence number.
-//! On a multi-thread runtime each pull runs in its own task, so pulls that use CPU spread over
-//! cores as separate Range requests do.
+//! On a multi-thread runtime each pull of a request with several ranges runs in its own task, so
+//! pulls that use CPU spread over cores as separate Range requests do.
 
 use crate::{
     frame::FrameBudget, tasks::spawn_tasks, RangeScan, RangeScanBatch, RangeScanManyResult,

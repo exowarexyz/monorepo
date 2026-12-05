@@ -78,7 +78,8 @@ const RANGE_STREAM_MAX_FRAME_ROWS: usize = 4096;
 const FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 /// Default for [`QueryState::with_range_many_concurrency`]. It is a judgment, not a measured
 /// optimum: enough that a request of a few thousand one-row ranges takes tens of pulls in a row
-/// and not a thousand, and few enough to bound the rows one request holds.
+/// and not a thousand, and few enough to bound the rows one request holds. On a multi-thread
+/// runtime it is also how many pulls of one request can run in parallel.
 const RANGE_MANY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 // Per-subscription bound on concurrent subscribe log reads. Each slot can pin
 // a fully materialized batch (in flight, or completed but held for in-order
@@ -355,7 +356,7 @@ impl<Q> QueryState<Q> {
     /// limit and byte target, so more of them means smaller ones. A pull returns at least one
     /// row whatever its byte target, so one request can hold this many rows of up to
     /// `MAX_VALUE_LEN` each. On a multi-thread runtime each pull runs in its own task, so this
-    /// is also the most cores one request can use.
+    /// is also how many pulls of one request can run in parallel.
     pub const fn with_range_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
         self.range_many_concurrency = concurrency;
         self
