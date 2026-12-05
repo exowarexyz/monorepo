@@ -913,6 +913,10 @@ const fn reads_ranges_together(limit: Option<usize>, direction: Option<RangeMode
 /// request together.
 const RANGES_PER_REQUEST: usize = 64;
 
+/// Most key and value bytes of entries read ahead that a scan holds at once. It matches the byte
+/// target of one response frame, so a scan holds about one frame beside the frame it is reading.
+const READ_AHEAD_BYTES: usize = 16 * 1024 * 1024;
+
 /// The most primary-key or covering-index ranges one request reads for a scan over `ranges`
 /// ranges that stops at `limit` rows or promises an order. Such a scan never reads more
 /// ranges at once than rows it needs, so a scan for one row reads one range at a time.
@@ -1221,7 +1225,8 @@ pub(crate) async fn stream_index_lookup_scan(
 /// With a direction, rows are emitted one range after another in that direction. Each request reads
 /// the range being emitted as far as the limit allows and reads ahead up to `q` entries from each
 /// of the next ranges, where `q` is one output batch divided by the most ranges one request reads.
-/// A range read ahead that returned fewer entries than asked for needs no request of its own.
+/// A range read ahead that returned fewer entries than asked for, all of them held, needs no
+/// request of its own.
 ///
 /// ```text
 ///   ranges in order   r0     r1      r2      r3
@@ -1235,6 +1240,9 @@ pub(crate) async fn stream_index_lookup_scan(
 /// while the range being emitted plus the ranges held are fewer than the rows still needed, so a
 /// scan for one row reads ahead nothing. When the key ranges enforce the whole predicate, no range
 /// read ahead is asked for more entries than the scan still needs.
+///
+/// The entries held also stay within [`READ_AHEAD_BYTES`]. Entries a request returns past that
+/// are dropped, and their range is read on from the last entry held when its turn comes.
 async fn stream_range_scan(
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
     ctx: &ScanCtx<'_>,
@@ -1283,9 +1291,12 @@ async fn stream_range_scan(
     let mut output = ProjectedBatchBuilder::from_access_plan(ctx.model, ctx.access_plan);
     let mut unread = ordered_ranges(ranges, direction).filter(|range| range.start <= range.end);
     let mut ahead = VecDeque::<ReadAhead>::new();
+    let mut ahead_bytes = 0;
     loop {
         // The next range in order was read ahead or is still unread.
         let mut range = if let Some(read) = ahead.pop_front() {
+            ahead_bytes -= entry_bytes(&read.entries);
+
             // Decode and filter the held entries in steps. A step takes at most as many entries as
             // rows still needed when the ranges enforce the whole predicate, and at most one fetch
             // batch otherwise. The scan stops at the step that meets the limit and evaluates no
@@ -1313,14 +1324,20 @@ async fn stream_range_scan(
                 break;
             }
 
-            // Fewer entries than asked for means the range has no more.
-            let Some((last_key, _)) = read.entries.last().filter(|_| read.full()) else {
+            // Fewer entries than asked for, all of them held, means the range has no more.
+            if !read.full() {
                 continue;
-            };
-            let Some(rest) = rest_of_range(ctx, read.range, last_key, direction)? else {
-                continue;
-            };
-            rest
+            }
+            match read.entries.last() {
+                // The byte budget left no entry of the range, so it is read from its start.
+                None => read.range,
+                Some((last_key, _)) => {
+                    let Some(rest) = rest_of_range(ctx, read.range, last_key, direction)? else {
+                        continue;
+                    };
+                    rest
+                }
+            }
         } else if let Some(range) = unread.next() {
             range.clone()
         } else {
@@ -1345,6 +1362,7 @@ async fn stream_range_scan(
                 range: range.clone(),
                 limit: quota.min(raw_limit),
                 entries: Vec::new(),
+                cut: false,
             }));
             let mut frames = if ahead.len() == held {
                 let stream =
@@ -1380,9 +1398,18 @@ async fn stream_range_scan(
             let mut last_key = None;
             while let Some(results) = frames.next().await.map_err(external)? {
                 for (slot, entries) in results {
-                    // Slot 0 is the range being emitted, and the others are read ahead.
+                    // Slot 0 is the range being emitted, and the others are read ahead. Entries
+                    // that would pass the byte budget are dropped. So is everything their range
+                    // returns after them, so the entries held stay the start of the range.
                     if slot > 0 {
-                        ahead[held + slot - 1].entries.extend(entries);
+                        let read = &mut ahead[held + slot - 1];
+                        let bytes = entry_bytes(&entries);
+                        if read.cut || ahead_bytes + bytes > READ_AHEAD_BYTES {
+                            read.cut = true;
+                            continue;
+                        }
+                        ahead_bytes += bytes;
+                        read.entries.extend(entries);
                         continue;
                     }
                     scanned += entries.len();
@@ -1437,15 +1464,26 @@ struct ReadAhead {
     range: KeyRange,
     /// Most entries the request asked for.
     limit: usize,
-    /// The entries returned, in the range's traversal order.
+    /// The entries held, from the start of the range in its traversal order.
     entries: Vec<(Key, Bytes)>,
+    /// Whether entries the range returned were dropped to stay within [`READ_AHEAD_BYTES`].
+    cut: bool,
 }
 
 impl ReadAhead {
-    /// Whether the range returned every entry asked for, so it may hold more.
+    /// Whether the range may hold entries past the ones held. It may when it returned every
+    /// entry asked for, or when some of them were dropped.
     const fn full(&self) -> bool {
-        self.entries.len() >= self.limit
+        self.cut || self.entries.len() >= self.limit
     }
+}
+
+/// Key and value bytes of `entries`.
+fn entry_bytes(entries: &[(Key, Bytes)]) -> usize {
+    entries
+        .iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum()
 }
 
 /// Advances `range` past `last_key` in `direction`, or returns `None` when no key lies beyond
@@ -4729,6 +4767,42 @@ mod tests {
                 >= super::BATCH_FLUSH_ROWS / super::RANGES_PER_REQUEST,
             "every pull must ask for a range's read-ahead share"
         );
+    }
+
+    /// A scan holds at most `READ_AHEAD_BYTES` of entries read ahead. One request reads two wide
+    /// ranges ahead, and their entries pass the budget. The scan drops the entries past it and
+    /// reads them again when their range's turn comes, so no row is lost or repeated.
+    #[tokio::test]
+    async fn read_ahead_past_its_byte_budget_is_dropped_and_read_again() {
+        // The first value of `y` passes the budget alone and fills a frame, so the narrow rows
+        // after it arrive later. Either wide value of `z` fits the budget, and both do not.
+        let whole = "w".repeat(super::READ_AHEAD_BYTES);
+        let half = "w".repeat(super::READ_AHEAD_BYTES / 2 + 1);
+        let mut a = vec!["x"];
+        let mut s = vec!["n", &whole];
+        a.extend(["y"; 1 + 100]);
+        s.extend(["n"; 100]);
+        a.extend(["z"; 2 + 100]);
+        s.extend([half.as_str(); 2]);
+        s.extend(["n"; 100]);
+        let fixture = cast_orders(a, s).await;
+        for (order, store_requests) in [
+            // Group `x` is emitted as it arrives. Group `y` keeps no entry and is read from its
+            // start. Group `z` keeps its first entry and is read on after it.
+            ("a, b", 3),
+            // Group `z` is emitted as it arrives. Group `y` keeps its narrow rows and is read
+            // on after them, and the row of `x` fits.
+            ("a DESC, b DESC", 2),
+        ] {
+            let sql =
+                format!("SELECT a, b FROM orders WHERE a IN ('x', 'y', 'z') ORDER BY {order}");
+            fixture.check(&sql).await;
+            assert_eq!(
+                range_many_and_store_requests(&fixture, &sql).await,
+                (1, store_requests),
+                "{sql}"
+            );
+        }
     }
 
     /// A limited scan filters the entries it read ahead a fetch batch at a time and stops at the

@@ -41,10 +41,11 @@ Store sequence, and rows of different ranges interleave. A scan with more ranges
 several requests, one after another, and each reads its own sequence. With a `LIMIT` or
 a pushed-down order, each request reads the range being emitted as far as the `LIMIT`
 allows and reads ahead up to 63 ranges after it. It reads ahead fewer ranges than rows
-still needed, and the scan holds at most one output batch of entries read ahead. A range
-read ahead that returns fewer entries than it was asked for needs no request of its own.
-A scan for one row and a scan through a non-covering index read their ranges one at a
-time.
+still needed. The scan holds at most one output batch of entries read ahead and at most
+16 MiB of them. It drops entries past that and reads them again when their range's turn
+comes. A range read ahead that returns fewer entries than it was asked for, all of them
+held, needs no request of its own. A scan for one row and a scan through a non-covering
+index read their ranges one at a time.
 
 ## Predicate pushdown
 
