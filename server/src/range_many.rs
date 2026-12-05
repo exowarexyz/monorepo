@@ -281,7 +281,10 @@ mod tests {
     use futures::stream::BoxStream;
     use std::{
         collections::HashMap,
-        sync::{Arc, Mutex},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
         time::Duration,
     };
 
@@ -637,7 +640,7 @@ mod tests {
     #[test]
     fn spawned_pulls_keep_each_range_in_order_and_use_several_threads() {
         let threads = Arc::new(Mutex::new(std::collections::HashSet::new()));
-        let scans = (0..16)
+        let mut scans: Vec<_> = (0..16)
             .map(|range| Busy {
                 rows: (0..4)
                     .map(|row| self::row(&format!("{range}-{row}"), 1))
@@ -645,6 +648,11 @@ mod tests {
                 threads: threads.clone(),
             })
             .collect();
+        // A last range with no rows.
+        scans.push(Busy {
+            rows: VecDeque::new(),
+            threads: threads.clone(),
+        });
         // The stream is built inside the runtime, as the server builds it.
         let frames: Vec<_> = spawning_runtime()
             .block_on(async { frame_stream(scans, 4096, usize::MAX).collect().await });
@@ -653,19 +661,46 @@ mod tests {
             let expected: Vec<_> = (0..4).map(|row| format!("{range}-{row}")).collect();
             assert_eq!(rows[&range], expected);
         }
+        let empty_reports = frames
+            .iter()
+            .flat_map(|frame| &frame.as_ref().unwrap().results)
+            .filter(|result| result.range_index == 16)
+            .map(|result| result.entries.len())
+            .collect::<Vec<_>>();
+        assert_eq!(empty_reports, [0]);
         assert!(threads.lock().unwrap().len() > 1, "pulls ran on one thread");
     }
 
-    /// A cursor whose pulls never finish. Dropping it counts one in `dropped`.
+    #[test]
+    fn a_spawned_pull_error_fails_the_response() {
+        let scans = vec![
+            script(vec![batch(vec![row("a", 1)])]),
+            script(vec![Err("disk on fire".to_string())]),
+            script(vec![batch(vec![row("c", 1)])]),
+        ];
+        let frames: Vec<_> = spawning_runtime()
+            .block_on(async { frame_stream(scans, 10, usize::MAX).collect().await });
+        // The open frame is dropped, so the error is all that is sent.
+        assert_eq!(frames.len(), 1);
+        let error = frames[0].as_ref().unwrap_err();
+        assert_eq!(error.code, connectrpc::ErrorCode::Internal);
+        assert_eq!(error.message.as_deref(), Some("disk on fire"));
+    }
+
+    /// A cursor whose pulls never finish, or panic if `panics` is set. It counts the pulls it
+    /// starts and the cursors dropped.
     struct Stuck {
+        /// Whether a pull panics once it has started.
+        panics: bool,
+        /// Pulls started so far.
+        started: Arc<AtomicUsize>,
         /// Cursors dropped so far.
-        dropped: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
     }
 
     impl Drop for Stuck {
         fn drop(&mut self) {
-            self.dropped
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.dropped.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -675,72 +710,71 @@ mod tests {
             _max_items: usize,
             _target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
+            assert!(
+                tokio::task::try_id().is_some(),
+                "the pull ran on the response's task"
+            );
+            self.started.fetch_add(1, Ordering::SeqCst);
+            if self.panics {
+                panic!("cursor bug");
+            }
             futures::future::pending().await
+        }
+    }
+
+    /// Waits until `count` reaches `want`.
+    async fn reaches(count: &AtomicUsize, want: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while count.load(Ordering::SeqCst) < want {
+            assert!(tokio::time::Instant::now() < deadline, "still waiting");
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
     #[test]
     fn dropping_the_response_aborts_spawned_pulls() {
-        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let runtime = spawning_runtime();
-        runtime.block_on(async {
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        spawning_runtime().block_on(async {
+            assert!(spawn_tasks());
             let mut frames = frame_stream(
                 (0..8)
                     .map(|_| Stuck {
+                        panics: false,
+                        started: started.clone(),
                         dropped: dropped.clone(),
                     })
                     .collect(),
                 4096,
                 usize::MAX,
             );
-            // Start the first PULLS pulls, which never finish.
-            let polled = tokio::time::timeout(Duration::from_millis(20), frames.next()).await;
-            assert!(polled.is_err());
+            // Launch the first PULLS pulls and wait until each is running. None finishes.
+            assert!(frames.next().now_or_never().is_none());
+            reaches(&started, PULLS.get()).await;
             drop(frames);
             // Each aborted task drops its cursor. The others were never pulled.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while dropped.load(std::sync::atomic::Ordering::SeqCst) < 8 {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "pulls still running"
-                );
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            reaches(&dropped, 8).await;
         });
-    }
-
-    /// A cursor whose pull panics.
-    struct Panics;
-
-    impl RangeScan for Panics {
-        async fn next_batch_bounded(
-            &mut self,
-            _max_items: usize,
-            _target_bytes: usize,
-        ) -> Result<RangeScanBatch, String> {
-            panic!("cursor bug")
-        }
     }
 
     #[test]
     fn a_panicking_spawned_pull_fails_the_response() {
-        let result = RangeScanManyResult {
-            scans: vec![Panics, Panics],
-            sequence_number: 7,
-        };
-        let frames: Vec<_> = spawning_runtime().block_on(async {
-            range_many_frames(result, 4096, usize::MAX, PULLS)
-                .collect()
-                .await
-        });
+        let scans = [false, true]
+            .map(|panics| Stuck {
+                panics,
+                started: Arc::default(),
+                dropped: Arc::default(),
+            })
+            .into();
+        let frames: Vec<_> = spawning_runtime()
+            .block_on(async { frame_stream(scans, 4096, usize::MAX).collect().await });
         assert_eq!(frames.len(), 1);
         let error = frames[0].as_ref().unwrap_err();
         assert_eq!(error.code, connectrpc::ErrorCode::Internal);
-        assert!(error
-            .message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("panicked"));
+        assert_eq!(
+            error.message.as_deref(),
+            Some("range 1: pull task panicked")
+        );
     }
 
     /// A thousand one-row ranges whose pulls take a millisecond each finish in
