@@ -774,7 +774,7 @@ impl DisplayAs for KvAggregateExec {
             return write!(
                 f,
                 "query_stats={}",
-                format_query_stats_explain(QueryStatsExplainSurface::ReduceManyDetail)
+                format_query_stats_explain(QueryStatsExplainSurface::ReduceMany)
             );
         }
         write!(
@@ -795,7 +795,7 @@ impl DisplayAs for KvAggregateExec {
                 .map(|(idx, diag)| format!("job{idx}{{{}}}", format_access_path_diagnostics(diag)))
                 .collect::<Vec<_>>()
                 .join("; "),
-            format_query_stats_explain(QueryStatsExplainSurface::ReduceManyDetail)
+            format_query_stats_explain(QueryStatsExplainSurface::ReduceMany)
         )
     }
 }
