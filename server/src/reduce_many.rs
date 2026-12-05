@@ -18,6 +18,7 @@ use crate::{
     connect::reduce_error,
     frame::FrameBudget,
     reduce::{decode_group, Input, RangeError, ReducePlan, Reductions, REDUCE_BATCH_ROWS},
+    tasks::spawn_tasks,
     RangeScan,
 };
 use buffa::Message;
@@ -36,10 +37,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::{
-    runtime::{Handle, RuntimeFlavor},
-    sync::mpsc,
-};
+use tokio::sync::mpsc;
 
 /// Bytes counted per group or result beyond its encoded size, for tags and length prefixes.
 /// An empty range's report counts this much.
@@ -232,12 +230,6 @@ fn in_range(range: u32, error: RangeError) -> RangeError {
     }
 }
 
-/// Whether reductions should run in their own tasks: only on a multi-thread runtime, where
-/// a task can run on another core. This is the rule DataFusion uses for its own spawns.
-fn spawn_reductions() -> bool {
-    Handle::try_current().is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread)
-}
-
 /// Frames for the reductions of one request, one per range, at `sequence_number`. Each
 /// range is reduced with the entry of `plans` it names. At most `concurrency` ranges are
 /// started and not yet sent.
@@ -251,7 +243,7 @@ pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
 ) -> Result<impl Stream<Item = Result<ReduceManyFrame, ConnectError>> + Send, RangeError> {
     // One range gains nothing from its own task, and the handoff costs a one-point
     // aggregate about 20 µs on a multi-thread runtime.
-    let spawn = reductions.len() > 1 && spawn_reductions();
+    let spawn = reductions.len() > 1 && spawn_tasks();
     // Without tasks only the front range makes progress, so starting more ahead of it would
     // only build reductions that sit idle and register with the memory pool.
     let concurrency = if spawn { concurrency.get() } else { 1 };
@@ -667,7 +659,7 @@ mod tests {
             .build()
             .unwrap();
         inline.block_on(async {
-            assert!(!spawn_reductions());
+            assert!(!spawn_tasks());
             test(false).await;
         });
         let spawned = tokio::runtime::Builder::new_multi_thread()
@@ -676,7 +668,7 @@ mod tests {
             .build()
             .unwrap();
         spawned.block_on(async {
-            assert!(spawn_reductions());
+            assert!(spawn_tasks());
             test(true).await;
         });
     }
@@ -1184,7 +1176,7 @@ mod tests {
     #[test]
     fn spawned_grouped_ranges_span_frames_in_order() {
         spawning_runtime().block_on(async {
-            assert!(spawn_reductions());
+            assert!(spawn_tasks());
             let probe = Arc::new(Probe::default());
             let groups = |range: u32| {
                 (0..5000)

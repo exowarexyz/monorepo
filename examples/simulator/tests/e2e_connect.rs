@@ -303,7 +303,8 @@ async fn range_empty_result() {
 
 // -- range_many --
 
-#[tokio::test]
+// A multi-thread runtime, so each pull runs in its own task as in a served deployment.
+#[tokio::test(flavor = "multi_thread")]
 async fn range_many_reads_each_range_through_a_prefix() {
     let (_task, url) = exoware_simulator::open_temp().await.expect("open_temp");
     let store = StoreClient::builder()

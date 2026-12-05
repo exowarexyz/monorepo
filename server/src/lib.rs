@@ -16,6 +16,7 @@ mod range_many;
 mod reduce;
 mod reduce_many;
 mod stream;
+mod tasks;
 mod validate;
 
 pub use connect::{

@@ -174,7 +174,9 @@ pub trait Query: Sequence {
     /// `next_batch_bounded`.
     ///
     /// The server holds every cursor but pulls only a few at once, so defer
-    /// expensive per-cursor work to the first pull. ReduceMany reads each
+    /// expensive per-cursor work to the first pull. Pulls may run in tasks
+    /// other than the request's, on any worker thread, so they cannot rely on
+    /// the request's task-locals or tracing span. ReduceMany reads each
     /// cursor it has started to its end. The server drops a cursor at EOF.
     /// If the response fails or the client leaves, it drops the rest, some
     /// never pulled. RangeMany and ReduceMany frames carry the sequence
