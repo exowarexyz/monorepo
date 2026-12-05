@@ -18,7 +18,9 @@ cargo run -p exoware-simulator --bin simulator -- server run --port 8080
 ```
 
 In another terminal, write a small fixture and check its visibility, point reads,
-missing keys, and sampled forward and reverse ranges:
+missing keys, and sampled forward and reverse ranges. The same command then
+repeats the point and missing-key lookups through RangeMany, and counts those
+keys and the sampled ranges through ReduceMany:
 
 ```bash
 cargo run -p exoware-validation -- validate --store-url http://localhost:8080 \
