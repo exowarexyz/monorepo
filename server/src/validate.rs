@@ -13,7 +13,8 @@ use exoware_sdk as exoware_proto;
 use exoware_sdk::{
     keys::{validate_key_size, MAX_KEY_LEN},
     limits::{
-        PutTooLarge, INGEST_ERROR_DOMAIN, MAX_PUT_ENTRIES, MAX_VALUE_LEN, PUT_TOO_LARGE_REASON,
+        PutTooLarge, INGEST_ERROR_DOMAIN, MAX_PUT_ENTRIES, MAX_RANGE_MANY_RANGES,
+        MAX_REDUCE_MANY_RANGES, MAX_VALUE_LEN, PUT_TOO_LARGE_REASON,
     },
 };
 
@@ -207,10 +208,18 @@ pub fn validate_range_request(
         ));
     }
     // buf.validate: enum.defined_only = true
-    parse_range_mode(request.mode).map_err(|RangeModeError::UnknownWireValue(v)| {
+    validate_traversal_mode(|| "mode".to_string(), request.mode)
+}
+
+/// Parse a traversal mode. The error for an unknown value names `field`.
+fn validate_traversal_mode(
+    field: impl FnOnce() -> String,
+    mode: buffa::EnumValue<exoware_proto::query::TraversalMode>,
+) -> Result<RangeMode, ConnectError> {
+    parse_range_mode(mode).map_err(|RangeModeError::UnknownWireValue(v)| {
         field_error(
             "store.query",
-            "mode",
+            field(),
             format!("unknown TraversalMode enum value {v}"),
             "INVALID_TRAVERSAL_MODE",
             "range mode must be TRAVERSAL_MODE_FORWARD (0) or TRAVERSAL_MODE_REVERSE (1)",
@@ -249,6 +258,46 @@ pub fn validate_get_many_request(
     Ok(())
 }
 
+/// Validate RangeMany ranges and batch size before opening a backend snapshot.
+pub fn validate_range_many_request(
+    request: &exoware_proto::store::query::v1::RangeManyRequestView<'_>,
+) -> Result<(), ConnectError> {
+    // buf.validate: repeated.min_items = 1, max_items = 4096
+    if request.ranges.is_empty() || request.ranges.len() > MAX_RANGE_MANY_RANGES {
+        return Err(field_error(
+            "store.query",
+            "ranges",
+            format!(
+                "between 1 and {MAX_RANGE_MANY_RANGES} ranges are required, got {}",
+                request.ranges.len()
+            ),
+            "INVALID_BATCH",
+            format!("range_many request must contain between 1 and {MAX_RANGE_MANY_RANGES} ranges"),
+            [("max_ranges".to_string(), MAX_RANGE_MANY_RANGES.to_string())],
+        ));
+    }
+    if request.batch_size == 0 {
+        return Err(field_error(
+            "store.query",
+            "batch_size",
+            "batch_size must be greater than 0",
+            "INVALID_BATCH_SIZE",
+            "range_many batch_size must be positive",
+            [],
+        ));
+    }
+    for (index, range) in request.ranges.iter().enumerate() {
+        validate_key_field(
+            "store.query",
+            || format!("ranges[{index}].start"),
+            range.start,
+        )?;
+        validate_key_field("store.query", || format!("ranges[{index}].end"), range.end)?;
+        validate_traversal_mode(|| format!("ranges[{index}].mode"), range.mode)?;
+    }
+    Ok(())
+}
+
 pub fn validate_reduce_request(
     request: &exoware_proto::store::query::v1::ReduceRequestView<'_>,
 ) -> Result<(), ConnectError> {
@@ -266,6 +315,93 @@ pub fn validate_reduce_request(
         ));
     }
     Ok(())
+}
+
+/// Validate ReduceMany params and ranges before planning or opening a backend
+/// snapshot.
+pub fn validate_reduce_many_request(
+    request: &exoware_proto::store::query::v1::ReduceManyRequestView<'_>,
+) -> Result<(), ConnectError> {
+    // buf.validate: repeated.min_items = 1, max_items = 4096
+    if request.ranges.is_empty() || request.ranges.len() > MAX_REDUCE_MANY_RANGES {
+        return Err(field_error(
+            "store.query",
+            "ranges",
+            format!(
+                "between 1 and {MAX_REDUCE_MANY_RANGES} ranges are required, got {}",
+                request.ranges.len()
+            ),
+            "INVALID_BATCH",
+            format!(
+                "reduce_many request must contain between 1 and {MAX_REDUCE_MANY_RANGES} ranges"
+            ),
+            [("max_ranges".to_string(), MAX_REDUCE_MANY_RANGES.to_string())],
+        ));
+    }
+    // buf.validate: repeated.min_items = 1
+    if request.params.is_empty() {
+        return Err(field_error(
+            "store.query",
+            "params",
+            "at least one params entry is required",
+            "INVALID_BATCH",
+            "reduce_many request must contain at least one params entry",
+            [],
+        ));
+    }
+    for (index, params) in request.params.iter().enumerate() {
+        if params.reducers.is_empty() && params.group_by.is_empty() {
+            return Err(reduce_many_params_error(
+                index,
+                "at least one reducer or group_by field is required",
+            ));
+        }
+    }
+    // Every params entry must be used, so the server plans nothing it will not run. With the
+    // cap on ranges, this also caps the params.
+    let mut used = vec![false; request.params.len()];
+    for (index, range) in request.ranges.iter().enumerate() {
+        validate_key_field(
+            "store.query",
+            || format!("ranges[{index}].start"),
+            range.start,
+        )?;
+        validate_key_field("store.query", || format!("ranges[{index}].end"), range.end)?;
+        let Some(used) = used.get_mut(range.params_index as usize) else {
+            return Err(field_error(
+                "store.query",
+                format!("ranges[{index}].params_index"),
+                format!(
+                    "params index {} is outside the {} params of the request",
+                    range.params_index,
+                    request.params.len()
+                ),
+                "INVALID_REDUCE_PARAMS",
+                "reduce_many range must name one of the request's params",
+                [],
+            ));
+        };
+        *used = true;
+    }
+    if let Some(index) = used.iter().position(|used| !used) {
+        return Err(reduce_many_params_error(
+            index,
+            "no range uses these params",
+        ));
+    }
+    Ok(())
+}
+
+/// An invalid `params[index]` entry of a ReduceMany request.
+pub fn reduce_many_params_error(index: usize, description: impl Into<String>) -> ConnectError {
+    field_error(
+        "store.query",
+        format!("params[{index}]"),
+        description,
+        "INVALID_REDUCE_PARAMS",
+        "reduce params are invalid",
+        [],
+    )
 }
 
 pub fn reduce_params_error(description: impl Into<String>) -> ConnectError {
@@ -583,6 +719,181 @@ mod tests {
         let view = exoware_proto::store::query::v1::GetManyRequestView::decode_view(&bytes)
             .expect("parse");
         validate_get_many_request(&view).expect("should be valid");
+    }
+
+    // -- range_many --
+
+    /// Validates a RangeMany request holding `ranges` and `batch_size`.
+    fn validate_range_many(
+        ranges: Vec<exoware_proto::query::RangeManyRange>,
+        batch_size: u32,
+    ) -> Result<(), ConnectError> {
+        use buffa::Message;
+        let bytes = exoware_proto::query::RangeManyRequest {
+            ranges,
+            batch_size,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let view = exoware_proto::store::query::v1::RangeManyRequestView::decode_view(&bytes)
+            .expect("parse");
+        validate_range_many_request(&view)
+    }
+
+    /// The `ErrorInfo` reason carried by a validation error.
+    fn reason(error: &ConnectError) -> String {
+        exoware_proto::decode_connect_error(error)
+            .expect("decode error details")
+            .error_info
+            .expect("error_info detail")
+            .reason
+    }
+
+    #[test]
+    fn range_many_rejects_no_ranges_and_too_many() {
+        let error = validate_range_many(vec![], 10).unwrap_err();
+        assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
+        assert_eq!(reason(&error), "INVALID_BATCH");
+
+        let spec = exoware_proto::query::RangeManyRange::default();
+        validate_range_many(vec![spec.clone(); MAX_RANGE_MANY_RANGES], 10)
+            .expect("a request at the cap is valid");
+        let error = validate_range_many(vec![spec; MAX_RANGE_MANY_RANGES + 1], 10).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_BATCH");
+    }
+
+    #[test]
+    fn range_many_rejects_a_long_key_an_unknown_mode_and_a_zero_batch_size() {
+        let oversized = exoware_proto::query::RangeManyRange {
+            end: vec![0u8; 255].into(),
+            ..Default::default()
+        };
+        let error = validate_range_many(vec![Default::default(), oversized], 10).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_KEY_LENGTH");
+
+        let unknown_mode = exoware_proto::query::RangeManyRange {
+            mode: buffa::EnumValue::<exoware_proto::query::TraversalMode>::Unknown(99),
+            ..Default::default()
+        };
+        let error = validate_range_many(vec![unknown_mode], 10).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_TRAVERSAL_MODE");
+
+        let error = validate_range_many(vec![Default::default()], 0).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_BATCH_SIZE");
+    }
+
+    // -- reduce_many --
+
+    /// Reduce params that count every row.
+    fn count_params() -> exoware_proto::query::ReduceParams {
+        exoware_proto::query::ReduceParams {
+            reducers: vec![exoware_proto::query::RangeReducerSpec {
+                op: exoware_proto::query::RangeReduceOp::RANGE_REDUCE_OP_COUNT_ALL.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Validates a ReduceMany request with these params and ranges.
+    fn validate_reduce_many(
+        params: Vec<exoware_proto::query::ReduceParams>,
+        ranges: Vec<exoware_proto::query::ReduceManyRange>,
+    ) -> Result<(), ConnectError> {
+        use buffa::Message;
+        let bytes = exoware_proto::query::ReduceManyRequest {
+            params,
+            ranges,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let view = exoware_proto::store::query::v1::ReduceManyRequestView::decode_view(&bytes)
+            .expect("parse");
+        validate_reduce_many_request(&view)
+    }
+
+    #[test]
+    fn reduce_many_rejects_empty_and_over_cap_lists() {
+        let range = exoware_proto::query::ReduceManyRange::default();
+        let error = validate_reduce_many(vec![], vec![range]).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_BATCH");
+        let error = validate_reduce_many(vec![count_params()], vec![]).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_BATCH");
+
+        // The most a request can hold: one params entry for each of the most ranges.
+        let params = vec![count_params(); MAX_REDUCE_MANY_RANGES];
+        let ranges = (0..MAX_REDUCE_MANY_RANGES)
+            .map(|index| exoware_proto::query::ReduceManyRange {
+                params_index: index as u32,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        validate_reduce_many(params.clone(), ranges.clone()).expect("the cap is allowed");
+        // One more params entry than ranges can use.
+        let mut over = params.clone();
+        over.push(count_params());
+        let error = validate_reduce_many(over, ranges.clone()).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
+        let mut over = ranges;
+        over.push(Default::default());
+        let error = validate_reduce_many(params, over).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_BATCH");
+    }
+
+    #[test]
+    fn reduce_many_rejects_bad_params_and_ranges() {
+        let description = |error: &ConnectError| {
+            exoware_proto::decode_connect_error(error)
+                .unwrap()
+                .bad_request
+                .unwrap()
+                .field_violations[0]
+                .description
+                .clone()
+        };
+        // Both params are used, so only the empty second one is wrong.
+        let second = exoware_proto::query::ReduceManyRange {
+            params_index: 1,
+            ..Default::default()
+        };
+        let error = validate_reduce_many(
+            vec![count_params(), Default::default()],
+            vec![Default::default(), second.clone()],
+        )
+        .unwrap_err();
+        assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
+        assert_eq!(
+            description(&error),
+            "at least one reducer or group_by field is required"
+        );
+
+        let error = validate_reduce_many(vec![count_params()], vec![second]).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
+        assert_eq!(
+            description(&error),
+            "params index 1 is outside the 1 params of the request"
+        );
+
+        let error = validate_reduce_many(
+            vec![count_params(), count_params()],
+            vec![Default::default()],
+        )
+        .unwrap_err();
+        assert_eq!(reason(&error), "INVALID_REDUCE_PARAMS");
+        let violation = &exoware_proto::decode_connect_error(&error)
+            .unwrap()
+            .bad_request
+            .unwrap()
+            .field_violations[0];
+        assert_eq!(violation.field, "params[1]");
+        assert_eq!(violation.description, "no range uses these params");
+
+        let oversized = exoware_proto::query::ReduceManyRange {
+            start: vec![0u8; 255].into(),
+            ..Default::default()
+        };
+        let error = validate_reduce_many(vec![count_params()], vec![oversized]).unwrap_err();
+        assert_eq!(reason(&error), "INVALID_KEY_LENGTH");
     }
 
     // -- reduce --

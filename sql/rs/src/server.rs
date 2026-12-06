@@ -1751,7 +1751,13 @@ mod tests {
 
         #[derive(Clone, Default)]
         struct OverflowReduceTransport {
+            /// HTTP requests sent.
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            /// One per range, each with its range's params.
             requests: Arc<Mutex<Vec<exoware_sdk::query::ReduceRequest>>>,
+            /// Whether both ranges' results share one frame, as a server sends them. Otherwise
+            /// each range gets its own frame.
+            one_frame: Arc<std::sync::atomic::AtomicBool>,
         }
 
         impl connectrpc::client::ClientTransport for OverflowReduceTransport {
@@ -1767,78 +1773,100 @@ mod tests {
             > {
                 let transport = self.clone();
                 Box::pin(async move {
-                    assert_eq!(request.uri().path(), "/store.query.v1.Service/Reduce");
+                    assert_eq!(request.uri().path(), "/store.query.v1.Service/ReduceMany");
                     let body = axum::body::to_bytes(
                         axum::body::Body::new(request.into_body()),
                         usize::MAX,
                     )
                     .await
                     .unwrap();
-                    let request = crate::tests::decode_reduce_request(&body);
-                    let first = {
-                        let mut requests = transport.requests.lock().unwrap();
-                        let first = requests.is_empty();
-                        requests.push(request.clone());
-                        first
-                    };
-                    let average = request.params.reducers.iter().any(|reducer| {
-                        reducer.op.as_known() == Some(exoware_sdk::query::RangeReduceOp::SumField)
-                    });
-                    let count = if first {
-                        if average {
-                            u64::MAX
-                        } else {
-                            i64::MAX as u64
-                        }
-                    } else {
-                        1
-                    };
-                    let results = request
-                        .params
-                        .reducers
+                    transport
+                        .calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let ranges = crate::tests::decode_reduce_many_request(&body);
+                    transport
+                        .requests
+                        .lock()
+                        .unwrap()
+                        .extend(ranges.iter().cloned());
+                    let results = ranges
                         .iter()
-                        .map(|reducer| {
-                            let value = match reducer.op.as_known().unwrap() {
-                                exoware_sdk::query::RangeReduceOp::CountAll
-                                | exoware_sdk::query::RangeReduceOp::CountField => {
-                                    KvReducedValue::UInt64(count)
-                                }
-                                exoware_sdk::query::RangeReduceOp::SumField => {
-                                    KvReducedValue::Float64(1.0)
-                                }
-                                other => panic!("unexpected reducer {other:?}"),
+                        .enumerate()
+                        .map(|(range, request)| {
+                            let average = request.params.reducers.iter().any(|reducer| {
+                                reducer.op.as_known()
+                                    == Some(exoware_sdk::query::RangeReduceOp::SumField)
+                            });
+                            // The first range's count overflows once the second is merged.
+                            let count = match (range, average) {
+                                (0, true) => u64::MAX,
+                                (0, false) => i64::MAX as u64,
+                                _ => 1,
                             };
-                            RangeReduceResult { value: Some(value) }
-                        })
-                        .collect();
-                    let response = if request.params.group_by.is_empty() {
-                        RangeReduceResponse {
-                            results,
-                            groups: vec![],
-                        }
-                    } else {
-                        RangeReduceResponse {
-                            results: vec![],
-                            groups: vec![RangeReduceGroup {
-                                group_values: vec![Some(KvReducedValue::Int64(7))],
+                            let results = request
+                                .params
+                                .reducers
+                                .iter()
+                                .map(|reducer| {
+                                    let value = match reducer.op.as_known().unwrap() {
+                                        exoware_sdk::query::RangeReduceOp::CountAll
+                                        | exoware_sdk::query::RangeReduceOp::CountField => {
+                                            KvReducedValue::UInt64(count)
+                                        }
+                                        exoware_sdk::query::RangeReduceOp::SumField => {
+                                            KvReducedValue::Float64(1.0)
+                                        }
+                                        other => panic!("unexpected reducer {other:?}"),
+                                    };
+                                    RangeReduceResult { value: Some(value) }
+                                })
+                                .collect();
+                            let response = if request.params.group_by.is_empty() {
+                                RangeReduceResponse {
+                                    results,
+                                    groups: vec![],
+                                }
+                            } else {
+                                RangeReduceResponse {
+                                    results: vec![],
+                                    groups: vec![RangeReduceGroup {
+                                        group_values: vec![Some(KvReducedValue::Int64(7))],
+                                        results,
+                                    }],
+                                }
+                            };
+                            let (results, groups) = exoware_sdk::to_proto_reduce_response(response);
+                            exoware_sdk::query::ReduceManyResult {
+                                range_index: range as u32,
                                 results,
-                            }],
-                        }
-                    };
-                    let (results, groups) = exoware_sdk::to_proto_reduce_response(response);
-                    let response = exoware_sdk::query::ReduceResponse {
-                        results,
-                        groups,
-                        detail: Some(exoware_sdk::query::Detail {
-                            sequence_number: 7,
-                            ..Default::default()
+                                groups,
+                                ..Default::default()
+                            }
                         })
-                        .into(),
-                        ..Default::default()
+                        .collect::<Vec<_>>();
+                    let one_frame = transport
+                        .one_frame
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let frames = if one_frame {
+                        vec![results]
+                    } else {
+                        results.into_iter().map(|result| vec![result]).collect()
                     };
-                    let mut body = connectrpc::envelope::Envelope::data(response.encode_to_bytes())
-                        .encode()
-                        .to_vec();
+                    let mut body = Vec::new();
+                    for results in frames {
+                        let frame = exoware_sdk::query::ReduceManyFrame {
+                            results,
+                            detail: Some(exoware_sdk::query::Detail {
+                                sequence_number: 7,
+                                ..Default::default()
+                            })
+                            .into(),
+                            ..Default::default()
+                        };
+                        body.extend_from_slice(
+                            &connectrpc::envelope::Envelope::data(frame.encode_to_bytes()).encode(),
+                        );
+                    }
                     body.extend_from_slice(
                         &connectrpc::envelope::Envelope::end_stream(Bytes::from_static(b"{}"))
                             .encode(),
@@ -1901,9 +1929,17 @@ mod tests {
             ClientConfig::new(format!("http://{address}").parse().unwrap())
                 .with_default_timeout(std::time::Duration::from_secs(5)),
         );
+        // The overflow must fail the query however the Store packs the two partial counts.
         for aggregate in ["COUNT(*)", "AVG(value)"] {
-            for grouped in [true, false] {
+            for (grouped, one_frame) in [(true, false), (true, true), (false, false), (false, true)]
+            {
+                transport
+                    .one_frame
+                    .store(one_frame, std::sync::atomic::Ordering::SeqCst);
                 transport.requests.lock().unwrap().clear();
+                transport
+                    .calls
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
                 pool.reset_peak();
                 let (key, group_by) = if grouped {
                     ("category, ", " GROUP BY category")
@@ -1930,7 +1966,9 @@ mod tests {
                     "{sql}"
                 );
                 assert_eq!(pool.reserved(), 0, "query reservation after panic: {sql}");
-                if grouped {
+                // With a frame per range, the first range's partial reaches the final
+                // aggregate on its own before the second overflows it.
+                if grouped && !one_frame {
                     assert!(
                         pool.peak_reserved() > 0,
                         "first partial must reach Final aggregation: {sql}"
@@ -1938,14 +1976,20 @@ mod tests {
                 }
                 {
                     let requests = transport.requests.lock().unwrap();
+                    assert_eq!(
+                        transport.calls.load(std::sync::atomic::Ordering::SeqCst),
+                        1,
+                        "{sql}"
+                    );
                     assert_eq!(requests.len(), 2, "{sql}: {requests:?}");
                     assert!(
                         requests[0].end < requests[1].start,
                         "disjoint ranges: {sql}"
                     );
                     assert_eq!(requests[0].params, requests[1].params, "{sql}");
+                    // Both ranges travel in one ReduceMany request with no floor.
                     assert_eq!(requests[0].min_sequence_number, None);
-                    assert_eq!(requests[1].min_sequence_number, Some(7));
+                    assert_eq!(requests[1].min_sequence_number, None);
                     assert_eq!(requests[0].params.group_by.len(), usize::from(grouped));
                 }
                 let response = client

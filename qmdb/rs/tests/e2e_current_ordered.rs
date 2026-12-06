@@ -1198,6 +1198,7 @@ async fn test_ordered_current_proofs_store_calls() {
         get,
         get_many,
         range,
+        ..Default::default()
     };
     // The first proof loads the tip; later ones read only their own rows and nodes
     assert_eq!(

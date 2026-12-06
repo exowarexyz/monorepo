@@ -455,7 +455,8 @@ mod tests {
         keys::Key,
         store::query::v1::{
             Detail, GetManyEntry, GetManyFrame, GetManyRequest, GetRequest, GetResponse,
-            RangeFrame, RangeRequest, ReduceRequest, ReduceResponse, Service, ServiceServer,
+            RangeFrame, RangeManyFrame, RangeManyRequest, RangeRequest, ReduceManyFrame,
+            ReduceManyRequest, ReduceRequest, ReduceResponse, Service, ServiceServer,
         },
         transport::set_tcp_nodelay,
         PrefixedStoreClient, StoreClient, StoreKeyPrefix,
@@ -718,6 +719,22 @@ mod tests {
             _: RequestContext,
             _: ServiceRequest<'_, ReduceRequest>,
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
+            Err(ConnectError::unimplemented("node read test"))
+        }
+
+        async fn range_many(
+            &self,
+            _: RequestContext,
+            _: ServiceRequest<'_, RangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+            Err(ConnectError::unimplemented("node read test"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _: RequestContext,
+            _: ServiceRequest<'_, ReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
             Err(ConnectError::unimplemented("node read test"))
         }
     }

@@ -36,7 +36,8 @@ use exoware_sdk::{
     },
     query::{
         Detail, GetManyEntry, GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame,
-        RangeRequest, ReduceRequest, ReduceResponse, Service, ServiceServer, TraversalMode,
+        RangeManyFrame, RangeManyRequest, RangeManyResult, RangeRequest, ReduceManyFrame,
+        ReduceManyRequest, ReduceRequest, ReduceResponse, Service, ServiceServer, TraversalMode,
     },
     PrefixedStoreClient, RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
@@ -87,6 +88,7 @@ enum Call {
     Get(GetRequest),
     GetMany(GetManyRequest),
     Range(RangeRequest),
+    RangeMany(RangeManyRequest),
 }
 
 #[derive(Default)]
@@ -241,23 +243,13 @@ impl Service for Store {
             let mut state = self.state.lock().unwrap();
             state.calls.push(Call::Range(request.clone()));
             self.changed.notify_one();
-            let mut rows = state
-                .rows
-                .iter()
-                .filter(|(key, _)| {
-                    key.as_slice() >= &request.start[..]
-                        && (request.end.is_empty() || key.as_slice() <= &request.end[..])
-                })
-                .map(|(key, value)| Entry {
-                    key: Bytes::copy_from_slice(key),
-                    value: value.clone(),
-                    ..Default::default()
-                })
-                .collect::<Vec<_>>();
-            if request.mode == TraversalMode::Reverse {
-                rows.reverse();
-            }
-            rows.truncate(request.limit.unwrap_or(u32::MAX) as usize);
+            let rows = rows_in(
+                &state.rows,
+                &request.start,
+                &request.end,
+                request.limit,
+                request.mode == TraversalMode::Reverse,
+            );
             let (gate, sequence) = if request.mode == TraversalMode::Reverse {
                 (None, state.publication_sequence)
             } else {
@@ -285,6 +277,78 @@ impl Service for Store {
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
         panic!("operation proofs must not reduce Store rows")
     }
+
+    // Serves the update-index lookups of `get_many_at`, at the publication's sequence like the
+    // reverse lookups they replace.
+    async fn range_many(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, RangeManyRequest>,
+    ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+        let request = request.to_owned_message();
+        let (results, sequence) = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(Call::RangeMany(request.clone()));
+            self.changed.notify_one();
+            let results = request
+                .ranges
+                .iter()
+                .enumerate()
+                .map(|(index, range)| RangeManyResult {
+                    range_index: index as u32,
+                    entries: rows_in(
+                        &state.rows,
+                        &range.start,
+                        &range.end,
+                        range.limit,
+                        range.mode == TraversalMode::Reverse,
+                    ),
+                    ..Default::default()
+                })
+                .collect();
+            (results, state.publication_sequence)
+        };
+        require_floor(request.min_sequence_number, sequence)?;
+        Ok(connectrpc::Response::stream(futures::stream::iter([Ok(
+            RangeManyFrame {
+                results,
+                detail: detail(sequence).into(),
+                ..Default::default()
+            },
+        )])))
+    }
+
+    async fn reduce_many(
+        &self,
+        _: RequestContext,
+        _request: ServiceRequest<'_, ReduceManyRequest>,
+    ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
+        Err(ConnectError::unimplemented("qmdb never sends ReduceMany"))
+    }
+}
+
+/// Rows in `[start, end]`, an empty `end` being unbounded, in traversal order.
+fn rows_in(
+    rows: &BTreeMap<Vec<u8>, Bytes>,
+    start: &[u8],
+    end: &[u8],
+    limit: Option<u32>,
+    reverse: bool,
+) -> Vec<Entry> {
+    let mut entries = rows
+        .iter()
+        .filter(|(key, _)| key.as_slice() >= start && (end.is_empty() || key.as_slice() <= end))
+        .map(|(key, value)| Entry {
+            key: Bytes::copy_from_slice(key),
+            value: value.clone(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    if reverse {
+        entries.reverse();
+    }
+    entries.truncate(limit.unwrap_or(u32::MAX) as usize);
+    entries
 }
 
 fn detail(sequence_number: u64) -> Detail {
@@ -1299,6 +1363,17 @@ async fn cold_root_and_value_reads_send_floor_to_watermark_lookup() {
             );
             if published {
                 result.unwrap_or_else(|error| panic!("{name} must succeed: {error}"));
+                // Only the multi-key reads batch their update lookups, and those require the
+                // sequence that made the publication visible.
+                let floors = calls
+                    .iter()
+                    .filter_map(|call| match call {
+                        Call::RangeMany(range_many) => Some(range_many.min_sequence_number),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(!floors.is_empty(), name.ends_with("get_many_at"), "{name}");
+                assert!(floors.iter().all(|floor| *floor == Some(23)), "{name}");
             } else {
                 assert!(
                     matches!(

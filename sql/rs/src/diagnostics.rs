@@ -44,8 +44,8 @@ pub(crate) type ChosenAggregateAccessPath = (Vec<KeyRange>, AggregateAccessPath,
 pub(crate) enum QueryStatsExplainSurface {
     /// Detail metadata attached to streamed range responses.
     StreamedRangeDetail,
-    /// Detail metadata attached to range-reduce responses.
-    RangeReduceDetail,
+    /// ReduceMany responses, whose detail carries no server metadata.
+    ReduceManyDetail,
 }
 
 pub(crate) const fn format_query_stats_explain(surface: QueryStatsExplainSurface) -> &'static str {
@@ -53,9 +53,7 @@ pub(crate) const fn format_query_stats_explain(surface: QueryStatsExplainSurface
         QueryStatsExplainSurface::StreamedRangeDetail => {
             "streamed_range(detail.extra: server-defined metadata)"
         }
-        QueryStatsExplainSurface::RangeReduceDetail => {
-            "range_reduce(detail.extra: server-defined metadata)"
-        }
+        QueryStatsExplainSurface::ReduceManyDetail => "reduce_many(detail.extra: none)",
     }
 }
 
