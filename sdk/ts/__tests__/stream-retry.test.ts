@@ -250,6 +250,29 @@ describe('opening errors', () => {
         }
     });
 
+    // The first attempt opens a stream, then the call ends during the 10 second backoff before a retry.
+    test.each([
+        ['an abort', Code.Canceled],
+        ['a timeout', Code.DeadlineExceeded],
+    ])('reach a caller who reads later after %s during backoff', async (cause, code) => {
+        const { fetch } = mockFetch(() => streamResponse([], 'aborted'));
+        const unhandled = jest.fn();
+        process.on('unhandledRejection', unhandled);
+        try {
+            const controller = new AbortController();
+            const callOptions = cause === 'an abort' ? { signal: controller.signal } : { timeoutMs: 20 };
+            const stream = new StoreClient(url, options(2, 10_000)).query.range({}, callOptions);
+            setTimeout(() => controller.abort(), 20);
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            await expect(drain(stream)).rejects.toMatchObject({ code });
+            await new Promise((resolve) => setImmediate(resolve));
+            expect(unhandled).not.toHaveBeenCalled();
+            expect(fetch).toHaveBeenCalledTimes(1);
+        } finally {
+            process.off('unhandledRejection', unhandled);
+        }
+    });
+
     test('wait for the RetryInfo hint before retrying', async () => {
         const hint = toBinary(RetryInfoSchema, create(RetryInfoSchema, { retryDelay: { nanos: 300_000_000 } }));
         const error = {

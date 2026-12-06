@@ -231,40 +231,43 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                 },
             };
         }
-        for (let attempt = 1; ; attempt++) {
-            checkCancellation(req.signal, deadline);
-            if (deadline !== undefined) {
-                // Each attempt tells the server only the time left, so a retry doesn't resend the
-                // caller's original timeout.
-                req.header.set('connect-timeout-ms', String(Math.max(Math.ceil(deadline - performance.now()), 1)));
-            }
-            let opened: StreamResponse | undefined;
-            try {
-                const response = await next(req);
-                if (!prefetch || !response.stream) return response;
-                opened = response;
-                return await withFirstFrame(response, FRAME_REQUIRED.has(key));
-            } catch (err) {
-                const failure = cancellation(req.signal, deadline) ?? err;
-                const delay = failure === err && attempt < maxAttempts
-                    ? retryDelay(err, attempt, isPut, config)
-                    : undefined;
-                if (delay !== undefined) {
+        // The most recent stream that opened, from any attempt.
+        let opened: StreamResponse | undefined;
+        try {
+            for (let attempt = 1; ; attempt++) {
+                checkCancellation(req.signal, deadline);
+                if (deadline !== undefined) {
+                    // Each attempt tells the server only the time left, so a retry doesn't resend the
+                    // caller's original timeout.
+                    req.header.set('connect-timeout-ms', String(Math.max(Math.ceil(deadline - performance.now()), 1)));
+                }
+                try {
+                    const response = await next(req);
+                    if (!prefetch || !response.stream) return response;
+                    opened = response;
+                    return await withFirstFrame(response, FRAME_REQUIRED.has(key));
+                } catch (err) {
+                    const failure = cancellation(req.signal, deadline) ?? err;
+                    const delay = failure === err && attempt < maxAttempts
+                        ? retryDelay(err, attempt, isPut, config)
+                        : undefined;
+                    if (delay === undefined) throw failure;
                     await waitForRetry(delay, req.signal, deadline);
-                    continue;
                 }
-                // Connect starts a stream before the caller reads it, so a rejection here may have no
-                // handler yet and crash Node. A stream that opened reports its error when read instead.
-                if (opened) {
-                    return {
-                        ...opened,
-                        message: (async function* () {
-                            throw failure;
-                        })(),
-                    };
-                }
-                throw failure;
             }
+        } catch (failure) {
+            // Connect starts a stream before the caller reads it, so a rejection here may have no
+            // handler yet and crash Node. Once a stream has opened, every later failure, including
+            // an abort or timeout during backoff, is reported when the caller reads it instead.
+            if (opened) {
+                return {
+                    ...opened,
+                    message: (async function* () {
+                        throw failure;
+                    })(),
+                };
+            }
+            throw failure;
         }
     };
 }
