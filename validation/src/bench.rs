@@ -546,9 +546,9 @@ mod tests {
             PutRequest, PutResponse, Service as IngestService, ServiceServer as IngestServiceServer,
         },
         query::{
-            GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame, RangeRequest,
-            ReduceRequest, ReduceResponse, Service as QueryService,
-            ServiceServer as QueryServiceServer,
+            GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame, RangeManyFrame,
+            RangeManyRequest, RangeRequest, ReduceManyFrame, ReduceManyRequest, ReduceRequest,
+            ReduceResponse, Service as QueryService, ServiceServer as QueryServiceServer,
         },
         transport::set_tcp_nodelay,
     };
@@ -663,6 +663,22 @@ mod tests {
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
             Err(ConnectError::unimplemented("test harness"))
         }
+
+        async fn range_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, RangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, ReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
     }
 
     #[allow(refining_impl_trait)]
@@ -730,6 +746,22 @@ mod tests {
             _ctx: RequestContext,
             _request: ServiceRequest<'_, ReduceRequest>,
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn range_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, RangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, ReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
             Err(ConnectError::unimplemented("test harness"))
         }
     }

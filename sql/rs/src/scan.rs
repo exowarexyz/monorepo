@@ -1428,7 +1428,11 @@ mod tests {
     }
 
     impl RangeScan for Cursor {
-        async fn next_batch(&mut self, max_items: NonZeroUsize) -> Result<RangeScanBatch, String> {
+        async fn next_batch_bounded(
+            &mut self,
+            max_items: NonZeroUsize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
             let rows: Vec<_> = self.rows.by_ref().take(max_items.get()).collect();
             self.returned_rows.fetch_add(rows.len(), Ordering::SeqCst);
             self.returned_bytes.fetch_add(
@@ -1489,6 +1493,27 @@ mod tests {
                 value: rows,
                 sequence_number,
                 extra: QueryExtra::new(),
+            })
+        }
+
+        async fn range_scan_many(
+            &self,
+            ranges: Vec<exoware_server::ScanRange>,
+        ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+            // Test data only changes between queries, so each range's own scan reads the
+            // same state. ReduceMany reaches this through the server.
+            let sequence_number = self.current_sequence();
+            let mut scans = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                scans.push(
+                    self.range_scan(range.start, range.end, range.limit, range.forward)
+                        .await?
+                        .scan,
+                );
+            }
+            Ok(exoware_server::RangeScanManyResult {
+                scans,
+                sequence_number,
             })
         }
 

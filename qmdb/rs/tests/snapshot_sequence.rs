@@ -17,7 +17,8 @@ use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use exoware_qmdb::{service::proto::qmdb::v1::GetOperationRangeRequest, QmdbError};
 use exoware_sdk::{RetryConfig, StoreClient, StoreWriteBatch};
 use exoware_server::{
-    Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanResult, Sequence,
+    Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanManyResult,
+    RangeScanResult, ScanRange, Sequence,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -128,9 +129,10 @@ struct MapCursor {
 }
 
 impl RangeScan for MapCursor {
-    async fn next_batch(
+    async fn next_batch_bounded(
         &mut self,
         max_items: std::num::NonZeroUsize,
+        _target_bytes: usize,
     ) -> Result<RangeScanBatch, String> {
         if self.rows.is_empty() && self.fail_at_end {
             return Err("publication scan failed after its row".to_string());
@@ -176,6 +178,18 @@ impl LoadBalancedQuery {
         });
         snapshot
     }
+
+    /// A cursor over `range` in `snapshot`, counting publication reads.
+    fn cursor(&self, snapshot: &MapSnapshot, range: &ScanRange) -> MapCursor {
+        let publication = range.start <= self.publication_key && self.publication_key <= range.end;
+        if publication {
+            self.publication_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        MapCursor {
+            rows: common::rows_in_range(&snapshot.rows, range).into(),
+            fail_at_end: publication && self.fail_range_at_end.load(Ordering::SeqCst),
+        }
+    }
 }
 
 impl Sequence for LoadBalancedQuery {
@@ -203,26 +217,33 @@ impl Query for LoadBalancedQuery {
         limit: usize,
         forward: bool,
     ) -> Result<RangeScanResult<Self::RangeScan>, String> {
-        let publication = start <= self.publication_key && self.publication_key <= end;
-        if publication {
-            self.publication_reads.fetch_add(1, Ordering::SeqCst);
-        }
         let snapshot = self.route();
-        let mut rows = snapshot
-            .rows
-            .range(start..)
-            .take_while(|(key, _)| end.is_empty() || *key <= &end)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<Vec<_>>();
-        if !forward {
-            rows.reverse();
-        }
-        rows.truncate(limit);
         Ok(RangeScanResult {
-            scan: MapCursor {
-                rows: rows.into(),
-                fail_at_end: publication && self.fail_range_at_end.load(Ordering::SeqCst),
-            },
+            scan: self.cursor(
+                snapshot,
+                &ScanRange {
+                    start,
+                    end,
+                    limit,
+                    forward,
+                },
+            ),
+            sequence_number: snapshot.sequence,
+        })
+    }
+
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
+        // Route once, so every range reads one snapshot.
+        let snapshot = self.route();
+        let scans = ranges
+            .iter()
+            .map(|range| self.cursor(snapshot, range))
+            .collect();
+        Ok(RangeScanManyResult {
+            scans,
             sequence_number: snapshot.sequence,
         })
     }

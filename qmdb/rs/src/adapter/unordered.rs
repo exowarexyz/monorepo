@@ -25,7 +25,7 @@ use commonware_storage::{
     },
 };
 use exoware_sdk::{PrefixedStoreClient, ReadSession};
-use std::{collections::BTreeSet, marker::PhantomData, num::NonZeroU32, sync::Arc};
+use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc};
 
 pub struct Unordered<
     F: Family,
@@ -41,7 +41,6 @@ pub struct Unordered<
     publication: Arc<core::PublicationCache<F>>,
     op_cfg: <unordered::Operation<F, K, E> as commonware_codec::Read>::Cfg,
     read_cache: Arc<ReadCache<F, H::Digest>>,
-    _marker: PhantomData<(F, H, K, E)>,
 }
 
 impl<F: Family, H: Hasher, K: QmdbKey, V, const N: usize, E: ValueEncoding<Value = V>> Clone
@@ -55,7 +54,6 @@ where
             publication: self.publication.clone(),
             op_cfg: self.op_cfg.clone(),
             read_cache: self.read_cache.clone(),
-            _marker: PhantomData,
         }
     }
 }
@@ -83,9 +81,9 @@ where
         &self,
         location: Location<F>,
         requested_key: &[u8],
-        op_bytes: Vec<u8>,
+        op_bytes: &[u8],
     ) -> Result<VersionedValue<K, V, F>, QmdbError> {
-        let operation = decode_operation::<F, K, E>(&self.op_cfg, location, &op_bytes)?;
+        let operation = decode_operation::<F, K, E>(&self.op_cfg, location, op_bytes)?;
         let (key, value) = match operation {
             unordered::Operation::Update(update) => (update.0, Some(update.1)),
             unordered::Operation::Delete(key) => (key, None),
@@ -126,7 +124,6 @@ where
             publication: Arc::new(core::PublicationCache::default()),
             op_cfg,
             read_cache: Arc::new(ReadCache::new()),
-            _marker: PhantomData,
         }
     }
 }
@@ -174,8 +171,7 @@ where
         min_sequence_number: Option<u64>,
     ) -> Result<Vec<Option<VersionedValue<K, V, F>>>, QmdbError> {
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
-        let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
-        core::get_many_at(&session, keys, resolved.tip, self).await
+        core::get_many_at(&self.store, keys, resolved, self).await
     }
 
     /// Canonical root at `tip`, as the source database's `root()` returns

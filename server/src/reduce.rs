@@ -104,7 +104,7 @@ struct ExtractedReductionRow {
 }
 
 #[derive(Debug)]
-struct ReducePlan {
+pub(crate) struct ReducePlan {
     params: Arc<RangeReduceParams>,
     needs_value: bool,
     fields: Vec<KvFieldRef>,
@@ -290,6 +290,16 @@ impl ReducePlan {
         })
     }
 
+    /// How many group-by expressions the params have. Zero for a scalar reduction.
+    pub(crate) fn group_count(&self) -> usize {
+        self.params.group_by.len()
+    }
+
+    /// The kind of each reducer's result, for decoding output batches.
+    pub(crate) fn result_kinds(&self) -> &[ResultKind] {
+        &self.result_kinds
+    }
+
     fn physical_plan(&self, source: Arc<dyn ExecutionPlan>) -> DfResult<AggregateExec> {
         AggregateExec::try_new(
             AggregateMode::Single,
@@ -299,26 +309,6 @@ impl ReducePlan {
             source,
             self.schema.clone(),
         )
-    }
-
-    fn execute(
-        &self,
-        source: Arc<dyn ExecutionPlan>,
-        context: Arc<TaskContext>,
-    ) -> DfResult<SendableRecordBatchStream> {
-        let stream = self.physical_plan(source)?.execute(0, context)?;
-        let schema = stream.schema();
-
-        // Native temporal kernels can panic on extreme timestamps. Terminate the
-        // request after a panic so operator state is never polled again.
-        let stream = AssertUnwindSafe(stream).catch_unwind().map(|result| {
-            result.unwrap_or_else(|_| {
-                Err(DataFusionError::Internal(
-                    "native Reduce execution panicked".into(),
-                ))
-            })
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 
     fn extracted_batch(&self, rows: Vec<ExtractedReductionRow>) -> DfResult<RecordBatch> {
@@ -382,12 +372,113 @@ fn match_function(op: RangeReduceOp) -> Arc<AggregateUDF> {
     }
 }
 
+/// How a reduction reads its cursor.
+#[derive(Clone)]
+pub(crate) enum Input {
+    /// A Reduce. Its pages have no byte target, and the `extra` of the last page read is kept
+    /// here for the response frames.
+    Reduce(Arc<Mutex<QueryExtra>>),
+    /// One of this many ReduceMany reductions that can run at once. Each pulls pages against
+    /// its input budget (see [`input_batch_bytes`]). Pages cut by bytes can batch a range's
+    /// rows differently than a Reduce would, which can change the last digits of a float sum.
+    ReduceMany(usize),
+}
+
+/// The byte target of one reduction's input batches, of which `share` reductions can be in
+/// memory at once. Input stays outside the memory pool. A bounded pool gives an eighth of
+/// itself to input, split among the reductions. The target never passes
+/// [`REDUCE_BATCH_BYTES`], so with a large or unbounded pool every reduction gets that much,
+/// as one Reduce does.
+fn input_batch_bytes(limit: MemoryLimit, share: usize) -> usize {
+    match limit {
+        MemoryLimit::Finite(limit) => (limit / 8 / share.max(1)).clamp(1, REDUCE_BATCH_BYTES),
+        _ => REDUCE_BATCH_BYTES,
+    }
+}
+
 pub(crate) struct ReduceExecution {
     pub(crate) batches: SendableRecordBatchStream,
     pub(crate) extra: Arc<Mutex<QueryExtra>>,
     pub(crate) sequence_number: u64,
     pub(crate) group_count: usize,
     pub(crate) result_kinds: Vec<ResultKind>,
+}
+
+/// Compile reduce params into a plan that can run over any number of cursors.
+pub(crate) fn plan_reduce(
+    params: RangeReduceParams,
+    context: &TaskContext,
+) -> Result<Arc<ReducePlan>, RangeError> {
+    Ok(Arc::new(ReducePlan::new(Arc::new(params), context)?))
+}
+
+/// Reduce one partition of `aggregate`'s input.
+fn run_partition(
+    aggregate: &AggregateExec,
+    partition: usize,
+    context: Arc<TaskContext>,
+) -> DfResult<SendableRecordBatchStream> {
+    let stream = aggregate.execute(partition, context)?;
+    let schema = stream.schema();
+
+    // Native temporal kernels can panic on extreme timestamps. Terminate the
+    // request after a panic so operator state is never polled again.
+    let stream = AssertUnwindSafe(stream).catch_unwind().map(|result| {
+        result.unwrap_or_else(|_| {
+            Err(DataFusionError::Internal(
+                "native Reduce execution panicked".into(),
+            ))
+        })
+    });
+    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+}
+
+/// One plan's reductions over several cursors. The cursors are the partitions of one
+/// physical plan, so the plan is built once, not once per cursor. For a small range,
+/// building it costs about as much as reducing the range.
+pub(crate) struct Reductions {
+    /// What every cursor is reduced with.
+    plan: Arc<ReducePlan>,
+    /// Aggregates one partition at a time. Partition `i` reads the cursor given `i`th.
+    aggregate: AggregateExec,
+}
+
+impl Reductions {
+    /// Reductions of `plan` over each of `scans`, which read their cursors as `input` says.
+    pub(crate) fn new<S: RangeScan + 'static>(
+        plan: Arc<ReducePlan>,
+        scans: Vec<S>,
+        input: &Input,
+    ) -> Result<Self, RangeError> {
+        let partitions = scans
+            .into_iter()
+            .map(|scan| -> Arc<dyn PartitionStream> {
+                Arc::new(ReducePartition {
+                    scan: Mutex::new(Some(scan)),
+                    plan: plan.clone(),
+                    input: input.clone(),
+                })
+            })
+            .collect();
+        let source =
+            StreamingTableExec::try_new(plan.schema.clone(), partitions, None, [], false, None)?;
+        let aggregate = plan.physical_plan(Arc::new(source))?;
+        Ok(Self { plan, aggregate })
+    }
+
+    /// The plan every cursor is reduced with.
+    pub(crate) const fn plan(&self) -> &Arc<ReducePlan> {
+        &self.plan
+    }
+
+    /// Start reducing the cursor given `partition`th. Each one can be reduced once.
+    pub(crate) fn run(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream, RangeError> {
+        Ok(run_partition(&self.aggregate, partition, context)?)
+    }
 }
 
 pub(crate) async fn execute_reduce<Q: Query>(
@@ -397,7 +488,7 @@ pub(crate) async fn execute_reduce<Q: Query>(
     params: RangeReduceParams,
     context: Arc<TaskContext>,
 ) -> Result<ReduceExecution, RangeError> {
-    let plan = Arc::new(ReducePlan::new(Arc::new(params), &context)?);
+    let plan = plan_reduce(params, &context)?;
     let RangeScanResult {
         scan,
         sequence_number,
@@ -406,25 +497,13 @@ pub(crate) async fn execute_reduce<Q: Query>(
         .await
         .map_err(RangeError::Backend)?;
     let extra = Arc::new(Mutex::new(QueryExtra::new()));
-    let partition = ReducePartition {
-        scan: Mutex::new(Some(scan)),
-        plan: plan.clone(),
-        extra: extra.clone(),
-    };
-    let source = StreamingTableExec::try_new(
-        plan.schema.clone(),
-        vec![Arc::new(partition)],
-        None,
-        [],
-        false,
-        None,
-    )?;
-    let batches = plan.execute(Arc::new(source), context)?;
+    let batches = Reductions::new(plan.clone(), vec![scan], &Input::Reduce(extra.clone()))?
+        .run(0, context)?;
     Ok(ReduceExecution {
         batches,
         extra,
         sequence_number,
-        group_count: plan.params.group_by.len(),
+        group_count: plan.group_count(),
         result_kinds: plan.result_kinds.clone(),
     })
 }
@@ -432,7 +511,8 @@ pub(crate) async fn execute_reduce<Q: Query>(
 struct ReducePartition<S> {
     scan: Mutex<Option<S>>,
     plan: Arc<ReducePlan>,
-    extra: Arc<Mutex<QueryExtra>>,
+    /// How the reduction reads `scan`.
+    input: Input,
 }
 
 impl<S> fmt::Debug for ReducePartition<S> {
@@ -443,7 +523,8 @@ impl<S> fmt::Debug for ReducePartition<S> {
 
 struct InputState<S> {
     plan: Arc<ReducePlan>,
-    extra: Arc<Mutex<QueryExtra>>,
+    /// How the reduction reads `scan`.
+    input: Input,
     scan: S,
     pending: VecDeque<(Key, Bytes)>,
     extracted: Option<ExtractedReductionRow>,
@@ -456,9 +537,13 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
     }
 
     fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let share = match self.input {
+            Input::Reduce(_) => 1,
+            Input::ReduceMany(share) => share,
+        };
         let state = InputState {
             plan: self.plan.clone(),
-            extra: self.extra.clone(),
+            input: self.input.clone(),
             scan: self
                 .scan
                 .lock()
@@ -467,21 +552,32 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
                 .expect("partition executes once"),
             pending: VecDeque::new(),
             extracted: None,
-            batch_bytes: match context.memory_pool().memory_limit() {
-                MemoryLimit::Finite(limit) => (limit / 8).clamp(1, REDUCE_BATCH_BYTES),
-                MemoryLimit::Infinite => REDUCE_BATCH_BYTES,
-                _ => REDUCE_BATCH_BYTES,
-            },
+            batch_bytes: input_batch_bytes(context.memory_pool().memory_limit(), share),
         };
         let stream = futures::stream::try_unfold(state, |mut state| async move {
             if state.pending.is_empty() && state.extracted.is_none() {
-                let batch = state
-                    .scan
-                    .next_batch(const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() })
-                    .await
-                    .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
-                if !batch.extra.is_empty() || !batch.rows.is_empty() {
-                    *state.extra.lock().unwrap() = batch.extra;
+                let batch = match &state.input {
+                    Input::Reduce(_) => {
+                        state
+                            .scan
+                            .next_batch(const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() })
+                            .await
+                    }
+                    Input::ReduceMany(_) => {
+                        state
+                            .scan
+                            .next_batch_bounded(
+                                const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() },
+                                state.batch_bytes,
+                            )
+                            .await
+                    }
+                }
+                .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
+                if let Input::Reduce(extra) = &state.input {
+                    if !batch.extra.is_empty() || !batch.rows.is_empty() {
+                        *extra.lock().unwrap() = batch.extra;
+                    }
                 }
                 if batch.rows.is_empty() {
                     return Ok(None);
@@ -1060,7 +1156,11 @@ mod tests {
                 false,
                 None,
             )?;
-            let stream = plan.execute(Arc::new(source), Arc::new(TaskContext::default()))?;
+            let stream = run_partition(
+                &plan.physical_plan(Arc::new(source))?,
+                0,
+                Arc::new(TaskContext::default()),
+            )?;
             let schema = stream.schema();
             let batches = stream.try_collect::<Vec<_>>().await?;
             let mut batch = concat_batches(&schema, &batches).map_err(DataFusionError::from)?;
@@ -1545,7 +1645,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut stream = plan.execute(Arc::new(source), context).unwrap();
+        let mut stream =
+            run_partition(&plan.physical_plan(Arc::new(source)).unwrap(), 0, context).unwrap();
         let actual = stream.next().await.unwrap();
         match expected {
             Err(_) => assert!(
@@ -1801,9 +1902,10 @@ mod tests {
         #[derive(Clone)]
         struct Rows(Vec<(Bytes, Bytes)>);
         impl RangeScan for Rows {
-            async fn next_batch(
+            async fn next_batch_bounded(
                 &mut self,
                 max_items: NonZeroUsize,
+                _target_bytes: usize,
             ) -> Result<crate::RangeScanBatch, String> {
                 Ok(crate::RangeScanBatch {
                     rows: self.0.drain(..max_items.get().min(self.0.len())).collect(),
@@ -1837,6 +1939,7 @@ mod tests {
                 literal_bytes * outputs,
                 REDUCE_BATCH_BYTES,
                 context.clone(),
+                Input::Reduce(Arc::default()),
             ));
         }
         let budget = 8 * 1024;
@@ -1857,9 +1960,23 @@ mod tests {
                 group_by,
                 filter: None,
             };
-            cases.push((params, count / 8, budget, context.clone()));
+            // Reductions that run together split the input budget.
+            cases.push((
+                params.clone(),
+                count / 8,
+                budget / 4,
+                context.clone(),
+                Input::ReduceMany(4),
+            ));
+            cases.push((
+                params,
+                count / 8,
+                budget,
+                context.clone(),
+                Input::Reduce(Arc::default()),
+            ));
         }
-        for (params, bytes_per_row, budget, context) in cases {
+        for (params, bytes_per_row, budget, context, input) in cases {
             let plan = Arc::new(ReducePlan::new(Arc::new(params), &context).unwrap());
             let partition = ReducePartition {
                 scan: Mutex::new(Some(Rows(vec![
@@ -1867,7 +1984,7 @@ mod tests {
                     REDUCE_BATCH_ROWS
                 ]))),
                 plan,
-                extra: Arc::new(Mutex::new(QueryExtra::new())),
+                input,
             };
             let mut stream = partition.execute(context.clone());
             let mut total_rows = 0;
@@ -1883,6 +2000,26 @@ mod tests {
             }
             assert_eq!(total_rows, REDUCE_BATCH_ROWS);
         }
+    }
+
+    #[test]
+    fn a_small_pool_is_shared_and_a_large_one_gives_each_reduction_the_cap() {
+        let kib = 1024;
+        // An eighth of the pool, split four ways.
+        assert_eq!(input_batch_bytes(MemoryLimit::Finite(64 * kib), 1), 8 * kib);
+        assert_eq!(input_batch_bytes(MemoryLimit::Finite(64 * kib), 4), 2 * kib);
+        // Past the cap the split no longer shows: 16 reductions each get what one would.
+        let large = 16 * 8 * REDUCE_BATCH_BYTES;
+        assert_eq!(
+            input_batch_bytes(MemoryLimit::Finite(large), 16),
+            REDUCE_BATCH_BYTES
+        );
+        assert_eq!(
+            input_batch_bytes(MemoryLimit::Infinite, 16),
+            REDUCE_BATCH_BYTES
+        );
+        // A pool smaller than its shares still makes progress.
+        assert_eq!(input_batch_bytes(MemoryLimit::Finite(4), 16), 1);
     }
 
     #[test]

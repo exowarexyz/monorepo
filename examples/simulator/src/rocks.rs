@@ -222,7 +222,8 @@ use exoware_sdk::{
 use exoware_server::{
     ingest::{BudgetConfig, ByteLease, DecodeBuffers, IngestBudget, RequestLease},
     Ingest, IngestError, Log, LogBatch, Prune, PutError, PutInput, Query, QueryExtra, QueryResult,
-    RangeScan, RangeScanBatch, RangeScanResult, Retention, Sequence, StreamNotifier,
+    RangeScan, RangeScanBatch, RangeScanManyResult, RangeScanResult, Retention, ScanRange,
+    Sequence, StreamNotifier,
 };
 use parking_lot::Mutex;
 use regex::bytes::{Captures, Regex};
@@ -430,11 +431,11 @@ impl OwnedRocksSnapshot {
 /// The iterator drops before its snapshot, which drops before the database.
 struct OwnedRocksIterator {
     iter: DBRawIterator<'static>,
-    _snapshot: OwnedRocksSnapshot,
+    _snapshot: Arc<OwnedRocksSnapshot>,
 }
 
 impl OwnedRocksIterator {
-    fn new(snapshot: OwnedRocksSnapshot, mut options: ReadOptions) -> Self {
+    fn new(snapshot: Arc<OwnedRocksSnapshot>, mut options: ReadOptions) -> Self {
         options.set_snapshot(&snapshot.snapshot);
         let iter = snapshot.db.raw_iterator_opt(options);
         Self {
@@ -447,21 +448,26 @@ impl OwnedRocksIterator {
 struct RocksRangeScanState {
     iterator: OwnedRocksIterator,
     start: Bytes,
+    end: Bytes,
     limit: usize,
     forward: bool,
     /// Whether a reverse scan compares each key with `start`, because the iterator has no bound
     /// that stands for it.
     checks_start: bool,
-    /// Whether the iterator stands on a row that no page has returned. The seek leaves it so.
+    /// Whether the first read has sought the iterator to the first row of the range.
+    sought: bool,
+    /// Whether the iterator stands on a row that no page has returned.
     unread: bool,
     emitted: usize,
     done: bool,
 }
 
 impl RocksRangeScanState {
-    /// Creates the scan of a range and seeks its iterator to the first row. The seek runs on the
-    /// caller's thread, as the lookup of a point read does. A scan with a limit of zero does not
-    /// seek.
+    /// Creates the scan of a range and its iterator. The first read seeks the iterator to the
+    /// first row, on whichever thread reads.
+    ///
+    /// Creating the iterator pins the memtables and files it reads, so a later compaction cannot
+    /// change its rows, even one that prunes them, which the snapshot alone does not prevent.
     ///
     /// ```text
     ///   stored order         e      d      c      b      a
@@ -489,13 +495,13 @@ impl RocksRangeScanState {
     /// ```
     ///
     /// An empty `end` or `start` leaves that side of the range open, without a bound.
-    fn new(
-        snapshot: OwnedRocksSnapshot,
-        start: Bytes,
-        end: Bytes,
-        limit: usize,
-        forward: bool,
-    ) -> Self {
+    fn new(snapshot: Arc<OwnedRocksSnapshot>, range: ScanRange) -> Self {
+        let ScanRange {
+            start,
+            end,
+            limit,
+            forward,
+        } = range;
         let mut options = ReadOptions::default();
         let mut checks_start = false;
         if forward {
@@ -509,32 +515,33 @@ impl RocksRangeScanState {
                 Some(_) => checks_start = true,
             }
         }
-        let mut iterator = OwnedRocksIterator::new(snapshot, options);
-        let done = limit == 0;
-        if !done {
-            if forward {
-                iterator.iter.seek_for_prev(&start);
-            } else if end.is_empty() {
-                iterator.iter.seek_to_first();
-            } else {
-                iterator.iter.seek(&end);
-            }
-        }
         Self {
-            iterator,
+            iterator: OwnedRocksIterator::new(snapshot, options),
             start,
+            end,
             limit,
             forward,
             checks_start,
-            unread: !done,
+            sought: false,
+            unread: false,
             emitted: 0,
-            done,
+            done: limit == 0,
         }
     }
 
     /// Moves the iterator onto the next row of the scan, unless it stands on a row that no page
-    /// has returned.
+    /// has returned. The first move seeks.
     fn advance(&mut self) {
+        if !std::mem::replace(&mut self.sought, true) {
+            if self.forward {
+                self.iterator.iter.seek_for_prev(&self.start);
+            } else if self.end.is_empty() {
+                self.iterator.iter.seek_to_first();
+            } else {
+                self.iterator.iter.seek(&self.end);
+            }
+            return;
+        }
         if std::mem::take(&mut self.unread) {
             return;
         }
@@ -545,16 +552,26 @@ impl RocksRangeScanState {
         }
     }
 
-    /// Reads one page and stops at the range or item limit. The iterator moves only when another
-    /// row is wanted, so a page that fills and a scan that reaches its limit make no step past
-    /// their last row. Each row is copied once.
-    fn next_batch(&mut self, max_items: NonZeroUsize) -> Result<Vec<(Bytes, Bytes)>, String> {
+    /// Reads one page. It stops at the scan's limit, at `max_items` rows, or before the row that
+    /// would pass `target_bytes` of keys and values. A page always takes its first row, and a row
+    /// that would pass the byte target is kept for the next page. The iterator steps only when
+    /// another row is wanted, so a full page or a finished scan does not step past its last row.
+    /// Each row is copied once.
+    fn next_batch(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>, String> {
         if self.done {
             return Ok(Vec::new());
         }
 
         let mut batch = Vec::new();
-        while batch.len() < max_items.get() && !self.done {
+        let mut bytes = 0;
+        while batch.len() < max_items.get()
+            && (batch.is_empty() || bytes < target_bytes)
+            && !self.done
+        {
             self.advance();
             let iter = &self.iterator.iter;
             let Some((key, value)) = iter.item() else {
@@ -567,6 +584,12 @@ impl RocksRangeScanState {
                 break;
             }
 
+            let row_bytes = key.len() + value.len();
+            if !batch.is_empty() && bytes + row_bytes > target_bytes {
+                self.unread = true;
+                break;
+            }
+            bytes += row_bytes;
             self.emitted += 1;
             if self.emitted >= self.limit {
                 self.done = true;
@@ -578,38 +601,41 @@ impl RocksRangeScanState {
 }
 
 pub struct RocksRangeScanCursor {
+    /// `None` once the scan has no rows left to return.
     state: Option<RocksRangeScanState>,
 }
 
 impl RocksRangeScanCursor {
+    /// Creates the scan's iterator now, so the cursor reads the files of its creation however
+    /// long it waits for its first read. That read seeks, on the blocking pool. A scan with a
+    /// limit of zero is finished and creates no iterator.
+    ///
     /// Stores scan state in an `Option` so it can be moved into `spawn_blocking` per page.
-    fn new(
-        snapshot: OwnedRocksSnapshot,
-        start: Bytes,
-        end: Bytes,
-        limit: usize,
-        forward: bool,
-    ) -> Self {
+    fn new(snapshot: Arc<OwnedRocksSnapshot>, range: ScanRange) -> Self {
         Self {
-            state: Some(RocksRangeScanState::new(
-                snapshot, start, end, limit, forward,
-            )),
+            state: (range.limit != 0).then(|| RocksRangeScanState::new(snapshot, range)),
         }
     }
 }
 
 impl RangeScan for RocksRangeScanCursor {
-    async fn next_batch(&mut self, max_items: NonZeroUsize) -> Result<RangeScanBatch, String> {
-        let Some(mut state) = self.state.take() else {
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> Result<RangeScanBatch, String> {
+        let Some(mut scan) = self.state.take() else {
             return Ok(RangeScanBatch::default());
         };
         let (state, result) = tokio::task::spawn_blocking(move || {
-            let result = state.next_batch(max_items);
-            (state, result)
+            let result = scan.next_batch(max_items, target_bytes);
+            // A finished scan is dropped here, so EOF is answered without a trip to the blocking
+            // pool.
+            ((!scan.done).then_some(scan), result)
         })
         .await
         .map_err(|e| format!("range scan task failed: {e}"))?;
-        self.state = Some(state);
+        self.state = state;
         result.map(|rows| RangeScanBatch {
             rows,
             extra: QueryExtra::default(),
@@ -2806,12 +2832,48 @@ impl Query for RocksStore {
         limit: usize,
         forward: bool,
     ) -> Result<RangeScanResult<Self::RangeScan>, String> {
-        let snapshot = OwnedRocksSnapshot::capture(self.db.clone(), &self.frontiers);
+        let snapshot = Arc::new(OwnedRocksSnapshot::capture(
+            self.db.clone(),
+            &self.frontiers,
+        ));
         let sequence_number = snapshot.sequence_number;
+        let range = ScanRange {
+            start,
+            end,
+            limit,
+            forward,
+        };
         Ok(RangeScanResult {
-            scan: RocksRangeScanCursor::new(snapshot, start, end, limit, forward),
+            scan: RocksRangeScanCursor::new(snapshot, range),
             sequence_number,
         })
+    }
+
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
+        let (db, frontiers) = (self.db.clone(), self.frontiers.clone());
+        // Each cursor creates its iterator now, so a compaction that prunes rows after this call
+        // changes no range. The iterators are created one after another, so a compaction that
+        // finishes among them still leaves the later ranges without rows that the earlier ones
+        // return. Closing that gap would pause commits or compactions for the tens of
+        // milliseconds that thousands of iterators take, which is also why they are created on
+        // the blocking pool.
+        tokio::task::spawn_blocking(move || {
+            let snapshot = Arc::new(OwnedRocksSnapshot::capture(db, &frontiers));
+            let sequence_number = snapshot.sequence_number;
+            let scans = ranges
+                .into_iter()
+                .map(|range| RocksRangeScanCursor::new(snapshot.clone(), range))
+                .collect();
+            RangeScanManyResult {
+                scans,
+                sequence_number,
+            }
+        })
+        .await
+        .map_err(|e| format!("range scan task failed: {e}"))
     }
 
     async fn get_many(
@@ -4051,11 +4113,16 @@ mod tests {
         // A cursor keeps the database, and therefore the owned directory, alive after every
         // store handle is gone.
         let cursor = RocksRangeScanCursor::new(
-            OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers),
-            Bytes::new(),
-            Bytes::new(),
-            usize::MAX,
-            true,
+            Arc::new(OwnedRocksSnapshot::capture(
+                store.db.clone(),
+                &store.frontiers,
+            )),
+            ScanRange {
+                start: Bytes::new(),
+                end: Bytes::new(),
+                limit: usize::MAX,
+                forward: true,
+            },
         );
         drop(store);
         assert!(
@@ -7599,18 +7666,20 @@ mod tests {
             for forward in [true, false] {
                 let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
                 let mut scan = RocksRangeScanState::new(
-                    snapshot,
-                    Bytes::from_static(start),
-                    Bytes::from_static(end),
-                    usize::MAX,
-                    forward,
+                    Arc::new(snapshot),
+                    ScanRange {
+                        start: Bytes::from_static(start),
+                        end: Bytes::from_static(end),
+                        limit: usize::MAX,
+                        forward,
+                    },
                 );
 
                 // Pages of two rows, until a page comes back short.
                 let mut keys = Vec::new();
                 loop {
                     let page = scan
-                        .next_batch(NonZeroUsize::new(2).unwrap())
+                        .next_batch(NonZeroUsize::new(2).unwrap(), usize::MAX)
                         .expect("scan");
                     keys.extend(page.iter().map(|(key, _)| key.clone()));
                     if page.len() < 2 {
@@ -7632,7 +7701,7 @@ mod tests {
     }
 
     /// A scan moves its iterator only when another row is wanted. A scan that reaches its limit,
-    /// and a page that fills below it, make no step past their last row.
+    /// and a page that reaches its row limit or its byte target, make no step past their last row.
     #[tokio::test]
     async fn scan_steps_only_when_another_row_is_wanted() {
         let dir = tempdir().expect("tempdir");
@@ -7659,29 +7728,34 @@ mod tests {
             .map(|ticker| statistics.get_ticker_count(ticker))
         };
 
-        // Each case has the limit of a scan, the sizes of the pages read from it, and the steps
-        // it takes, one for each row it looks for after its first.
-        let cases: [(usize, &[usize], u64); 4] = [
-            (1, &[8], 0),
-            (usize::MAX, &[2], 1),
-            (3, &[2, 2], 2),
-            (usize::MAX, &[2, 2, 2], 5),
+        // Each case has the limit of a scan, the byte target and sizes of the pages read from
+        // it, and the steps it takes, one for each row it looks for after its first. A row is
+        // four bytes.
+        let cases: [(usize, usize, &[usize], u64); 6] = [
+            (1, usize::MAX, &[8], 0),
+            (usize::MAX, usize::MAX, &[2], 1),
+            (3, usize::MAX, &[2, 2], 2),
+            (usize::MAX, usize::MAX, &[2, 2, 2], 5),
+            (usize::MAX, 3, &[8], 0),
+            (usize::MAX, 8, &[8], 1),
         ];
-        for (limit, pages, steps) in cases {
+        for (limit, target_bytes, pages, steps) in cases {
             for forward in [true, false] {
                 let before = moves();
                 let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
                 let mut scan = RocksRangeScanState::new(
-                    snapshot,
-                    Bytes::from_static(b"a"),
-                    Bytes::from_static(b"e"),
-                    limit,
-                    forward,
+                    Arc::new(snapshot),
+                    ScanRange {
+                        start: Bytes::from_static(b"a"),
+                        end: Bytes::from_static(b"e"),
+                        limit,
+                        forward,
+                    },
                 );
                 let read: Vec<(Bytes, Bytes)> = pages
                     .iter()
                     .flat_map(|page| {
-                        scan.next_batch(NonZeroUsize::new(*page).unwrap())
+                        scan.next_batch(NonZeroUsize::new(*page).unwrap(), target_bytes)
                             .expect("scan")
                     })
                     .collect();
@@ -7908,11 +7982,13 @@ mod tests {
         for forward in [true, false] {
             let snapshot = OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers);
             let mut scan = RocksRangeScanState::new(
-                snapshot,
-                Bytes::from_static(b"m\0"),
-                Bytes::from_static(b"n"),
-                usize::MAX,
-                forward,
+                Arc::new(snapshot),
+                ScanRange {
+                    start: Bytes::from_static(b"m\0"),
+                    end: Bytes::from_static(b"n"),
+                    limit: usize::MAX,
+                    forward,
+                },
             );
             let mut expected = kept.to_vec();
             if !forward {
@@ -7920,7 +7996,7 @@ mod tests {
             }
             perf.reset();
             assert_eq!(
-                scan.next_batch(NonZeroUsize::new(8).unwrap())
+                scan.next_batch(NonZeroUsize::new(8).unwrap(), usize::MAX)
                     .expect("scan"),
                 expected
             );
