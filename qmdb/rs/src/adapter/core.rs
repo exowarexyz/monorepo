@@ -5,20 +5,25 @@ use crate::{
     adapter::codec::{
         decode_operation_location_key, decode_update_location, decode_watermark_location,
         encode_node_key, encode_operation_key, encode_update_key, ensure_encoded_value_size,
-        merkle_size_for_watermark, op_count_for_watermark, WATERMARK_PREFIX,
+        merkle_size_for_tip, op_count_for_tip, WATERMARK_PREFIX,
     },
     decode_digest,
     error::QmdbError,
-    PublishedWatermark, VersionedValue,
+    ResolvedTip, VersionedValue,
 };
-use commonware_codec::{Codec, Copying, Decode};
-use commonware_cryptography::{Digest, Hasher};
+use bytes::Bytes;
+use commonware_codec::{Copying, Decode};
+use commonware_cryptography::Hasher;
+use commonware_macros::boxed;
 use commonware_parallel::Strategy;
 use commonware_storage::merkle::{
     hasher::Hasher as MerkleHasher, mem::Mem, Family, Location, Position,
 };
-use crossbeam_utils::atomic::AtomicCell;
-use exoware_sdk::{keys::Key, RangeMode, ReadSession};
+use exoware_sdk::{
+    keys::Key, limits::MAX_RANGE_MANY_RANGES, PrefixedStoreClient, RangeManyRange, RangeMode,
+    ReadSession,
+};
+use std::sync::Mutex;
 
 pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
     session: &ReadSession,
@@ -47,70 +52,73 @@ pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
 }
 
 /// Decodes a loaded operation and verifies that it matches the requested key.
-pub(crate) trait LatestValueResolver<F: Family, K: Codec, V: Codec> {
+pub(crate) trait LatestValueResolver<F: Family, K, V> {
     fn resolve_latest_value(
         &self,
         location: Location<F>,
         requested_key: &[u8],
-        op_bytes: Vec<u8>,
+        op_bytes: &[u8],
     ) -> Result<VersionedValue<K, V, F>, QmdbError>;
 }
 
-/// Caches the greatest published QMDB watermark and the store sequence returned
-/// by the publication lookup that observed it.
+/// Caches the greatest published QMDB watermark it has seen and the lowest
+/// Store sequence known to include it. That sequence comes from a watermark
+/// lookup or from a subscription frame that carried the watermark row.
 ///
-/// Reads at that watermark or an earlier one can skip publication lookup, given
-/// their data and proof reads must require at least the cached sequence as `min_sequence_number`.
+/// Reads at that watermark or an earlier one can skip the watermark lookup when
+/// their data and proof reads require at least the cached sequence as
+/// `min_sequence_number`. The watermark is stored as the greatest tip the cache
+/// can resolve.
 ///
 /// Share a cache only between clients for the same store and namespace.
 #[derive(Debug)]
 pub(crate) struct PublicationCache<F: Family> {
-    published: AtomicCell<Option<PublishedWatermark<F>>>,
+    published: Mutex<Option<ResolvedTip<F>>>,
+    // Serializes watermark lookups, so a `require` that waits here can use
+    // the result of the lookup it waited on. `published` has its own lock, so
+    // updating it doesn't need this gate.
     refresh_gate: tokio::sync::Mutex<()>,
 }
 
 impl<F: Family> Default for PublicationCache<F> {
     fn default() -> Self {
         Self {
-            published: AtomicCell::new(None),
+            published: Mutex::new(None),
             refresh_gate: tokio::sync::Mutex::new(()),
         }
     }
 }
 
 impl<F: Family> PublicationCache<F> {
-    // Callers must hold refresh_gate so concurrent refreshes cannot overwrite newer evidence.
     fn remember(&self, available: Option<Location<F>>, sequence: u64) {
-        let Some(location) = available else {
+        let Some(watermark) = available else {
             return;
         };
-        let published = self.published.load();
+        let mut published = self.published.lock().unwrap();
         if published.as_ref().is_none_or(|known| {
-            location > known.location
-                || (location == known.location && sequence < known.sequence_number)
+            watermark > known.tip || (watermark == known.tip && sequence < known.sequence_number)
         }) {
-            self.published.store(Some(PublishedWatermark {
-                location,
+            *published = Some(ResolvedTip {
+                tip: watermark,
                 sequence_number: sequence,
-            }));
+            });
         }
     }
 
-    fn published_sequence(&self, watermark: Location<F>) -> Option<u64> {
-        self.published
-            .load()
-            .filter(|known| known.location >= watermark)
+    fn published(&self) -> Option<ResolvedTip<F>> {
+        *self.published.lock().unwrap()
+    }
+
+    fn published_sequence(&self, tip: Location<F>) -> Option<u64> {
+        self.published()
+            .filter(|known| known.tip >= tip)
             .map(|known| known.sequence_number)
     }
 
     /// Record a watermark row seen in the Store batch log, at the sequence of
-    /// the batch that committed it. Skips the update while a refresh holds the
-    /// gate; that only leaves the cache colder, since both sources record
-    /// published watermarks.
+    /// the batch that committed it.
     pub(crate) fn observe(&self, location: Location<F>, sequence: u64) {
-        if let Ok(_gate) = self.refresh_gate.try_lock() {
-            self.remember(Some(location), sequence);
-        }
+        self.remember(Some(location), sequence);
     }
 
     pub(crate) async fn refresh(
@@ -120,54 +128,53 @@ impl<F: Family> PublicationCache<F> {
         let _gate = self.refresh_gate.lock().await;
         let (available, sequence) = read_latest_watermark_with_sequence(session).await?;
         self.remember(available, sequence);
-        Ok(self.published.load().map(|known| known.location))
+        Ok(self.published().map(|known| known.tip))
     }
 
     pub(crate) async fn require(
         &self,
         session: &ReadSession,
-        watermark: Location<F>,
-    ) -> Result<PublishedWatermark<F>, QmdbError> {
-        if let Some(sequence) = self.published_sequence(watermark) {
-            return Ok(PublishedWatermark {
-                location: watermark,
+        tip: Location<F>,
+    ) -> Result<ResolvedTip<F>, QmdbError> {
+        if let Some(sequence) = self.published_sequence(tip) {
+            return Ok(ResolvedTip {
+                tip,
                 sequence_number: sequence,
             });
         }
 
         let _gate = self.refresh_gate.lock().await;
-        if let Some(sequence) = self.published_sequence(watermark) {
-            return Ok(PublishedWatermark {
-                location: watermark,
+        if let Some(sequence) = self.published_sequence(tip) {
+            return Ok(ResolvedTip {
+                tip,
                 sequence_number: sequence,
             });
         }
 
         let (available, sequence) = read_latest_watermark_with_sequence(session).await?;
         self.remember(available, sequence);
-        let published = self.published.load();
+        let published = self.published();
         match published.as_ref() {
-            Some(known) if known.location >= watermark => Ok(PublishedWatermark {
-                location: watermark,
+            Some(known) if known.tip >= tip => Ok(ResolvedTip {
+                tip,
                 sequence_number: known.sequence_number,
             }),
-            _ => Err(QmdbError::WatermarkTooLow {
-                requested: watermark.as_u64(),
-                available: published
-                    .as_ref()
-                    .map_or(0, |known| known.location.as_u64()),
+            Some(known) => Err(QmdbError::WatermarkTooLow {
+                tip: tip.as_u64(),
+                watermark: known.tip.as_u64(),
             }),
+            None => Err(QmdbError::NoPublishedWatermark { tip: tip.as_u64() }),
         }
     }
 }
 
 pub(crate) async fn load_latest_update_row<F: Family>(
     session: &ReadSession,
-    watermark: Location<F>,
+    tip: Location<F>,
     key: &[u8],
 ) -> Result<Option<(Key, Vec<u8>)>, QmdbError> {
     let start = encode_update_key(key, Location::<F>::new(0))?;
-    let end = encode_update_key(key, watermark)?;
+    let end = encode_update_key(key, tip)?;
     let rows = session
         .range_with_mode(&start, &end, 1, RangeMode::Reverse)
         .await?;
@@ -177,48 +184,129 @@ pub(crate) async fn load_latest_update_row<F: Family>(
         .map(|(key, value)| (key, value.to_vec())))
 }
 
-/// Loads each key's latest operation at `watermark` and decodes it with `resolver`.
-/// The session must require the publication sequence.
-pub(crate) async fn query_many_at<F, K, V, Q, R>(
-    session: &ReadSession,
+/// Most operations one `GetMany` request fetches. At the maximum encoded operation size that
+/// is about 64 MiB, which bounds the raw operation bytes held at once.
+const OPERATIONS_PER_REQUEST: usize = 1024;
+/// Most rows one frame of either response holds. The Rust SDK's deadline covers the wait for the
+/// first frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait
+/// short. A `GetMany` frame of operations is about 16 MiB at the maximum operation size.
+const FRAME_ROWS: usize = 256;
+
+/// Loads each key's latest operation at `resolved.tip` and decodes it with `resolver`.
+/// The reads are at or after the sequence that made the watermark visible.
+///
+/// RangeMany locates the latest updates. GetMany requests of bounded size then
+/// fetch the operations, one request after another.
+pub(crate) async fn get_many_at<F, K, V, Q, R>(
+    store: &PrefixedStoreClient,
     keys: &[Q],
-    watermark: Location<F>,
+    resolved: ResolvedTip<F>,
     resolver: &R,
 ) -> Result<Vec<Option<VersionedValue<K, V, F>>>, QmdbError>
 where
     F: Family,
-    K: Codec,
-    V: Codec,
     Q: AsRef<[u8]>,
     R: LatestValueResolver<F, K, V>,
 {
-    let futs = keys.iter().map(|key| {
-        let key_bytes = key.as_ref();
-        async move {
-            let Some((row_key, _row_value)) =
-                load_latest_update_row(session, watermark, key_bytes).await?
-            else {
-                return Ok(None);
-            };
-            let location = decode_update_location(&row_key)?;
-            let op_bytes = load_operation_bytes_at(session, location).await?;
-            Ok(Some(
-                resolver.resolve_latest_value(location, key_bytes, op_bytes)?,
-            ))
+    let session = ReadSession::fixed(store.clone(), Some(resolved.sequence_number));
+    let mut values = Vec::new();
+    values.resize_with(keys.len(), || None);
+    let chunks = keys
+        .chunks(MAX_RANGE_MANY_RANGES)
+        .zip(values.chunks_mut(MAX_RANGE_MANY_RANGES));
+    for (keys, values) in chunks {
+        fill_chunk_at(&session, keys, resolved.tip, resolver, values).await?;
+    }
+    Ok(values)
+}
+
+/// A requested key whose latest update was found.
+struct Hit<F: Family> {
+    /// Position of the key in the input.
+    index: usize,
+    /// Location of the key's latest operation.
+    location: Location<F>,
+    /// Store key of that operation's row.
+    operation_key: Key,
+}
+
+/// [`get_many_at`] for at most [`MAX_RANGE_MANY_RANGES`] keys. Writes each found key's value
+/// into its slot of `values`, which holds one `None` per key.
+async fn fill_chunk_at<F, K, V, Q, R>(
+    session: &ReadSession,
+    keys: &[Q],
+    tip: Location<F>,
+    resolver: &R,
+    values: &mut [Option<VersionedValue<K, V, F>>],
+) -> Result<(), QmdbError>
+where
+    F: Family,
+    Q: AsRef<[u8]>,
+    R: LatestValueResolver<F, K, V>,
+{
+    let ranges = keys
+        .iter()
+        .map(|key| {
+            Ok(RangeManyRange {
+                start: encode_update_key(key.as_ref(), Location::<F>::new(0))?,
+                end: encode_update_key(key.as_ref(), tip)?,
+                limit: 1,
+                mode: RangeMode::Reverse,
+            })
+        })
+        .collect::<Result<Vec<_>, QmdbError>>()?;
+    let rows = session
+        .range_many(&ranges, FRAME_ROWS)
+        .await?
+        .collect()
+        .await?;
+
+    let mut hits = Vec::new();
+    // Each range's rows are dropped here, before the operations are fetched.
+    for (index, rows) in rows.into_iter().enumerate() {
+        if let Some((row_key, _)) = rows.first() {
+            let location = decode_update_location::<F>(row_key)?;
+            hits.push(Hit {
+                index,
+                location,
+                operation_key: encode_operation_key(location),
+            });
         }
-    });
-    futures::future::join_all(futs).await.into_iter().collect()
+    }
+    for hits in hits.chunks(OPERATIONS_PER_REQUEST) {
+        let operation_keys = hits
+            .iter()
+            .map(|hit| &hit.operation_key)
+            .collect::<Vec<_>>();
+        let operations = session
+            .get_many(&operation_keys, FRAME_ROWS)
+            .await?
+            .collect()
+            .await?;
+        for hit in hits {
+            let op_bytes = operations.get(&hit.operation_key).ok_or_else(|| {
+                QmdbError::CorruptData(format!(
+                    "missing operation row at location {}",
+                    hit.location
+                ))
+            })?;
+            values[hit.index] = Some(resolver.resolve_latest_value(
+                hit.location,
+                keys[hit.index].as_ref(),
+                op_bytes,
+            )?);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(
     session: &ReadSession,
-    watermark: Location<F>,
+    tip: Location<F>,
     inactive_peaks: usize,
 ) -> Result<H::Digest, QmdbError> {
-    let size = merkle_size_for_watermark(watermark)?;
-    let leaves = watermark
-        .checked_add(1)
-        .ok_or_else(|| QmdbError::CorruptData("watermark overflow".to_string()))?;
+    let size = merkle_size_for_tip(tip)?;
+    let leaves = op_count_for_tip(tip)?;
     let peak_positions: Vec<(Position<F>, u32)> = F::peaks(size).collect();
     let fetched = if peak_positions.is_empty() {
         std::collections::HashMap::new()
@@ -229,7 +317,7 @@ pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(
             .collect();
         let peak_key_refs: Vec<&Key> = peak_keys.iter().collect();
         session
-            .get_many(&peak_key_refs, peak_key_refs.len() as u32)
+            .get_many(&peak_key_refs, peak_key_refs.len())
             .await?
             .collect()
             .await?
@@ -253,13 +341,10 @@ pub(crate) async fn compute_ops_root<F: Family, H: Hasher>(
 }
 
 pub(crate) fn inactive_peaks<F: Family>(
-    watermark: Location<F>,
+    tip: Location<F>,
     inactivity_floor: Location<F>,
 ) -> Result<usize, QmdbError> {
-    Ok(F::inactive_peaks(
-        op_count_for_watermark(watermark)?,
-        inactivity_floor,
-    ))
+    Ok(F::inactive_peaks(op_count_for_tip(tip)?, inactivity_floor))
 }
 
 pub(crate) async fn load_operation_at<F: Family, Op>(
@@ -298,11 +383,12 @@ pub(crate) async fn load_operation_bytes_at<F: Family>(
     Ok(bytes.to_vec())
 }
 
+#[boxed]
 pub(crate) async fn load_operation_bytes_range<F: Family>(
     session: &ReadSession,
     start_location: Location<F>,
     end_location_exclusive: Location<F>,
-) -> Result<Vec<Vec<u8>>, QmdbError> {
+) -> Result<Vec<Bytes>, QmdbError> {
     if start_location >= end_location_exclusive {
         return Ok(Vec::new());
     }
@@ -331,14 +417,14 @@ pub(crate) async fn load_operation_bytes_range<F: Family>(
                 "operation row order mismatch: expected {expected_location}, got {location}"
             )));
         }
-        encoded.push(value.to_vec());
+        encoded.push(value);
     }
     Ok(encoded)
 }
 
 /// Extend a pinned prefix with encoded operations, returning the root, frontier,
 /// and every new node needed to serve proofs.
-pub(crate) struct MerkleExtension<F: Family, D: Digest> {
+pub(crate) struct MerkleExtension<F: Family, D> {
     pub(crate) size: Position<F>,
     pub(crate) peaks: Vec<(Position<F>, u32, D)>,
     pub(crate) root: D,
@@ -356,7 +442,7 @@ where
     F: Family,
     H: Hasher,
     S: Strategy,
-    I: IntoIterator + Send,
+    I: IntoIterator,
     I::Item: AsRef<[u8]> + Send,
     I::IntoIter: Send,
 {

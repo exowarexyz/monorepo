@@ -2,17 +2,14 @@
 
 use crate::proto::qmdb::v1::{
     current_key_lookup_result, CurrentKeyExclusionProof, CurrentKeyValueProof,
-    CurrentKeyValueProofView, CurrentOperationRangeProof, CurrentOperationRangeProofView,
-    GetManyResponse, GetManyResponseView, GetRangeResponse, GetRangeResponseView,
-    OperationMultiProof, OperationMultiProofView, OperationRangeProof, OperationRangeProofView,
+    CurrentOperationRangeProof, GetManyResponse, GetRangeResponse, OperationMultiProof,
+    OperationRangeProof,
 };
-use buffa::MessageView;
-use commonware_codec::{
-    Copying, Decode, DecodeExt, DecodeRangeExt, Encode, FixedSize, RangeCfg, Read,
-};
+use buffa::{bytes::Bytes, Message};
+use commonware_codec::{Copying, Decode, DecodeExt, DecodeRangeExt, Encode, FixedSize, Read};
 use commonware_cryptography::{Blake3, Digest, Sha256};
 use commonware_storage::{
-    merkle::{self, Location},
+    merkle::{self, Family, Location},
     mmb, mmr,
     qmdb::{
         any::{
@@ -22,7 +19,6 @@ use commonware_storage::{
                 UPDATE_CONTEXT as FIXED_UNORDERED_UPDATE_CONTEXT,
             },
             ordered::{variable::Operation as OrderedOperation, Update},
-            value::VariableEncoding,
         },
         current::{
             ordered::proof::dynamic::{ExclusionProof, KeyValueProof},
@@ -32,7 +28,8 @@ use commonware_storage::{
             APPEND_CONTEXT as FIXED_KEYLESS_APPEND_CONTEXT,
             COMMIT_CONTEXT as FIXED_KEYLESS_COMMIT_CONTEXT,
         },
-        verify::{verify_multi_proof, verify_proof_and_pinned_nodes},
+        value::VariableEncoding,
+        verify::ProofExt,
     },
 };
 use js_sys::{Array, Object, Reflect, Uint8Array};
@@ -62,9 +59,7 @@ struct CurrentProofConfig {
 
 fn op_cfg<F>() -> <OrderedOperation<F, Vec<u8>, Vec<u8>> as Read>::Cfg
 where
-    F: merkle::Graftable,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
+    F: Family,
 {
     (
         ((0..=MAX_OPERATION_SIZE).into(), ()),
@@ -76,11 +71,20 @@ fn js_err(message: impl Into<String>) -> JsValue {
     JsValue::from_str(&message.into())
 }
 
-fn decode_digest<D: Digest + DecodeExt<()>>(bytes: &[u8], label: &str) -> Result<D, String> {
+/// Decode a message from the bytes JS handed over. Decoding from `Bytes`
+/// makes each `bytes` field a slice of that buffer instead of a copy.
+///
+/// `Message::decode` applies buffa's default 32 MiB budget for decoded list
+/// elements, the same one the native client decodes responses under.
+fn decode_proto<M: Message>(bytes: Vec<u8>, label: &str) -> Result<M, JsValue> {
+    M::decode(&mut Bytes::from(bytes)).map_err(|err| js_err(format!("decode {label}: {err}")))
+}
+
+fn decode_digest<D: Digest>(bytes: &[u8], label: &str) -> Result<D, String> {
     D::decode(Copying(bytes)).map_err(|err| format!("failed to decode {label}: {err}"))
 }
 
-fn proof_digest_cap<D: Digest>(encoded_proof: &[u8]) -> usize {
+const fn proof_digest_cap<D: Digest>(encoded_proof: &[u8]) -> usize {
     encoded_proof.len() / <D as FixedSize>::SIZE + 1
 }
 
@@ -145,7 +149,6 @@ fn operation_target_root<F, H>(
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
 {
     if ops_root.is_empty() {
         return Err("operation proof missing ops_root".to_string());
@@ -168,36 +171,6 @@ where
     Ok(ops_root)
 }
 
-fn verify_multi_from_proto<F, H>(
-    proto: &OperationMultiProof,
-    root: &H::Digest,
-) -> Result<
-    (
-        H::Digest,
-        Vec<(Location<F>, OrderedOperation<F, Vec<u8>, Vec<u8>>)>,
-    ),
-    String,
->
-where
-    F: merkle::Graftable,
-    H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Decode + Encode + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
-{
-    let operations = decode_multi_operations_from_proto::<F>(proto)?;
-    let target_root =
-        operation_target_root::<F, H>(&proto.ops_root, &proto.ops_root_witness, root)?;
-    let max_digests = proof_digest_cap::<H::Digest>(&proto.proof);
-    let proof =
-        merkle::Proof::<F, H::Digest>::decode_cfg(Copying(proto.proof.as_ref()), &max_digests)
-            .map_err(|err| format!("failed to decode operation multi proof: {err}"))?;
-    if !verify_multi_proof::<H, _, _>(&proof, &operations, &target_root) {
-        return Err("operation multi proof failed verification".to_string());
-    }
-    Ok((*root, operations))
-}
-
 fn decode_multi_with_embedded_root_from_proto<F, H>(
     proto: &OperationMultiProof,
 ) -> Result<
@@ -211,9 +184,6 @@ fn decode_multi_with_embedded_root_from_proto<F, H>(
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Decode + Encode + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
 {
     let operations = decode_multi_operations_from_proto::<F>(proto)?;
     if proto.ops_root.is_empty() {
@@ -231,7 +201,7 @@ where
         .leaves
         .checked_sub(1)
         .ok_or_else(|| "subscription proof has no leaves".to_string())?;
-    if !verify_multi_proof::<H, _, _>(&proof, &operations, &ops_root) {
+    if !proof.verify_multi::<H, _>(&operations, &ops_root) {
         return Err("operation multi proof failed verification".to_string());
     }
     if proto.ops_root_witness.is_empty() {
@@ -247,8 +217,6 @@ fn decode_multi_operations_from_proto<F>(
 ) -> Result<Vec<(Location<F>, OrderedOperation<F, Vec<u8>, Vec<u8>>)>, String>
 where
     F: merkle::Graftable,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Decode + Encode + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
 {
     proto
         .operations
@@ -285,9 +253,6 @@ fn verify_operation_range_from_proto<F, H>(
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Decode + Encode + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
 {
     if proto.encoded_operations.is_empty() {
         return Err("operation range proof has no operations".to_string());
@@ -330,10 +295,6 @@ where
             Ok((location, operation))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let ordered_operations = operations
-        .iter()
-        .map(|(_, operation)| operation.clone())
-        .collect::<Vec<_>>();
     let pinned_nodes = proto
         .pinned_nodes
         .iter()
@@ -344,10 +305,9 @@ where
             )
         })
         .collect::<Result<Vec<_>, String>>()?;
-    if !verify_proof_and_pinned_nodes::<H, _, _>(
-        &proof,
+    if !proof.verify_with_pinned_nodes::<H, _>(
         start,
-        &ordered_operations,
+        operations.iter().map(|(_, operation)| operation),
         &pinned_nodes,
         &target_root,
     ) {
@@ -356,15 +316,14 @@ where
     Ok((*root, operations))
 }
 
-fn verify_raw_operation_range<F, H>(
-    proto: &OperationRangeProof,
+fn verify_raw_operation_range<'a, F, H>(
+    proto: &'a OperationRangeProof,
     root: &H::Digest,
     window: OperationWindow,
-) -> Result<(H::Digest, Vec<(Location<F>, Vec<u8>)>), String>
+) -> Result<(H::Digest, Vec<(Location<F>, &'a [u8])>), String>
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
 {
     if proto.encoded_operations.is_empty() {
         return Err("operation range proof has no operations".to_string());
@@ -394,7 +353,7 @@ where
                     .checked_add(offset)
                     .ok_or_else(|| "operation range location overflow".to_string())?,
             );
-            Ok((location, bytes.to_vec()))
+            Ok((location, bytes.as_ref()))
         })
         .collect::<Result<Vec<_>, String>>()?;
     let pinned_nodes = proto
@@ -407,10 +366,10 @@ where
             )
         })
         .collect::<Result<Vec<_>, String>>()?;
-    if !proof.verify_proof_and_pinned_nodes(
+    if !proof.verify_range_inclusion_with_pinned_nodes(
         &commonware_storage::qmdb::hasher::<H>(),
-        &proto.encoded_operations,
         start,
+        &proto.encoded_operations,
         &pinned_nodes,
         &target_root,
     ) {
@@ -429,9 +388,6 @@ fn verify_current_operation_range_from_proto<F, H>(
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Decode + Encode + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
 {
     // A range proof covers at least one operation and the bitmap chunk holding its activity bit.
     if proto.encoded_operations.is_empty() {
@@ -483,13 +439,9 @@ where
 
     // Commonware checks the chunk count and sizes, then authenticates the operations and their
     // activity chunks against `root`.
-    let ordered_operations = operations
-        .iter()
-        .map(|(_, operation)| operation.clone())
-        .collect::<Vec<_>>();
     if !proof.verify_with_chunk_size::<H, _>(
         start,
-        &ordered_operations,
+        operations.iter().map(|(_, operation)| operation),
         &proto.chunks,
         config.chunk_size,
         root,
@@ -508,9 +460,6 @@ fn verify_key_value_from_proto<F, H>(
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Decode + Encode + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
 {
     // Only an update operation can prove that a key has a value.
     let operation = OrderedOperation::<F, Vec<u8>, Vec<u8>>::decode_cfg(
@@ -552,9 +501,6 @@ fn verify_key_value_for_key_from_proto<F, H>(
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Decode + Encode + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
 {
     let requested_key = decode_vec_key_wire(requested_key)?;
     let (location, update) = verify_key_value_from_proto::<F, H>(proto, root, config)?;
@@ -564,22 +510,19 @@ where
     Ok((location, OrderedOperation::Update(update)))
 }
 
-/// Verify that `requested_key` has no active value under `current_root`.
+/// Verify that `requested_key` has no active value under `root`.
 ///
 /// Returns the successor key that closes the excluding span, or `None` when the proof shows the
 /// database has no active keys.
 fn verify_key_exclusion_from_proto<F, H>(
     proto: &CurrentKeyExclusionProof,
     requested_key: &[u8],
-    current_root: &H::Digest,
+    root: &H::Digest,
     config: &CurrentProofConfig,
 ) -> Result<Option<Vec<u8>>, String>
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Decode + Encode + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
 {
     // Decode with the source database's chunk size, which the proof does not encode.
     let max_digests = proof_digest_cap::<H::Digest>(&proto.proof);
@@ -596,7 +539,7 @@ where
     // A span proof must strictly contain the requested key, and a commit proof must show an empty
     // database. Commonware checks either case and authenticates the anchoring operation.
     let requested_key = decode_vec_key_wire(requested_key)?;
-    if !proof.verify::<H>(&requested_key, current_root) {
+    if !proof.verify::<H>(&requested_key, root) {
         return Err("current key-exclusion proof failed verification".to_string());
     }
 
@@ -666,7 +609,7 @@ fn to_js_operation<F: merkle::Family>(
             set_field(&object, "type", &JsValue::from_str("delete"))?;
             set_field(&object, "key", &bytes_to_js(&key))?;
         }
-        OrderedOperation::CommitFloor(value, floor_location) => {
+        OrderedOperation::Commit(value, floor_location) => {
             set_field(&object, "type", &JsValue::from_str("commit_floor"))?;
             if let Some(value) = value {
                 set_field(&object, "value", &bytes_to_js(&value))?;
@@ -698,27 +641,9 @@ where
     Ok(verified.into())
 }
 
-fn operations_to_js<F>(
-    decoded_operations: Vec<(Location<F>, OrderedOperation<F, Vec<u8>, Vec<u8>>)>,
-) -> Result<JsValue, JsValue>
-where
-    F: merkle::Family,
-{
-    let operations = Array::new();
-    for (location, operation) in decoded_operations {
-        let entry = Object::new();
-        set_field(&entry, "location", &location_to_bigint(location))?;
-        set_field(&entry, "operation", &to_js_operation(operation)?)?;
-        operations.push(&entry.into());
-    }
-    let verified = Object::new();
-    set_field(&verified, "operations", &operations.into())?;
-    Ok(verified.into())
-}
-
 fn raw_operations_to_js<F, D>(
     root: D,
-    raw_operations: Vec<(Location<F>, Vec<u8>)>,
+    raw_operations: Vec<(Location<F>, &[u8])>,
 ) -> Result<JsValue, JsValue>
 where
     F: merkle::Family,
@@ -728,7 +653,7 @@ where
     for (location, encoded_operation) in raw_operations {
         let entry = Object::new();
         set_field(&entry, "location", &location_to_bigint(location))?;
-        set_field(&entry, "encodedOperation", &bytes_to_js(&encoded_operation))?;
+        set_field(&entry, "encodedOperation", &bytes_to_js(encoded_operation))?;
         operations.push(&entry.into());
     }
     let verified = Object::new();
@@ -737,12 +662,12 @@ where
     Ok(verified.into())
 }
 
-fn expected_raw_operation<F>(
+fn expected_raw_operation<'a, F>(
     start_location: u64,
-    operations: &[(Location<F>, Vec<u8>)],
+    operations: &[(Location<F>, &'a [u8])],
     expected_location: u64,
     label: &str,
-) -> Result<Vec<u8>, String>
+) -> Result<&'a [u8], String>
 where
     F: merkle::Family,
 {
@@ -754,7 +679,7 @@ where
     let Some((_, operation)) = operations.get(offset) else {
         return Err(format!("expected {label} location is outside proof range"));
     };
-    Ok(operation.clone())
+    Ok(*operation)
 }
 
 // Runtime key and value sizes determine the offsets in Commonware's fixed operation encoding.
@@ -795,7 +720,10 @@ fn fixed_keyless_operation_size(value_size: usize) -> Result<usize, String> {
     Ok(total)
 }
 
-fn fixed_keyless_append_value(operation: &[u8], expected_value: &[u8]) -> Result<Vec<u8>, String> {
+fn fixed_keyless_append_value<'a>(
+    operation: &'a [u8],
+    expected_value: &[u8],
+) -> Result<&'a [u8], String> {
     let value_size = expected_value.len();
     let total = fixed_keyless_operation_size(value_size)?;
     if operation.len() != total {
@@ -812,7 +740,7 @@ fn fixed_keyless_append_value(operation: &[u8], expected_value: &[u8]) -> Result
             if value != expected_value {
                 return Err("keyless append value does not match expected value".to_string());
             }
-            Ok(value.to_vec())
+            Ok(value)
         }
         Some(FIXED_KEYLESS_COMMIT_CONTEXT) => {
             Err("expected keyless location is not an append".to_string())
@@ -834,11 +762,11 @@ fn fixed_unordered_operation_sizes(
     Ok(FixedUnorderedOperationSizes { update, total })
 }
 
-fn fixed_unordered_update_value(
-    operation: &[u8],
+fn fixed_unordered_update_value<'a>(
+    operation: &'a [u8],
     expected_key: &[u8],
     value_size: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<&'a [u8], String> {
     let sizes = fixed_unordered_operation_sizes(expected_key.len(), value_size)?;
     if operation.len() != sizes.total {
         return Err(format!(
@@ -856,7 +784,7 @@ fn fixed_unordered_update_value(
             if &operation[key_start..key_end] != expected_key {
                 return Err("unordered update key does not match expected key".to_string());
             }
-            Ok(operation[key_end..value_end].to_vec())
+            Ok(&operation[key_end..value_end])
         }
         Some(FIXED_UNORDERED_DELETE_CONTEXT) => {
             Err("expected unordered location is a delete".to_string())
@@ -871,61 +799,65 @@ fn fixed_unordered_update_value(
     }
 }
 
-fn verify_raw_operations<F, H>(
-    proto: &OperationMultiProof,
+fn verify_raw_operations<'a, F, H>(
+    proto: &'a OperationMultiProof,
     root: &H::Digest,
     locations: &OperationLocations<'_>,
-) -> Result<(H::Digest, Vec<(Location<F>, Vec<u8>)>), String>
+) -> Result<(H::Digest, Vec<(Location<F>, &'a [u8])>), String>
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
 {
     let target_root =
         operation_target_root::<F, H>(&proto.ops_root, &proto.ops_root_witness, root)?;
     let max_digests = proof_digest_cap::<H::Digest>(&proto.proof);
     let proof =
         merkle::Proof::<F, H::Digest>::decode_cfg(Copying(proto.proof.as_ref()), &max_digests)
-            .map_err(|err| format!("failed to decode operations multi proof: {err}"))?;
+            .map_err(|err| format!("failed to decode operation multi proof: {err}"))?;
     locations.validate(
         proto.operations.iter().map(|operation| operation.location),
         proof.leaves.as_u64(),
     )?;
-    let elements = proto
-        .operations
-        .iter()
-        .map(|operation| {
-            (
-                operation.encoded_operation.as_ref(),
-                Location::<F>::new(operation.location),
-            )
-        })
-        .collect::<Vec<_>>();
-    if !proof.verify_multi_inclusion(
-        &commonware_storage::qmdb::hasher::<H>(),
-        &elements,
-        &target_root,
-    ) {
-        return Err("operations multi proof failed verification".to_string());
-    }
     let operations = proto
         .operations
         .iter()
         .map(|operation| {
             (
-                Location::new(operation.location),
-                operation.encoded_operation.to_vec(),
+                Location::<F>::new(operation.location),
+                operation.encoded_operation.as_ref(),
             )
         })
-        .collect();
+        .collect::<Vec<_>>();
+    if !proof.verify_multi_inclusion(
+        &commonware_storage::qmdb::hasher::<H>(),
+        &operations,
+        &target_root,
+    ) {
+        return Err("operation multi proof failed verification".to_string());
+    }
     Ok((*root, operations))
 }
 
-fn decode_operations_proof(bytes: &[u8]) -> Result<OperationMultiProof, JsValue> {
-    OperationMultiProofView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode operations multi proof: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize operations multi proof: {err}")))
+/// Verify like [`verify_raw_operations`], then decode the proven operations as ordered ones.
+fn verify_ordered_operations<F, H>(
+    proto: &OperationMultiProof,
+    root: &H::Digest,
+    locations: &OperationLocations<'_>,
+) -> Result<
+    (
+        H::Digest,
+        Vec<(Location<F>, OrderedOperation<F, Vec<u8>, Vec<u8>>)>,
+    ),
+    String,
+>
+where
+    F: merkle::Graftable,
+    H: commonware_cryptography::Hasher,
+{
+    // Verification succeeds only when `proto.operations` are exactly the requested entries, so
+    // nothing unauthenticated is decoded.
+    let (root, _) = verify_raw_operations::<F, H>(proto, root, locations)?;
+    Ok((root, decode_multi_operations_from_proto::<F>(proto)?))
 }
 
 /// Split concatenated fixed-size expectations into one slice per location.
@@ -946,7 +878,7 @@ fn fixed_size_parts<'a>(
 
 fn fixed_keyless_appends_to_js<F, D>(
     root: D,
-    operations: &[(Location<F>, Vec<u8>)],
+    operations: &[(Location<F>, &[u8])],
     values: &[&[u8]],
 ) -> Result<JsValue, JsValue>
 where
@@ -958,7 +890,7 @@ where
         let value = fixed_keyless_append_value(operation, expected).map_err(js_err)?;
         let entry = Object::new();
         set_field(&entry, "location", &location_to_bigint(*location))?;
-        set_field(&entry, "value", &bytes_to_js(&value))?;
+        set_field(&entry, "value", &bytes_to_js(value))?;
         appends.push(&entry.into());
     }
     let verified = Object::new();
@@ -969,7 +901,7 @@ where
 
 fn fixed_unordered_updates_to_js<F, D>(
     root: D,
-    operations: &[(Location<F>, Vec<u8>)],
+    operations: &[(Location<F>, &[u8])],
     keys: &[&[u8]],
     value_size: usize,
 ) -> Result<JsValue, JsValue>
@@ -983,7 +915,7 @@ where
         let entry = Object::new();
         set_field(&entry, "location", &location_to_bigint(*location))?;
         set_field(&entry, "key", &bytes_to_js(key))?;
-        set_field(&entry, "value", &bytes_to_js(&value))?;
+        set_field(&entry, "value", &bytes_to_js(value))?;
         updates.push(&entry.into());
     }
     let verified = Object::new();
@@ -1040,16 +972,13 @@ where
 
 fn lookup_results_to_js<F, H>(
     proto: &GetManyResponse,
-    current_root: &H::Digest,
+    root: &H::Digest,
     requested_keys: &[Vec<u8>],
     config: &CurrentProofConfig,
 ) -> Result<JsValue, JsValue>
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Decode + Encode + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
 {
     validate_requested_keys(requested_keys).map_err(js_err)?;
     if proto.results.len() != requested_keys.len() {
@@ -1069,21 +998,19 @@ where
             .ok_or_else(|| js_err("getMany result missing hit/miss proof"))?
         {
             current_key_lookup_result::Result::Hit(proof) => {
-                let (location, operation) = verify_key_value_for_key_from_proto::<F, H>(
-                    proof,
-                    requested_key,
-                    current_root,
-                    config,
-                )
-                .map_err(js_err)?;
+                let (location, operation) =
+                    verify_key_value_for_key_from_proto::<F, H>(proof, requested_key, root, config)
+                        .map_err(js_err)?;
                 set_field(&entry, "type", &JsValue::from_str("hit"))?;
+                set_field(&entry, "root", &bytes_to_js(root.as_ref()))?;
                 set_field(&entry, "location", &location_to_bigint(location))?;
                 set_field(&entry, "operation", &to_js_operation(operation)?)?;
             }
             current_key_lookup_result::Result::Miss(proof) => {
-                verify_key_exclusion_from_proto::<F, H>(proof, requested_key, current_root, config)
+                verify_key_exclusion_from_proto::<F, H>(proof, requested_key, root, config)
                     .map_err(js_err)?;
                 set_field(&entry, "type", &JsValue::from_str("miss"))?;
+                set_field(&entry, "root", &bytes_to_js(root.as_ref()))?;
             }
         }
         results.push(&entry.into());
@@ -1095,7 +1022,7 @@ where
 
 fn verify_get_range_from_proto<F, H>(
     proto: &GetRangeResponse,
-    current_root: &H::Digest,
+    root: &H::Digest,
     start_key: &[u8],
     end_key: Option<&[u8]>,
     config: &CurrentProofConfig,
@@ -1104,9 +1031,6 @@ fn verify_get_range_from_proto<F, H>(
 where
     F: merkle::Graftable,
     H: commonware_cryptography::Hasher,
-    H::Digest: DecodeExt<()>,
-    OrderedOperation<F, Vec<u8>, Vec<u8>>:
-        Decode + Encode + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>,
 {
     let start_key_wire = start_key;
     let start_key = decode_vec_key_wire(start_key_wire).map_err(js_err)?;
@@ -1115,9 +1039,7 @@ where
         .transpose()?;
     let mut decoded = Vec::new();
     for proof in &proto.entries {
-        decoded.push(
-            verify_key_value_from_proto::<F, H>(proof, current_root, config).map_err(js_err)?,
-        );
+        decoded.push(verify_key_value_from_proto::<F, H>(proof, root, config).map_err(js_err)?);
     }
 
     let keys = decoded
@@ -1129,7 +1051,7 @@ where
             .start_proof
             .as_option()
             .ok_or_else(|| js_err("key range missing start boundary proof"))?;
-        verify_key_exclusion_from_proto::<F, H>(proof, start_key_wire, current_root, config)
+        verify_key_exclusion_from_proto::<F, H>(proof, start_key_wire, root, config)
             .map_err(js_err)?
     } else {
         None
@@ -1158,6 +1080,7 @@ where
     }
 
     let verified = Object::new();
+    set_field(&verified, "root", &bytes_to_js(root.as_ref()))?;
     set_field(&verified, "entries", &entries.into())?;
     set_field(
         &verified,
@@ -1167,14 +1090,17 @@ where
     Ok(verified.into())
 }
 
-fn current_to_js<F>(
+fn current_to_js<F, D>(
+    root: D,
     location: Location<F>,
     operation: OrderedOperation<F, Vec<u8>, Vec<u8>>,
 ) -> Result<JsValue, JsValue>
 where
     F: merkle::Family,
+    D: Digest,
 {
     let verified = Object::new();
+    set_field(&verified, "root", &bytes_to_js(root.as_ref()))?;
     set_field(&verified, "location", &location_to_bigint(location))?;
     set_field(&verified, "operation", &to_js_operation(operation)?)?;
     Ok(verified.into())
@@ -1182,14 +1108,11 @@ where
 
 #[wasm_bindgen]
 pub fn decode_operation_multi_proof_operations(
-    bytes: &[u8],
+    bytes: Vec<u8>,
     merkle_family: &str,
     hash_family: &str,
 ) -> Result<JsValue, JsValue> {
-    let proto = OperationMultiProofView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode operation multi proof: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize operation multi proof: {err}")))?;
+    let proto = decode_proto::<OperationMultiProof>(bytes, "operation multi proof")?;
     with_hash_family!(hash_family, "operation multi proof", {
         match normalize_family(merkle_family, "operation multi proof").map_err(js_err)? {
             "mmr" => {
@@ -1214,41 +1137,8 @@ pub fn decode_operation_multi_proof_operations(
 }
 
 #[wasm_bindgen]
-pub fn verify_operation_multi_proof(
-    bytes: &[u8],
-    root: &[u8],
-    merkle_family: &str,
-    hash_family: &str,
-) -> Result<JsValue, JsValue> {
-    let proto = OperationMultiProofView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode operation multi proof: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize operation multi proof: {err}")))?;
-    with_hash_family!(hash_family, "operation multi proof", {
-        let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
-            root,
-            "operation proof root",
-        )
-        .map_err(js_err)?;
-        match normalize_family(merkle_family, "operation multi proof").map_err(js_err)? {
-            "mmr" => {
-                let (root, operations) =
-                    verify_multi_from_proto::<mmr::Family, H>(&proto, &root).map_err(js_err)?;
-                operation_proof_to_js(root, operations)
-            }
-            "mmb" => {
-                let (root, operations) =
-                    verify_multi_from_proto::<mmb::Family, H>(&proto, &root).map_err(js_err)?;
-                operation_proof_to_js(root, operations)
-            }
-            _ => unreachable!("normalize_family only returns supported values"),
-        }
-    })
-}
-
-#[wasm_bindgen]
-pub fn verify_operation_range_proof(
-    bytes: &[u8],
+pub fn verify_ordered_operation_range_proof(
+    bytes: Vec<u8>,
     root: &[u8],
     merkle_family: &str,
     hash_family: &str,
@@ -1258,10 +1148,7 @@ pub fn verify_operation_range_proof(
 ) -> Result<JsValue, JsValue> {
     let window = OperationWindow::new(expected_tip, expected_start, max_locations)
         .map_err(|err| js_err(err.to_string()))?;
-    let proto = OperationRangeProofView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode operation range proof: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize operation range proof: {err}")))?;
+    let proto = decode_proto::<OperationRangeProof>(bytes, "operation range proof")?;
     with_hash_family!(hash_family, "operation range proof", {
         let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
             root,
@@ -1288,7 +1175,7 @@ pub fn verify_operation_range_proof(
 
 #[wasm_bindgen]
 pub fn verify_raw_operation_range_proof(
-    bytes: &[u8],
+    bytes: Vec<u8>,
     root: &[u8],
     merkle_family: &str,
     hash_family: &str,
@@ -1298,10 +1185,7 @@ pub fn verify_raw_operation_range_proof(
 ) -> Result<JsValue, JsValue> {
     let window = OperationWindow::new(expected_tip, expected_start, max_locations)
         .map_err(|err| js_err(err.to_string()))?;
-    let proto = OperationRangeProofView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode operation range proof: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize operation range proof: {err}")))?;
+    let proto = decode_proto::<OperationRangeProof>(bytes, "operation range proof")?;
     with_hash_family!(hash_family, "operation range proof", {
         let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
             root,
@@ -1328,8 +1212,8 @@ pub fn verify_raw_operation_range_proof(
 
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
-pub fn verify_fixed_keyless_append_proof(
-    bytes: &[u8],
+pub fn verify_fixed_keyless_append_range_proof(
+    bytes: Vec<u8>,
     root: &[u8],
     merkle_family: &str,
     hash_family: &str,
@@ -1341,10 +1225,7 @@ pub fn verify_fixed_keyless_append_proof(
 ) -> Result<JsValue, JsValue> {
     let window = OperationWindow::new(expected_tip, expected_start, max_locations)
         .map_err(|err| js_err(err.to_string()))?;
-    let proto = OperationRangeProofView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode operation range proof: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize operation range proof: {err}")))?;
+    let proto = decode_proto::<OperationRangeProof>(bytes, "operation range proof")?;
     with_hash_family!(hash_family, "operation range proof", {
         let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
             root,
@@ -1364,12 +1245,12 @@ pub fn verify_fixed_keyless_append_proof(
                 )
                 .map_err(js_err)?;
                 let value =
-                    fixed_keyless_append_value(&operation, expected_value).map_err(js_err)?;
+                    fixed_keyless_append_value(operation, expected_value).map_err(js_err)?;
                 fixed_keyless_append_to_js(
                     root,
                     operations.len(),
                     Location::<mmr::Family>::new(expected_location),
-                    &value,
+                    value,
                 )
             }
             "mmb" => {
@@ -1384,12 +1265,12 @@ pub fn verify_fixed_keyless_append_proof(
                 )
                 .map_err(js_err)?;
                 let value =
-                    fixed_keyless_append_value(&operation, expected_value).map_err(js_err)?;
+                    fixed_keyless_append_value(operation, expected_value).map_err(js_err)?;
                 fixed_keyless_append_to_js(
                     root,
                     operations.len(),
                     Location::<mmb::Family>::new(expected_location),
-                    &value,
+                    value,
                 )
             }
             _ => unreachable!("normalize_family only returns supported values"),
@@ -1399,8 +1280,8 @@ pub fn verify_fixed_keyless_append_proof(
 
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
-pub fn verify_fixed_unordered_update_proof(
-    bytes: &[u8],
+pub fn verify_fixed_unordered_update_range_proof(
+    bytes: Vec<u8>,
     root: &[u8],
     merkle_family: &str,
     hash_family: &str,
@@ -1413,10 +1294,7 @@ pub fn verify_fixed_unordered_update_proof(
 ) -> Result<JsValue, JsValue> {
     let window = OperationWindow::new(expected_tip, expected_start, max_locations)
         .map_err(|err| js_err(err.to_string()))?;
-    let proto = OperationRangeProofView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode operation range proof: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize operation range proof: {err}")))?;
+    let proto = decode_proto::<OperationRangeProof>(bytes, "operation range proof")?;
     with_hash_family!(hash_family, "operation range proof", {
         let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
             root,
@@ -1435,14 +1313,14 @@ pub fn verify_fixed_unordered_update_proof(
                     "unordered",
                 )
                 .map_err(js_err)?;
-                let value = fixed_unordered_update_value(&operation, expected_key, value_size)
+                let value = fixed_unordered_update_value(operation, expected_key, value_size)
                     .map_err(js_err)?;
                 fixed_unordered_update_to_js(
                     root,
                     operations.len(),
                     Location::<mmr::Family>::new(expected_location),
                     expected_key,
-                    &value,
+                    value,
                 )
             }
             "mmb" => {
@@ -1456,14 +1334,14 @@ pub fn verify_fixed_unordered_update_proof(
                     "unordered",
                 )
                 .map_err(js_err)?;
-                let value = fixed_unordered_update_value(&operation, expected_key, value_size)
+                let value = fixed_unordered_update_value(operation, expected_key, value_size)
                     .map_err(js_err)?;
                 fixed_unordered_update_to_js(
                     root,
                     operations.len(),
                     Location::<mmb::Family>::new(expected_location),
                     expected_key,
-                    &value,
+                    value,
                 )
             }
             _ => unreachable!("normalize_family only returns supported values"),
@@ -1475,8 +1353,8 @@ pub fn verify_fixed_unordered_update_proof(
 /// `expected_locations`. Return encoded operations in location order. Locations must be
 /// nonempty, strictly ascending, and at most `expected_tip`.
 #[wasm_bindgen]
-pub fn verify_operations_proof(
-    bytes: &[u8],
+pub fn verify_raw_operation_multi_proof(
+    bytes: Vec<u8>,
     root: &[u8],
     merkle_family: &str,
     hash_family: &str,
@@ -1485,14 +1363,14 @@ pub fn verify_operations_proof(
 ) -> Result<JsValue, JsValue> {
     let locations = OperationLocations::new(expected_tip, &expected_locations)
         .map_err(|err| js_err(err.to_string()))?;
-    let proto = decode_operations_proof(bytes)?;
-    with_hash_family!(hash_family, "operations multi proof", {
+    let proto = decode_proto::<OperationMultiProof>(bytes, "operation multi proof")?;
+    with_hash_family!(hash_family, "operation multi proof", {
         let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
             root,
-            "operations multi proof root",
+            "operation multi proof root",
         )
         .map_err(js_err)?;
-        match normalize_family(merkle_family, "operations multi proof").map_err(js_err)? {
+        match normalize_family(merkle_family, "operation multi proof").map_err(js_err)? {
             "mmr" => {
                 let (root, operations) =
                     verify_raw_operations::<mmr::Family, H>(&proto, &root, &locations)
@@ -1510,14 +1388,52 @@ pub fn verify_operations_proof(
     })
 }
 
+/// Verify a serialized `qmdb.v1.OperationMultiProof` like [`verify_raw_operation_multi_proof`].
+/// Return decoded ordered operations in location order.
+#[wasm_bindgen]
+pub fn verify_ordered_operation_multi_proof(
+    bytes: Vec<u8>,
+    root: &[u8],
+    merkle_family: &str,
+    hash_family: &str,
+    expected_tip: u64,
+    expected_locations: Vec<u64>,
+) -> Result<JsValue, JsValue> {
+    let locations = OperationLocations::new(expected_tip, &expected_locations)
+        .map_err(|err| js_err(err.to_string()))?;
+    let proto = decode_proto::<OperationMultiProof>(bytes, "operation multi proof")?;
+    with_hash_family!(hash_family, "operation multi proof", {
+        let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
+            root,
+            "operation multi proof root",
+        )
+        .map_err(js_err)?;
+        match normalize_family(merkle_family, "operation multi proof").map_err(js_err)? {
+            "mmr" => {
+                let (root, operations) =
+                    verify_ordered_operations::<mmr::Family, H>(&proto, &root, &locations)
+                        .map_err(js_err)?;
+                operation_proof_to_js(root, operations)
+            }
+            "mmb" => {
+                let (root, operations) =
+                    verify_ordered_operations::<mmb::Family, H>(&proto, &root, &locations)
+                        .map_err(js_err)?;
+                operation_proof_to_js(root, operations)
+            }
+            _ => unreachable!("normalize_family only returns supported values"),
+        }
+    })
+}
+
 /// Verify fixed keyless appends against `root` at the expected tip and locations.
 /// `bytes` encodes a `qmdb.v1.OperationMultiProof`. Locations must be nonempty,
 /// strictly ascending, and at most `expected_tip`. `expected_values` concatenates one
 /// `value_size`-byte value per location.
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
-pub fn verify_fixed_keyless_append_operations_proof(
-    bytes: &[u8],
+pub fn verify_fixed_keyless_append_multi_proof(
+    bytes: Vec<u8>,
     root: &[u8],
     merkle_family: &str,
     hash_family: &str,
@@ -1535,14 +1451,14 @@ pub fn verify_fixed_keyless_append_operations_proof(
         "keyless value",
     )
     .map_err(js_err)?;
-    let proto = decode_operations_proof(bytes)?;
-    with_hash_family!(hash_family, "operations multi proof", {
+    let proto = decode_proto::<OperationMultiProof>(bytes, "operation multi proof")?;
+    with_hash_family!(hash_family, "operation multi proof", {
         let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
             root,
-            "operations multi proof root",
+            "operation multi proof root",
         )
         .map_err(js_err)?;
-        match normalize_family(merkle_family, "operations multi proof").map_err(js_err)? {
+        match normalize_family(merkle_family, "operation multi proof").map_err(js_err)? {
             "mmr" => {
                 let (root, operations) =
                     verify_raw_operations::<mmr::Family, H>(&proto, &root, &locations)
@@ -1566,8 +1482,8 @@ pub fn verify_fixed_keyless_append_operations_proof(
 /// `key_size`-byte key per location.
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
-pub fn verify_fixed_unordered_update_operations_proof(
-    bytes: &[u8],
+pub fn verify_fixed_unordered_update_multi_proof(
+    bytes: Vec<u8>,
     root: &[u8],
     merkle_family: &str,
     hash_family: &str,
@@ -1586,14 +1502,14 @@ pub fn verify_fixed_unordered_update_operations_proof(
         "unordered key",
     )
     .map_err(js_err)?;
-    let proto = decode_operations_proof(bytes)?;
-    with_hash_family!(hash_family, "operations multi proof", {
+    let proto = decode_proto::<OperationMultiProof>(bytes, "operation multi proof")?;
+    with_hash_family!(hash_family, "operation multi proof", {
         let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
             root,
-            "operations multi proof root",
+            "operation multi proof root",
         )
         .map_err(js_err)?;
-        match normalize_family(merkle_family, "operations multi proof").map_err(js_err)? {
+        match normalize_family(merkle_family, "operation multi proof").map_err(js_err)? {
             "mmr" => {
                 let (root, operations) =
                     verify_raw_operations::<mmr::Family, H>(&proto, &root, &locations)
@@ -1614,7 +1530,7 @@ pub fn verify_fixed_unordered_update_operations_proof(
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn verify_current_operation_range_proof(
-    bytes: &[u8],
+    bytes: Vec<u8>,
     root: &[u8],
     merkle_family: &str,
     hash_family: &str,
@@ -1625,10 +1541,7 @@ pub fn verify_current_operation_range_proof(
 ) -> Result<JsValue, JsValue> {
     let window = OperationWindow::new(expected_tip, expected_start, max_locations)
         .map_err(|err| js_err(err.to_string()))?;
-    let proto = CurrentOperationRangeProofView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode current operation range proof: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize current operation range proof: {err}")))?;
+    let proto = decode_proto::<CurrentOperationRangeProof>(bytes, "current operation range proof")?;
     with_hash_family!(hash_family, "current operation range proof", {
         let root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
             root,
@@ -1641,13 +1554,15 @@ pub fn verify_current_operation_range_proof(
         )
         .map_err(js_err)?;
         match normalize_family(merkle_family, "current operation range proof").map_err(js_err)? {
-            "mmr" => operations_to_js(
+            "mmr" => operation_proof_to_js(
+                root,
                 verify_current_operation_range_from_proto::<mmr::Family, H>(
                     &proto, &root, &config, window,
                 )
                 .map_err(js_err)?,
             ),
-            "mmb" => operations_to_js(
+            "mmb" => operation_proof_to_js(
+                root,
                 verify_current_operation_range_from_proto::<mmb::Family, H>(
                     &proto, &root, &config, window,
                 )
@@ -1664,18 +1579,15 @@ pub fn encode_vec_key(key: &[u8]) -> Vec<u8> {
 }
 
 #[wasm_bindgen]
-pub fn verify_current_key_value_proof(
-    bytes: &[u8],
+pub fn verify_key_value_proof(
+    bytes: Vec<u8>,
     root: &[u8],
     merkle_family: &str,
     hash_family: &str,
     current_chunk_size: usize,
     requested_key: &[u8],
 ) -> Result<JsValue, JsValue> {
-    let proto = CurrentKeyValueProofView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode current key-value proof: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize current key-value proof: {err}")))?;
+    let proto = decode_proto::<CurrentKeyValueProof>(bytes, "current key-value proof")?;
     with_hash_family!(hash_family, "current key-value proof", {
         let root =
             decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(root, "current root")
@@ -1694,7 +1606,7 @@ pub fn verify_current_key_value_proof(
                     &config,
                 )
                 .map_err(js_err)?;
-                current_to_js(location, operation)
+                current_to_js(root, location, operation)
             }
             "mmb" => {
                 let (location, operation) = verify_key_value_for_key_from_proto::<mmb::Family, H>(
@@ -1704,7 +1616,7 @@ pub fn verify_current_key_value_proof(
                     &config,
                 )
                 .map_err(js_err)?;
-                current_to_js(location, operation)
+                current_to_js(root, location, operation)
             }
             _ => unreachable!("normalize_family only returns supported values"),
         }
@@ -1712,43 +1624,32 @@ pub fn verify_current_key_value_proof(
 }
 
 #[wasm_bindgen]
-pub fn verify_get_many_response(
-    bytes: &[u8],
-    current_root: &[u8],
+pub fn verify_key_lookup_proof(
+    bytes: Vec<u8>,
+    root: &[u8],
     merkle_family: &str,
     hash_family: &str,
     current_chunk_size: usize,
     requested_keys: Array,
 ) -> Result<JsValue, JsValue> {
-    let proto = GetManyResponseView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode getMany response: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize getMany response: {err}")))?;
+    let proto = decode_proto::<GetManyResponse>(bytes, "getMany response")?;
     let requested_keys = js_key_array_to_vec(requested_keys)?;
     with_hash_family!(hash_family, "getMany response", {
-        let current_root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
-            current_root,
-            "current root",
-        )
-        .map_err(js_err)?;
+        let root =
+            decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(root, "current root")
+                .map_err(js_err)?;
         let config = current_proof_config::<<H as commonware_cryptography::Hasher>::Digest>(
             current_chunk_size,
             "getMany response",
         )
         .map_err(js_err)?;
         match normalize_family(merkle_family, "getMany response").map_err(js_err)? {
-            "mmr" => lookup_results_to_js::<mmr::Family, H>(
-                &proto,
-                &current_root,
-                &requested_keys,
-                &config,
-            ),
-            "mmb" => lookup_results_to_js::<mmb::Family, H>(
-                &proto,
-                &current_root,
-                &requested_keys,
-                &config,
-            ),
+            "mmr" => {
+                lookup_results_to_js::<mmr::Family, H>(&proto, &root, &requested_keys, &config)
+            }
+            "mmb" => {
+                lookup_results_to_js::<mmb::Family, H>(&proto, &root, &requested_keys, &config)
+            }
             _ => unreachable!("normalize_family only returns supported values"),
         }
     })
@@ -1756,9 +1657,9 @@ pub fn verify_get_many_response(
 
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
-pub fn verify_get_range_response(
-    bytes: &[u8],
-    current_root: &[u8],
+pub fn verify_key_range_proof(
+    bytes: Vec<u8>,
+    root: &[u8],
     merkle_family: &str,
     hash_family: &str,
     current_chunk_size: usize,
@@ -1767,17 +1668,12 @@ pub fn verify_get_range_response(
     has_end_key: bool,
     limit: u32,
 ) -> Result<JsValue, JsValue> {
-    let proto = GetRangeResponseView::decode_view(bytes)
-        .map_err(|err| js_err(format!("decode getRange response: {err}")))?
-        .to_owned_message()
-        .map_err(|err| js_err(format!("materialize getRange response: {err}")))?;
+    let proto = decode_proto::<GetRangeResponse>(bytes, "getRange response")?;
     let end_key = has_end_key.then_some(end_key);
     with_hash_family!(hash_family, "getRange response", {
-        let current_root = decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(
-            current_root,
-            "current root",
-        )
-        .map_err(js_err)?;
+        let root =
+            decode_digest::<<H as commonware_cryptography::Hasher>::Digest>(root, "current root")
+                .map_err(js_err)?;
         let config = current_proof_config::<<H as commonware_cryptography::Hasher>::Digest>(
             current_chunk_size,
             "getRange response",
@@ -1785,20 +1681,10 @@ pub fn verify_get_range_response(
         .map_err(js_err)?;
         match normalize_family(merkle_family, "getRange response").map_err(js_err)? {
             "mmr" => verify_get_range_from_proto::<mmr::Family, H>(
-                &proto,
-                &current_root,
-                start_key,
-                end_key,
-                &config,
-                limit,
+                &proto, &root, start_key, end_key, &config, limit,
             ),
             "mmb" => verify_get_range_from_proto::<mmb::Family, H>(
-                &proto,
-                &current_root,
-                start_key,
-                end_key,
-                &config,
-                limit,
+                &proto, &root, start_key, end_key, &config, limit,
             ),
             _ => unreachable!("normalize_family only returns supported values"),
         }
@@ -1808,20 +1694,20 @@ pub fn verify_get_range_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::qmdb::v1::CurrentKeyLookupResult;
+    use commonware_codec::RangeCfg;
     use commonware_cryptography::sha256::Digest as Sha256Digest;
     use commonware_storage::{
         merkle::mem::Mem,
         qmdb::{
-            any::{
-                unordered::{Operation as UnorderedOperation, Update as UnorderedUpdate},
-                value::FixedEncoding,
-            },
+            any::unordered::{Operation as UnorderedOperation, Update as UnorderedUpdate},
             current::{
                 grafting::{graftable_chunks, Verifier as GraftingVerifier},
                 ordered::proof::constant::ExclusionProof as UpstreamExclusionProof,
                 proof::constant::OperationProof as UpstreamOperationProof,
             },
             keyless,
+            value::FixedEncoding,
         },
     };
     use commonware_utils::bitmap::Prunable;
@@ -2057,6 +1943,140 @@ mod tests {
         )
     }
 
+    /// Assert that every field is non-empty and starts inside `input`.
+    fn assert_fields_slice_input<'a>(
+        input: std::ops::Range<*const u8>,
+        fields: impl IntoIterator<Item = &'a Bytes>,
+    ) {
+        for field in fields {
+            assert!(!field.is_empty());
+            assert!(input.contains(&field.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn test_decode_proto_slices_bytes_fields_from_input() {
+        // The fixtures carry no witness. Decoding doesn't check it, so any
+        // non-empty bytes will do.
+        let witness = Bytes::from(vec![7u8; 16]);
+
+        let (mut range, _, _, _) = operation_range_fixture::<mmb::Family>();
+        range.ops_root_witness = witness.clone();
+        let bytes = range.encode_to_vec();
+        let input = bytes.as_ptr_range();
+        let decoded = decode_proto::<OperationRangeProof>(bytes, "operation range").unwrap();
+        assert_eq!(decoded, range);
+        assert_fields_slice_input(
+            input,
+            [&decoded.proof, &decoded.ops_root, &decoded.ops_root_witness]
+                .into_iter()
+                .chain(&decoded.encoded_operations)
+                .chain(&decoded.pinned_nodes),
+        );
+
+        let (mut multi, _, _) = operation_multi_fixture::<mmr::Family>();
+        multi.ops_root_witness = witness;
+        let bytes = multi.encode_to_vec();
+        let input = bytes.as_ptr_range();
+        let decoded = decode_proto::<OperationMultiProof>(bytes, "multi proof").unwrap();
+        assert_eq!(decoded, multi);
+        assert_fields_slice_input(
+            input,
+            [&decoded.proof, &decoded.ops_root, &decoded.ops_root_witness]
+                .into_iter()
+                .chain(
+                    decoded
+                        .operations
+                        .iter()
+                        .map(|operation| &operation.encoded_operation),
+                ),
+        );
+
+        let current = CurrentOperationRangeProof {
+            proof: Bytes::from(vec![1u8; 40]),
+            start_location: 3,
+            encoded_operations: vec![Bytes::from(vec![2u8; 12]), Bytes::from(vec![3u8; 12])],
+            chunks: vec![Bytes::from(vec![4u8; 32])],
+            ..Default::default()
+        };
+        let bytes = current.encode_to_vec();
+        let input = bytes.as_ptr_range();
+        let decoded =
+            decode_proto::<CurrentOperationRangeProof>(bytes, "current operation range").unwrap();
+        assert_eq!(decoded, current);
+        assert_fields_slice_input(
+            input,
+            [&decoded.proof]
+                .into_iter()
+                .chain(&decoded.encoded_operations)
+                .chain(&decoded.chunks),
+        );
+    }
+
+    #[test]
+    fn test_decode_proto_slices_nested_bytes_fields_from_input() {
+        // Decoding doesn't check proofs, so any non-empty bytes will do.
+        let key_value = |seed: u8| CurrentKeyValueProof {
+            proof: Bytes::from(vec![seed; 40]),
+            encoded_operation: Bytes::from(vec![seed + 1; 12]),
+            ..Default::default()
+        };
+        let exclusion = |seed: u8| CurrentKeyExclusionProof {
+            proof: Bytes::from(vec![seed; 40]),
+            ..Default::default()
+        };
+
+        // Repeated messages and a singular message field.
+        let range = GetRangeResponse {
+            entries: vec![key_value(1), key_value(3)],
+            start_proof: buffa::MessageField::some(exclusion(5)),
+            ..Default::default()
+        };
+        let bytes = range.encode_to_vec();
+        let input = bytes.as_ptr_range();
+        let decoded = decode_proto::<GetRangeResponse>(bytes, "getRange response").unwrap();
+        assert_eq!(decoded, range);
+        assert_fields_slice_input(
+            input,
+            decoded
+                .entries
+                .iter()
+                .flat_map(|entry| [&entry.proof, &entry.encoded_operation])
+                .chain([&decoded.start_proof.proof]),
+        );
+
+        // Messages inside a oneof, one of each variant.
+        let hit = current_key_lookup_result::Result::Hit(Box::new(key_value(7)));
+        let miss = current_key_lookup_result::Result::Miss(Box::new(exclusion(9)));
+        let many = GetManyResponse {
+            results: [hit, miss]
+                .into_iter()
+                .map(|result| CurrentKeyLookupResult {
+                    result: Some(result),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let bytes = many.encode_to_vec();
+        let input = bytes.as_ptr_range();
+        let decoded = decode_proto::<GetManyResponse>(bytes, "getMany response").unwrap();
+        assert_eq!(decoded, many);
+        assert_fields_slice_input(
+            input,
+            decoded
+                .results
+                .iter()
+                .flat_map(|result| match result.result.as_ref() {
+                    Some(current_key_lookup_result::Result::Hit(proof)) => {
+                        vec![&proof.proof, &proof.encoded_operation]
+                    }
+                    Some(current_key_lookup_result::Result::Miss(proof)) => vec![&proof.proof],
+                    None => panic!("lookup result is missing"),
+                }),
+        );
+    }
+
     #[test]
     fn test_verifies_operation_range_mmr() {
         let (proto, root, expected, window) = operation_range_fixture::<mmr::Family>();
@@ -2093,7 +2113,13 @@ mod tests {
             verify_raw_operation_range::<mmr::Family, Sha256>(&proto, &root, window).unwrap();
 
         assert_eq!(verified_root, root);
-        assert_eq!(verified, expected);
+        assert_eq!(
+            verified,
+            expected
+                .iter()
+                .map(|(location, operation)| (*location, operation.as_slice()))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -2161,7 +2187,7 @@ mod tests {
                     })
                 })
                 .collect::<Vec<_>>();
-            operations.push(OrderedOperation::CommitFloor(None, Location::new(1)));
+            operations.push(OrderedOperation::Commit(None, Location::new(1)));
             Self::from_operations(operations, true)
         }
 
@@ -2269,7 +2295,7 @@ mod tests {
                 OrderedOperation::Update(update) => {
                     UpstreamExclusionProof::KeyValue(self.operation_proof(index), update.clone())
                 }
-                OrderedOperation::CommitFloor(metadata, _) => UpstreamExclusionProof::<
+                OrderedOperation::Commit(metadata, _) => UpstreamExclusionProof::<
                     F,
                     Vec<u8>,
                     VariableEncoding<Vec<u8>>,
@@ -2468,10 +2494,7 @@ mod tests {
         )
         .is_err());
         let empty = CurrentFixture::<F, 64>::from_operations(
-            vec![OrderedOperation::CommitFloor(
-                Some(vec![7]),
-                Location::new(0),
-            )],
+            vec![OrderedOperation::Commit(Some(vec![7]), Location::new(0))],
             false,
         );
         assert_eq!(
@@ -2493,7 +2516,7 @@ mod tests {
                     value: Vec::new(),
                     next_key: Vec::new(),
                 }),
-                OrderedOperation::CommitFloor(None, Location::new(0)),
+                OrderedOperation::Commit(None, Location::new(0)),
             ],
             false,
         );
@@ -2569,7 +2592,7 @@ mod tests {
             .is_err());
         }
         let commit = CurrentFixture::<F, 64>::from_operations(
-            vec![OrderedOperation::CommitFloor(None, Location::new(0))],
+            vec![OrderedOperation::Commit(None, Location::new(0))],
             false,
         );
         let commit_proof = commit.exclusion(0);
@@ -2676,7 +2699,7 @@ mod tests {
         .is_err());
 
         // Chunks that differ from the authenticated bitmap, or are missing, are rejected.
-        let mut invalid_chunks = range.clone();
+        let mut invalid_chunks = range;
         invalid_chunks.chunks[0] = vec![0; 64].into();
         assert!(verify_current_operation_range_from_proto::<F, Sha256>(
             &invalid_chunks,
@@ -2724,7 +2747,7 @@ mod tests {
             fixed_unordered_update_value(&delete, key.as_ref(), u64::SIZE).unwrap_err(),
             "expected unordered location is a delete"
         );
-        let commit = Unordered::<mmr::Family>::CommitFloor(Some(7), Location::new(2)).encode();
+        let commit = Unordered::<mmr::Family>::Commit(Some(7), Location::new(2)).encode();
         assert_eq!(
             fixed_unordered_update_value(&commit, key.as_ref(), u64::SIZE).unwrap_err(),
             "expected unordered location is a commit"
@@ -2754,9 +2777,9 @@ mod tests {
         let operation =
             expected_raw_operation(proto.start_location, &verified, 1, "keyless").unwrap();
 
-        let value = fixed_keyless_append_value(&operation, expected_value.as_ref()).unwrap();
+        let value = fixed_keyless_append_value(operation, expected_value.as_ref()).unwrap();
 
-        assert_eq!(value.as_slice(), expected_value.as_ref());
+        assert_eq!(value, expected_value.as_ref());
     }
 
     #[test]
@@ -2782,9 +2805,9 @@ mod tests {
         let operation =
             expected_raw_operation(proto.start_location, &verified, 1, "keyless").unwrap();
 
-        let value = fixed_keyless_append_value(&operation, expected_value.as_ref()).unwrap();
+        let value = fixed_keyless_append_value(operation, expected_value.as_ref()).unwrap();
 
-        assert_eq!(value.as_slice(), expected_value.as_ref());
+        assert_eq!(value, expected_value.as_ref());
     }
 
     #[test]
@@ -2812,9 +2835,9 @@ mod tests {
             expected_raw_operation(proto.start_location, &verified, 1, "unordered").unwrap();
 
         let value =
-            fixed_unordered_update_value(&operation, expected_key.as_ref(), u64::SIZE).unwrap();
+            fixed_unordered_update_value(operation, expected_key.as_ref(), u64::SIZE).unwrap();
 
-        assert_eq!(value.as_slice(), expected_value.encode().as_ref());
+        assert_eq!(value, expected_value.encode().as_ref());
     }
 
     #[test]
@@ -2842,10 +2865,10 @@ mod tests {
             expected_raw_operation(proto.start_location, &verified, 1, "unordered").unwrap();
 
         let value =
-            fixed_unordered_update_value(&operation, expected_key.as_ref(), expected_value.len())
+            fixed_unordered_update_value(operation, expected_key.as_ref(), expected_value.len())
                 .unwrap();
 
-        assert_eq!(value.as_slice(), expected_value.as_ref());
+        assert_eq!(value, expected_value.as_ref());
     }
 
     #[test]
@@ -2990,7 +3013,10 @@ mod tests {
             verify_raw_operations::<F, Sha256>(&proto, &ops_root, &locations).unwrap();
         assert_eq!(root, ops_root);
         assert_eq!(
-            verified,
+            verified
+                .iter()
+                .map(|(location, operation)| (*location, operation.to_vec()))
+                .collect::<Vec<_>>(),
             expected
                 .into_iter()
                 .map(|(location, operation)| (location, operation.encode().to_vec()))
@@ -3009,7 +3035,7 @@ mod tests {
         let (proto, ops_root, _) = operation_multi_fixture::<mmr::Family>();
         let verify = |proto: &OperationMultiProof, tip: u64, locations: &[u64], root| {
             let locations = OperationLocations::new(tip, locations).unwrap();
-            verify_raw_operations::<mmr::Family, Sha256>(proto, root, &locations)
+            verify_raw_operations::<mmr::Family, Sha256>(proto, root, &locations).map(|_| ())
         };
 
         assert!(verify(&proto, 5, &[0, 2], &ops_root)
@@ -3035,7 +3061,7 @@ mod tests {
             .contains("failed verification"));
 
         // A relabeled location that matches the request still fails the proof.
-        let mut relabeled = proto.clone();
+        let mut relabeled = proto;
         relabeled.operations[1].location = 1;
         assert!(verify(&relabeled, 4, &[0, 1], &ops_root)
             .unwrap_err()
@@ -3063,6 +3089,88 @@ mod tests {
             verify_raw_operations::<mmb::Family, Sha256>(&proto, &ops_root, &locations)
                 .unwrap_err()
                 .contains("witness")
+        );
+    }
+
+    fn assert_ordered_operations_proof_verifies<F>()
+    where
+        F: merkle::Graftable,
+        OrderedVariableOperation<F>: Decode
+            + Encode
+            + Read<Cfg = ((RangeCfg<usize>, ()), (RangeCfg<usize>, ()))>
+            + PartialEq
+            + std::fmt::Debug,
+    {
+        let (proto, ops_root, expected) = operation_multi_fixture::<F>();
+        let locations = OperationLocations::new(4, &[0, 2]).unwrap();
+        let (root, verified) =
+            verify_ordered_operations::<F, Sha256>(&proto, &ops_root, &locations).unwrap();
+        assert_eq!(root, ops_root);
+        assert_eq!(verified, expected);
+    }
+
+    #[test]
+    fn test_ordered_operations_proof_decodes_requested_locations() {
+        assert_ordered_operations_proof_verifies::<mmr::Family>();
+        assert_ordered_operations_proof_verifies::<mmb::Family>();
+    }
+
+    #[test]
+    fn test_ordered_operations_proof_rejects_mismatched_requests() {
+        let (proto, ops_root, _) = operation_multi_fixture::<mmr::Family>();
+        let verify = |tip: u64, locations: &[u64], root| {
+            let locations = OperationLocations::new(tip, locations).unwrap();
+            verify_ordered_operations::<mmr::Family, Sha256>(&proto, root, &locations).map(|_| ())
+        };
+
+        assert!(verify(5, &[0, 2], &ops_root)
+            .unwrap_err()
+            .contains("requested tip"));
+        assert!(verify(4, &[0, 1], &ops_root)
+            .unwrap_err()
+            .contains("requested locations"));
+        assert!(verify(4, &[0, 2], &Sha256::fill(0x42))
+            .unwrap_err()
+            .contains("expected root"));
+    }
+
+    #[test]
+    fn test_ordered_operations_proof_rejects_authenticated_undecodable_operation() {
+        // Commit leaves that are not ordered operations, then prove one of them.
+        let hasher = commonware_storage::qmdb::hasher::<Sha256>();
+        let mut merkle = Mem::<mmr::Family, Sha256Digest>::new();
+        let leaves = [vec![0xff], vec![0xfe]];
+        let mut batch = merkle.new_batch();
+        for leaf in &leaves {
+            batch = batch.add(&hasher, leaf);
+        }
+        let batch = batch.merkleize(&merkle, &hasher);
+        merkle.apply_batch(&batch).unwrap();
+        let root = merkle.root(&hasher, 0).unwrap();
+        let proof = futures::executor::block_on(merkle::verification::multi_proof(
+            &merkle,
+            0,
+            &[Location::new(1)],
+        ))
+        .unwrap();
+        let proto = OperationMultiProof {
+            proof: proof.encode(),
+            operations: vec![proto::qmdb::v1::MultiProofOperation {
+                location: 1,
+                encoded_operation: Bytes::from(leaves[1].clone()),
+                ..Default::default()
+            }],
+            ops_root: root.encode(),
+            ..Default::default()
+        };
+        let locations = OperationLocations::new(1, &[1]).unwrap();
+
+        // The proof authenticates the bytes, so only decoding rejects them.
+        assert!(verify_raw_operations::<mmr::Family, Sha256>(&proto, &root, &locations).is_ok());
+        assert!(
+            verify_ordered_operations::<mmr::Family, Sha256>(&proto, &root, &locations)
+                .unwrap_err()
+                .contains("failed to decode")
         );
     }
 

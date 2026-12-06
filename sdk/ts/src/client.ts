@@ -11,8 +11,8 @@ import {
 import { createConnectTransport } from '@connectrpc/connect-web';
 import { CookieJar, fetchWithCookieJar } from './cookies.js';
 import { environmentApiKey, resolveCredential, type Credential } from './credential.js';
-import { StoreClient, type StoreKeyPrefix } from './store.js';
-import { normalizePutOptions, type PutBatchOptions, type PutLimits } from './limits.js';
+import { PrefixedStoreClient, type StoreKeyPrefix } from './store.js';
+import { normalizePutLimits, type PutLimits } from './limits.js';
 import { Service as IngestService } from './gen/ts/log/v1/ingest_pb.js';
 import { Service as PruneService } from './gen/ts/store/v1/prune_pb.js';
 import { Service as QueryService } from './gen/ts/store/v1/query_pb.js';
@@ -45,7 +45,13 @@ function methodKey(method: DescMethod): string {
 // Methods are keyed by name, because a custom client passes its own generated descriptors to
 // `createTransport`.
 const PUT_KEY = methodKey(IngestService.method.put);
-const REDUCE_KEY = methodKey(QueryService.method.reduce);
+
+// Every response to these reads has at least one frame, so an empty stream is an error.
+const FRAME_REQUIRED = new Set([
+    methodKey(QueryService.method.reduce),
+    methodKey(QueryService.method.rangeMany),
+    methodKey(QueryService.method.reduceMany),
+]);
 
 // Connect reports an error raised while opening a stream inside the HTTP 200 body, after `next`
 // resolves, so these reads wait for their first frame before returning. Subscribe is left out
@@ -53,7 +59,7 @@ const REDUCE_KEY = methodKey(QueryService.method.reduce);
 const PREFETCHED_STREAMS = new Set([
     methodKey(QueryService.method.getMany),
     methodKey(QueryService.method.range),
-    REDUCE_KEY,
+    ...FRAME_REQUIRED,
 ]);
 
 function cappedBackoff(attempt: number, config: RetryConfig): number {
@@ -157,7 +163,7 @@ function checkCancellation(signal: AbortSignal, deadline: number | undefined): v
 async function withFirstFrame(response: StreamResponse, requireFrame: boolean): Promise<StreamResponse> {
     const iterator = response.message[Symbol.asyncIterator]();
     const first = await iterator.next();
-    if (first.done && requireFrame) throw new ConnectError('reduction stream returned no frames', Code.Internal);
+    if (first.done && requireFrame) throw new ConnectError(`${response.method.name} stream returned no frames`, Code.Internal);
     return {
         ...response,
         message: (async function* () {
@@ -237,7 +243,7 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                 const response = await next(req);
                 if (!prefetch || !response.stream) return response;
                 opened = response;
-                return await withFirstFrame(response, key === REDUCE_KEY);
+                return await withFirstFrame(response, FRAME_REQUIRED.has(key));
             } catch (err) {
                 const failure = cancellation(req.signal, deadline) ?? err;
                 const delay = failure === err && attempt < maxAttempts
@@ -263,19 +269,23 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
     };
 }
 
-export type ClientOptions = {
+export type StoreClientOptions = {
+    /** API key. In Node, omission uses `EXOWARE_API_KEY`; an empty string disables that fallback. */
     token?: string;
+    /** Retry attempt and backoff limits for retryable RPC failures. */
     retry?: RetryConfig;
+    /** Defaults to true (binary protobuf). Set false to use Connect JSON for services other than Put. */
     useBinaryFormat?: boolean;
+    /** Default limits on Put entry counts, encoded request size, and value size. */
     putLimits?: PutLimits;
 };
 
-function normalizeClientOptions(tokenOrOptions?: string | ClientOptions): ClientOptions {
+function normalizeStoreClientOptions(tokenOrOptions?: string | StoreClientOptions): StoreClientOptions {
     return typeof tokenOrOptions === 'string' ? { token: tokenOrOptions } : tokenOrOptions ?? {};
 }
 
 // Both transports from one factory share credential resolution, retry policy, and cookies.
-function transportFactory(opts: ClientOptions): {
+function transportFactory(opts: StoreClientOptions): {
     create: (baseUrl: string, useBinaryFormat?: boolean) => ReturnType<typeof createConnectTransport>;
     credential: Credential;
 } {
@@ -295,7 +305,7 @@ function transportFactory(opts: ClientOptions): {
     interceptors.push(makeRetryInterceptor(retryConfig));
     const fetch = fetchWithCookieJar(new CookieJar());
     return {
-        create: (baseUrl, useBinaryFormat) => createConnectTransport({
+        create: (baseUrl, useBinaryFormat = true) => createConnectTransport({
             baseUrl: baseUrl.replace(/\/$/, ''),
             useBinaryFormat,
             interceptors,
@@ -306,16 +316,18 @@ function transportFactory(opts: ClientOptions): {
 }
 
 /**
- * Takes the API key from `EXOWARE_API_KEY` when running under Node and no `token` is given, and
- * throws `InvalidApiKeyError` if either cannot be an HTTP header.
- * Custom ingest clients must pass `useBinaryFormat: true` because Put requires protobuf.
+ * Uses `EXOWARE_API_KEY` in Node when no `token` is provided. Throws `InvalidApiKeyError` if the
+ * selected API key cannot be sent in an HTTP header.
+ *
+ * Requests use binary protobuf by default. Set `useBinaryFormat` to `false` for JSON. Put requires
+ * protobuf, so keep binary enabled when creating an ingest client.
  */
-export function createTransport(baseUrl: string, tokenOrOptions?: string | ClientOptions) {
-    const opts = normalizeClientOptions(tokenOrOptions);
+export function createTransport(baseUrl: string, tokenOrOptions?: string | StoreClientOptions) {
+    const opts = normalizeStoreClientOptions(tokenOrOptions);
     return transportFactory(opts).create(baseUrl, opts.useBinaryFormat);
 }
 
-export class Client {
+export class StoreClient {
     public readonly baseUrl: string;
     public readonly ingest: ConnectClient<typeof IngestService>;
     public readonly prune: ConnectClient<typeof PruneService>;
@@ -323,15 +335,15 @@ export class Client {
     public readonly retention: ConnectClient<typeof RetentionService>;
     public readonly stream: ConnectClient<typeof StreamService>;
     public readonly retryConfig: RetryConfig;
-    public readonly putOptions: Readonly<Required<PutBatchOptions>>;
+    public readonly putLimits: Readonly<Required<PutLimits>>;
     /** Whether this client sends a credential, which is what makes a 401 explicable. */
     public readonly credential: Credential;
 
-    constructor(baseUrl: string, tokenOrOptions?: string | ClientOptions) {
-        const opts = normalizeClientOptions(tokenOrOptions);
+    constructor(baseUrl: string, tokenOrOptions?: string | StoreClientOptions) {
+        const opts = normalizeStoreClientOptions(tokenOrOptions);
         this.baseUrl = baseUrl.replace(/\/$/, '');
         this.retryConfig = opts.retry ?? DEFAULT_RETRY_CONFIG;
-        this.putOptions = Object.freeze(normalizePutOptions(opts.putLimits));
+        this.putLimits = Object.freeze(normalizePutLimits(opts.putLimits));
         const { create, credential } = transportFactory(opts);
         const transport = create(this.baseUrl, opts.useBinaryFormat);
         this.credential = credential;
@@ -342,7 +354,13 @@ export class Client {
         this.stream = createClient(StreamService, transport);
     }
 
-    public store(prefix?: StoreKeyPrefix): StoreClient {
-        return new StoreClient(this, prefix);
+    /** The Store client that namespaces every key under `prefix`. */
+    public prefixed(prefix: StoreKeyPrefix): PrefixedStoreClient {
+        return new PrefixedStoreClient(this, prefix);
+    }
+
+    /** The Store client with no key prefix, so keys pass through untranslated. */
+    public unprefixed(): PrefixedStoreClient {
+        return new PrefixedStoreClient(this);
     }
 }

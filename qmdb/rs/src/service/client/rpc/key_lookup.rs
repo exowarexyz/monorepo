@@ -10,6 +10,7 @@ use crate::{
 };
 use bytes::Bytes;
 use connectrpc::client::{ClientConfig, ClientTransport};
+use exoware_sdk::proto::PreferZstdHttpClient;
 use http_body::Body;
 use std::{collections::BTreeSet, fmt::Display, sync::Arc};
 
@@ -34,7 +35,7 @@ pub trait LookupVerifier {
     /// Verify `GetMany` results for distinct `requested_keys` against `root`.
     fn verify_get_many(
         &self,
-        requested_keys: &[Vec<u8>],
+        requested_keys: &[Bytes],
         results: &[CurrentKeyLookupResult],
         root: &Self::Digest,
     ) -> Result<Vec<Self::Lookup>, QmdbError>;
@@ -55,10 +56,24 @@ impl<T: Clone, L> Clone for KeyLookupClient<T, L> {
     }
 }
 
+impl<L: LookupVerifier> KeyLookupClient<PreferZstdHttpClient, L> {
+    /// Client for the endpoint at `base` over plaintext HTTP.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `base` is not a valid URI.
+    pub fn plaintext(base: &str, verifier: L) -> Self {
+        Self::new(
+            PreferZstdHttpClient::plaintext(),
+            ClientConfig::new(base.parse().expect("qmdb uri")),
+            verifier,
+        )
+    }
+}
+
 impl<T, L> KeyLookupClient<T, L>
 where
     T: ClientTransport,
-    T::ResponseBody: Body<Data = Bytes> + Unpin,
     <T::ResponseBody as Body>::Error: Display,
     L: LookupVerifier,
 {
@@ -103,7 +118,7 @@ where
         let mut requested = BTreeSet::<&[u8]>::new();
         for key in &requested_keys {
             if !requested.insert(key.as_ref()) {
-                return Err(QmdbError::DuplicateRequestedKey { key: key.clone() });
+                return Err(QmdbError::DuplicateRequestedKey { key: key.to_vec() });
             }
         }
         let response = self

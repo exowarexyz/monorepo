@@ -8,8 +8,9 @@ use anyhow::ensure;
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt, Write};
 
-/// A sequence-log retention rule. Interpreted directly over sequence numbers;
-/// the stream service tracks the live frontier and evicts continuously.
+/// A sequence-log retention rule, interpreted directly over sequence numbers.
+/// Batches below its floor are evicted, and they can stay readable for a
+/// while.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RetentionPolicy {
     /// Keep the newest `count` batches, sliding the retained window forward as
@@ -19,26 +20,27 @@ pub enum RetentionPolicy {
     GreaterThan { threshold: u64 },
     /// Retain sequence numbers greater than or equal to `threshold`.
     GreaterThanOrEqual { threshold: u64 },
-    /// Retain nothing: evict up to the live frontier, continuously.
+    /// Retain nothing. Every batch is below the floor, which follows the
+    /// frontier as the log grows.
     DropAll,
 }
 
 impl Write for RetentionPolicy {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
-            RetentionPolicy::KeepLatest { count } => {
+            Self::KeepLatest { count } => {
                 0u8.write(buf);
                 count.write(buf);
             }
-            RetentionPolicy::GreaterThan { threshold } => {
+            Self::GreaterThan { threshold } => {
                 1u8.write(buf);
                 threshold.write(buf);
             }
-            RetentionPolicy::GreaterThanOrEqual { threshold } => {
+            Self::GreaterThanOrEqual { threshold } => {
                 2u8.write(buf);
                 threshold.write(buf);
             }
-            RetentionPolicy::DropAll => {
+            Self::DropAll => {
                 3u8.write(buf);
             }
         }
@@ -48,10 +50,10 @@ impl Write for RetentionPolicy {
 impl EncodeSize for RetentionPolicy {
     fn encode_size(&self) -> usize {
         1 + match self {
-            RetentionPolicy::KeepLatest { .. }
-            | RetentionPolicy::GreaterThan { .. }
-            | RetentionPolicy::GreaterThanOrEqual { .. } => u64::SIZE,
-            RetentionPolicy::DropAll => 0,
+            Self::KeepLatest { .. }
+            | Self::GreaterThan { .. }
+            | Self::GreaterThanOrEqual { .. } => u64::SIZE,
+            Self::DropAll => 0,
         }
     }
 }
@@ -60,16 +62,16 @@ impl Read for RetentionPolicy {
     type Cfg = ();
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         match u8::read(buf)? {
-            0 => Ok(RetentionPolicy::KeepLatest {
+            0 => Ok(Self::KeepLatest {
                 count: u64::read(buf)?,
             }),
-            1 => Ok(RetentionPolicy::GreaterThan {
+            1 => Ok(Self::GreaterThan {
                 threshold: u64::read(buf)?,
             }),
-            2 => Ok(RetentionPolicy::GreaterThanOrEqual {
+            2 => Ok(Self::GreaterThanOrEqual {
                 threshold: u64::read(buf)?,
             }),
-            3 => Ok(RetentionPolicy::DropAll),
+            3 => Ok(Self::DropAll),
             v => Err(CodecError::InvalidEnum(v)),
         }
     }
@@ -77,7 +79,7 @@ impl Read for RetentionPolicy {
 
 /// Reject rules that cannot be enforced. `keep_latest` must keep at least one
 /// batch; the threshold and drop-all rules accept any value.
-pub fn validate_retention_policy(policy: &RetentionPolicy) -> anyhow::Result<()> {
+pub fn validate_policy(policy: &RetentionPolicy) -> anyhow::Result<()> {
     if let RetentionPolicy::KeepLatest { count } = policy {
         ensure!(*count > 0, "keep_latest count must be > 0");
     }
@@ -86,7 +88,7 @@ pub fn validate_retention_policy(policy: &RetentionPolicy) -> anyhow::Result<()>
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_retention_policy, RetentionPolicy};
+    use super::{validate_policy, RetentionPolicy};
     use commonware_codec::{DecodeExt, Encode};
 
     fn round_trip(policy: &RetentionPolicy) {
@@ -105,18 +107,17 @@ mod tests {
 
     #[test]
     fn keep_latest_requires_positive_count() {
-        let err = validate_retention_policy(&RetentionPolicy::KeepLatest { count: 0 })
+        let err = validate_policy(&RetentionPolicy::KeepLatest { count: 0 })
             .expect_err("count 0 rejected");
         assert!(err.to_string().contains("keep_latest count must be > 0"));
 
-        validate_retention_policy(&RetentionPolicy::KeepLatest { count: 1 }).expect("count 1 ok");
+        validate_policy(&RetentionPolicy::KeepLatest { count: 1 }).expect("count 1 ok");
     }
 
     #[test]
     fn other_rules_validate() {
-        validate_retention_policy(&RetentionPolicy::GreaterThan { threshold: 0 }).expect("gt ok");
-        validate_retention_policy(&RetentionPolicy::GreaterThanOrEqual { threshold: 0 })
-            .expect("gte ok");
-        validate_retention_policy(&RetentionPolicy::DropAll).expect("drop_all ok");
+        validate_policy(&RetentionPolicy::GreaterThan { threshold: 0 }).expect("gt ok");
+        validate_policy(&RetentionPolicy::GreaterThanOrEqual { threshold: 0 }).expect("gte ok");
+        validate_policy(&RetentionPolicy::DropAll).expect("drop_all ok");
     }
 }

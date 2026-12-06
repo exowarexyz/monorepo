@@ -118,7 +118,7 @@ of the admission details also remains non-retryable under this policy.
 The Rust SDK exposes the limits under `exoware_sdk::limits`. Its
 `StoreWriteBatch` reports the exact encoded request length through
 `encoded_len()` and can split ownership into batches with
-`split(max_rows, max_encoded_bytes)`. Both limits must be positive. An empty
+`split(max_entries, max_encoded_bytes)`. Both limits must be positive. An empty
 batch produces no chunks. An entry that cannot fit alone returns an error.
 Splitting preserves staged entries without copying or re-prefixing payloads.
 
@@ -126,9 +126,12 @@ Each resulting batch remains atomic as one `Put`, but several chunks are
 several writes. Exoware data is immutable. Applications own retries beyond the
 admission policy above, concurrency, and publication barriers across chunks.
 
-The TypeScript SDK exports the same constants. Its `StoreWriteBatch` provides
-`encodedLen()`, `validate(options)`, and `split(options)` for protobuf.
-All TypeScript Put requests use protobuf. `ClientOptions.useBinaryFormat` controls
-only non-ingest services. Pass `store.putOptions` to validation and splitting to
-use the client's configured limits. Store writes validate before sending and
-remain one atomic Put. Splitting is explicit.
+The TypeScript SDK exports the same limits and validates store writes before
+sending each batch as one atomic Put. For a `StoreWriteBatch`, `encodedLen()`
+returns the protobuf request size, and `validate(client.putLimits)` checks the
+batch against the client's configured limits. To send smaller writes, call
+`split(client.putLimits)` and commit each returned batch separately.
+
+TypeScript requests default to protobuf, and Put always requires it. Set
+`StoreClientOptions.useBinaryFormat` to `false` to use Connect JSON for other
+services.

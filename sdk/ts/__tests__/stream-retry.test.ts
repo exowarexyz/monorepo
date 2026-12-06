@@ -1,12 +1,12 @@
 import { create, toBinary } from '@bufbuild/protobuf';
 import { Code, createClient } from '@connectrpc/connect';
 import { encodeEnvelope } from '@connectrpc/connect/protocol';
-import { Client, createTransport } from '../src/client';
+import { StoreClient, createTransport } from '../src/client';
 import { HttpError } from '../src/error';
 import { RetryInfoSchema } from '../src/gen/ts/google/rpc/error_details_pb';
 import { SubscribeResponseSchema } from '../src/gen/ts/log/v1/stream_pb';
 import * as query from '../src/gen/ts/store/v1/query_pb';
-import { StoreClient, type StoreBatch } from '../src/store';
+import { type PrefixedStoreClient, type StoreBatch } from '../src/store';
 
 const rows = [
     { key: new Uint8Array([1]), value: new Uint8Array([10]) },
@@ -51,8 +51,8 @@ function options(maxAttempts: number, backoffMs = 0) {
     };
 }
 
-function storeClient(maxAttempts: number): StoreClient {
-    return new StoreClient(new Client(url, options(maxAttempts)));
+function storeClient(maxAttempts: number): PrefixedStoreClient {
+    return new StoreClient(url, options(maxAttempts)).unprefixed();
 }
 
 async function drain<T>(stream: AsyncIterable<T>): Promise<T[]> {
@@ -64,7 +64,7 @@ async function drain<T>(stream: AsyncIterable<T>): Promise<T[]> {
 function read(method: Method, maxAttempts = 2) {
     const store = storeClient(maxAttempts);
     return method === 'range'
-        ? store.query(new Uint8Array([0]), new Uint8Array([9])).then((result) => result.results)
+        ? store.range(new Uint8Array([0]), new Uint8Array([9])).then((result) => result.results)
         : store.getMany(rows.map((row) => row.key));
 }
 
@@ -193,7 +193,7 @@ describe('a client with its own descriptors', () => {
 
 describe('retry backoff', () => {
     // The backoff is long enough that a call waiting it out would fail the elapsed-time check.
-    const client = () => new Client(url, options(2, 10_000));
+    const client = () => new StoreClient(url, options(2, 10_000));
 
     test('ends when the caller aborts', async () => {
         const { fetch } = mockFetch(() => streamResponse([], 'aborted'));
@@ -226,7 +226,7 @@ describe('retry timeout', () => {
             await new Promise((resolve) => setTimeout(resolve, 300));
             return streamResponse([], 'aborted');
         });
-        await drain(new Client(url, options(2)).query.range({}, { timeoutMs: 5_000 }));
+        await drain(new StoreClient(url, options(2)).query.range({}, { timeoutMs: 5_000 }));
         expect(timeouts[0]).toBeGreaterThan(4_900);
         expect(timeouts[1]).toBeLessThanOrEqual(4_700);
         expect(timeouts[1]).toBeGreaterThan(0);
@@ -240,7 +240,7 @@ describe('opening errors', () => {
         const unhandled = jest.fn();
         process.on('unhandledRejection', unhandled);
         try {
-            const stream = new Client(url, options(1)).query.range({});
+            const stream = new StoreClient(url, options(1)).query.range({});
             await new Promise((resolve) => setTimeout(resolve, 50));
             await expect(drain(stream)).rejects.toMatchObject({ code: Code.InvalidArgument });
             await new Promise((resolve) => setImmediate(resolve));
@@ -264,7 +264,7 @@ describe('opening errors', () => {
             () => streamResponse(frames.range),
         );
         const started = performance.now();
-        await drain(new Client(url, { ...options(2), retry: { maxAttempts: 2, initialBackoffMs: 0, maxBackoffMs: 2_000 } })
+        await drain(new StoreClient(url, { ...options(2), retry: { maxAttempts: 2, initialBackoffMs: 0, maxBackoffMs: 2_000 } })
             .query.range({}));
         expect(performance.now() - started).toBeGreaterThanOrEqual(290);
         expect(fetch).toHaveBeenCalledTimes(2);

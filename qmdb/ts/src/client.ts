@@ -6,35 +6,25 @@ import {
 } from '@connectrpc/connect';
 import {
   createTransport,
-  type ClientOptions as SdkClientOptions,
+  type StoreClientOptions,
 } from '@exowarexyz/sdk';
 import {
-  CurrentKeyValueProofSchema,
-  CurrentOperationRangeProofSchema,
-  OperationMultiProofSchema,
-  OperationRangeProofSchema,
-} from './generated/proto/qmdb/v1/proof_pb.js';
-import {
-  KeyLookupService,
   GetManyRequestSchema,
-  GetManyResponseSchema,
   GetRequestSchema,
 } from './generated/proto/qmdb/v1/key_lookup_pb.js';
+import { GetRangeRequestSchema } from './generated/proto/qmdb/v1/key_range_pb.js';
 import {
-  OrderedKeyRangeService,
-  GetRangeRequestSchema,
-  GetRangeResponseSchema,
-} from './generated/proto/qmdb/v1/key_range_pb.js';
-import {
-  OperationLogService,
   GetOperationRangeRequestSchema,
   GetOperationsRequestSchema,
   SubscribeRequestSchema,
 } from './generated/proto/qmdb/v1/operation_log_pb.js';
+import { GetCurrentOperationRangeRequestSchema } from './generated/proto/qmdb/v1/current_operation_pb.js';
 import {
-  CurrentOperationService,
-  GetCurrentOperationRangeRequestSchema,
-} from './generated/proto/qmdb/v1/current_operation_pb.js';
+  ProofBytesCurrentOperationService,
+  ProofBytesKeyLookupService,
+  ProofBytesOperationLogService,
+  ProofBytesOrderedKeyRangeService,
+} from './proof-bytes.js';
 import {
   FilterSchema,
   type Filter,
@@ -43,9 +33,9 @@ import {
   decode_operation_multi_proof_operations,
   encode_vec_key,
   verify_current_operation_range_proof,
-  verify_current_key_value_proof,
-  verify_get_many_response,
-  verify_get_range_response,
+  verify_key_value_proof,
+  verify_key_lookup_proof,
+  verify_key_range_proof,
 } from './generated/wasm/exoware_qmdb_wasm.js';
 
 import {
@@ -64,13 +54,14 @@ import {
   type HashFamily,
   type OrderedOperation,
   type LocatedOrderedOperation,
-  type VerifiedOperationMultiProof,
-  type VerifiedRawOperationRangeProof,
-  type VerifiedRawOperationsProof,
-  type VerifiedFixedKeylessAppendsProof,
-  type VerifiedFixedUnorderedUpdatesProof,
-  type VerifiedFixedKeylessAppendProof,
-  type VerifiedFixedUnorderedUpdateProof,
+  type VerifiedOrderedOperationRange,
+  type VerifiedOrderedOperations,
+  type VerifiedRawOperationRange,
+  type VerifiedRawOperations,
+  type VerifiedFixedKeylessAppends,
+  type VerifiedFixedUnorderedUpdates,
+  type VerifiedFixedKeylessAppend,
+  type VerifiedFixedUnorderedUpdate,
   type OperationRangeContext,
   type OperationsContext,
   type OperationsTipContext,
@@ -82,16 +73,17 @@ export type {
   HashFamily,
   OrderedOperation,
   LocatedOrderedOperation,
-  VerifiedOperationMultiProof,
+  VerifiedOrderedOperationRange,
+  VerifiedOrderedOperations,
   LocatedRawOperation,
-  VerifiedRawOperationRangeProof,
-  VerifiedRawOperationsProof,
+  VerifiedRawOperationRange,
+  VerifiedRawOperations,
+  FixedKeylessAppend,
+  VerifiedFixedKeylessAppends,
+  FixedUnorderedUpdate,
+  VerifiedFixedUnorderedUpdates,
   VerifiedFixedKeylessAppend,
-  VerifiedFixedKeylessAppendsProof,
   VerifiedFixedUnorderedUpdate,
-  VerifiedFixedUnorderedUpdatesProof,
-  VerifiedFixedKeylessAppendProof,
-  VerifiedFixedUnorderedUpdateProof,
 } from './verification.js';
 
 export interface OperationRangeRequest extends OperationRangeContext {
@@ -106,72 +98,83 @@ export interface OperationsTipRequest extends OperationsTipContext {
   minSequenceNumber?: bigint;
 }
 
-export interface DecodedOperationMultiProof {
-  /**
-   * The root decoded from a subscribe proof. When the proof includes an
-   * ops-root witness this is the current/global root reconstructed from that
-   * witness; otherwise it is the embedded operation-log root. Callers must
-   * compare this value against their trusted root for the frame tip.
-   */
+export interface VerifiedCurrentOperationRange {
+  /** The trusted root supplied to verification. */
   root: Uint8Array;
   operations: LocatedOrderedOperation[];
   proofSizeBytes: number;
 }
 
-export interface VerifiedCurrentOperationRangeProof {
-  operations: LocatedOrderedOperation[];
-  proofSizeBytes: number;
-}
-
-export interface VerifiedCurrentKeyValue {
+export interface VerifiedKeyValue {
+  /** The trusted root supplied to verification. */
+  root: Uint8Array;
   location: bigint;
   operation: OrderedOperation;
-}
-
-export interface VerifiedCurrentKeyValueProof extends VerifiedCurrentKeyValue {
   proofSizeBytes: number;
 }
 
-export type VerifiedCurrentKeyLookupResult =
-  | ({
+export type VerifiedKeyLookup =
+  | {
       type: 'hit';
+      root: Uint8Array;
       key: Uint8Array;
-    } & VerifiedCurrentKeyValue)
+      location: bigint;
+      operation: OrderedOperation;
+    }
   | {
       type: 'miss';
+      root: Uint8Array;
       key: Uint8Array;
     };
 
-export interface VerifiedCurrentKeyLookupProof {
-  results: VerifiedCurrentKeyLookupResult[];
+export interface VerifiedKeyLookups {
+  results: VerifiedKeyLookup[];
   proofSizeBytes: number;
 }
 
-export interface VerifiedCurrentKeyRangeEntry {
+export interface VerifiedKeyRangeEntry {
   key: Uint8Array;
   location: bigint;
   operation: OrderedOperation;
 }
 
-export interface VerifiedCurrentKeyRangeProof {
-  entries: VerifiedCurrentKeyRangeEntry[];
+export interface VerifiedKeyRange {
+  /** The trusted root supplied to verification, also when `entries` is empty. */
+  root: Uint8Array;
+  entries: VerifiedKeyRangeEntry[];
   nextStartKey: Uint8Array | null;
   proofSizeBytes: number;
 }
 
-export interface OrderedSubscribeProof {
+/**
+ * One subscription frame. Its operations are decoded and internally consistent
+ * but not yet checked against a trusted root. Compare `root` with the trusted
+ * root for `tip` before using them. `root` is decoded from the frame's proof.
+ * When the proof includes an ops-root witness, it is the current root
+ * reconstructed from that witness. Otherwise it is the embedded operation-log
+ * root.
+ */
+export interface OrderedSubscribeFrame {
   resumeSequenceNumber: bigint;
   tip: bigint;
-  proof: DecodedOperationMultiProof;
+  root: Uint8Array;
+  operations: LocatedOrderedOperation[];
+  proofSizeBytes: number;
 }
 
-export type QmdbOrderedClientOptions = SdkClientOptions & {
+/**
+ * The qmdb clients always use binary protobuf and ignore `useBinaryFormat`.
+ * They hand each proof to wasm as the bytes that arrived, which JSON can't
+ * carry.
+ */
+export type QmdbOrderedClientOptions = StoreClientOptions & {
   merkleFamily?: MerkleFamily;
   hashFamily?: HashFamily;
   currentChunkSize?: number;
 };
 
-export type QmdbLogClientOptions = SdkClientOptions & {
+/** Always uses binary protobuf, like {@link QmdbOrderedClientOptions}. */
+export type QmdbLogClientOptions = StoreClientOptions & {
   merkleFamily?: MerkleFamily;
   hashFamily?: HashFamily;
 };
@@ -233,8 +236,37 @@ export function matchRegex(regex: string): Filter {
   });
 }
 
+function binaryTransport(baseUrl: string, options: StoreClientOptions) {
+  return createTransport(baseUrl, { ...options, useBinaryFormat: true });
+}
+
+/**
+ * A proof arrives as one entry per occurrence of its field. Protobuf merges the
+ * occurrences into one message, which is the same as parsing their bytes joined
+ * (see `proof-bytes.ts`), so this joins them. A missing proof has no entries. No
+ * real proof encodes to zero bytes, because every proof message carries a
+ * non-empty inner `proof` field.
+ */
+function requireProof(parts: Uint8Array[], rpc: string): Uint8Array {
+  const proof = parts.length === 1 ? parts[0] : joinBytes(parts);
+  if (proof.length === 0) {
+    throw new Error(`qmdb ${rpc} response missing proof`);
+  }
+  return proof;
+}
+
+function joinBytes(parts: Uint8Array[]): Uint8Array {
+  const joined = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  return joined;
+}
+
 async function operationRangeProofBytes(
-  operationLog: ConnectClient<typeof OperationLogService>,
+  operationLog: ConnectClient<typeof ProofBytesOperationLogService>,
   request: OperationRangeRequest,
   options?: CallOptions,
 ): Promise<Uint8Array> {
@@ -242,14 +274,11 @@ async function operationRangeProofBytes(
     create(GetOperationRangeRequestSchema, request),
     options,
   );
-  if (!response.proof) {
-    throw new Error('qmdb getOperationRange response missing proof');
-  }
-  return toBinary(OperationRangeProofSchema, response.proof);
+  return requireProof(response.proof, 'getOperationRange');
 }
 
 async function operationsProofBytes(
-  operationLog: ConnectClient<typeof OperationLogService>,
+  operationLog: ConnectClient<typeof ProofBytesOperationLogService>,
   request: OperationsRequest,
   options?: CallOptions,
 ): Promise<Uint8Array> {
@@ -261,14 +290,11 @@ async function operationsProofBytes(
     }),
     options,
   );
-  if (!response.proof) {
-    throw new Error('qmdb getOperations response missing proof');
-  }
-  return toBinary(OperationMultiProofSchema, response.proof);
+  return requireProof(response.proof, 'getOperations');
 }
 
 export class QmdbLogClient {
-  private readonly operationLog: ConnectClient<typeof OperationLogService>;
+  private readonly operationLog: ConnectClient<typeof ProofBytesOperationLogService>;
   private readonly verifier: QmdbProofVerifier;
 
   constructor(baseUrl: string, options: QmdbLogClientOptions = {}) {
@@ -279,23 +305,23 @@ export class QmdbLogClient {
     } = options;
     this.verifier = new QmdbProofVerifier({ merkleFamily, hashFamily });
     this.operationLog = createClient(
-      OperationLogService,
-      createTransport(baseUrl, transportOptions),
+      ProofBytesOperationLogService,
+      binaryTransport(baseUrl, transportOptions),
     );
   }
 
-  async getOperationRange(
+  async operationRange(
     request: OperationRangeRequest,
     expectedRoot: BytesLike,
     options?: CallOptions,
-  ): Promise<VerifiedRawOperationRangeProof> {
+  ): Promise<VerifiedRawOperationRange> {
     assertOperationWindow(request);
     assertOptionalMinSequenceNumber(request.minSequenceNumber);
     const [, proofBytes] = await Promise.all([
       initQmdbWasm(),
       operationRangeProofBytes(this.operationLog, request, options),
     ]);
-    return this.verifier.verifyOperationRange(proofBytes, request, expectedRoot);
+    return this.verifier.verifyRawOperationRange(proofBytes, request, expectedRoot);
   }
 
   async getFixedKeylessAppend(
@@ -304,7 +330,7 @@ export class QmdbLogClient {
     expectedLocation: bigint,
     expectedValue: BytesLike,
     options?: CallOptions,
-  ): Promise<VerifiedFixedKeylessAppendProof> {
+  ): Promise<VerifiedFixedKeylessAppend> {
     assertU64(expectedLocation, 'expectedLocation');
     assertOperationWindow(request);
     assertOptionalMinSequenceNumber(request.minSequenceNumber);
@@ -328,7 +354,7 @@ export class QmdbLogClient {
     expectedKey: BytesLike,
     valueSize: number,
     options?: CallOptions,
-  ): Promise<VerifiedFixedUnorderedUpdateProof> {
+  ): Promise<VerifiedFixedUnorderedUpdate> {
     assertU64(expectedLocation, 'expectedLocation');
     assertU32(valueSize, 'valueSize');
     assertOperationWindow(request);
@@ -348,11 +374,11 @@ export class QmdbLogClient {
   }
 
   /** Fetch and verify the raw operations at `request.locations` of one tip. */
-  async getOperations(
+  async operations(
     request: OperationsRequest,
     expectedRoot: BytesLike,
     options?: CallOptions,
-  ): Promise<VerifiedRawOperationsProof> {
+  ): Promise<VerifiedRawOperations> {
     assertOperationsRequestSize(request.locations.length);
     assertOperationLocations(request);
     assertOptionalMinSequenceNumber(request.minSequenceNumber);
@@ -360,16 +386,16 @@ export class QmdbLogClient {
       initQmdbWasm(),
       operationsProofBytes(this.operationLog, request, options),
     ]);
-    return this.verifier.verifyOperations(proofBytes, request, expectedRoot);
+    return this.verifier.verifyRawOperations(proofBytes, request, expectedRoot);
   }
 
   /** Verify that each expected value was appended at its location, in one proof. */
-  async getFixedKeylessAppendMany(
+  async getFixedKeylessAppends(
     request: OperationsTipRequest,
     expectedRoot: BytesLike,
     expected: readonly { location: bigint; value: BytesLike }[],
     options?: CallOptions,
-  ): Promise<VerifiedFixedKeylessAppendsProof> {
+  ): Promise<VerifiedFixedKeylessAppends> {
     assertOperationsRequestSize(expected.length);
     const { locations } = fixedOperationExpectations(
       expected.map(({ location, value }) => ({ location, bytes: toBytes(value) })),
@@ -382,7 +408,7 @@ export class QmdbLogClient {
       initQmdbWasm(),
       operationsProofBytes(this.operationLog, operations, options),
     ]);
-    return this.verifier.verifyFixedKeylessAppendMany(
+    return this.verifier.verifyFixedKeylessAppends(
       proofBytes,
       request,
       expectedRoot,
@@ -391,13 +417,13 @@ export class QmdbLogClient {
   }
 
   /** Verify that each expected key was updated at its location, in one proof. */
-  async getFixedUnorderedUpdateMany(
+  async getFixedUnorderedUpdates(
     request: OperationsTipRequest,
     expectedRoot: BytesLike,
     expected: readonly { location: bigint; key: BytesLike }[],
     valueSize: number,
     options?: CallOptions,
-  ): Promise<VerifiedFixedUnorderedUpdatesProof> {
+  ): Promise<VerifiedFixedUnorderedUpdates> {
     assertOperationsRequestSize(expected.length);
     assertU32(valueSize, 'valueSize');
     const { locations } = fixedOperationExpectations(
@@ -411,7 +437,7 @@ export class QmdbLogClient {
       initQmdbWasm(),
       operationsProofBytes(this.operationLog, operations, options),
     ]);
-    return this.verifier.verifyFixedUnorderedUpdateMany(
+    return this.verifier.verifyFixedUnorderedUpdates(
       proofBytes,
       request,
       expectedRoot,
@@ -422,10 +448,10 @@ export class QmdbLogClient {
 }
 
 export class QmdbOrderedClient {
-  private readonly lookup: ConnectClient<typeof KeyLookupService>;
-  private readonly orderedRange: ConnectClient<typeof OrderedKeyRangeService>;
-  private readonly operationLog: ConnectClient<typeof OperationLogService>;
-  private readonly currentOperation: ConnectClient<typeof CurrentOperationService>;
+  private readonly lookup: ConnectClient<typeof ProofBytesKeyLookupService>;
+  private readonly orderedRange: ConnectClient<typeof ProofBytesOrderedKeyRangeService>;
+  private readonly operationLog: ConnectClient<typeof ProofBytesOperationLogService>;
+  private readonly currentOperation: ConnectClient<typeof ProofBytesCurrentOperationService>;
   private readonly merkleFamily: MerkleFamily;
   private readonly hashFamily: HashFamily;
   private readonly currentChunkSize: number;
@@ -445,23 +471,23 @@ export class QmdbOrderedClient {
     this.hashFamily = hashFamily;
     this.currentChunkSize = currentChunkSize;
     this.verifier = new QmdbProofVerifier({ merkleFamily, hashFamily });
-    const transport = createTransport(baseUrl, transportOptions);
-    this.lookup = createClient(KeyLookupService, transport);
-    this.orderedRange = createClient(OrderedKeyRangeService, transport);
-    this.operationLog = createClient(OperationLogService, transport);
-    this.currentOperation = createClient(CurrentOperationService, transport);
+    const transport = binaryTransport(baseUrl, transportOptions);
+    this.lookup = createClient(ProofBytesKeyLookupService, transport);
+    this.orderedRange = createClient(ProofBytesOrderedKeyRangeService, transport);
+    this.operationLog = createClient(ProofBytesOperationLogService, transport);
+    this.currentOperation = createClient(ProofBytesCurrentOperationService, transport);
   }
 
   async get(
-    key: BytesLike,
-    tip: bigint,
+    request: { key: BytesLike; tip: bigint; minSequenceNumber?: bigint },
     expectedRoot: BytesLike,
-    minSequenceNumber?: bigint,
     options?: CallOptions,
-  ): Promise<VerifiedCurrentKeyValueProof> {
+  ): Promise<VerifiedKeyValue> {
+    const { tip, minSequenceNumber } = request;
+    assertU64(tip, 'tip');
     assertOptionalMinSequenceNumber(minSequenceNumber);
     await initQmdbWasm();
-    const requestedKey = encode_vec_key(toBytes(key));
+    const requestedKey = encode_vec_key(toBytes(request.key));
     const response = await this.lookup.get(
       create(GetRequestSchema, {
         key: requestedKey,
@@ -470,31 +496,28 @@ export class QmdbOrderedClient {
       }),
       options,
     );
-    if (!response.proof) {
-      throw new Error('qmdb get response missing proof');
-    }
-    const proofBytes = toBinary(CurrentKeyValueProofSchema, response.proof);
-    const verified = verify_current_key_value_proof(
+    const proofBytes = requireProof(response.proof, 'get');
+    const verified = verify_key_value_proof(
       proofBytes,
       toBytes(expectedRoot),
       this.merkleFamily,
       this.hashFamily,
       this.currentChunkSize,
       requestedKey,
-    ) as Omit<VerifiedCurrentKeyValueProof, 'proofSizeBytes'>;
+    ) as Omit<VerifiedKeyValue, 'proofSizeBytes'>;
     return { ...verified, proofSizeBytes: proofBytes.length };
   }
 
   async getMany(
-    keys: BytesLike[],
-    tip: bigint,
+    request: { keys: readonly BytesLike[]; tip: bigint; minSequenceNumber?: bigint },
     expectedRoot: BytesLike,
-    minSequenceNumber?: bigint,
     options?: CallOptions,
-  ): Promise<VerifiedCurrentKeyLookupProof> {
+  ): Promise<VerifiedKeyLookups> {
+    const { tip, minSequenceNumber } = request;
+    assertU64(tip, 'tip');
     assertOptionalMinSequenceNumber(minSequenceNumber);
     await initQmdbWasm();
-    const requestedKeys = keys.map((key) => encode_vec_key(toBytes(key)));
+    const requestedKeys = request.keys.map((key) => encode_vec_key(toBytes(key)));
     assertDistinctKeys(requestedKeys);
     const response = await this.lookup.getMany(
       create(GetManyRequestSchema, {
@@ -504,15 +527,16 @@ export class QmdbOrderedClient {
       }),
       options,
     );
-    const proofBytes = toBinary(GetManyResponseSchema, response);
-    const verified = verify_get_many_response(
+    // The results arrive as views into the response, so this is one flat copy.
+    const proofBytes = toBinary(ProofBytesKeyLookupService.method.getMany.output, response);
+    const verified = verify_key_lookup_proof(
       proofBytes,
       toBytes(expectedRoot),
       this.merkleFamily,
       this.hashFamily,
       this.currentChunkSize,
       requestedKeys,
-    ) as Omit<VerifiedCurrentKeyLookupProof, 'proofSizeBytes'>;
+    ) as Omit<VerifiedKeyLookups, 'proofSizeBytes'>;
     return { ...verified, proofSizeBytes: proofBytes.length };
   }
 
@@ -526,8 +550,9 @@ export class QmdbOrderedClient {
     },
     expectedRoot: BytesLike,
     options?: CallOptions,
-  ): Promise<VerifiedCurrentKeyRangeProof> {
+  ): Promise<VerifiedKeyRange> {
     assertU32(request.limit, 'limit', true);
+    assertU64(request.tip, 'tip');
     assertOptionalMinSequenceNumber(request.minSequenceNumber);
     await initQmdbWasm();
     const startKey = encode_vec_key(toBytes(request.startKey));
@@ -547,8 +572,9 @@ export class QmdbOrderedClient {
       }),
       options,
     );
-    const proofBytes = toBinary(GetRangeResponseSchema, response);
-    const verified = verify_get_range_response(
+    // As in getMany, the entries and start proof arrive as views, so this is one flat copy.
+    const proofBytes = toBinary(ProofBytesOrderedKeyRangeService.method.getRange.output, response);
+    const verified = verify_key_range_proof(
       proofBytes,
       toBytes(expectedRoot),
       this.merkleFamily,
@@ -558,7 +584,7 @@ export class QmdbOrderedClient {
       endKey ?? new Uint8Array(),
       endKey !== undefined,
       request.limit,
-    ) as Omit<VerifiedCurrentKeyRangeProof, 'proofSizeBytes'>;
+    ) as Omit<VerifiedKeyRange, 'proofSizeBytes'>;
     return { ...verified, proofSizeBytes: proofBytes.length };
   }
 
@@ -569,7 +595,7 @@ export class QmdbOrderedClient {
       sinceSequenceNumber?: bigint;
     },
     options?: CallOptions,
-  ): AsyncIterable<OrderedSubscribeProof> {
+  ): AsyncIterable<OrderedSubscribeFrame> {
     await initQmdbWasm();
     const stream = this.operationLog.subscribe(
       create(SubscribeRequestSchema, {
@@ -582,28 +608,25 @@ export class QmdbOrderedClient {
       options,
     );
     for await (const frame of stream) {
-      if (!frame.proof) {
-        throw new Error('qmdb subscribe response missing proof');
-      }
-      const proofBytes = toBinary(OperationMultiProofSchema, frame.proof);
-      const { tip, ...proof } = decode_operation_multi_proof_operations(
+      const proofBytes = requireProof(frame.proof, 'subscribe');
+      const decoded = decode_operation_multi_proof_operations(
         proofBytes,
         this.merkleFamily,
         this.hashFamily,
-      ) as Omit<DecodedOperationMultiProof, 'proofSizeBytes'> & { tip: bigint };
+      ) as Omit<OrderedSubscribeFrame, 'resumeSequenceNumber' | 'proofSizeBytes'>;
       yield {
         resumeSequenceNumber: frame.resumeSequenceNumber,
-        tip,
-        proof: { ...proof, proofSizeBytes: proofBytes.length },
+        ...decoded,
+        proofSizeBytes: proofBytes.length,
       };
     }
   }
 
-  async getOperationRange(
+  async operationRange(
     request: OperationRangeRequest,
     expectedRoot: BytesLike,
     options?: CallOptions,
-  ): Promise<VerifiedOperationMultiProof> {
+  ): Promise<VerifiedOrderedOperationRange> {
     assertOperationWindow(request);
     assertOptionalMinSequenceNumber(request.minSequenceNumber);
     const [, proofBytes] = await Promise.all([
@@ -613,11 +636,27 @@ export class QmdbOrderedClient {
     return this.verifier.verifyOrderedOperationRange(proofBytes, request, expectedRoot);
   }
 
-  async getCurrentOperationRange(
+  /** Fetch, verify, and decode the ordered operations at `request.locations` of one tip. */
+  async operations(
+    request: OperationsRequest,
+    expectedRoot: BytesLike,
+    options?: CallOptions,
+  ): Promise<VerifiedOrderedOperations> {
+    assertOperationsRequestSize(request.locations.length);
+    assertOperationLocations(request);
+    assertOptionalMinSequenceNumber(request.minSequenceNumber);
+    const [, proofBytes] = await Promise.all([
+      initQmdbWasm(),
+      operationsProofBytes(this.operationLog, request, options),
+    ]);
+    return this.verifier.verifyOrderedOperations(proofBytes, request, expectedRoot);
+  }
+
+  async currentOperationRange(
     request: OperationRangeRequest,
     expectedRoot: BytesLike,
     options?: CallOptions,
-  ): Promise<VerifiedCurrentOperationRangeProof> {
+  ): Promise<VerifiedCurrentOperationRange> {
     assertOperationWindow(request);
     assertOptionalMinSequenceNumber(request.minSequenceNumber);
     await initQmdbWasm();
@@ -625,10 +664,7 @@ export class QmdbOrderedClient {
       create(GetCurrentOperationRangeRequestSchema, request),
       options,
     );
-    if (!response.proof) {
-      throw new Error('qmdb getCurrentOperationRange response missing proof');
-    }
-    const proofBytes = toBinary(CurrentOperationRangeProofSchema, response.proof);
+    const proofBytes = requireProof(response.proof, 'getCurrentOperationRange');
     const verified = verify_current_operation_range_proof(
       proofBytes,
       toBytes(expectedRoot),
@@ -638,7 +674,7 @@ export class QmdbOrderedClient {
       request.tip,
       request.startLocation,
       request.maxLocations,
-    ) as Omit<VerifiedCurrentOperationRangeProof, 'proofSizeBytes'>;
+    ) as Omit<VerifiedCurrentOperationRange, 'proofSizeBytes'>;
     return { ...verified, proofSizeBytes: proofBytes.length };
   }
 }

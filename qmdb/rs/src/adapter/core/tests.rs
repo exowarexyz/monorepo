@@ -8,7 +8,7 @@ use commonware_storage::merkle::mmr;
 use commonware_utils::sequence::FixedBytes;
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport};
 use exoware_sdk::{
-    proto::PreferZstdHttpClient, PrefixedStoreClient, RetryConfig, StoreClient, StoreWriteBatch,
+    proto::PreferZstdHttpClient, RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -105,7 +105,7 @@ fn gated_session(
         .build()
         .unwrap();
     (
-        ReadSession::fixed(PrefixedStoreClient::empty(raw), None),
+        ReadSession::fixed(raw.unprefixed(), None),
         permits,
         starts,
         origin,
@@ -114,6 +114,52 @@ fn gated_session(
 
 fn assert_pending<T>(poll: std::task::Poll<T>) {
     assert!(poll.is_pending());
+}
+
+#[tokio::test]
+async fn get_many_at_rejects_an_overlong_key_before_fetching_operations() {
+    let (_server, url) = exoware_simulator::open_temp().await.unwrap();
+    let raw = StoreClient::new(&url);
+    let store = raw.prefixed(StoreKeyPrefix::new("p").unwrap());
+    let tip = Location::<mmr::Family>::new(5);
+    let mut batch = StoreWriteBatch::new();
+    crate::adapter::upload::stage_watermark(&store, tip, &mut batch).unwrap();
+    // An update row whose operation row is missing.
+    batch
+        .push(
+            &store,
+            &encode_update_key(b"a", tip).unwrap(),
+            b"".as_slice(),
+        )
+        .unwrap();
+    batch.commit(&raw).await.unwrap();
+    let client: Unordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Unordered::new(
+        store,
+        (
+            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_OPERATION_SIZE).into(), ()),
+        ),
+    );
+    // Alone, that key fails on its missing operation.
+    let err = client
+        .get_many_at(tip, &[b"a".to_vec()], None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, QmdbError::CorruptData(message) if message.contains("missing operation row"))
+    );
+
+    // The 243-byte key exceeds the key prefix limit only, and the 244-byte key the QMDB layout
+    // limit. Either fails the read before the earlier key's missing operation is found.
+    let keys = [b"a".to_vec(), vec![1; 243]];
+    let err = client.get_many_at(tip, &keys, None).await.unwrap_err();
+    assert!(matches!(err, QmdbError::Client(_)), "{err:?}");
+    let keys = [b"a".to_vec(), vec![1; 244]];
+    let err = client.get_many_at(tip, &keys, None).await.unwrap_err();
+    assert!(
+        matches!(err, QmdbError::SortableKeyTooLarge { .. }),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -130,7 +176,7 @@ async fn publication_cache_distinguishes_absent_from_zero_and_keeps_smaller_publ
         .retry_config(RetryConfig::disabled())
         .build()
         .unwrap();
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let session = ReadSession::fixed(store.clone(), None);
     let mut sequence = 0;
 
@@ -152,18 +198,23 @@ async fn publication_cache_distinguishes_absent_from_zero_and_keeps_smaller_publ
         let cache = PublicationCache::<mmr::Family>::default();
         for (requested, accepted) in [6, 0, 3, 5, 6].into_iter().zip(accepted) {
             calls.store(0, Ordering::SeqCst);
-            let watermark = Location::<mmr::Family>::new(requested);
-            let result = cache.require(&session, watermark).await;
+            let requested_tip = Location::<mmr::Family>::new(requested);
+            let result = cache.require(&session, requested_tip).await;
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(!accepted));
             if accepted {
                 let resolved = result.unwrap();
-                assert_eq!(resolved.location, watermark);
+                assert_eq!(resolved.tip, requested_tip);
                 assert_eq!(resolved.sequence_number, sequence);
+            } else if let Some(published) = published {
+                assert!(matches!(
+                    result,
+                    Err(QmdbError::WatermarkTooLow { tip, watermark })
+                        if tip == requested && watermark == published
+                ));
             } else {
                 assert!(matches!(
                     result,
-                    Err(QmdbError::WatermarkTooLow { requested: actual, available })
-                        if actual == requested && available == published.unwrap_or(0)
+                    Err(QmdbError::NoPublishedWatermark { tip }) if tip == requested
                 ));
             }
             assert_eq!(session.min_sequence_number(), None);
@@ -185,7 +236,7 @@ async fn publication_cache_coalesces_misses_and_refreshes_without_data_observati
         .retry_config(RetryConfig::disabled())
         .build()
         .unwrap();
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let cache = Arc::new(PublicationCache::<mmr::Family>::default());
     let first = Location::new(5);
     let second = Location::new(10);
@@ -204,7 +255,7 @@ async fn publication_cache_coalesces_misses_and_refreshes_without_data_observati
     });
     let mut observed_reads = 0;
     for (resolved, observed) in futures::future::join_all(readers).await {
-        assert_eq!(resolved.location, first);
+        assert_eq!(resolved.tip, first);
         assert_eq!(resolved.sequence_number, first_sequence);
         if let Some(sequence) = observed {
             assert_eq!(sequence, first_sequence);
@@ -233,7 +284,7 @@ async fn publication_cache_coalesces_misses_and_refreshes_without_data_observati
 
     let historical_session = ReadSession::fixed(store.clone(), None);
     let historical = cache.require(&historical_session, first).await.unwrap();
-    assert_eq!(historical.location, first);
+    assert_eq!(historical.tip, first);
     assert_eq!(historical.sequence_number, second_sequence);
     assert_eq!(historical_session.evaluated_sequence(), None);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -257,7 +308,7 @@ async fn publication_cache_coalesces_misses_and_refreshes_without_data_observati
     );
     let caller = ReadSession::fixed(store.clone(), Some(data_sequence));
     let resolved = cache.require(&caller, first).await.unwrap();
-    assert_eq!(resolved.location, first);
+    assert_eq!(resolved.tip, first);
     assert_eq!(resolved.sequence_number, second_sequence);
     assert_eq!(caller.evaluated_sequence(), None);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -307,7 +358,7 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
         .retry_config(RetryConfig::disabled())
         .build()
         .unwrap();
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let watermark = Location::<mmr::Family>::new(5);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&store, watermark, &mut batch).unwrap();
@@ -335,8 +386,8 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
 
     macro_rules! warm_resolver {
         ($client:expr) => {{
-            let result = $client.resolve_watermark(watermark, None).await.unwrap();
-            assert_eq!(result.location, watermark);
+            let result = $client.resolve_tip(watermark, None).await.unwrap();
+            assert_eq!(result.tip, watermark);
             assert_eq!(result.sequence_number, publication_sequence);
         }};
     }
@@ -356,14 +407,14 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
     macro_rules! check_resolver {
         ($client:expr) => {{
             let result = $client
-                .resolve_watermark(watermark, Some(caller_floor))
+                .resolve_tip(watermark, Some(caller_floor))
                 .await
                 .unwrap();
-            assert_eq!(result.location, watermark);
+            assert_eq!(result.tip, watermark);
             assert_eq!(result.sequence_number, publication_sequence);
 
-            let cached = $client.resolve_watermark(watermark, None).await.unwrap();
-            assert_eq!(cached.location, watermark);
+            let cached = $client.resolve_tip(watermark, None).await.unwrap();
+            assert_eq!(cached.tip, watermark);
             assert_eq!(cached.sequence_number, publication_sequence);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         }};
@@ -378,7 +429,7 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
 async fn publication_cache_hits_bypass_blocked_miss_and_refresh() {
     let (_server, url) = exoware_simulator::open_temp().await.unwrap();
     let raw = StoreClient::new(&url);
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let covered = Location::<mmr::Family>::new(5);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&store, covered, &mut batch).unwrap();
@@ -386,10 +437,7 @@ async fn publication_cache_hits_bypass_blocked_miss_and_refresh() {
 
     let (session, permits, mut starts, _) = gated_session(&url);
     let cache = PublicationCache::<mmr::Family>::default();
-    {
-        let _gate = cache.refresh_gate.lock().await;
-        cache.remember(Some(covered), sequence);
-    }
+    cache.remember(Some(covered), sequence);
 
     let miss = cache.require(&session, Location::new(10));
     tokio::pin!(miss);
@@ -408,8 +456,8 @@ async fn publication_cache_hits_bypass_blocked_miss_and_refresh() {
     assert!(matches!(
         miss.await,
         Err(QmdbError::WatermarkTooLow {
-            requested: 10,
-            available: 5
+            tip: 10,
+            watermark: 5
         })
     ));
 
@@ -434,7 +482,7 @@ async fn publication_cache_hits_bypass_blocked_miss_and_refresh() {
 async fn publication_cache_cancelled_lookup_releases_gate_and_waiter_retries() {
     let (_server, url) = exoware_simulator::open_temp().await.unwrap();
     let raw = StoreClient::new(&url);
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let watermark = Location::<mmr::Family>::new(5);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&store, watermark, &mut batch).unwrap();
@@ -461,31 +509,28 @@ async fn publication_cache_cancelled_lookup_releases_gate_and_waiter_retries() {
 #[tokio::test]
 async fn publication_cache_failed_lookup_preserves_evidence_and_allows_retry() {
     let (_bad_server, bad_url) = exoware_simulator::open_temp().await.unwrap();
-    let bad_raw = StoreClient::new(&bad_url);
-    let bad_store = PrefixedStoreClient::empty(bad_raw.clone());
+    let bad_client = StoreClient::new(&bad_url);
+    let bad_store = bad_client.unprefixed();
     let covered = Location::<mmr::Family>::new(5);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&bad_store, covered, &mut batch).unwrap();
-    let covered_sequence = batch.commit(&bad_raw).await.unwrap();
+    let covered_sequence = batch.commit(&bad_client).await.unwrap();
     let corrupt = WATERMARK_PREFIX.encode(&[255]).unwrap();
     let mut batch = StoreWriteBatch::new();
     batch.push(&bad_store, &corrupt, b"".as_slice()).unwrap();
-    batch.commit(&bad_raw).await.unwrap();
+    batch.commit(&bad_client).await.unwrap();
 
     let (_good_server, good_url) = exoware_simulator::open_temp().await.unwrap();
-    let good_raw = StoreClient::new(&good_url);
-    let good_store = PrefixedStoreClient::empty(good_raw.clone());
+    let good_client = StoreClient::new(&good_url);
+    let good_store = good_client.unprefixed();
     let requested = Location::<mmr::Family>::new(10);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&good_store, requested, &mut batch).unwrap();
-    let requested_sequence = batch.commit(&good_raw).await.unwrap();
+    let requested_sequence = batch.commit(&good_client).await.unwrap();
 
     let (session, permits, mut starts, origin) = gated_session(&bad_url);
     let cache = PublicationCache::<mmr::Family>::default();
-    {
-        let _gate = cache.refresh_gate.lock().await;
-        cache.remember(Some(covered), covered_sequence);
-    }
+    cache.remember(Some(covered), covered_sequence);
 
     let failed = cache.require(&session, requested);
     tokio::pin!(failed);
@@ -530,21 +575,21 @@ async fn publication_lookups_respect_sdk_retry_budget() {
             )
             .build()
             .unwrap();
-        let session = ReadSession::fixed(PrefixedStoreClient::empty(raw), Some(1));
+        let session = ReadSession::fixed(raw.unprefixed(), Some(1));
         let cache = PublicationCache::<mmr::Family>::default();
 
         let error = cache.refresh(&session).await.unwrap_err();
         assert!(matches!(error, QmdbError::Client(ref error)
             if error.rpc_code() == Some(connectrpc::ErrorCode::Aborted)));
         assert_eq!(calls.load(Ordering::SeqCst), attempts);
-        assert!(cache.published.load().is_none());
+        assert!(cache.published().is_none());
 
         calls.store(0, Ordering::SeqCst);
         let error = cache.require(&session, Location::new(0)).await.unwrap_err();
         assert!(matches!(error, QmdbError::Client(ref error)
             if error.rpc_code() == Some(connectrpc::ErrorCode::Aborted)));
         assert_eq!(calls.load(Ordering::SeqCst), attempts);
-        assert!(cache.published.load().is_none());
+        assert!(cache.published().is_none());
     }
 }
 
@@ -561,27 +606,58 @@ async fn publication_cache_observations_answer_requires_without_store_reads() {
             .require(&session, Location::new(watermark))
             .await
             .unwrap();
-        assert_eq!(published.location.as_u64(), watermark);
+        assert_eq!(published.tip.as_u64(), watermark);
         assert_eq!(published.sequence_number, sequence);
     }
     assert!(
         starts.try_recv().is_err(),
         "observed watermarks need no lookup"
     );
-
-    // A refresh in progress keeps its gate; the observation is skipped.
-    {
-        let _gate = cache.refresh_gate.lock().await;
-        cache.observe(Location::new(12), 60);
-    }
-    let published = cache.published.load();
-    assert_eq!(published.as_ref().unwrap().location.as_u64(), 8);
 }
 
 #[tokio::test]
-async fn publication_cache_keeps_sequence_paired_with_greatest_watermark() {
+async fn publication_cache_keeps_observations_made_during_a_lookup() {
+    let (_server, url) = exoware_simulator::open_temp().await.unwrap();
+    let raw = StoreClient::new(&url);
+    let store = raw.unprefixed();
+    let mut batch = StoreWriteBatch::new();
+    crate::adapter::upload::stage_watermark(&store, Location::<mmr::Family>::new(5), &mut batch)
+        .unwrap();
+    batch.commit(&raw).await.unwrap();
+
+    let (session, permits, mut starts, _) = gated_session(&url);
     let cache = PublicationCache::<mmr::Family>::default();
-    let _gate = cache.refresh_gate.lock().await;
+
+    // The lookup holds the gate while it waits for a permit.
+    let refresh = cache.refresh(&session);
+    tokio::pin!(refresh);
+    assert_pending(futures::poll!(&mut refresh));
+    assert_eq!(starts.try_recv().unwrap(), 1);
+
+    // An observation made meanwhile lands, and a require for it is answered
+    // without waiting for the lookup.
+    cache.observe(Location::new(12), 60);
+    let hit = cache.require(&session, Location::new(12));
+    tokio::pin!(hit);
+    let hit = futures::poll!(&mut hit);
+    assert_eq!(
+        hit.map(|result| result.unwrap().sequence_number),
+        std::task::Poll::Ready(60)
+    );
+
+    // The lookup finds only watermark 5, which doesn't replace the newer
+    // observation.
+    permits.add_permits(1);
+    assert_eq!(refresh.await.unwrap(), Some(Location::new(12)));
+    let published = cache.published().unwrap();
+    assert_eq!(published.tip.as_u64(), 12);
+    assert_eq!(published.sequence_number, 60);
+    assert!(starts.try_recv().is_err(), "only one lookup ran");
+}
+
+#[test]
+fn publication_cache_keeps_sequence_paired_with_greatest_watermark() {
+    let cache = PublicationCache::<mmr::Family>::default();
     for (location, sequence, expected_location, expected_sequence) in [
         (Some(5), 100, 5, 100),
         (Some(3), 200, 5, 100),
@@ -591,9 +667,8 @@ async fn publication_cache_keeps_sequence_paired_with_greatest_watermark() {
         (Some(8), 110, 8, 110),
     ] {
         cache.remember(location.map(Location::new), sequence);
-        let published = cache.published.load();
-        let known = published.as_ref().unwrap();
-        assert_eq!(known.location.as_u64(), expected_location);
+        let known = cache.published().unwrap();
+        assert_eq!(known.tip.as_u64(), expected_location);
         assert_eq!(known.sequence_number, expected_sequence);
     }
 }
@@ -610,7 +685,7 @@ async fn publication_cache_refresh_preserves_evidence_on_lagging_and_empty_repli
         (&empty_url, None, 4),
     ] {
         let raw = StoreClient::new(url);
-        let store = PrefixedStoreClient::empty(raw.clone());
+        let store = raw.unprefixed();
         let mut batch = StoreWriteBatch::new();
         if let Some(watermark) = watermark {
             crate::adapter::upload::stage_watermark(
@@ -644,7 +719,7 @@ async fn publication_cache_refresh_preserves_evidence_on_lagging_and_empty_repli
         .retry_config(RetryConfig::disabled())
         .build()
         .unwrap();
-    let session = ReadSession::fixed(PrefixedStoreClient::empty(raw), None);
+    let session = ReadSession::fixed(raw.unprefixed(), None);
     let cache = PublicationCache::<mmr::Family>::default();
     let watermark = Location::new(5);
     assert_eq!(cache.refresh(&session).await.unwrap(), Some(watermark));
@@ -665,15 +740,15 @@ async fn publication_cache_refresh_preserves_evidence_on_lagging_and_empty_repli
         assert!(matches!(
             cache.require(&session, Location::new(10)).await,
             Err(QmdbError::WatermarkTooLow {
-                requested: 10,
-                available: 5
+                tip: 10,
+                watermark: 5
             })
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     let raw = StoreClient::new(&new_url);
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&store, Location::<mmr::Family>::new(10), &mut batch)
         .unwrap();

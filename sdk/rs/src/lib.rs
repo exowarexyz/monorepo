@@ -6,8 +6,9 @@
 //! ## Errors
 //!
 //! RPC failures surface as [`ClientError::Rpc`] carrying a native [`ConnectError`]. Use
-//! [`ClientError::decoded_rpc_error`] or [`StoreClient::decode_error_details`] to unpack
-//! protobuf `google.rpc` details (and `store.query.v1.Detail` on query RPC errors), not string parsing.
+//! [`ClientError::decoded_rpc_error`] (or [`decode_connect_error`] on a bare [`ConnectError`]) to
+//! unpack protobuf `google.rpc` details (and `store.query.v1.Detail` on query RPC errors), not
+//! string parsing.
 //! Idempotent reads honor `google.rpc.RetryInfo` when deciding backoff (see `retry_delay_for_error`).
 
 mod credential;
@@ -28,20 +29,19 @@ pub use keys::{Key, KeyMut, KeyValidationError, Prefix, PrefixError, Value, MAX_
 pub use proto::*;
 extern crate self as exoware_proto;
 
-use crate::proto::transport::{
-    BalancedHttp2Config as ProtoBalancedHttp2Config,
-    BalancedHttp2Transport as ProtoBalancedHttp2Transport,
-    ErasedClientTransport as ProtoErasedClientTransport,
-    ErasedResponseBody as ProtoErasedResponseBody,
+use crate::proto::{
+    transport::{
+        BalancedHttp2Config as ProtoBalancedHttp2Config,
+        BalancedHttp2Transport as ProtoBalancedHttp2Transport,
+        ErasedClientTransport as ProtoErasedClientTransport,
+        ErasedResponseBody as ProtoErasedResponseBody,
+    },
+    zstd_codec::ZstdCodec,
 };
 use bytes::Bytes;
-use connectrpc::{
-    client::{ClientConfig, ServerStream as ConnectServerStream},
-    compression::ZstdProvider,
-};
+use connectrpc::client::{ClientConfig, ServerStream as ConnectServerStream};
 pub use connectrpc::{ConnectError, ErrorCode};
 use credential::{client_error_from_connect, ApiKey, Credential, UnusableEnvKey};
-use crossbeam_utils::atomic::AtomicCell;
 use exoware_proto::{
     connect_compression_registry as proto_connect_compression_registry,
     decode_connect_error as proto_decode_connect_error,
@@ -54,13 +54,15 @@ use exoware_proto::{
         prune::v1::PruneRequest as ProtoPruneRequest,
         query::v1::{
             GetManyRequest as ProtoGetManyRequest, GetRequest as ProtoGetRequest,
-            RangeRequest as ProtoRangeRequest, ReduceRequest as ProtoWireReduceRequest,
+            RangeManyRange as ProtoRangeManyRange, RangeManyRequest as ProtoRangeManyRequest,
+            RangeRequest as ProtoRangeRequest, ReduceManyRange as ProtoReduceManyRange,
+            ReduceManyRequest as ProtoReduceManyRequest, ReduceRequest as ProtoWireReduceRequest,
         },
     },
     to_domain_reduce_response as proto_to_domain_reduce_response,
     to_proto_reduce_params as proto_to_proto_reduce_params,
     PreferZstdHttpClient as ProtoPreferZstdHttpClient,
-    RangeReduceRequest as DomainRangeReduceRequest,
+    RangeReduceParams as DomainRangeReduceParams,
 };
 use futures::{future::BoxFuture, stream::BoxStream, StreamExt};
 use keys::is_valid_key_size;
@@ -71,7 +73,14 @@ use limits::{
 };
 use rand::RngExt as _;
 use rustls_platform_verifier::ConfigVerifierExt;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 const DEFAULT_RETRY_MAX_ATTEMPTS: usize = 3;
 const DEFAULT_RETRY_INITIAL_BACKOFF_MS: u64 = 100;
@@ -139,7 +148,7 @@ pub enum ConnectRequestCompression {
 }
 
 impl ConnectRequestCompression {
-    fn wire_name(self) -> Option<&'static str> {
+    const fn wire_name(self) -> Option<&'static str> {
         match self {
             Self::None => None,
             Self::Zstd { .. } => Some("zstd"),
@@ -148,7 +157,7 @@ impl ConnectRequestCompression {
 }
 
 /// Store client defaults: [`connect_compression_registry`] for codecs;
-/// [`PreferZstdHttpClient`] sets `Accept-Encoding: zstd, gzip` on responses.
+/// [`PreferZstdHttpClient`] reorders the request's accepted encodings to `zstd, gzip`.
 ///
 /// Request body compression uses [`ConnectRequestCompression`] (default none);
 /// connectrpc only supports one request encoding per config (see
@@ -160,7 +169,7 @@ fn store_connect_client_config(
 ) -> ClientConfig {
     let mut compression = proto_connect_compression_registry();
     if let ConnectRequestCompression::Zstd { level } = request_compression {
-        compression = compression.register(ZstdProvider::with_level(level));
+        compression = compression.register(ZstdCodec::with_level(level));
     }
 
     let config = ClientConfig::new(base_uri)
@@ -246,8 +255,12 @@ pub enum StoreKeyPrefixError {
 /// The prefix prepends a fixed byte string to each physical Store key and
 /// stores the caller's logical key in the remaining bytes. QMDB, SQL, and
 /// other higher-level instances continue to build their own logical keys as
-/// before; a prefixed [`StoreClient`] maps those keys on the wire and maps
+/// before. A [`PrefixedStoreClient`] maps those keys on the wire and maps
 /// returned keys back before callers see them.
+///
+/// It wraps the general key codec [`Prefix`] to add what a Store client
+/// needs: logical range encoding, next-key search, selector scoping, and
+/// [`StoreKeyPrefixError`] failures.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StoreKeyPrefix {
     inner: Prefix,
@@ -265,13 +278,13 @@ impl StoreKeyPrefix {
     /// un-namespaced.
     pub const fn identity() -> Self {
         Self {
-            inner: Prefix::empty(),
+            inner: Prefix::identity(),
         }
     }
 
     /// The raw prefix bytes.
     #[inline]
-    pub fn prefix(&self) -> &Bytes {
+    pub const fn prefix(&self) -> &Bytes {
         self.inner.as_bytes()
     }
 
@@ -284,7 +297,7 @@ impl StoreKeyPrefix {
 
     /// Maximum logical key bytes available under this prefix.
     #[inline]
-    pub fn max_logical_key_len(&self) -> usize {
+    pub const fn max_logical_key_len(&self) -> usize {
         self.inner.max_payload_len()
     }
 
@@ -344,8 +357,8 @@ impl StoreKeyPrefix {
 }
 
 /// A physical [`StoreClient`] paired with a [`StoreKeyPrefix`] that namespaces
-/// every key on the wire. The prefix can be the zero-width
-/// [`StoreKeyPrefix::identity`], representing the un-namespaced case.
+/// every key on the wire. Build one with [`StoreClient::prefixed`], or with
+/// [`StoreClient::unprefixed`] for the zero-width [`StoreKeyPrefix::identity`].
 #[derive(Clone, Debug)]
 pub struct PrefixedStoreClient {
     client: StoreClient,
@@ -353,25 +366,18 @@ pub struct PrefixedStoreClient {
 }
 
 impl PrefixedStoreClient {
-    /// Pair a physical client with an explicit namespace prefix.
-    pub fn new(client: StoreClient, prefix: StoreKeyPrefix) -> Self {
+    const fn new(client: StoreClient, prefix: StoreKeyPrefix) -> Self {
         Self { client, prefix }
     }
 
-    /// Pair a physical client with the zero-width [`StoreKeyPrefix::identity`],
-    /// so keys pass through untranslated.
-    pub fn empty(client: StoreClient) -> Self {
-        Self::new(client, StoreKeyPrefix::identity())
-    }
-
     /// The configured key prefix.
-    pub fn key_prefix(&self) -> &StoreKeyPrefix {
+    pub const fn key_prefix(&self) -> &StoreKeyPrefix {
         &self.prefix
     }
 
     /// Borrow the underlying physical transport. Operations performed directly
     /// on it are *not* namespaced; prefer the methods on this type.
-    pub fn client(&self) -> &StoreClient {
+    pub const fn client(&self) -> &StoreClient {
         &self.client
     }
 
@@ -425,39 +431,39 @@ impl PrefixedStoreClient {
         })
     }
 
-    fn prefix_reduce_request(
+    fn prefix_reduce_params(
         &self,
-        request: &DomainRangeReduceRequest,
-    ) -> Result<DomainRangeReduceRequest, ClientError> {
-        let mut request = request.clone();
-        shift_reduce_request_key_offsets(self.prefix.prefix().len(), &mut request)?;
-        Ok(request)
+        params: &DomainRangeReduceParams,
+    ) -> Result<DomainRangeReduceParams, ClientError> {
+        let mut params = params.clone();
+        shift_reduce_params_key_offsets(self.prefix.prefix().len(), &mut params)?;
+        Ok(params)
     }
 
     // --- service-grouped accessors -------------------------------------------
 
     /// Typed access to the `log.ingest.v1` service.
-    pub fn ingest(&self) -> Ingest<'_> {
+    pub const fn ingest(&self) -> Ingest<'_> {
         Ingest { c: self }
     }
 
     /// Typed access to the `store.query.v1` service.
-    pub fn query(&self) -> Query<'_> {
+    pub const fn query(&self) -> Query<'_> {
         Query { c: self }
     }
 
     /// Typed access to the `store.prune.v1` service.
-    pub fn prune(&self) -> Prune<'_> {
+    pub const fn prune(&self) -> Prune<'_> {
         Prune { c: self }
     }
 
     /// Typed access to the `log.retention.v1` service.
-    pub fn retention(&self) -> Retention<'_> {
+    pub const fn retention(&self) -> Retention<'_> {
         Retention { c: self }
     }
 
     /// Typed access to the `log.stream.v1` service.
-    pub fn stream(&self) -> Stream<'_> {
+    pub const fn stream(&self) -> Stream<'_> {
         Stream { c: self }
     }
 
@@ -466,9 +472,9 @@ impl PrefixedStoreClient {
         ReadSession::monotonic(self.clone(), None)
     }
 
-    /// Create a monotonic read session whose read floor starts at `sequence`.
-    pub fn create_session_with_sequence(&self, sequence: u64) -> ReadSession {
-        ReadSession::monotonic(self.clone(), Some(sequence))
+    /// Create a monotonic read session whose read floor starts at `min_sequence_number`.
+    pub fn create_session_with_min_sequence_number(&self, min_sequence_number: u64) -> ReadSession {
+        ReadSession::monotonic(self.clone(), Some(min_sequence_number))
     }
 
     // --- writes --------------------------------------------------------------
@@ -521,7 +527,7 @@ impl PrefixedStoreClient {
     pub(crate) async fn get_many(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: usize,
     ) -> Result<GetManyStream, ClientError> {
         self.get_many_internal(keys, batch_size, None, None).await
     }
@@ -529,7 +535,7 @@ impl PrefixedStoreClient {
     pub(crate) async fn get_many_with_min_sequence_number(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: usize,
         min_sequence_number: u64,
     ) -> Result<GetManyStream, ClientError> {
         self.get_many_internal(keys, batch_size, Some(min_sequence_number), None)
@@ -539,22 +545,15 @@ impl PrefixedStoreClient {
     pub(crate) async fn get_many_internal(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: usize,
         min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
     ) -> Result<GetManyStream, ClientError> {
         let mut proto_keys: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
         for key in keys {
-            let encoded = self.encode_store_key(key)?;
-            if !is_valid_key_size(encoded.len()) {
-                return Err(ClientError::WireFormat(format!(
-                    "key length {} is outside valid store key range ({}..={})",
-                    encoded.len(),
-                    keys::MIN_KEY_LEN,
-                    MAX_KEY_LEN
-                )));
-            }
-            proto_keys.push(encoded.to_vec());
+            // `encode_store_key` already rejects keys over `MAX_KEY_LEN`, and
+            // `MIN_KEY_LEN` is 0, so the encoded key is a valid size.
+            proto_keys.push(self.encode_store_key(key)?.to_vec());
         }
         let mut stream = self
             .client
@@ -566,6 +565,77 @@ impl PrefixedStoreClient {
             )
             .await?;
         stream.key_prefix = Some(self.prefix.clone());
+        Ok(stream)
+    }
+
+    /// Opens a `RangeMany` stream over `ranges`, with keys under this client's prefix. Opening
+    /// the stream and reading its first frame are retried.
+    pub(crate) async fn range_many_internal(
+        &self,
+        ranges: &[RangeManyRange],
+        batch_size: usize,
+        options: QueryStreamReadOptions,
+    ) -> Result<RangeManyStream, ClientError> {
+        if !(1..=limits::MAX_RANGE_MANY_RANGES).contains(&ranges.len()) {
+            return Err(ClientError::WireFormat(format!(
+                "range_many needs between 1 and {} ranges, got {}",
+                limits::MAX_RANGE_MANY_RANGES,
+                ranges.len()
+            )));
+        }
+        if batch_size == 0 {
+            return Err(ClientError::WireFormat(
+                "batch_size must be positive".to_string(),
+            ));
+        }
+        let config = self
+            .client
+            .streaming_client_config(self.client.query_uri.clone());
+        let client = QueryServiceClient::new(self.client.connect_http.clone(), config);
+        let mut physical = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let (start, end) = self.encode_store_range(&range.start, &range.end)?;
+            physical.push(ProtoRangeManyRange {
+                start,
+                end,
+                limit: (range.limit != usize::MAX)
+                    .then(|| u32::try_from(range.limit).unwrap_or(u32::MAX)),
+                mode: range.mode.to_proto().into(),
+                ..Default::default()
+            });
+        }
+        let request = ProtoRangeManyRequest {
+            ranges: physical,
+            min_sequence_number: options.min_sequence_number,
+            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
+        let (mut stream, first) = self
+            .client
+            .send_with_retry(|| {
+                self.client.with_streaming_timeout(async {
+                    let response = client.range_many(request.clone()).await?;
+                    let mut stream = RangeManyStream::from_connect_stream(
+                        response,
+                        ranges,
+                        options.min_sequence_number,
+                        options.observed_sequence.clone(),
+                        self.prefix.clone(),
+                        self.client.credential,
+                    );
+                    // Every range reports, so a response with no frames is a failed attempt.
+                    let first = stream.read_frame().await?.ok_or_else(|| {
+                        ConnectError::new(
+                            ErrorCode::Internal,
+                            "range_many stream returned no frames",
+                        )
+                    })?;
+                    Ok((stream, first))
+                })
+            })
+            .await?;
+        // Check the first frame outside the retry, since a malformed frame is not retried.
+        stream.pending = Some(stream.accept_frame(first)?);
         Ok(stream)
     }
 
@@ -739,13 +809,52 @@ impl PrefixedStoreClient {
         &self,
         start: &Key,
         end: &Key,
-        request: &DomainRangeReduceRequest,
+        params: &DomainRangeReduceParams,
         options: QueryStreamReadOptions,
     ) -> Result<ReduceStream, ClientError> {
         let (start, end) = self.encode_store_range(start, end)?;
-        let request = self.prefix_reduce_request(request)?;
+        let params = self.prefix_reduce_params(params)?;
         self.client
-            .range_reduce_stream_internal(&start, &end, &request, options)
+            .range_reduce_stream_internal(&start, &end, params, options)
+            .await
+    }
+
+    /// Opens a `ReduceMany` stream over `ranges`, with keys and params under this client's
+    /// prefix.
+    pub(crate) async fn range_reduce_many_stream_internal(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceManyRange],
+        options: QueryStreamReadOptions,
+    ) -> Result<ReduceManyStream, ClientError> {
+        let shapes = reduce_many_shapes(params, ranges)?;
+        let request = ProtoReduceManyRequest {
+            params: params
+                .iter()
+                .map(|params| {
+                    Ok(proto_to_proto_reduce_params(
+                        self.prefix_reduce_params(params)?,
+                    ))
+                })
+                .collect::<Result<_, ClientError>>()?,
+            ranges: ranges
+                .iter()
+                .map(|range| {
+                    let (start, end) = self.encode_store_range(&range.start, &range.end)?;
+                    Ok(ProtoReduceManyRange {
+                        start,
+                        end,
+                        // `reduce_many_shapes` checked the index. The server allows no more
+                        // params than ranges.
+                        params_index: range.params_index as u32,
+                        ..Default::default()
+                    })
+                })
+                .collect::<Result<_, ClientError>>()?,
+            ..Default::default()
+        };
+        self.client
+            .range_reduce_many_stream_internal(request, shapes, options)
             .await
     }
 
@@ -780,12 +889,14 @@ impl PrefixedStoreClient {
         };
         let mut out = Vec::with_capacity(owned.entries.len());
         for entry in owned.entries {
-            let key = Bytes::from(entry.key);
-            if !self.prefix.matches(&key) {
-                continue;
-            }
+            let key = match self.prefix.decode_key(&Bytes::from(entry.key)) {
+                Ok(key) => key,
+                // Keys outside this prefix belong to other namespaces.
+                Err(StoreKeyPrefixError::PrefixMismatch) => continue,
+                Err(err) => return Err(err.into()),
+            };
             out.push(StoreBatchEntry {
-                key: self.decode_store_key(&key)?,
+                key,
                 value: entry.value,
             });
         }
@@ -808,9 +919,9 @@ impl PrefixedStoreClient {
 /// Returns the sole scalar frame after validating its shape and consuming the final status.
 pub async fn scalar_reduce_response(
     mut stream: ReduceStream,
-    request: &DomainRangeReduceRequest,
+    params: &DomainRangeReduceParams,
 ) -> Result<connectrpc::StreamMessage<proto_query::ReduceResponse>, ClientError> {
-    if !request.group_by.is_empty() {
+    if !params.group_by.is_empty() {
         return Err(ClientError::WireFormat(
             "grouped reductions require range_reduce_stream".to_string(),
         ));
@@ -819,7 +930,7 @@ pub async fn scalar_reduce_response(
         ClientError::WireFormat("scalar reduction stream returned no results".to_string())
     })?;
     let view = response.view();
-    if !view.groups.is_empty() || view.results.len() != request.reducers.len() {
+    if !view.groups.is_empty() || view.results.len() != params.reducers.len() {
         return Err(ClientError::WireFormat(
             "scalar reduction returned an invalid result shape".to_string(),
         ));
@@ -834,9 +945,9 @@ pub async fn scalar_reduce_response(
 
 async fn scalar_reduce_results(
     stream: ReduceStream,
-    request: &DomainRangeReduceRequest,
+    params: &DomainRangeReduceParams,
 ) -> Result<Vec<Option<KvReducedValue>>, ClientError> {
-    let response = scalar_reduce_response(stream, request).await?;
+    let response = scalar_reduce_response(stream, params).await?;
     let decoded =
         proto_to_domain_reduce_response(response.view()).map_err(ClientError::WireFormat)?;
     Ok(decoded
@@ -849,7 +960,7 @@ async fn scalar_reduce_results(
 /// A physical Store write batch assembled from one or more logical clients.
 ///
 /// Use [`Self::push`] with the specific prefixed client that produced each
-/// logical key, then [`Self::commit`] once to submit all rows in one atomic
+/// logical key, then [`Self::commit`] once to submit all entries in one atomic
 /// Store `Put`.
 #[derive(Clone, Debug, Default)]
 pub struct StoreWriteBatch {
@@ -860,8 +971,8 @@ pub struct StoreWriteBatch {
 /// A batch cannot be split under the supplied limits.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum SplitError {
-    #[error("max_rows must be greater than zero")]
-    ZeroRows,
+    #[error("max_entries must be greater than zero")]
+    ZeroEntries,
     #[error("max_encoded_bytes must be greater than zero")]
     ZeroEncodedBytes,
     #[error(
@@ -879,16 +990,16 @@ impl StoreWriteBatch {
         Self::default()
     }
 
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.entries.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Exact uncompressed protobuf `PutRequest` size, including physical key prefixes.
-    pub fn encoded_len(&self) -> usize {
+    pub const fn encoded_len(&self) -> usize {
         self.encoded_len
     }
 
@@ -901,18 +1012,18 @@ impl StoreWriteBatch {
         self.entries.reserve(additional);
     }
 
-    /// Stage a logical row under `client`'s namespace.
+    /// Stage a logical entry under `store`'s namespace.
     ///
-    /// The key is encoded as it is staged, so rows from several namespaces
-    /// can share one batch. [`Self::commit`] writes the encoded rows
+    /// The key is encoded as it is staged, so entries from several namespaces
+    /// can share one batch. [`Self::commit`] writes the encoded entries
     /// verbatim through the physical client.
     pub fn push(
         &mut self,
-        client: &PrefixedStoreClient,
+        store: &PrefixedStoreClient,
         key: &Key,
         value: impl IntoStoreWriteValue,
     ) -> Result<&mut Self, ClientError> {
-        let key = client.encode_store_key(key)?;
+        let key = store.encode_store_key(key)?;
         let value = value.into_store_write_value();
         self.encoded_len += put_entry_encoded_len(&key, &value);
         self.entries.push((key, value));
@@ -931,9 +1042,13 @@ impl StoreWriteBatch {
     ///
     /// Zero limits and entries that cannot fit alone return an error. An empty
     /// batch produces no batches when both limits are positive.
-    pub fn split(self, max_rows: usize, max_encoded_bytes: usize) -> Result<Vec<Self>, SplitError> {
-        if max_rows == 0 {
-            return Err(SplitError::ZeroRows);
+    pub fn split(
+        self,
+        max_entries: usize,
+        max_encoded_bytes: usize,
+    ) -> Result<Vec<Self>, SplitError> {
+        if max_entries == 0 {
+            return Err(SplitError::ZeroEntries);
         }
         if max_encoded_bytes == 0 {
             return Err(SplitError::ZeroEncodedBytes);
@@ -943,14 +1058,14 @@ impl StoreWriteBatch {
         let mut entries = self.entries.into_iter();
         let mut offset = 0;
         while !entries.as_slice().is_empty() {
-            // Byte limits can make chunks much smaller than max_rows.
-            let mut rows = 0;
+            // Byte limits can make chunks much smaller than max_entries.
+            let mut count = 0;
             let mut encoded_len = 0;
-            for (key, value) in entries.as_slice().iter().take(max_rows) {
+            for (key, value) in entries.as_slice().iter().take(max_entries) {
                 let entry_encoded_len = put_entry_encoded_len(key, value);
                 if entry_encoded_len > max_encoded_bytes {
                     return Err(SplitError::EntryTooLarge {
-                        index: offset + rows,
+                        index: offset + count,
                         encoded_bytes: entry_encoded_len,
                         max_encoded_bytes,
                     });
@@ -958,22 +1073,22 @@ impl StoreWriteBatch {
                 if entry_encoded_len > max_encoded_bytes - encoded_len {
                     break;
                 }
-                rows += 1;
+                count += 1;
                 encoded_len += entry_encoded_len;
             }
 
-            let mut batch_entries = Vec::with_capacity(rows);
-            batch_entries.extend(entries.by_ref().take(rows));
+            let mut batch_entries = Vec::with_capacity(count);
+            batch_entries.extend(entries.by_ref().take(count));
             batches.push(Self {
                 entries: batch_entries,
                 encoded_len,
             });
-            offset += rows;
+            offset += count;
         }
         Ok(batches)
     }
 
-    /// Submit all rows in one atomic `Put` without applying local size limits.
+    /// Submit all entries in one atomic `Put` without applying local size limits.
     pub async fn commit(&self, client: &StoreClient) -> Result<u64, ClientError> {
         client.put_prepared_physical(&self.entries).await
     }
@@ -986,16 +1101,16 @@ impl StoreWriteBatch {
 /// each writer's input shape differs. Once a caller has a prepared handle,
 /// this trait provides the common lifecycle:
 ///
-/// 1. stage rows into a [`StoreWriteBatch`], consuming staged payloads if useful
+/// 1. stage entries into a [`StoreWriteBatch`], consuming staged payloads if useful
 /// 2. commit that batch
 /// 3. mark the prepared handle persisted with the returned Store sequence
 ///    number, or failed if staging/commit does not complete
-pub trait StoreBatchUpload {
+pub trait StoreWriteBatchUpload {
     type Prepared: Send;
     type Receipt: Send;
     type Error: std::fmt::Display + Send;
 
-    fn store_client(&self) -> &PrefixedStoreClient;
+    fn store(&self) -> &PrefixedStoreClient;
 
     fn stage_upload(
         &self,
@@ -1041,7 +1156,7 @@ pub trait StoreBatchUpload {
                 self.mark_upload_failed(prepared, message).await;
                 return Err(err);
             }
-            match batch.commit(self.store_client().client()).await {
+            match batch.commit(self.store().client()).await {
                 Ok(sequence_number) => {
                     Ok(self.mark_upload_persisted(prepared, sequence_number).await)
                 }
@@ -1092,7 +1207,7 @@ pub struct RangeStream {
 }
 
 impl RangeStream {
-    fn from_connect_stream(
+    const fn from_connect_stream(
         stream: ConnectServerStream<
             ProtoErasedResponseBody,
             exoware_proto::query::RangeFrameView<'static>,
@@ -1113,7 +1228,7 @@ impl RangeStream {
         }
     }
 
-    pub fn final_count(&self) -> Option<usize> {
+    pub const fn final_count(&self) -> Option<usize> {
         self.final_count
     }
 
@@ -1214,6 +1329,237 @@ impl RangeStream {
 pub type ReduceStream =
     BoxStream<'static, Result<connectrpc::StreamMessage<proto_query::ReduceResponse>, ClientError>>;
 
+/// One range of a `range_reduce_many` read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReduceManyRange {
+    /// Lower bound, inclusive.
+    pub start: Key,
+    /// Upper bound, inclusive. Empty means unbounded above.
+    pub end: Key,
+    /// Index of the params to reduce this range with.
+    pub params_index: usize,
+}
+
+/// Stream of `ReduceMany` frames.
+///
+/// Results arrive in request order: every result of range 0, then of range 1, and so on.
+/// Each frame is checked against that order and against its range's params: a scalar range
+/// reports once with one result per reducer, and a grouped range reports groups only, each
+/// with one key value per present key slot, or one result with no groups. A stream that ends
+/// before its last range reports is an error. Only opening the stream and receiving its first
+/// frame may be retried. The server sends a frame when it is full or the response ends,
+/// so every reduction of a one-frame response has finished by the time that frame arrives.
+/// Only a failure while the stream then closes is left without a retry.
+pub type ReduceManyStream = BoxStream<
+    'static,
+    Result<connectrpc::StreamMessage<proto_query::ReduceManyFrame>, ClientError>,
+>;
+
+/// What one range of a `ReduceMany` request must report.
+#[derive(Clone, Copy, Debug)]
+enum ReduceManyShape {
+    /// One result with this many values, one per reducer.
+    Scalar { reducers: usize },
+    /// Groups, in any number of results. Each has this many key slots and values.
+    Grouped { keys: usize, reducers: usize },
+}
+
+/// Checks a request's range count and params indexes, and returns the shape of each range.
+fn reduce_many_shapes(
+    params: &[DomainRangeReduceParams],
+    ranges: &[ReduceManyRange],
+) -> Result<Arc<[ReduceManyShape]>, ClientError> {
+    if !(1..=limits::MAX_REDUCE_MANY_RANGES).contains(&ranges.len()) {
+        return Err(ClientError::WireFormat(format!(
+            "range_reduce_many needs between 1 and {} ranges, got {}",
+            limits::MAX_REDUCE_MANY_RANGES,
+            ranges.len()
+        )));
+    }
+    ranges
+        .iter()
+        .enumerate()
+        .map(|(index, range)| {
+            let params = params.get(range.params_index).ok_or_else(|| {
+                ClientError::WireFormat(format!(
+                    "range_reduce_many range {index} names params {}, but only {} were given",
+                    range.params_index,
+                    params.len()
+                ))
+            })?;
+            Ok(if params.group_by.is_empty() {
+                ReduceManyShape::Scalar {
+                    reducers: params.reducers.len(),
+                }
+            } else {
+                ReduceManyShape::Grouped {
+                    keys: params.group_by.len(),
+                    reducers: params.reducers.len(),
+                }
+            })
+        })
+        .collect()
+}
+
+/// Checks that `ReduceMany` results follow request order and each range's shape.
+struct ReduceManyOrder {
+    /// The shape of each requested range, by index.
+    shapes: Arc<[ReduceManyShape]>,
+    /// The range that reported last.
+    last: Option<usize>,
+    /// Whether the range that reported last reported no groups, which it may do only once.
+    last_empty: bool,
+    /// The sequence number of the first frame. Every later frame must carry the same one.
+    sequence: Option<u64>,
+    /// The lowest sequence number the request accepts.
+    min_sequence_number: Option<u64>,
+}
+
+impl ReduceManyOrder {
+    /// Checks the sequence number and results of one frame.
+    fn check(&mut self, frame: &proto_query::ReduceManyFrameView<'_>) -> Result<(), ClientError> {
+        let Some(detail) = frame.detail.as_option() else {
+            return Err(ClientError::WireFormat(
+                "range_reduce_many frame carries no sequence number".to_string(),
+            ));
+        };
+        let sequence = detail.sequence_number;
+        if let Some(min) = self.min_sequence_number.filter(|min| sequence < *min) {
+            return Err(ClientError::WireFormat(format!(
+                "range_reduce_many frame is at sequence number {sequence}, below the requested minimum {min}"
+            )));
+        }
+        let first = *self.sequence.get_or_insert(sequence);
+        if sequence != first {
+            return Err(ClientError::WireFormat(format!(
+                "range_reduce_many frame is at sequence number {sequence}, but an earlier frame was at {first}"
+            )));
+        }
+        for result in frame.results.iter() {
+            let range = result.range_index as usize;
+            let shape = *self.shapes.get(range).ok_or_else(|| {
+                ClientError::WireFormat(format!(
+                    "range_reduce_many result names range {range}, but the request has {} ranges",
+                    self.shapes.len()
+                ))
+            })?;
+            let expected = self.last.map_or(0, |last| last + 1);
+            let repeat = self.last == Some(range);
+            if range != expected && !repeat {
+                return Err(ClientError::WireFormat(format!(
+                    "range_reduce_many result for range {range} arrived out of order, expected {expected}"
+                )));
+            }
+            match shape {
+                ReduceManyShape::Scalar { .. } if repeat => {
+                    return Err(ClientError::WireFormat(format!(
+                        "range_reduce_many scalar range {range} reported more than once"
+                    )));
+                }
+                ReduceManyShape::Scalar { reducers }
+                    if result.results.len() != reducers || !result.groups.is_empty() =>
+                {
+                    return Err(ClientError::WireFormat(format!(
+                        "range_reduce_many scalar range {range} returned an invalid result shape"
+                    )));
+                }
+                ReduceManyShape::Grouped { .. } if !result.results.is_empty() => {
+                    return Err(ClientError::WireFormat(format!(
+                        "range_reduce_many grouped range {range} returned scalar results"
+                    )));
+                }
+                ReduceManyShape::Grouped { .. }
+                    if repeat && (self.last_empty || result.groups.is_empty()) =>
+                {
+                    return Err(ClientError::WireFormat(format!(
+                        "range_reduce_many grouped range {range} reported no groups beside another result"
+                    )));
+                }
+                ReduceManyShape::Grouped { keys, reducers }
+                    if result.groups.iter().any(|group| {
+                        group.group_values_present.len() != keys
+                            || group.results.len() != reducers
+                            || group.group_values.len()
+                                != group
+                                    .group_values_present
+                                    .iter()
+                                    .filter(|present| **present)
+                                    .count()
+                    }) =>
+                {
+                    return Err(ClientError::WireFormat(format!(
+                        "range_reduce_many grouped range {range} returned a group of an invalid shape"
+                    )));
+                }
+                _ => {}
+            }
+            self.last = Some(range);
+            self.last_empty = result.groups.is_empty();
+        }
+        Ok(())
+    }
+
+    /// Checks that every range reported, once the stream has ended.
+    fn finish(&self) -> Result<(), ClientError> {
+        let reported = self.last.map_or(0, |last| last + 1);
+        if reported != self.shapes.len() {
+            return Err(ClientError::WireFormat(format!(
+                "range_reduce_many stream ended after {reported} of {} ranges",
+                self.shapes.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Records a frame's sequence number in a session, if there is one.
+fn observe_reduce_many_sequence(
+    observed: Option<&ObservedSequence>,
+    frame: &connectrpc::StreamMessage<proto_query::ReduceManyFrame>,
+) {
+    if let (Some(sequence), Some(detail)) = (observed, frame.view().detail.as_option()) {
+        sequence.observe(detail.sequence_number);
+    }
+}
+
+/// Rejects params with a group-by, which the scalar `range_reduce_many` calls cannot return.
+/// Called before the request is sent, so a mistaken call reads nothing and leaves a session's
+/// floor alone.
+fn ensure_scalar_params(params: &[DomainRangeReduceParams]) -> Result<(), ClientError> {
+    if params.iter().any(|params| !params.group_by.is_empty()) {
+        return Err(ClientError::WireFormat(
+            "grouped reductions require range_reduce_many_stream".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Every range's reducer results of a scalar-only `ReduceMany` stream, indexed like the
+/// request. The stream checks order and shape, so each range has exactly one result.
+async fn scalar_reduce_many_results(
+    mut stream: ReduceManyStream,
+) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
+    let mut ranges = Vec::new();
+    while let Some(frame) = stream.next().await.transpose()? {
+        for result in frame.view().results.iter() {
+            let values = result
+                .results
+                .iter()
+                .map(|result| {
+                    result
+                        .value
+                        .as_option()
+                        .map(exoware_proto::to_domain_reduced_value_from_view)
+                        .transpose()
+                        .map_err(ClientError::WireFormat)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            ranges.push(values);
+        }
+    }
+    Ok(ranges)
+}
+
 pub struct GetManyStream {
     stream: ConnectServerStream<
         ProtoErasedResponseBody,
@@ -1227,7 +1573,7 @@ pub struct GetManyStream {
 }
 
 impl GetManyStream {
-    fn from_connect_stream(
+    const fn from_connect_stream(
         stream: ConnectServerStream<
             ProtoErasedResponseBody,
             exoware_proto::query::GetManyFrameView<'static>,
@@ -1338,8 +1684,268 @@ impl GetManyStream {
     }
 }
 
+/// One range of a `range_many` read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeManyRange {
+    /// Lower bound, inclusive.
+    pub start: Key,
+    /// Upper bound, inclusive. Empty means unbounded above.
+    pub end: Key,
+    /// Most rows to return. `usize::MAX` means no limit.
+    pub limit: usize,
+    /// Order in which rows are returned.
+    pub mode: RangeMode,
+}
+
+/// The results of one `RangeMany` frame.
+#[derive(Clone, Debug)]
+pub struct RangeManyChunk {
+    /// Rows returned in this stream frame, by index into the requested ranges.
+    pub results: Vec<(usize, Vec<(Key, Bytes)>)>,
+    /// Query detail reported with this chunk. Every chunk carries one, with the sequence number
+    /// every range is read at.
+    pub detail: Option<proto_query::Detail>,
+}
+
+/// The results of a `RangeMany` request, read one frame at a time.
+pub struct RangeManyStream {
+    /// The response being read.
+    stream: ConnectServerStream<
+        ProtoErasedResponseBody,
+        exoware_proto::query::RangeManyFrameView<'static>,
+    >,
+    /// The first frame's results, checked while opening the stream and not yet handed out.
+    pending: Option<RangeManyChunk>,
+    /// The sequence number of the frames so far. Every frame must carry the same one.
+    sequence_number: Option<u64>,
+    /// The lowest sequence number the request accepts, if it named one.
+    min_sequence_number: Option<u64>,
+    /// Whether the stream ended or failed.
+    finished: bool,
+    /// Whether `next_chunk` returned an error.
+    failed: bool,
+    /// Each requested range and what it has reported, by index.
+    ranges: Vec<RangeManyProgress>,
+    /// Where a session records each frame's sequence number.
+    observed_sequence: Option<Arc<ObservedSequence>>,
+    /// Prefix removed from returned keys.
+    key_prefix: StoreKeyPrefix,
+    /// The client's credential, used to explain authentication errors.
+    credential: Credential,
+}
+
+impl RangeManyStream {
+    fn from_connect_stream(
+        stream: ConnectServerStream<
+            ProtoErasedResponseBody,
+            exoware_proto::query::RangeManyFrameView<'static>,
+        >,
+        ranges: &[RangeManyRange],
+        min_sequence_number: Option<u64>,
+        observed_sequence: Option<Arc<ObservedSequence>>,
+        key_prefix: StoreKeyPrefix,
+        credential: Credential,
+    ) -> Self {
+        Self {
+            stream,
+            pending: None,
+            sequence_number: None,
+            min_sequence_number,
+            finished: false,
+            failed: false,
+            ranges: ranges
+                .iter()
+                .map(|spec| RangeManyProgress {
+                    spec: spec.clone(),
+                    rows: 0,
+                    last: None,
+                    reported: false,
+                })
+                .collect(),
+            observed_sequence,
+            key_prefix,
+            credential,
+        }
+    }
+
+    /// Reads the next frame, unchecked.
+    async fn read_frame(&mut self) -> Result<Option<proto_query::RangeManyFrame>, ConnectError> {
+        let frame = self.stream.message().await?;
+        Ok(frame.map(|frame| frame.to_owned_message()))
+    }
+
+    /// The next frame's results. Rows of one range arrive in that range's order, and a range
+    /// with no rows is reported once with no rows. An error ends the stream, and every later
+    /// call fails too, so a failed stream never reads as one that ended.
+    pub async fn next_chunk(&mut self) -> Result<Option<RangeManyChunk>, ClientError> {
+        if self.failed {
+            return Err(ClientError::WireFormat(
+                "range_many stream already failed".to_string(),
+            ));
+        }
+        if self.finished {
+            return Ok(None);
+        }
+        if let Some(chunk) = self.pending.take() {
+            return Ok(Some(chunk));
+        }
+        let chunk = match self.read_frame().await {
+            Ok(Some(frame)) => self.accept_frame(frame).map(Some),
+            Ok(None) => match self.ranges.iter().position(|range| !range.reported) {
+                Some(range) => Err(ClientError::WireFormat(format!(
+                    "range_many stream ended without reporting range {range}"
+                ))),
+                None => Ok(None),
+            },
+            Err(err) => Err(client_error_from_connect(err, self.credential)),
+        };
+        self.finished = !matches!(chunk, Ok(Some(_)));
+        self.failed = chunk.is_err();
+        chunk
+    }
+
+    /// Checks and decodes one frame. A session records the frame's sequence number only if
+    /// every check passes.
+    fn accept_frame(
+        &mut self,
+        frame: proto_query::RangeManyFrame,
+    ) -> Result<RangeManyChunk, ClientError> {
+        let Some(detail) = frame.detail.as_option() else {
+            return Err(ClientError::WireFormat(
+                "range_many frame carries no sequence number".to_string(),
+            ));
+        };
+        let sequence_number = detail.sequence_number;
+        if let Some(min) = self
+            .min_sequence_number
+            .filter(|min| sequence_number < *min)
+        {
+            return Err(ClientError::WireFormat(format!(
+                "range_many frame is at sequence number {sequence_number}, below the requested minimum {min}"
+            )));
+        }
+        let first = *self.sequence_number.get_or_insert(sequence_number);
+        if sequence_number != first {
+            return Err(ClientError::WireFormat(format!(
+                "range_many frame is at sequence number {sequence_number}, but an earlier frame was at {first}"
+            )));
+        }
+        let mut results = Vec::with_capacity(frame.results.len());
+        for result in frame.results {
+            let range = result.range_index as usize;
+            let Some(progress) = self.ranges.get_mut(range) else {
+                return Err(ClientError::WireFormat(format!(
+                    "range_many result names range {range}, but the request has {} ranges",
+                    self.ranges.len()
+                )));
+            };
+            let rows = progress.accept(range, result.entries, &self.key_prefix)?;
+            results.push((range, rows));
+        }
+        if let Some(observed) = &self.observed_sequence {
+            observed.observe(sequence_number);
+        }
+        Ok(RangeManyChunk {
+            results,
+            detail: Some(detail.clone()),
+        })
+    }
+
+    /// Each range's remaining rows, indexed like the request. Fails if the stream ends without
+    /// reporting some range, or if `next_chunk` already returned an error.
+    pub async fn collect(mut self) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
+        let mut ranges = vec![Vec::new(); self.ranges.len()];
+        while let Some(chunk) = self.next_chunk().await? {
+            for (range, rows) in chunk.results {
+                // A range's first rows move in without being copied.
+                if ranges[range].is_empty() {
+                    ranges[range] = rows;
+                } else {
+                    ranges[range].extend(rows);
+                }
+            }
+        }
+        Ok(ranges)
+    }
+}
+
+/// One range of a `RangeManyStream` and what it has reported so far.
+struct RangeManyProgress {
+    /// The range as requested, with logical keys.
+    spec: RangeManyRange,
+    /// Rows received so far.
+    rows: usize,
+    /// The last key received.
+    last: Option<Key>,
+    /// Whether the range has reported, with rows or without.
+    reported: bool,
+}
+
+impl RangeManyProgress {
+    /// Checks and decodes one result for range `range`. Fails if the range already reported
+    /// no rows, reports no rows after rows, exceeds its limit, or returns a key outside its
+    /// bounds or out of its order.
+    fn accept(
+        &mut self,
+        range: usize,
+        entries: Vec<exoware_proto::common::Entry>,
+        key_prefix: &StoreKeyPrefix,
+    ) -> Result<Vec<(Key, Bytes)>, ClientError> {
+        if self.reported && self.rows == 0 {
+            return Err(ClientError::WireFormat(format!(
+                "range_many reported range {range} again after reporting it empty"
+            )));
+        }
+        if self.reported && entries.is_empty() {
+            return Err(ClientError::WireFormat(format!(
+                "range_many reported range {range} empty after returning its rows"
+            )));
+        }
+        self.reported = true;
+        let limit = self.spec.limit;
+        if entries.len() > limit - self.rows {
+            return Err(ClientError::WireFormat(format!(
+                "range_many returned more than limit {limit} rows for range {range}"
+            )));
+        }
+        self.rows += entries.len();
+        let RangeManyRange {
+            start, end, mode, ..
+        } = &self.spec;
+        let mut rows: Vec<(Key, Bytes)> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let key = key_prefix.decode_key(&Bytes::from(entry.key))?;
+            let previous = rows.last().map(|(key, _)| key).or(self.last.as_ref());
+            let in_order = previous.is_none_or(|previous| match mode {
+                RangeMode::Forward => key > *previous,
+                RangeMode::Reverse => key < *previous,
+            });
+            if !in_order {
+                return Err(ClientError::WireFormat(format!(
+                    "range_many returned a key out of order for range {range}"
+                )));
+            }
+            rows.push((key, entry.value));
+        }
+        // The rows are in order, so only the first and last can fall outside the bounds.
+        if let (Some((first, _)), Some((last, _))) = (rows.first(), rows.last()) {
+            let (low, high) = match mode {
+                RangeMode::Forward => (first, last),
+                RangeMode::Reverse => (last, first),
+            };
+            if low < start || (!end.is_empty() && high > end) {
+                return Err(ClientError::WireFormat(format!(
+                    "range_many returned a key outside range {range}"
+                )));
+            }
+            self.last = Some(last.clone());
+        }
+        Ok(rows)
+    }
+}
+
 impl RangeMode {
-    fn to_proto(self) -> proto_query::TraversalMode {
+    const fn to_proto(self) -> proto_query::TraversalMode {
         match self {
             Self::Forward => proto_query::TraversalMode::TRAVERSAL_MODE_FORWARD,
             Self::Reverse => proto_query::TraversalMode::TRAVERSAL_MODE_REVERSE,
@@ -1442,13 +2048,14 @@ fn is_batch_missing_error(err: &ConnectError) -> bool {
 /// Retry policy for idempotent reads and puts rejected before admission.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryConfig {
+    /// At least 1. The field is private and `with_max_attempts` clamps it.
     max_attempts: usize,
     initial_backoff: Duration,
     max_backoff: Duration,
 }
 
 impl RetryConfig {
-    pub fn standard() -> Self {
+    pub const fn standard() -> Self {
         Self {
             max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
             initial_backoff: Duration::from_millis(DEFAULT_RETRY_INITIAL_BACKOFF_MS),
@@ -1465,23 +2072,20 @@ impl RetryConfig {
         self
     }
 
-    pub fn with_initial_backoff(mut self, initial_backoff: Duration) -> Self {
+    pub const fn with_initial_backoff(mut self, initial_backoff: Duration) -> Self {
         self.initial_backoff = initial_backoff;
         self
     }
 
-    pub fn with_max_backoff(mut self, max_backoff: Duration) -> Self {
+    pub const fn with_max_backoff(mut self, max_backoff: Duration) -> Self {
         self.max_backoff = max_backoff;
         self
     }
 
     pub(crate) fn sanitized(self) -> Self {
-        let max_attempts = self.max_attempts.max(1);
-        let max_backoff = self.max_backoff.max(self.initial_backoff);
         Self {
-            max_attempts,
-            initial_backoff: self.initial_backoff,
-            max_backoff,
+            max_backoff: self.max_backoff.max(self.initial_backoff),
+            ..self
         }
     }
 }
@@ -1646,14 +2250,17 @@ impl StoreClientBuilder {
     }
 
     /// Codec for compressing **outgoing** RPC request bodies (default [`ConnectRequestCompression::None`]).
-    pub fn connect_request_compression(mut self, compression: ConnectRequestCompression) -> Self {
+    pub const fn connect_request_compression(
+        mut self,
+        compression: ConnectRequestCompression,
+    ) -> Self {
         self.connect_request_compression = compression;
         self
     }
 
     /// Bounds unary calls and the opening of streaming calls across RPC transports.
     /// Overrides the timeout supplied by [`Self::balanced_http2_transport`].
-    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+    pub const fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
         self
     }
@@ -1805,15 +2412,6 @@ pub struct StoreClient {
     credential: Credential,
 }
 
-/// A value and the highest Store sequence observed by the reads that produced it.
-pub struct ReadResult<T> {
-    /// The result of the operation.
-    pub value: T,
-    /// The highest sequence reported by a read, or `None` if no read reported one.
-    /// Required floors are not observations.
-    pub sequence_number: Option<u64>,
-}
-
 /// A read session with a fixed or monotonic minimum Store sequence.
 ///
 /// A fixed session keeps its configured floor. A monotonic session raises the
@@ -1821,15 +2419,26 @@ pub struct ReadResult<T> {
 /// an exact snapshot. Clones share observations, including stream frames.
 /// An initial floor does not count as an observed sequence.
 ///
+/// A session created with floor 5 sends these minimum sequences as its reads
+/// observe 9, 12, and then 15:
+///
+/// ```text
+///                      read 1   read 2   read 3
+/// monotonic sends         5        9       12
+/// fixed sends             5        5        5
+/// response sequence       9       12       15
+/// ```
+///
 /// Streamed reads record response sequences as frames arrive, including the
-/// first frame fetched before the stream is returned to the caller.
-/// Log reads record successfully returned batches.
+/// first frame fetched before the stream is returned to the caller. Log reads
+/// record successfully returned batches. A write is observed only when its
+/// commit sequence is recorded with [`Self::observe_write`].
 #[derive(Clone, Debug)]
 pub struct ReadSession {
     client: PrefixedStoreClient,
     policy: ReadPolicy,
     configured_floor: Option<u64>,
-    state: Arc<SessionState>,
+    observed_sequence: Arc<ObservedSequence>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1838,31 +2447,24 @@ enum ReadPolicy {
     Monotonic,
 }
 
-#[derive(Debug)]
-struct SessionState {
-    sequence: Arc<ObservedSequence>,
-}
-
-impl SessionState {
-    fn evaluated_sequence(&self) -> Option<u64> {
-        self.sequence.get()
-    }
-}
-
+/// The highest sequence observed so far. `seen` tells an observed zero apart
+/// from no observation and is set only after `max` includes that observation.
 #[derive(Debug, Default)]
 struct ObservedSequence {
-    value: AtomicCell<Option<u64>>,
+    max: AtomicU64,
+    seen: AtomicBool,
 }
 
 impl ObservedSequence {
     fn get(&self) -> Option<u64> {
-        self.value.load()
+        self.seen
+            .load(Ordering::Acquire)
+            .then(|| self.max.load(Ordering::Relaxed))
     }
 
     fn observe(&self, sequence: u64) {
-        self.value
-            .fetch_update(|current| Some(current.max(Some(sequence))))
-            .unwrap();
+        self.max.fetch_max(sequence, Ordering::Relaxed);
+        self.seen.store(true, Ordering::Release);
     }
 }
 
@@ -1882,6 +2484,8 @@ impl StoreClient {
         Self::with_retry_config(url, RetryConfig::standard())
     }
 
+    /// Build a client for `url` with the given retry configuration.
+    ///
     /// Panics if `url` is not a valid endpoint. A malformed [`API_KEY_ENV`] is ignored rather
     /// than panicking, so use [`Self::builder`] to have it rejected.
     pub fn with_retry_config(url: &str, retry_config: RetryConfig) -> Self {
@@ -1898,8 +2502,13 @@ impl StoreClient {
         PrefixedStoreClient::new(self.clone(), prefix)
     }
 
+    /// The logical client with no key prefix, so keys pass through untranslated.
+    pub fn unprefixed(&self) -> PrefixedStoreClient {
+        PrefixedStoreClient::new(self.clone(), StoreKeyPrefix::identity())
+    }
+
     /// Outgoing Connect request body compression (see [`ConnectRequestCompression`]).
-    pub fn connect_request_compression(&self) -> ConnectRequestCompression {
+    pub const fn connect_request_compression(&self) -> ConnectRequestCompression {
         self.connect_request_compression
     }
 
@@ -1923,17 +2532,11 @@ impl StoreClient {
         }
     }
 
-    pub fn decode_error_details(
-        err: &ConnectError,
-    ) -> Result<exoware_proto::DecodedConnectError, buffa::DecodeError> {
-        proto_decode_connect_error(err)
-    }
-
     /// Submit a KV batch via Connect `Put`.
     ///
     /// On success returns the **store sequence number** from the response. Use it for immediate
     /// `get_with_min_sequence_number` / range calls or as the initial floor for
-    /// [`PrefixedStoreClient::create_session_with_sequence`].
+    /// [`PrefixedStoreClient::create_session_with_min_sequence_number`].
     /// If the request succeeds, the server accepts the full batch (count is `kvs.len()`).
     pub(crate) async fn put_physical(&self, kvs: &[(&Key, &[u8])]) -> Result<u64, ClientError> {
         let mut proto_kvs = Vec::with_capacity(kvs.len());
@@ -2063,13 +2666,13 @@ impl StoreClient {
     pub(crate) async fn get_many_internal(
         &self,
         proto_keys: Vec<Vec<u8>>,
-        batch_size: u32,
+        batch_size: usize,
         min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
     ) -> Result<GetManyStream, ClientError> {
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
-        let max_attempts = self.retry_config.max_attempts.max(1);
+        let max_attempts = self.retry_config.max_attempts;
         let mut attempt = 1usize;
         loop {
             let result = self
@@ -2078,7 +2681,7 @@ impl StoreClient {
                         .get_many(ProtoGetManyRequest {
                             keys: proto_keys.clone(),
                             min_sequence_number,
-                            batch_size,
+                            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
                             ..Default::default()
                         })
                         .await?;
@@ -2115,7 +2718,7 @@ impl StoreClient {
         let client = PruneServiceClient::new(self.connect_http.clone(), config);
         client
             .prune(ProtoPruneRequest {
-                policies: exoware_proto::prune_policies_to_proto(policies),
+                policies: exoware_proto::to_proto_prune_policies(policies),
                 ..Default::default()
             })
             .await
@@ -2210,9 +2813,8 @@ impl StoreClient {
     }
 
     /// Install (`Some`) or clear (`None`) the sequence-log retention rule via
-    /// `log.retention.v1.SetRetention`. Returns the lowest retained sequence
-    /// after one synchronous enforcement of the new rule (`None` when the log is
-    /// empty / no floor exists yet).
+    /// `log.retention.v1.SetRetention`. Returns the lowest sequence retained
+    /// under the rule (`None` when the log is empty / no floor exists yet).
     async fn set_retention(
         &self,
         policy: Option<crate::retention::RetentionPolicy>,
@@ -2220,7 +2822,7 @@ impl StoreClient {
         let request = exoware_proto::log::retention::v1::SetRetentionRequest {
             policy: policy
                 .as_ref()
-                .map(exoware_proto::retention_policy_to_proto)
+                .map(exoware_proto::to_proto_retention_policy)
                 .into(),
             ..Default::default()
         };
@@ -2330,7 +2932,7 @@ impl StoreClient {
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
         let min_sequence_number = options.min_sequence_number;
-        let max_attempts = self.retry_config.max_attempts.max(1);
+        let max_attempts = self.retry_config.max_attempts;
         let mut attempt = 1usize;
         loop {
             // Server-streaming RPCs cannot transparently recover mid-stream failures,
@@ -2387,12 +2989,12 @@ impl StoreClient {
         &self,
         start: &Key,
         end: &Key,
-        request: &DomainRangeReduceRequest,
+        params: DomainRangeReduceParams,
         options: QueryStreamReadOptions,
     ) -> Result<ReduceStream, ClientError> {
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
-        let proto_params = proto_to_proto_reduce_params(request.clone());
+        let proto_params = proto_to_proto_reduce_params(params);
         let min_sequence_number = options.min_sequence_number;
         let (stream, first) = self
             .send_with_retry(|| {
@@ -2456,12 +3058,82 @@ impl StoreClient {
         )
     }
 
+    /// Physical `ReduceMany`, with `request`'s params prefixed and ranges encoded.
+    async fn range_reduce_many_stream_internal(
+        &self,
+        request: ProtoReduceManyRequest,
+        shapes: Arc<[ReduceManyShape]>,
+        options: QueryStreamReadOptions,
+    ) -> Result<ReduceManyStream, ClientError> {
+        let config = self.streaming_client_config(self.query_uri.clone());
+        let client = QueryServiceClient::new(self.connect_http.clone(), config);
+        let min_sequence_number = options.min_sequence_number;
+        // As for Reduce: retry opening the stream and its first frame only.
+        let (stream, first) = self
+            .send_with_retry(|| {
+                self.with_streaming_timeout(async {
+                    let mut stream = client
+                        .reduce_many(ProtoReduceManyRequest {
+                            min_sequence_number,
+                            ..request.clone()
+                        })
+                        .await?;
+                    let first = stream
+                        .message::<proto_query::ReduceManyFrame>()
+                        .await?
+                        .ok_or_else(|| {
+                            ConnectError::new(
+                                ErrorCode::Internal,
+                                "range_reduce_many stream returned no frames",
+                            )
+                        })?;
+                    Ok((stream, first))
+                })
+            })
+            .await?;
+        let mut order = ReduceManyOrder {
+            shapes,
+            last: None,
+            last_empty: false,
+            sequence: None,
+            min_sequence_number,
+        };
+        // Check a frame before its sequence moves a session's floor.
+        order.check(first.view())?;
+        let observed_sequence = options.observed_sequence;
+        observe_reduce_many_sequence(observed_sequence.as_deref(), &first);
+        let credential = self.credential;
+        Ok(futures::stream::try_unfold(
+            (stream, Some(first), order),
+            move |(mut stream, first, mut order)| {
+                let observed_sequence = observed_sequence.clone();
+                async move {
+                    if let Some(frame) = first {
+                        return Ok(Some((frame, (stream, None, order))));
+                    }
+                    let Some(frame) = stream
+                        .message()
+                        .await
+                        .map_err(|err| client_error_from_connect(err, credential))?
+                    else {
+                        order.finish()?;
+                        return Ok(None);
+                    };
+                    order.check(frame.view())?;
+                    observe_reduce_many_sequence(observed_sequence.as_deref(), &frame);
+                    Ok(Some((frame, (stream, None, order))))
+                }
+            },
+        )
+        .boxed())
+    }
+
     async fn send_with_retry<F, Fut, T>(&self, mut make_request: F) -> Result<T, ClientError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, ConnectError>>,
     {
-        let max_attempts = self.retry_config.max_attempts.max(1);
+        let max_attempts = self.retry_config.max_attempts;
         let mut attempt = 1usize;
         loop {
             match make_request().await {
@@ -2487,9 +3159,9 @@ impl StoreClient {
     }
 }
 
-fn shift_reduce_request_key_offsets(
+fn shift_reduce_params_key_offsets(
     prefix_len: usize,
-    request: &mut DomainRangeReduceRequest,
+    params: &mut DomainRangeReduceParams,
 ) -> Result<(), StoreKeyPrefixError> {
     // A byte-aligned store prefix shifts every key field past its bytes.
     // `KeyField` offsets are byte-granular, so they shift by the whole prefix
@@ -2499,16 +3171,16 @@ fn shift_reduce_request_key_offsets(
     debug_assert!(prefix_len <= MAX_KEY_LEN);
     let shift_bytes = prefix_len as u16;
     let shift_bits = shift_bytes * 8;
-    for reducer in &mut request.reducers {
+    for reducer in &mut params.reducers {
         if let Some(expr) = &mut reducer.expr {
             shift_expr_key_offsets(shift_bytes, shift_bits, expr)?;
         }
     }
-    for expr in &mut request.group_by {
+    for expr in &mut params.group_by {
         shift_expr_key_offsets(shift_bytes, shift_bits, expr)?;
     }
-    for filter in request.filter.iter_mut().chain(
-        request
+    for filter in params.filter.iter_mut().chain(
+        params
             .reducers
             .iter_mut()
             .filter_map(|reducer| reducer.filter.as_mut()),
@@ -2597,7 +3269,13 @@ pub struct Stream<'a> {
 }
 
 impl<'a> Ingest<'a> {
-    pub async fn put(&self, kvs: &[(&Key, &[u8])]) -> Result<u64, ClientError> {
+    /// Write one entry in one atomic `Put`.
+    pub async fn put(&self, key: &Key, value: &[u8]) -> Result<u64, ClientError> {
+        self.c.put(&[(key, value)]).await
+    }
+
+    /// Write `kvs` in one atomic `Put`.
+    pub async fn put_many(&self, kvs: &[(&Key, &[u8])]) -> Result<u64, ClientError> {
         self.c.put(kvs).await
     }
 
@@ -2626,7 +3304,7 @@ impl<'a> Query<'a> {
     pub async fn get_many(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: usize,
     ) -> Result<GetManyStream, ClientError> {
         self.c.get_many(keys, batch_size).await
     }
@@ -2634,11 +3312,42 @@ impl<'a> Query<'a> {
     pub async fn get_many_with_min_sequence_number(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: usize,
         min_sequence_number: u64,
     ) -> Result<GetManyStream, ClientError> {
         self.c
             .get_many_with_min_sequence_number(keys, batch_size, min_sequence_number)
+            .await
+    }
+
+    /// Read several ranges at one sequence number in one `RangeMany` request.
+    /// `batch_size` caps the rows per frame across all ranges.
+    pub async fn range_many(
+        &self,
+        ranges: &[RangeManyRange],
+        batch_size: usize,
+    ) -> Result<RangeManyStream, ClientError> {
+        self.c
+            .range_many_internal(ranges, batch_size, QueryStreamReadOptions::default())
+            .await
+    }
+
+    /// Like [`Self::range_many`], reading a store state at or after `min_sequence_number`.
+    pub async fn range_many_with_min_sequence_number(
+        &self,
+        ranges: &[RangeManyRange],
+        batch_size: usize,
+        min_sequence_number: u64,
+    ) -> Result<RangeManyStream, ClientError> {
+        self.c
+            .range_many_internal(
+                ranges,
+                batch_size,
+                QueryStreamReadOptions {
+                    min_sequence_number: Some(min_sequence_number),
+                    observed_sequence: None,
+                },
+            )
             .await
     }
 
@@ -2754,31 +3463,27 @@ impl<'a> Query<'a> {
         &self,
         start: &Key,
         end: &Key,
-        request: &DomainRangeReduceRequest,
+        params: &DomainRangeReduceParams,
     ) -> Result<Vec<Option<KvReducedValue>>, ClientError> {
-        scalar_reduce_results(
-            self.range_reduce_stream(start, end, request).await?,
-            request,
-        )
-        .await
+        scalar_reduce_results(self.range_reduce_stream(start, end, params).await?, params).await
     }
 
     pub async fn range_reduce_with_min_sequence_number(
         &self,
         start: &Key,
         end: &Key,
-        request: &DomainRangeReduceRequest,
+        params: &DomainRangeReduceParams,
         min_sequence_number: u64,
     ) -> Result<Vec<Option<KvReducedValue>>, ClientError> {
         scalar_reduce_results(
             self.range_reduce_stream_with_min_sequence_number(
                 start,
                 end,
-                request,
+                params,
                 min_sequence_number,
             )
             .await?,
-            request,
+            params,
         )
         .await
     }
@@ -2787,10 +3492,10 @@ impl<'a> Query<'a> {
         &self,
         start: &Key,
         end: &Key,
-        request: &DomainRangeReduceRequest,
+        params: &DomainRangeReduceParams,
     ) -> Result<ReduceStream, ClientError> {
         self.c
-            .range_reduce_stream_internal(start, end, request, QueryStreamReadOptions::default())
+            .range_reduce_stream_internal(start, end, params, QueryStreamReadOptions::default())
             .await
     }
 
@@ -2798,14 +3503,14 @@ impl<'a> Query<'a> {
         &self,
         start: &Key,
         end: &Key,
-        request: &DomainRangeReduceRequest,
+        params: &DomainRangeReduceParams,
         min_sequence_number: u64,
     ) -> Result<ReduceStream, ClientError> {
         self.c
             .range_reduce_stream_internal(
                 start,
                 end,
-                request,
+                params,
                 QueryStreamReadOptions {
                     min_sequence_number: Some(min_sequence_number),
                     observed_sequence: None,
@@ -2813,10 +3518,79 @@ impl<'a> Query<'a> {
             )
             .await
     }
+
+    /// Run one reduction per range, all at one sequence number, in one `ReduceMany`
+    /// request. Each range names its entry of `params`, and the server rejects a request
+    /// with an entry no range names. Results arrive in request order.
+    pub async fn range_reduce_many_stream(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceManyRange],
+    ) -> Result<ReduceManyStream, ClientError> {
+        self.c
+            .range_reduce_many_stream_internal(params, ranges, QueryStreamReadOptions::default())
+            .await
+    }
+
+    /// Like [`Self::range_reduce_many_stream`], reading a store state at or after
+    /// `min_sequence_number`.
+    pub async fn range_reduce_many_stream_with_min_sequence_number(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceManyRange],
+        min_sequence_number: u64,
+    ) -> Result<ReduceManyStream, ClientError> {
+        self.c
+            .range_reduce_many_stream_internal(
+                params,
+                ranges,
+                QueryStreamReadOptions {
+                    min_sequence_number: Some(min_sequence_number),
+                    observed_sequence: None,
+                },
+            )
+            .await
+    }
+
+    /// Scalar results of one reduction per range, indexed like `ranges`, from one
+    /// `ReduceMany` request. Every params entry must be scalar.
+    pub async fn range_reduce_many(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceManyRange],
+    ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
+        ensure_scalar_params(params)?;
+        scalar_reduce_many_results(self.range_reduce_many_stream(params, ranges).await?).await
+    }
+
+    /// Like [`Self::range_reduce_many`], reading a store state at or after
+    /// `min_sequence_number`.
+    pub async fn range_reduce_many_with_min_sequence_number(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceManyRange],
+        min_sequence_number: u64,
+    ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
+        ensure_scalar_params(params)?;
+        scalar_reduce_many_results(
+            self.range_reduce_many_stream_with_min_sequence_number(
+                params,
+                ranges,
+                min_sequence_number,
+            )
+            .await?,
+        )
+        .await
+    }
 }
 
 impl<'a> Prune<'a> {
-    /// `store.prune.v1.Service.Prune` — apply each policy in turn.
+    /// Calls `store.prune.v1.Service.Prune` with `policies` under this client's key prefix. The
+    /// request replaces every policy the store holds, including policies sent under other key
+    /// prefixes, so send every policy that should hold in one request. A stored policy also
+    /// applies to keys written after the request. Pruning is best effort. Keys a policy selects
+    /// can stay readable for a while, and keys can still be removed for a while after a request
+    /// replaces the policy that selected them.
     pub async fn prune(
         &self,
         policies: &[crate::prune_policy::PrunePolicy],
@@ -2826,10 +3600,11 @@ impl<'a> Prune<'a> {
 }
 
 impl<'a> Stream<'a> {
-    /// `log.stream.v1.Service.Subscribe` — see `StreamSubscription::next`
+    /// Calls `log.stream.v1.Service.Subscribe`. See `StreamSubscription::next`
     /// for consuming delivered frames. `since_sequence_number = None` starts
-    /// live from the next Put; `Some(N)` replays retained batches before
-    /// transitioning to live. An evicted `since` returns a
+    /// live from the next Put. `Some(N)` replays retained batches before
+    /// transitioning to live, and never delivers a batch below `N`, even when
+    /// `N` is past the latest published batch. An evicted `since` returns a
     /// `ConnectError::out_of_range` carrying `ErrorInfo.reason = "BATCH_EVICTED"`.
     pub async fn subscribe(
         &self,
@@ -2839,39 +3614,47 @@ impl<'a> Stream<'a> {
         self.c.subscribe(filter, since_sequence_number).await
     }
 
-    /// `log.stream.v1.Service.Get` — `Ok(None)` collapses the server's
+    /// Calls `log.stream.v1.Service.Get`. `Ok(None)` collapses the server's
     /// `BATCH_EVICTED` / `BATCH_NOT_FOUND` error details.
-    pub async fn get(&self, sequence_number: u64) -> Result<Option<StoreBatch>, ClientError> {
+    pub async fn get_batch(&self, sequence_number: u64) -> Result<Option<StoreBatch>, ClientError> {
         self.c.get_batch(sequence_number).await
     }
 }
 
 impl<'a> Retention<'a> {
-    /// `log.retention.v1.Service.SetRetention` — install (`Some`) or clear
-    /// (`None`) the sequence-log retention rule. The rule is persistent and
-    /// continuously enforced as the log grows; eviction surfaces to
-    /// `log.stream.v1` subscribers as `BATCH_EVICTED`. Returns the lowest
-    /// retained sequence after one synchronous enforcement (`None` when the log
-    /// is empty / no floor exists yet).
+    /// Install the sequence-log retention rule through
+    /// `log.retention.v1.Service.SetRetention`. The rule is stored. Batches
+    /// below its floor are evicted, and they can stay readable for a while
+    /// after the call. Eviction surfaces to `log.stream.v1` subscribers as
+    /// `BATCH_EVICTED`. Returns the lowest sequence retained under the rule
+    /// (`None` when the log is empty / no floor exists yet).
     pub async fn set_retention(
         &self,
-        policy: Option<crate::retention::RetentionPolicy>,
+        policy: crate::retention::RetentionPolicy,
     ) -> Result<Option<u64>, ClientError> {
-        self.c.set_retention(policy).await
+        self.c.set_retention(Some(policy)).await
+    }
+
+    /// Remove the sequence-log retention rule by sending
+    /// `log.retention.v1.Service.SetRetention` with no policy. Clearing a rule
+    /// does not bring evicted batches back. Returns the lowest retained
+    /// sequence (`None` when the log is empty).
+    pub async fn clear_retention(&self) -> Result<Option<u64>, ClientError> {
+        self.c.set_retention(None).await
     }
 }
 
 impl ReadSession {
-    /// Create a session whose floor advances to the highest observed read sequence.
-    /// `None` starts without a floor; `Some(0)` requires sequence zero.
-    pub fn monotonic(client: PrefixedStoreClient, initial_floor: Option<u64>) -> Self {
-        Self::new(client, initial_floor, ReadPolicy::Monotonic)
+    /// Create a session whose floor advances to the highest observed sequence.
+    /// `None` starts without a floor, and `Some(0)` requires sequence zero.
+    pub fn monotonic(store: PrefixedStoreClient, initial_floor: Option<u64>) -> Self {
+        Self::new(store, initial_floor, ReadPolicy::Monotonic)
     }
 
-    /// Create a session whose read floor stays fixed as responses are observed.
-    /// `None` sends no floor; `Some(0)` requires sequence zero.
-    pub fn fixed(client: PrefixedStoreClient, floor: Option<u64>) -> Self {
-        Self::new(client, floor, ReadPolicy::Fixed)
+    /// Create a session whose read floor stays fixed as sequences are observed.
+    /// `None` sends no floor, and `Some(0)` requires sequence zero.
+    pub fn fixed(store: PrefixedStoreClient, floor: Option<u64>) -> Self {
+        Self::new(store, floor, ReadPolicy::Fixed)
     }
 
     fn new(client: PrefixedStoreClient, configured_floor: Option<u64>, policy: ReadPolicy) -> Self {
@@ -2879,9 +3662,7 @@ impl ReadSession {
             client,
             policy,
             configured_floor,
-            state: Arc::new(SessionState {
-                sequence: Arc::new(ObservedSequence::default()),
-            }),
+            observed_sequence: Arc::new(ObservedSequence::default()),
         }
     }
 
@@ -2891,7 +3672,7 @@ impl ReadSession {
     pub fn min_sequence_number(&self) -> Option<u64> {
         match self.policy {
             ReadPolicy::Fixed => self.configured_floor,
-            ReadPolicy::Monotonic => self.configured_floor.max(self.state.evaluated_sequence()),
+            ReadPolicy::Monotonic => self.configured_floor.max(self.observed_sequence.get()),
         }
     }
 
@@ -2900,25 +3681,32 @@ impl ReadSession {
     /// Raises the derived handle's floor if needed, leaving the original handle's
     /// configured floor unchanged. Both handles share observations, but the
     /// supplied requirement is not itself an observation.
-    pub fn with_min_sequence_number(&self, sequence: u64) -> Self {
+    pub fn with_min_sequence_number(&self, min_sequence_number: u64) -> Self {
         let mut session = self.clone();
-        if Some(sequence) > self.min_sequence_number() {
-            session.configured_floor = Some(sequence);
+        if Some(min_sequence_number) > self.min_sequence_number() {
+            session.configured_floor = Some(min_sequence_number);
         }
         session
     }
 
-    /// Highest Store sequence reported by a read in this session.
+    /// Highest Store sequence this session has observed, from a read response or a
+    /// recorded write.
     ///
-    /// Returns `None` until a response reports a sequence.
+    /// Returns `None` until the first observation.
     pub fn evaluated_sequence(&self) -> Option<u64> {
-        self.state.evaluated_sequence()
+        self.observed_sequence.get()
     }
 
-    /// Share this session's freshness state with another client for the same Store.
-    pub fn with_client(&self, client: PrefixedStoreClient) -> Self {
+    /// Record the sequence a write committed at, with the same effect as a read
+    /// observation.
+    pub fn observe_write(&self, sequence_number: u64) {
+        self.observed_sequence.observe(sequence_number);
+    }
+
+    /// Share this session's freshness state with another store handle for the same Store.
+    pub fn with_store(&self, store: PrefixedStoreClient) -> Self {
         Self {
-            client,
+            client: store,
             ..self.clone()
         }
     }
@@ -2927,7 +3715,7 @@ impl ReadSession {
     pub async fn get_batch(&self, sequence_number: u64) -> Result<Option<StoreBatch>, ClientError> {
         let batch = self.client.get_batch(sequence_number).await?;
         if let Some(batch) = &batch {
-            self.state.sequence.observe(batch.sequence_number);
+            self.observed_sequence.observe(batch.sequence_number);
         }
         Ok(batch)
     }
@@ -2939,7 +3727,7 @@ impl ReadSession {
         since_sequence_number: Option<u64>,
     ) -> Result<StreamSubscription, ClientError> {
         let mut subscription = self.client.subscribe(filter, since_sequence_number).await?;
-        subscription.observed_sequence = Some(self.state.sequence.clone());
+        subscription.observed_sequence = Some(self.observed_sequence.clone());
         Ok(subscription)
     }
 
@@ -2949,7 +3737,7 @@ impl ReadSession {
             .send_get(key, self.min_sequence_number())
             .await?;
         if let Some(detail) = detail {
-            self.state.sequence.observe(detail.sequence_number);
+            self.observed_sequence.observe(detail.sequence_number);
         }
         Ok(response.value)
     }
@@ -2957,15 +3745,26 @@ impl ReadSession {
     pub async fn get_many(
         &self,
         keys: &[&Key],
-        batch_size: u32,
+        batch_size: usize,
     ) -> Result<GetManyStream, ClientError> {
         self.client
             .get_many_internal(
                 keys,
                 batch_size,
                 self.min_sequence_number(),
-                Some(self.state.sequence.clone()),
+                Some(self.observed_sequence.clone()),
             )
+            .await
+    }
+
+    /// Read several ranges at one sequence number, at or after the session's floor.
+    pub async fn range_many(
+        &self,
+        ranges: &[RangeManyRange],
+        batch_size: usize,
+    ) -> Result<RangeManyStream, ClientError> {
+        self.client
+            .range_many_internal(ranges, batch_size, self.read_options())
             .await
     }
 
@@ -3012,17 +3811,7 @@ impl ReadSession {
         mode: RangeMode,
     ) -> Result<RangeStream, ClientError> {
         self.client
-            .range_stream_internal(
-                start,
-                end,
-                limit,
-                batch_size,
-                mode,
-                QueryStreamReadOptions {
-                    min_sequence_number: self.min_sequence_number(),
-                    observed_sequence: Some(self.state.sequence.clone()),
-                },
-            )
+            .range_stream_internal(start, end, limit, batch_size, mode, self.read_options())
             .await
     }
 
@@ -3030,32 +3819,52 @@ impl ReadSession {
         &self,
         start: &Key,
         end: &Key,
-        request: &DomainRangeReduceRequest,
+        params: &DomainRangeReduceParams,
     ) -> Result<Vec<Option<KvReducedValue>>, ClientError> {
-        scalar_reduce_results(
-            self.range_reduce_stream(start, end, request).await?,
-            request,
-        )
-        .await
+        scalar_reduce_results(self.range_reduce_stream(start, end, params).await?, params).await
     }
 
     pub async fn range_reduce_stream(
         &self,
         start: &Key,
         end: &Key,
-        request: &DomainRangeReduceRequest,
+        params: &DomainRangeReduceParams,
     ) -> Result<ReduceStream, ClientError> {
         self.client
-            .range_reduce_stream_internal(
-                start,
-                end,
-                request,
-                QueryStreamReadOptions {
-                    min_sequence_number: self.min_sequence_number(),
-                    observed_sequence: Some(self.state.sequence.clone()),
-                },
-            )
+            .range_reduce_stream_internal(start, end, params, self.read_options())
             .await
+    }
+
+    /// Run one reduction per range, all at one sequence number, in one `ReduceMany`
+    /// request. Each range names its entry of `params`, and the server rejects a request
+    /// with an entry no range names. Results arrive in request order.
+    pub async fn range_reduce_many_stream(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceManyRange],
+    ) -> Result<ReduceManyStream, ClientError> {
+        self.client
+            .range_reduce_many_stream_internal(params, ranges, self.read_options())
+            .await
+    }
+
+    /// Scalar results of one reduction per range, indexed like `ranges`, from one
+    /// `ReduceMany` request. Every params entry must be scalar.
+    pub async fn range_reduce_many(
+        &self,
+        params: &[DomainRangeReduceParams],
+        ranges: &[ReduceManyRange],
+    ) -> Result<Vec<Vec<Option<KvReducedValue>>>, ClientError> {
+        ensure_scalar_params(params)?;
+        scalar_reduce_many_results(self.range_reduce_many_stream(params, ranges).await?).await
+    }
+
+    /// Options for a read in this session: its floor, and where to record sequence numbers.
+    fn read_options(&self) -> QueryStreamReadOptions {
+        QueryStreamReadOptions {
+            min_sequence_number: self.min_sequence_number(),
+            observed_sequence: Some(self.observed_sequence.clone()),
+        }
     }
 }
 
@@ -3120,7 +3929,7 @@ fn put_retry_delay_for_error(
     ))
 }
 
-fn is_retryable_error(err: &ConnectError) -> bool {
+const fn is_retryable_error(err: &ConnectError) -> bool {
     matches!(
         err.code,
         ErrorCode::Aborted
@@ -3171,8 +3980,9 @@ mod tests {
     use crate::kv_codec::{KvFieldKind, KvPredicate, KvPredicateCheck, KvPredicateConstraint};
     use buffa::Message as _;
     use buffa_types::google::protobuf::Duration as ProtoDuration;
+    use commonware_macros::boxed;
     use connectrpc::{
-        compression::{CompressionProvider, GzipProvider},
+        compression::{CompressionProvider, GzipProvider, ZstdProvider},
         error::ErrorDetail,
     };
     use exoware_proto::query::TraversalMode as ProtoTraversalMode;
@@ -3270,22 +4080,50 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
-    struct ReduceTransport {
+    /// Answers each request to `path` with the next scripted body and records the
+    /// decoded requests.
+    struct ReduceTransport<R = proto_query::ReduceRequest> {
+        /// The RPC path every request must have.
+        path: &'static str,
         bodies: Arc<std::sync::Mutex<std::collections::VecDeque<Bytes>>>,
-        requests: Arc<std::sync::Mutex<Vec<proto_query::ReduceRequest>>>,
+        requests: Arc<std::sync::Mutex<Vec<R>>>,
+    }
+
+    impl<R> Clone for ReduceTransport<R> {
+        fn clone(&self) -> Self {
+            Self {
+                path: self.path,
+                bodies: self.bodies.clone(),
+                requests: self.requests.clone(),
+            }
+        }
     }
 
     impl ReduceTransport {
         fn new(bodies: impl IntoIterator<Item = Bytes>) -> Self {
+            Self::for_path("/store.query.v1.Service/Reduce", bodies)
+        }
+    }
+
+    impl ReduceTransport<proto_query::ReduceManyRequest> {
+        fn reduce_many(bodies: impl IntoIterator<Item = Bytes>) -> Self {
+            Self::for_path("/store.query.v1.Service/ReduceMany", bodies)
+        }
+    }
+
+    impl<R> ReduceTransport<R> {
+        fn for_path(path: &'static str, bodies: impl IntoIterator<Item = Bytes>) -> Self {
             Self {
+                path,
                 bodies: Arc::new(std::sync::Mutex::new(bodies.into_iter().collect())),
                 requests: Arc::default(),
             }
         }
     }
 
-    impl connectrpc::client::ClientTransport for ReduceTransport {
+    impl<R: buffa::Message + Send + 'static> connectrpc::client::ClientTransport
+        for ReduceTransport<R>
+    {
         type ResponseBody = http_body_util::Full<Bytes>;
         type Error = ConnectError;
 
@@ -3296,12 +4134,11 @@ mod tests {
             'static,
             Result<http::Response<Self::ResponseBody>, Self::Error>,
         > {
-            use buffa::Message;
             use http_body_util::BodyExt;
 
             let transport = self.clone();
             Box::pin(async move {
-                assert_eq!(request.uri().path(), "/store.query.v1.Service/Reduce");
+                assert_eq!(request.uri().path(), transport.path);
                 let body = request.into_body().collect().await.unwrap().to_bytes();
                 let mut body = bytes::BytesMut::from(body.as_ref());
                 let envelope = connectrpc::envelope::Envelope::decode(&mut body)
@@ -3309,8 +4146,7 @@ mod tests {
                     .unwrap();
                 assert!(!envelope.is_compressed());
                 assert!(body.is_empty());
-                let request =
-                    proto_query::ReduceRequest::decode_from_slice(&envelope.data).unwrap();
+                let request = R::decode_from_slice(&envelope.data).unwrap();
                 transport.requests.lock().unwrap().push(request);
                 let body = transport
                     .bodies
@@ -3396,9 +4232,7 @@ mod tests {
         assert!(sender.is_closed());
     }
 
-    fn reduce_body(frames: &[proto_query::ReduceResponse], final_status: &[u8]) -> Bytes {
-        use buffa::Message;
-
+    fn stream_body<M: buffa::Message>(frames: &[M], final_status: &[u8]) -> Bytes {
         let mut body = Vec::new();
         for frame in frames {
             body.extend_from_slice(
@@ -3412,8 +4246,8 @@ mod tests {
         body.into()
     }
 
-    fn count_request() -> DomainRangeReduceRequest {
-        DomainRangeReduceRequest {
+    fn count_request() -> DomainRangeReduceParams {
+        DomainRangeReduceParams {
             reducers: vec![RangeReducerSpec {
                 filter: None,
                 op: RangeReduceOp::CountAll,
@@ -3440,7 +4274,9 @@ mod tests {
         }
     }
 
-    fn reduce_test_client(transport: ReduceTransport) -> PrefixedStoreClient {
+    fn reduce_test_client<R: buffa::Message + Send + 'static>(
+        transport: ReduceTransport<R>,
+    ) -> PrefixedStoreClient {
         StoreClient::builder()
             .url("http://query.internal")
             .retry_config(RetryConfig {
@@ -3457,12 +4293,12 @@ mod tests {
     #[tokio::test]
     async fn reduce_retries_before_first_frame_and_observes_response_details() {
         let transport = ReduceTransport::new([
-            reduce_body(
+            stream_body::<proto_query::ReduceResponse>(
                 &[],
                 br#"{"error":{"code":"unavailable","message":"retry open"}}"#,
             ),
-            reduce_body(&[count_frame(None), count_frame(Some(47))], b"{}"),
-            reduce_body(&[count_frame(Some(50))], b"{}"),
+            stream_body(&[count_frame(None), count_frame(Some(47))], b"{}"),
+            stream_body(&[count_frame(Some(50))], b"{}"),
         ]);
         let session = reduce_test_client(transport.clone()).create_session();
         let start = Bytes::from_static(b"a");
@@ -3513,7 +4349,7 @@ mod tests {
 
     #[tokio::test]
     async fn reduce_never_retries_after_a_result_frame() {
-        let transport = ReduceTransport::new([reduce_body(
+        let transport = ReduceTransport::new([stream_body(
             &[count_frame(None)],
             br#"{"error":{"code":"unavailable","message":"failed after results"}}"#,
         )]);
@@ -3580,6 +4416,435 @@ mod tests {
         );
     }
 
+    /// One ReduceMany frame holding a count of 3 for each of `ranges`.
+    fn count_many_frame(ranges: &[u32], sequence: u64) -> proto_query::ReduceManyFrame {
+        proto_query::ReduceManyFrame {
+            results: ranges
+                .iter()
+                .map(|&range| proto_query::ReduceManyResult {
+                    range_index: range,
+                    results: count_frame(None).results,
+                    ..Default::default()
+                })
+                .collect(),
+            detail: Some(proto_query::Detail {
+                sequence_number: sequence,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    /// One range from `a` to `z` for each params index given.
+    fn reduce_ranges(params: &[usize]) -> Vec<ReduceManyRange> {
+        params
+            .iter()
+            .map(|&params| ReduceManyRange {
+                start: Bytes::from_static(b"a"),
+                end: Bytes::from_static(b"z"),
+                params_index: params,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn reduce_many_prefixes_once_and_retries_before_the_first_frame() {
+        let unavailable = br#"{"error":{"code":"unavailable","message":"retry open"}}"#;
+        let transport = ReduceTransport::reduce_many([
+            stream_body::<proto_query::ReduceManyFrame>(&[], unavailable),
+            stream_body(
+                &[count_many_frame(&[0, 1], 48), count_many_frame(&[2], 48)],
+                b"{}",
+            ),
+        ]);
+        let session = reduce_test_client(transport.clone()).create_session();
+        // A key expression shows the prefix shift is applied exactly once.
+        let sum_key = DomainRangeReduceParams {
+            reducers: vec![RangeReducerSpec {
+                filter: None,
+                op: RangeReduceOp::SumField,
+                expr: Some(KvExpr::Field(KvFieldRef::Key {
+                    byte_offset: 1,
+                    kind: kv_codec::KvFieldKind::UInt64,
+                })),
+            }],
+            ..count_request()
+        };
+        let params = [count_request(), sum_key.clone()];
+        let results = session
+            .range_reduce_many(&params, &reduce_ranges(&[0, 1, 1]))
+            .await
+            .unwrap();
+        let three = vec![Some(KvReducedValue::UInt64(3))];
+        assert_eq!(results, [three.clone(), three.clone(), three]);
+        assert_eq!(session.min_sequence_number(), Some(48));
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "a failed open is retried");
+        let mut shifted = sum_key;
+        shift_reduce_params_key_offsets(b"tenant/".len(), &mut shifted).unwrap();
+        assert_ne!(shifted, params[1]);
+        assert_eq!(
+            requests[1].params,
+            [
+                proto_to_proto_reduce_params(params[0].clone()),
+                proto_to_proto_reduce_params(shifted)
+            ]
+        );
+        assert_eq!(
+            requests[1]
+                .ranges
+                .iter()
+                .map(|range| (&range.start[..], &range.end[..], range.params_index))
+                .collect::<Vec<_>>(),
+            [
+                (&b"tenant/a"[..], &b"tenant/z"[..], 0),
+                (b"tenant/a", b"tenant/z", 1),
+                (b"tenant/a", b"tenant/z", 1)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reduce_many_rejects_frames_out_of_order_or_out_of_shape() {
+        let grouped = DomainRangeReduceParams {
+            group_by: vec![KvExpr::Field(KvFieldRef::Key {
+                byte_offset: 0,
+                kind: kv_codec::KvFieldKind::UInt64,
+            })],
+            ..count_request()
+        };
+        // One group with a null key and one value, as `grouped` asks for.
+        let group = proto_query::ReduceManyResult {
+            range_index: 1,
+            groups: vec![proto_query::RangeReduceGroup {
+                group_values_present: vec![false],
+                results: vec![proto_query::RangeReduceResult::default()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Range 1 reporting that it has no groups.
+        let empty_group = proto_query::ReduceManyResult {
+            range_index: 1,
+            ..Default::default()
+        };
+        let frame = |results: Vec<proto_query::ReduceManyResult>| proto_query::ReduceManyFrame {
+            results,
+            ..count_many_frame(&[], 1)
+        };
+        let bad = [
+            (
+                vec![frame(count_many_frame(&[1, 0], 1).results)],
+                "arrived out of order",
+            ),
+            (
+                vec![frame(count_many_frame(&[0, 0, 1], 1).results)],
+                "reported more than once",
+            ),
+            (
+                vec![frame(count_many_frame(&[0, 2], 1).results)],
+                "the request has 2 ranges",
+            ),
+            (
+                vec![frame(vec![proto_query::ReduceManyResult {
+                    range_index: 0,
+                    ..group.clone()
+                }])],
+                "invalid result shape",
+            ),
+            // The right number of results, but groups as well.
+            (
+                vec![frame(vec![proto_query::ReduceManyResult {
+                    range_index: 0,
+                    results: count_many_frame(&[0], 1).results[0].results.clone(),
+                    ..group.clone()
+                }])],
+                "invalid result shape",
+            ),
+            // The second frame names another sequence number.
+            (
+                vec![
+                    count_many_frame(&[0], 1),
+                    proto_query::ReduceManyFrame {
+                        results: vec![group.clone()],
+                        ..count_many_frame(&[], 2)
+                    },
+                ],
+                "is at sequence number 2, but an earlier frame was at 1",
+            ),
+            (
+                vec![proto_query::ReduceManyFrame {
+                    results: count_many_frame(&[0], 1).results,
+                    ..Default::default()
+                }],
+                "carries no sequence number",
+            ),
+            // A group without the key slot and value the params call for.
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    proto_query::ReduceManyResult {
+                        range_index: 1,
+                        groups: vec![proto_query::RangeReduceGroup::default()],
+                        ..Default::default()
+                    },
+                ])],
+                "a group of an invalid shape",
+            ),
+            (
+                vec![frame(count_many_frame(&[0, 1], 1).results)],
+                "returned scalar results",
+            ),
+            // A frame without results passes, then the stream ends early.
+            (
+                vec![frame(count_many_frame(&[0], 1).results), frame(Vec::new())],
+                "ended after 1 of 2 ranges",
+            ),
+            // A present key slot without its value, and a value without a present slot.
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    proto_query::ReduceManyResult {
+                        groups: vec![proto_query::RangeReduceGroup {
+                            group_values_present: vec![true],
+                            results: vec![proto_query::RangeReduceResult::default()],
+                            ..Default::default()
+                        }],
+                        ..group.clone()
+                    },
+                ])],
+                "a group of an invalid shape",
+            ),
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    proto_query::ReduceManyResult {
+                        groups: vec![proto_query::RangeReduceGroup {
+                            group_values: vec![Default::default()],
+                            ..group.groups[0].clone()
+                        }],
+                        ..group.clone()
+                    },
+                ])],
+                "a group of an invalid shape",
+            ),
+            // A grouped range reports no groups only once, and never beside groups.
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    empty_group.clone(),
+                    empty_group.clone(),
+                ])],
+                "reported no groups",
+            ),
+            (
+                vec![frame(vec![
+                    count_many_frame(&[0], 1).results[0].clone(),
+                    empty_group.clone(),
+                    group.clone(),
+                ])],
+                "reported no groups",
+            ),
+            (
+                vec![
+                    frame(vec![
+                        count_many_frame(&[0], 1).results[0].clone(),
+                        group.clone(),
+                    ]),
+                    frame(vec![empty_group.clone()]),
+                ],
+                "reported no groups",
+            ),
+        ];
+        for (frames, expected) in bad {
+            let transport = ReduceTransport::reduce_many([stream_body(&frames, b"{}")]);
+            let client = reduce_test_client(transport);
+            // A bad first frame fails the call, a later one fails the stream.
+            let error = match client
+                .query()
+                .range_reduce_many_stream(
+                    &[count_request(), grouped.clone()],
+                    &reduce_ranges(&[0, 1]),
+                )
+                .await
+            {
+                Err(error) => error,
+                Ok(stream) => stream
+                    .collect::<Vec<_>>()
+                    .await
+                    .pop()
+                    .unwrap()
+                    .expect_err("the stream must fail"),
+            };
+            assert!(
+                matches!(&error, ClientError::WireFormat(message) if message.contains(expected)),
+                "{expected}: {error:?}"
+            );
+        }
+
+        // A grouped range may spread its groups over several results and frames.
+        let frames = [
+            frame(vec![
+                count_many_frame(&[0], 1).results[0].clone(),
+                group.clone(),
+            ]),
+            frame(vec![group.clone()]),
+        ];
+        let transport = ReduceTransport::reduce_many([stream_body(&frames, b"{}")]);
+        let stream = reduce_test_client(transport)
+            .query()
+            .range_reduce_many_stream(&[count_request(), grouped], &reduce_ranges(&[0, 1]))
+            .await
+            .unwrap();
+        assert!(stream.collect::<Vec<_>>().await.iter().all(Result::is_ok));
+    }
+
+    #[tokio::test]
+    async fn reduce_many_errors_after_the_first_frame_reach_the_caller() {
+        let unavailable = br#"{"error":{"code":"unavailable","message":"after results"}}"#;
+        // A stream hands its error to the caller and sends no second request.
+        let transport =
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[0], 1)], unavailable)]);
+        let items = reduce_test_client(transport.clone())
+            .query()
+            .range_reduce_many_stream(&[count_request()], &reduce_ranges(&[0, 0]))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(items[0].is_ok());
+        assert_eq!(
+            items[1].as_ref().unwrap_err().rpc_code(),
+            Some(ErrorCode::Unavailable)
+        );
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+
+        // So does a scalar read, which collects the same stream.
+        let transport =
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[0], 1)], unavailable)]);
+        let error = reduce_test_client(transport.clone())
+            .query()
+            .range_reduce_many(&[count_request()], &reduce_ranges(&[0, 0]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.rpc_code(), Some(ErrorCode::Unavailable));
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_rejects_a_frame_before_it_moves_the_session_floor() {
+        // Range 1 before range 0, at sequence 50.
+        let transport =
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[1, 0], 50)], b"{}")]);
+        let session = reduce_test_client(transport).create_session();
+        let error = session
+            .range_reduce_many(&[count_request()], &reduce_ranges(&[0, 0]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::WireFormat(message) if message.contains("out of order"))
+        );
+        assert_eq!(session.min_sequence_number(), None);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_rejects_a_frame_below_the_requested_minimum() {
+        let transport =
+            ReduceTransport::reduce_many([stream_body(&[count_many_frame(&[0], 4)], b"{}")]);
+        let error = reduce_test_client(transport)
+            .query()
+            .range_reduce_many_with_min_sequence_number(&[count_request()], &reduce_ranges(&[0]), 5)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::WireFormat(message) if message.contains("below the requested minimum 5")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scalar_reduce_many_rejects_grouped_params_before_sending() {
+        let grouped = DomainRangeReduceParams {
+            group_by: vec![KvExpr::Field(KvFieldRef::Key {
+                byte_offset: 0,
+                kind: kv_codec::KvFieldKind::UInt64,
+            })],
+            ..count_request()
+        };
+        // No scripted response: a request would panic in the transport.
+        let transport = ReduceTransport::reduce_many([]);
+        let session = reduce_test_client(transport.clone()).create_session();
+        let error = session
+            .range_reduce_many(&[grouped], &reduce_ranges(&[0]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::WireFormat(message) if message.contains("grouped reductions")),
+            "{error:?}"
+        );
+        assert!(transport.requests.lock().unwrap().is_empty());
+        assert_eq!(session.min_sequence_number(), None);
+    }
+
+    #[tokio::test]
+    async fn reduce_many_sends_a_given_minimum_sequence_number() {
+        let body = || stream_body(&[count_many_frame(&[0], 9)], b"{}");
+        let transport = ReduceTransport::reduce_many([body(), body()]);
+        let client = reduce_test_client(transport.clone());
+        let results = client
+            .query()
+            .range_reduce_many_with_min_sequence_number(&[count_request()], &reduce_ranges(&[0]), 5)
+            .await
+            .unwrap();
+        assert_eq!(results, [vec![Some(KvReducedValue::UInt64(3))]]);
+        let frames = client
+            .query()
+            .range_reduce_many_stream_with_min_sequence_number(
+                &[count_request()],
+                &reduce_ranges(&[0]),
+                7,
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(frames.iter().all(Result::is_ok));
+        let floors = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.min_sequence_number)
+            .collect::<Vec<_>>();
+        assert_eq!(floors, [Some(5), Some(7)]);
+    }
+
+    #[test]
+    fn reduce_many_checks_the_range_count_and_params_indexes() {
+        let range = |params| ReduceManyRange {
+            start: Bytes::new(),
+            end: Bytes::new(),
+            params_index: params,
+        };
+        let message = |result: Result<Arc<[ReduceManyShape]>, ClientError>| match result {
+            Err(ClientError::WireFormat(message)) => message,
+            other => panic!("{other:?}"),
+        };
+        assert!(message(reduce_many_shapes(&[], &[range(0)])).contains("params"));
+        assert!(message(reduce_many_shapes(&[count_request()], &[])).contains("ranges"));
+        let ranges = vec![range(0); limits::MAX_REDUCE_MANY_RANGES + 1];
+        assert!(message(reduce_many_shapes(&[count_request()], &ranges)).contains("ranges"));
+        assert!(message(reduce_many_shapes(&[count_request()], &[range(1)])).contains("params 1"));
+        let ranges = vec![range(0); limits::MAX_REDUCE_MANY_RANGES];
+        assert_eq!(
+            reduce_many_shapes(&[count_request()], &ranges)
+                .unwrap()
+                .len(),
+            limits::MAX_REDUCE_MANY_RANGES
+        );
+    }
+
     #[derive(Clone, Debug, Default)]
     struct SessionSequenceTransport {
         requested_floors: Arc<std::sync::Mutex<Vec<Option<u64>>>>,
@@ -3623,9 +4888,17 @@ mod tests {
                 let path = parts.uri.path();
                 let streaming = path.ends_with("/GetMany")
                     || path.ends_with("/Range")
+                    || path.ends_with("/RangeMany")
                     || path.ends_with("/Reduce");
                 let payload = if streaming { &body[5..] } else { &body[..] };
+                let mut range_count = 0;
                 let requested_floor = match path {
+                    "/store.query.v1.Service/RangeMany" => {
+                        let request =
+                            proto_query::RangeManyRequest::decode_from_slice(payload).unwrap();
+                        range_count = request.ranges.len();
+                        request.min_sequence_number
+                    }
                     "/store.query.v1.Service/Get" => {
                         proto_query::GetRequest::decode_from_slice(payload)
                             .unwrap()
@@ -3672,17 +4945,29 @@ mod tests {
                 });
                 let payload = match path {
                     "/store.query.v1.Service/Get" => proto_query::GetResponse {
-                        detail: detail.clone().into(),
+                        detail: detail.into(),
                         ..Default::default()
                     }
                     .encode_to_bytes(),
                     "/store.query.v1.Service/GetMany" => proto_query::GetManyFrame {
-                        detail: detail.clone().into(),
+                        detail: detail.into(),
                         ..Default::default()
                     }
                     .encode_to_bytes(),
                     "/store.query.v1.Service/Range" => proto_query::RangeFrame {
-                        detail: detail.clone().into(),
+                        detail: detail.into(),
+                        ..Default::default()
+                    }
+                    .encode_to_bytes(),
+                    // Every range is empty and reported once.
+                    "/store.query.v1.Service/RangeMany" => proto_query::RangeManyFrame {
+                        results: (0..range_count)
+                            .map(|range| proto_query::RangeManyResult {
+                                range_index: u32::try_from(range).unwrap(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        detail: detail.into(),
                         ..Default::default()
                     }
                     .encode_to_bytes(),
@@ -3711,6 +4996,7 @@ mod tests {
         }
     }
 
+    #[boxed]
     async fn assert_streaming_deadline<T>(
         future: impl std::future::Future<Output = Result<T, ClientError>>,
     ) {
@@ -3721,6 +5007,440 @@ mod tests {
             result.err().and_then(|err| err.rpc_code()),
             Some(ErrorCode::DeadlineExceeded)
         );
+    }
+
+    /// Answers each RangeMany request with the same response.
+    #[derive(Clone)]
+    struct RangeManyFrameTransport {
+        /// The encoded frames and end-of-stream message.
+        body: Bytes,
+        /// Requests sent so far.
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl connectrpc::client::ClientTransport for RangeManyFrameTransport {
+        type ResponseBody =
+            http_body_util::combinators::UnsyncBoxBody<Bytes, std::convert::Infallible>;
+        type Error = ConnectError;
+
+        fn send(
+            &self,
+            request: http::Request<connectrpc::client::ClientBody>,
+        ) -> connectrpc::client::BoxFuture<
+            'static,
+            Result<http::Response<Self::ResponseBody>, Self::Error>,
+        > {
+            assert_eq!(request.uri().path(), "/store.query.v1.Service/RangeMany");
+            self.requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let body = self.body.clone();
+            Box::pin(async move {
+                let body = http_body_util::BodyExt::boxed_unsync(http_body_util::Full::new(body));
+                Ok(http::Response::builder()
+                    .header(http::header::CONTENT_TYPE, "application/connect+proto")
+                    .body(body)
+                    .unwrap())
+            })
+        }
+    }
+
+    /// A client under prefix `p/` whose every RangeMany response is `frames`, then `end` as the
+    /// JSON of the end-of-stream message. `{}` is a clean end.
+    fn range_many_client(frames: &[proto_query::RangeManyFrame], end: &str) -> PrefixedStoreClient {
+        range_many_client_with_retry(frames, end, RetryConfig::disabled()).0
+    }
+
+    /// Like [`range_many_client`] with `retry_config`, and a count of the requests sent.
+    fn range_many_client_with_retry(
+        frames: &[proto_query::RangeManyFrame],
+        end: &str,
+        retry_config: RetryConfig,
+    ) -> (PrefixedStoreClient, Arc<std::sync::atomic::AtomicUsize>) {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = StoreClient::builder()
+            .url("http://query.internal")
+            .retry_config(retry_config)
+            .client_transport(RangeManyFrameTransport {
+                body: stream_body(frames, end.as_bytes()),
+                requests: requests.clone(),
+            })
+            .build()
+            .unwrap()
+            .prefixed(StoreKeyPrefix::new("p/").unwrap());
+        (client, requests)
+    }
+
+    /// `count` copies of the range `a..z`.
+    fn many_ranges(count: usize) -> Vec<RangeManyRange> {
+        let range = RangeManyRange {
+            start: Key::from_static(b"a"),
+            end: Key::from_static(b"z"),
+            limit: usize::MAX,
+            mode: RangeMode::Forward,
+        };
+        vec![range; count]
+    }
+
+    /// Opens a `range_many` of `range_count` ranges whose response is `frames`.
+    async fn range_many_with_frames(
+        frames: Vec<proto_query::RangeManyFrame>,
+        range_count: usize,
+    ) -> Result<RangeManyStream, ClientError> {
+        range_many_client(&frames, "{}")
+            .query()
+            .range_many(&many_ranges(range_count), 10)
+            .await
+    }
+
+    /// A frame at sequence number 7 holding `results`.
+    fn range_many_frame(results: Vec<proto_query::RangeManyResult>) -> proto_query::RangeManyFrame {
+        proto_query::RangeManyFrame {
+            results,
+            ..range_many_frame_at(7)
+        }
+    }
+
+    /// A frame at `sequence_number` with one row for range 0.
+    fn range_many_frame_at(sequence_number: u64) -> proto_query::RangeManyFrame {
+        proto_query::RangeManyFrame {
+            results: vec![range_many_result(0, &[b"p/a"])],
+            detail: Some(proto_query::Detail {
+                sequence_number,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    /// A result for `range` with one entry per key.
+    fn range_many_result(range: u32, keys: &[&[u8]]) -> proto_query::RangeManyResult {
+        proto_query::RangeManyResult {
+            range_index: range,
+            entries: keys
+                .iter()
+                .map(|key| exoware_proto::common::Entry {
+                    key: key.to_vec(),
+                    value: Bytes::from_static(b"v"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn range_many_collects_rows_by_range_and_strips_the_prefix() {
+        let frame = range_many_frame(vec![
+            range_many_result(1, &[b"p/c"]),
+            range_many_result(0, &[]),
+            range_many_result(1, &[b"p/d"]),
+        ]);
+        let ranges = range_many_with_frames(vec![frame], 2)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(ranges[0].is_empty());
+        let keys = ranges[1]
+            .iter()
+            .map(|(key, _)| key.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(keys, [b"c".as_slice(), b"d"]);
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_a_frame_with_no_sequence_number_or_one_below_the_minimum() {
+        let unnumbered = proto_query::RangeManyFrame {
+            results: vec![range_many_result(0, &[])],
+            ..Default::default()
+        };
+        let error = range_many_with_frames(vec![unnumbered], 1)
+            .await
+            .err()
+            .expect("a frame must carry a sequence number");
+        assert!(
+            matches!(error, ClientError::WireFormat(message) if message.contains("no sequence number"))
+        );
+
+        let error = range_many_client(&[range_many_frame_at(4)], "{}")
+            .query()
+            .range_many_with_min_sequence_number(&many_ranges(1), 10, 10)
+            .await
+            .err()
+            .expect("a frame must meet the requested minimum");
+        assert!(
+            matches!(error, ClientError::WireFormat(message) if message.contains("below the requested minimum 10"))
+        );
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_frames_at_different_sequence_numbers() {
+        let frames = vec![range_many_frame_at(7), range_many_frame_at(8)];
+        let mut stream = range_many_with_frames(frames, 1).await.unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        let error = stream.next_chunk().await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::WireFormat(message) if message.contains("sequence number 8"))
+        );
+        let error = stream.next_chunk().await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::WireFormat(message) if message.contains("already failed"))
+        );
+    }
+
+    #[tokio::test]
+    async fn range_many_checks_a_frame_before_a_session_records_its_sequence() {
+        // The frame names range 1 of a one-range request.
+        let mut bad = range_many_frame_at(9);
+        bad.results = vec![range_many_result(1, &[])];
+        let session = range_many_client(&[bad], "{}").create_session();
+        // The first frame is checked while the stream opens.
+        let error = session
+            .range_many(&many_ranges(1), 10)
+            .await
+            .err()
+            .expect("a bad first frame fails the open");
+        assert!(matches!(error, ClientError::WireFormat(message) if message.contains("range 1")));
+        assert_eq!(session.evaluated_sequence(), None);
+
+        let session = range_many_client(&[range_many_frame_at(9)], "{}").create_session();
+        session.range_many(&many_ranges(1), 10).await.unwrap();
+        assert_eq!(session.evaluated_sequence(), Some(9));
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_a_stream_that_skips_a_range() {
+        let frame = range_many_frame(vec![range_many_result(0, &[b"p/a"])]);
+        let mut stream = range_many_with_frames(vec![frame], 2).await.unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        let error = stream.next_chunk().await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::WireFormat(message) if message.contains("without reporting range 1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn range_many_collect_counts_ranges_next_chunk_already_reported() {
+        let frame = range_many_frame(vec![range_many_result(0, &[])]);
+        let mut stream = range_many_with_frames(vec![frame], 1).await.unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        assert_eq!(stream.collect().await.unwrap(), [Vec::new()]);
+    }
+
+    #[tokio::test]
+    async fn range_many_retries_a_stream_with_no_frames() {
+        let retry = RetryConfig::standard()
+            .with_max_attempts(3)
+            .with_initial_backoff(Duration::from_millis(1))
+            .with_max_backoff(Duration::from_millis(1));
+        let (client, requests) = range_many_client_with_retry(&[], "{}", retry);
+        let error = client
+            .query()
+            .range_many(&many_ranges(1), 10)
+            .await
+            .err()
+            .expect("a stream with no frames fails the open");
+        assert_eq!(error.rpc_code(), Some(ErrorCode::Internal));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn range_many_collect_fails_after_next_chunk_failed() {
+        let frames = vec![range_many_frame_at(7), range_many_frame_at(8)];
+        let mut stream = range_many_with_frames(frames, 1).await.unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        assert!(stream.next_chunk().await.is_err());
+        assert!(stream.collect().await.is_err());
+    }
+
+    /// Opens a `range_many` over `specs` whose response is one frame holding `results`.
+    async fn range_many_specs_with_results(
+        specs: &[RangeManyRange],
+        results: Vec<proto_query::RangeManyResult>,
+    ) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
+        range_many_client(&[range_many_frame(results)], "{}")
+            .query()
+            .range_many(specs, 10)
+            .await?
+            .collect()
+            .await
+    }
+
+    /// A range from `start` to `end` of at most `limit` rows.
+    fn many_range(
+        start: &'static [u8],
+        end: &'static [u8],
+        limit: usize,
+        mode: RangeMode,
+    ) -> RangeManyRange {
+        RangeManyRange {
+            start: Key::from_static(start),
+            end: Key::from_static(end),
+            limit,
+            mode,
+        }
+    }
+
+    fn assert_wire_error(result: Result<Vec<Vec<(Key, Bytes)>>, ClientError>, needle: &str) {
+        match result {
+            Err(ClientError::WireFormat(message)) => {
+                assert!(message.contains(needle), "{message:?} lacks {needle:?}")
+            }
+            other => panic!("expected a wire format error with {needle:?}, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_more_rows_than_a_range_limit() {
+        let specs = [many_range(b"a", b"z", 1, RangeMode::Forward)];
+        // Split across two results, so no single result exceeds the limit.
+        let results = vec![
+            range_many_result(0, &[b"p/a"]),
+            range_many_result(0, &[b"p/b"]),
+        ];
+        assert_wire_error(
+            range_many_specs_with_results(&specs, results).await,
+            "limit 1",
+        );
+        let specs = [many_range(b"a", b"z", 0, RangeMode::Forward)];
+        let results = vec![range_many_result(0, &[b"p/a"])];
+        assert_wire_error(
+            range_many_specs_with_results(&specs, results).await,
+            "limit 0",
+        );
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_a_result_after_an_empty_report() {
+        let specs = many_ranges(1);
+        for results in [
+            vec![range_many_result(0, &[]), range_many_result(0, &[])],
+            vec![range_many_result(0, &[]), range_many_result(0, &[b"p/a"])],
+            vec![range_many_result(0, &[b"p/a"]), range_many_result(0, &[])],
+        ] {
+            assert_wire_error(
+                range_many_specs_with_results(&specs, results).await,
+                "range 0",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_keys_outside_a_range() {
+        let specs = [many_range(b"c", b"m", usize::MAX, RangeMode::Forward)];
+        for key in [b"p/b".as_slice(), b"p/n", b"p/mm"] {
+            assert_wire_error(
+                range_many_specs_with_results(&specs, vec![range_many_result(0, &[key])]).await,
+                "outside range 0",
+            );
+        }
+        // Bounds are inclusive and compared with logical keys, after the prefix is removed.
+        let rows =
+            range_many_specs_with_results(&specs, vec![range_many_result(0, &[b"p/c", b"p/m"])])
+                .await
+                .unwrap();
+        assert_eq!(rows[0].len(), 2);
+        // An empty end is unbounded above.
+        let specs = [many_range(b"c", b"", usize::MAX, RangeMode::Reverse)];
+        let rows = range_many_specs_with_results(
+            &specs,
+            vec![range_many_result(0, &[b"p/\xff\xff", b"p/c"])],
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0].len(), 2);
+    }
+
+    #[tokio::test]
+    async fn range_many_checks_bounds_against_an_end_longer_than_the_prefix_allows() {
+        // The request clamps this end to the longest logical key under `p/`, which sorts
+        // before it, so the longest key the server can return is still inside the range.
+        let prefix = StoreKeyPrefix::new("p/").unwrap();
+        let longest = vec![0xff; prefix.max_logical_key_len()];
+        let specs = [RangeManyRange {
+            start: Key::from_static(b"a"),
+            end: Key::from(vec![0xff; limits::MAX_KEY_LEN + 1]),
+            limit: usize::MAX,
+            mode: RangeMode::Forward,
+        }];
+        let physical = [b"p/".as_slice(), &longest].concat();
+        let rows = range_many_specs_with_results(&specs, vec![range_many_result(0, &[&physical])])
+            .await
+            .unwrap();
+        assert_eq!(rows[0][0].0.as_ref(), longest.as_slice());
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_keys_out_of_a_range_order() {
+        let forward = [many_range(b"a", b"z", usize::MAX, RangeMode::Forward)];
+        let reverse = [many_range(b"a", b"z", usize::MAX, RangeMode::Reverse)];
+        for (specs, keys) in [
+            (&forward, [b"p/b".as_slice(), b"p/a"]),
+            (&forward, [b"p/a", b"p/a"]),
+            (&reverse, [b"p/a", b"p/b"]),
+            (&reverse, [b"p/b", b"p/b"]),
+        ] {
+            // Each key in its own result, so order is checked across results.
+            let results = keys
+                .iter()
+                .map(|key| range_many_result(0, &[*key]))
+                .collect();
+            assert_wire_error(
+                range_many_specs_with_results(specs, results).await,
+                "out of order",
+            );
+        }
+        let rows =
+            range_many_specs_with_results(&reverse, vec![range_many_result(0, &[b"p/b", b"p/a"])])
+                .await
+                .unwrap();
+        assert_eq!(rows[0].len(), 2);
+    }
+
+    #[tokio::test]
+    async fn range_many_checks_order_across_frames() {
+        let frames = vec![
+            range_many_frame(vec![range_many_result(0, &[b"p/b"])]),
+            range_many_frame(vec![range_many_result(0, &[b"p/a"])]),
+        ];
+        let mut stream = range_many_with_frames(frames, 1).await.unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        assert!(
+            matches!(stream.next_chunk().await, Err(ClientError::WireFormat(message)) if message.contains("out of order"))
+        );
+    }
+
+    #[tokio::test]
+    async fn range_many_rejects_bad_requests_before_opening_stream() {
+        for range_count in [0, limits::MAX_RANGE_MANY_RANGES + 1] {
+            assert!(matches!(
+                range_many_with_frames(Vec::new(), range_count).await,
+                Err(ClientError::WireFormat(message)) if message.contains("between 1 and 4096")
+            ));
+        }
+        let zero_batch = range_many_client(&[], "{}")
+            .query()
+            .range_many(&many_ranges(1), 0)
+            .await;
+        assert!(matches!(
+            zero_batch,
+            Err(ClientError::WireFormat(message)) if message.contains("batch_size")
+        ));
+    }
+
+    #[tokio::test]
+    async fn range_many_collect_returns_an_error_that_follows_a_frame() {
+        let end = r#"{"error":{"code":"internal","message":"cursor failed"}}"#;
+        let stream = range_many_client(&[range_many_frame_at(7)], end)
+            .query()
+            .range_many(&many_ranges(1), 10)
+            .await
+            .unwrap();
+        // The first frame held every range's rows, and the error still wins.
+        let error = stream.collect().await.unwrap_err();
+        assert_eq!(error.rpc_code(), Some(ErrorCode::Internal));
     }
 
     #[test]
@@ -3787,11 +5507,11 @@ mod tests {
     fn assert_single_zstd_put_frame(body: &[u8], protobuf: &[u8]) {
         assert!(body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
         assert_eq!(
-            zstd_safe::get_frame_content_size(body).unwrap(),
+            zstd::zstd_safe::get_frame_content_size(body).unwrap(),
             Some(protobuf.len() as u64)
         );
         assert_eq!(
-            zstd_safe::find_frame_compressed_size(body).unwrap(),
+            zstd::zstd_safe::find_frame_compressed_size(body).unwrap(),
             body.len()
         );
         let decoded = proto_connect_compression_registry()
@@ -3870,6 +5590,14 @@ mod tests {
             let stream_config = client.streaming_client_config(client.stream_uri.clone());
             assert!(stream_config.compression().supports("zstd"));
             assert!(stream_config.compression().supports("gzip"));
+            // Registering a request level must keep the SDK's zstd decompression, which returns
+            // responses with no spare capacity.
+            let response = stream_config
+                .compression()
+                .decompress_with_limit("zstd", fast.clone(), MAX_RESPONSE_MESSAGE_BYTES)
+                .unwrap();
+            assert_eq!(response, encoded);
+            assert_eq!(response.try_into_mut().unwrap().capacity(), encoded.len());
             if let Some(name) = compression.wire_name() {
                 assert_eq!(
                     stream_config
@@ -4035,7 +5763,7 @@ mod tests {
             .client_transport(transport.clone())
             .build()
             .unwrap()
-            .prefixed(StoreKeyPrefix::identity());
+            .unprefixed();
 
         let _ = client
             .query()
@@ -4054,10 +5782,40 @@ mod tests {
             headers.get("content-type").unwrap(),
             "application/connect+proto"
         );
-        assert_eq!(headers.get(ACCEPT_ENCODING).unwrap(), "zstd, gzip");
+        // Streams negotiate only through Connect-Accept-Encoding, and the transport adds no
+        // encodings the client didn't list.
+        assert!(headers.get(ACCEPT_ENCODING).is_none());
         let stream_encoding = connectrpc::Protocol::Connect.accept_encoding_header();
         assert_eq!(headers.get(stream_encoding).unwrap(), "zstd, gzip");
         assert_eq!(headers.get_all(stream_encoding).iter().count(), 1);
+    }
+
+    /// `get_many` sends `u32::MAX` for a batch size above it.
+    #[cfg(target_pointer_width = "64")]
+    #[tokio::test]
+    async fn get_many_saturates_batch_size() {
+        // Record the request for a batch size one past the wire field's maximum.
+        let transport = RecordingTransport::default();
+        let client = StoreClient::builder()
+            .url("http://query.internal")
+            .retry_config(RetryConfig::disabled())
+            .client_transport(transport.clone())
+            .build()
+            .unwrap()
+            .unprefixed();
+        let key = Key::from(b"key".to_vec());
+        let _ = client
+            .query()
+            .get_many(&[&key], u32::MAX as usize + 1)
+            .await;
+
+        // The streamed request follows a five-byte envelope prefix.
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0.path(), "/store.query.v1.Service/GetMany");
+        let body = transport.bodies.lock().unwrap()[0].clone();
+        let request = proto_query::GetManyRequest::decode_from_slice(&body[5..]).unwrap();
+        assert_eq!(request.batch_size, u32::MAX);
     }
 
     #[tokio::test]
@@ -4117,6 +5875,22 @@ mod tests {
             .unwrap();
         assert_eq!(reduce_session.min_sequence_number(), Some(43));
         assert_eq!(reduce_session.evaluated_sequence(), Some(43));
+
+        let range_many_session = client.create_session();
+        let _stream = range_many_session
+            .range_many(
+                &[RangeManyRange {
+                    start,
+                    end,
+                    limit: 1,
+                    mode: RangeMode::Reverse,
+                }],
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_many_session.min_sequence_number(), Some(44));
+        assert_eq!(range_many_session.evaluated_sequence(), Some(44));
     }
 
     #[tokio::test]
@@ -4128,7 +5902,7 @@ mod tests {
             .client_transport(transport.clone())
             .build()
             .unwrap()
-            .prefixed(StoreKeyPrefix::identity());
+            .unprefixed();
         let key = Key::from(b"key".to_vec());
         let start = Key::from(b"a".to_vec());
         let end = Key::from(b"z".to_vec());
@@ -4182,10 +5956,24 @@ mod tests {
             .range_reduce_stream_with_min_sequence_number(&start, &end, &reduction, 0)
             .await
             .unwrap();
+        let ranges = [RangeManyRange {
+            start: start.clone(),
+            end: end.clone(),
+            limit: 1,
+            mode: RangeMode::Forward,
+        }];
+        client.query().range_many(&ranges, 1).await.unwrap();
+        client
+            .query()
+            .range_many_with_min_sequence_number(&ranges, 1, 0)
+            .await
+            .unwrap();
 
         assert_eq!(
             *transport.requested_floors.lock().unwrap(),
             vec![
+                None,
+                Some(0),
                 None,
                 Some(0),
                 None,
@@ -4220,7 +6008,7 @@ mod tests {
             .client_transport(transport)
             .build()
             .unwrap()
-            .prefixed(StoreKeyPrefix::identity());
+            .unprefixed();
         let key = Key::from(b"key".to_vec());
         let start = Key::from(b"a".to_vec());
         let end = Key::from(b"z".to_vec());
@@ -4264,7 +6052,7 @@ mod tests {
                 .client_transport(transport.clone())
                 .build()
                 .unwrap()
-                .prefixed(StoreKeyPrefix::identity());
+                .unprefixed();
             let session = ReadSession::monotonic(client, initial_floor);
             let clone = session.clone();
             let key = Bytes::from_static(b"key");
@@ -4301,7 +6089,7 @@ mod tests {
             .client_transport(transport.clone())
             .build()
             .unwrap()
-            .prefixed(StoreKeyPrefix::identity());
+            .unprefixed();
         let session = client.create_session();
         let clone = session.clone();
         let key = Key::from(b"key".to_vec());
@@ -4316,6 +6104,52 @@ mod tests {
             *transport.requested_floors.lock().unwrap(),
             vec![None, Some(0)]
         );
+    }
+
+    #[tokio::test]
+    async fn recorded_writes_are_observations_under_each_policy() {
+        for (monotonic, initial_floor) in [(true, None), (false, Some(5))] {
+            let transport = SessionSequenceTransport::with_response_sequences([Some(3)]);
+            let client = StoreClient::builder()
+                .url("http://query.internal")
+                .retry_config(RetryConfig::disabled())
+                .client_transport(transport.clone())
+                .build()
+                .unwrap()
+                .unprefixed();
+            let session = if monotonic {
+                ReadSession::monotonic(client, initial_floor)
+            } else {
+                ReadSession::fixed(client, initial_floor)
+            };
+            let clone = session.clone();
+            let floor_after = |sequence: u64| {
+                if monotonic {
+                    Some(sequence)
+                } else {
+                    initial_floor
+                }
+            };
+
+            // Zero is a real commit sequence.
+            clone.observe_write(0);
+            assert_eq!(session.evaluated_sequence(), Some(0));
+            assert_eq!(session.min_sequence_number(), floor_after(0));
+
+            // The highest write is kept, and only a monotonic session requires it.
+            clone.observe_write(30);
+            session.observe_write(20);
+            assert_eq!(session.evaluated_sequence(), Some(30));
+            assert_eq!(session.min_sequence_number(), floor_after(30));
+
+            // The next read sends that floor, and its older response lowers nothing.
+            session.get(&Key::from(b"key".to_vec())).await.unwrap();
+            assert_eq!(
+                *transport.requested_floors.lock().unwrap(),
+                vec![floor_after(30)]
+            );
+            assert_eq!(clone.evaluated_sequence(), Some(30));
+        }
     }
 
     #[tokio::test]
@@ -4407,7 +6241,7 @@ mod tests {
         let stronger = dependent.with_min_sequence_number(42);
         assert_eq!(stronger.evaluated_sequence(), Some(41));
         assert_eq!(stronger.min_sequence_number(), Some(42));
-        let rebound = dependent.with_min_sequence_number(10).with_client(
+        let rebound = dependent.with_min_sequence_number(10).with_store(
             client
                 .client()
                 .prefixed(StoreKeyPrefix::new("other/").unwrap()),
@@ -4430,18 +6264,18 @@ mod tests {
     #[tokio::test]
     async fn monotonic_dependency_readers_strengthen_floors_and_share_observations() {
         let transport = SessionSequenceTransport::default();
-        let client = StoreClient::builder()
+        let store = StoreClient::builder()
             .url("http://query.internal")
             .client_transport(transport.clone())
             .build()
             .unwrap()
-            .prefixed(StoreKeyPrefix::identity());
-        let session = ReadSession::monotonic(client.clone(), Some(27));
+            .unprefixed();
+        let session = ReadSession::monotonic(store.clone(), Some(27));
         let derived = session.with_min_sequence_number(40);
         assert_eq!(derived.min_sequence_number(), Some(40));
         assert_eq!(session.min_sequence_number(), Some(27));
         assert_eq!(derived.evaluated_sequence(), None);
-        let rebound = derived.with_client(client);
+        let rebound = derived.with_store(store);
         let key = Bytes::from_static(b"key");
 
         rebound.get(&key).await.unwrap();
@@ -4467,9 +6301,9 @@ mod tests {
     async fn session_policies_observe_stream_frames_without_changing_in_flight_floors() {
         for monotonic in [false, true] {
             let transport = ReduceTransport::new([
-                reduce_body(&[count_frame(Some(47)), count_frame(Some(50))], b"{}"),
-                reduce_body(&[count_frame(Some(48))], b"{}"),
-                reduce_body(&[count_frame(Some(51))], b"{}"),
+                stream_body(&[count_frame(Some(47)), count_frame(Some(50))], b"{}"),
+                stream_body(&[count_frame(Some(48))], b"{}"),
+                stream_body(&[count_frame(Some(51))], b"{}"),
             ]);
             let client = reduce_test_client(transport.clone());
             let session = if monotonic {
@@ -4525,6 +6359,7 @@ mod tests {
 
         assert_send_sync::<RangeStream>();
         assert_send_sync::<GetManyStream>();
+        assert_send_sync::<RangeManyStream>();
         assert_send_sync::<StreamSubscription>();
     }
 
@@ -4721,7 +6556,7 @@ mod tests {
 
     #[test]
     fn create_session_starts_unseeded() {
-        let client = PrefixedStoreClient::empty(StoreClient::new("http://localhost:8080/"));
+        let client = StoreClient::new("http://localhost:8080/").unprefixed();
         let session = client.create_session();
         assert_eq!(session.min_sequence_number(), None);
         assert_eq!(session.evaluated_sequence(), None);
@@ -4729,10 +6564,10 @@ mod tests {
 
     #[test]
     fn deriving_zero_strengthens_absence_without_lowering_or_mutating_the_parent() {
-        let client = PrefixedStoreClient::empty(StoreClient::new("http://localhost:8080/"));
+        let client = StoreClient::new("http://localhost:8080/").unprefixed();
         for parent in [
             ReadSession::monotonic(client.clone(), None),
-            ReadSession::fixed(client.clone(), None),
+            ReadSession::fixed(client, None),
         ] {
             let zero = parent.with_min_sequence_number(0);
             let stronger = zero.with_min_sequence_number(7);
@@ -4766,6 +6601,17 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
+        assert_eq!(observed.get(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn observed_sequence_keeps_zero_apart_from_none() {
+        let observed = ObservedSequence::default();
+        assert_eq!(observed.get(), None);
+        observed.observe(0);
+        assert_eq!(observed.get(), Some(0));
+        observed.observe(u64::MAX);
+        observed.observe(3);
         assert_eq!(observed.get(), Some(u64::MAX));
     }
 
@@ -4879,10 +6725,10 @@ mod tests {
     }
 
     #[test]
-    fn create_session_with_sequence_preserves_the_full_u64_floor_domain() {
-        let client = PrefixedStoreClient::empty(StoreClient::new("http://localhost:8080/"));
+    fn create_session_with_min_sequence_number_preserves_the_full_u64_floor_domain() {
+        let client = StoreClient::new("http://localhost:8080/").unprefixed();
         for sequence in [0, 27, u64::MAX] {
-            let session = client.create_session_with_sequence(sequence);
+            let session = client.create_session_with_min_sequence_number(sequence);
             assert_eq!(session.min_sequence_number(), Some(sequence));
             assert_eq!(session.evaluated_sequence(), None);
         }
@@ -5039,8 +6885,9 @@ mod tests {
         let merged = prefix.prefix_selector(&logical).unwrap();
         assert_eq!(merged.prefix.as_ref(), &[0x05, 0x06, 0x07]);
 
-        // Reconstruct the codec EXACTLY as apply_key_prune_policy does.
-        let codec = Prefix::new(merged.prefix.clone()).unwrap();
+        // Rebuild the codec from the merged prefix, as the simulator does when it compiles a
+        // prune policy.
+        let codec = Prefix::new(merged.prefix).unwrap();
 
         // Round-trip a real key through the reconstructed codec.
         let payload = [0xAA, 0xBB, 0xCC];
@@ -5093,13 +6940,13 @@ mod tests {
     }
 
     #[test]
-    fn prefixed_reduce_request_shifts_nested_cast_fields() {
+    fn prefixed_reduce_params_shifts_nested_cast_fields() {
         let client = StoreClient::builder()
             .url("http://localhost:8080")
             .build()
             .unwrap()
             .prefixed(StoreKeyPrefix::new(vec![1, 2, 3]).unwrap());
-        let request_at = |byte_offset, bit_offset| DomainRangeReduceRequest {
+        let request_at = |byte_offset, bit_offset| DomainRangeReduceParams {
             reducers: vec![crate::RangeReducerSpec {
                 op: crate::RangeReduceOp::SumField,
                 expr: Some(KvExpr::CastFloat64(Box::new(KvExpr::Add(
@@ -5129,20 +6976,20 @@ mod tests {
         };
         let request = request_at(9, 12);
         assert_eq!(
-            client.prefix_reduce_request(&request).unwrap(),
+            client.prefix_reduce_params(&request).unwrap(),
             request_at(12, 36)
         );
         assert_eq!(request, request_at(9, 12));
     }
 
     #[test]
-    fn prefixed_reduce_request_shifts_key_field_offsets() {
+    fn prefixed_reduce_params_shifts_key_field_offsets() {
         let client = StoreClient::builder()
             .url("http://localhost:8080")
             .build()
             .unwrap()
             .prefixed(StoreKeyPrefix::new(vec![0x01, 0x02, 0x03]).unwrap());
-        let request = DomainRangeReduceRequest {
+        let request = DomainRangeReduceParams {
             reducers: vec![crate::RangeReducerSpec {
                 filter: Some(KvPredicate {
                     checks: vec![
@@ -5201,7 +7048,7 @@ mod tests {
             }),
         };
 
-        let shifted = client.prefix_reduce_request(&request).unwrap();
+        let shifted = client.prefix_reduce_params(&request).unwrap();
         let Some(KvExpr::Field(KvFieldRef::Key { byte_offset, .. })) =
             shifted.reducers[0].expr.as_ref()
         else {
@@ -5346,12 +7193,12 @@ mod tests {
         }
         let original = batch.clone();
         let row_bytes = put_entry_encoded_len(&batch.entries()[0].0, &batch.entries()[0].1);
-        for (max_rows, max_bytes) in [(2, usize::MAX), (9, 2 * row_bytes), (2, 2 * row_bytes)] {
-            let batches = batch.clone().split(max_rows, max_bytes).unwrap();
+        for (max_entries, max_bytes) in [(2, usize::MAX), (9, 2 * row_bytes), (2, 2 * row_bytes)] {
+            let batches = batch.clone().split(max_entries, max_bytes).unwrap();
             assert_eq!(batches.len(), 5);
             for part in &batches {
                 assert!(!part.is_empty());
-                assert!(part.len() <= max_rows);
+                assert!(part.len() <= max_entries);
                 assert!(part.encoded_len() <= max_bytes);
                 assert_eq!(part.encoded_len(), generated_batch_len(part));
             }
@@ -5376,7 +7223,7 @@ mod tests {
         assert!(StoreWriteBatch::new().split(1, 1).unwrap().is_empty());
         assert_eq!(
             StoreWriteBatch::new().split(0, 1).unwrap_err(),
-            SplitError::ZeroRows
+            SplitError::ZeroEntries
         );
         assert_eq!(
             StoreWriteBatch::new().split(1, 0).unwrap_err(),
@@ -5384,10 +7231,10 @@ mod tests {
         );
         assert_eq!(
             StoreWriteBatch::new().split(0, 0).unwrap_err(),
-            SplitError::ZeroRows
+            SplitError::ZeroEntries
         );
 
-        let client = PrefixedStoreClient::empty(StoreClient::new("http://localhost:8080"));
+        let client = StoreClient::new("http://localhost:8080").unprefixed();
         let mut batch = StoreWriteBatch::new();
         batch.push(&client, &Key::new(), b"").unwrap();
         batch
@@ -5533,7 +7380,7 @@ mod tests {
     #[test]
     fn identity_prefix_stages_keys_verbatim() {
         let base = StoreClient::new("http://localhost:8080");
-        let plain = PrefixedStoreClient::empty(base);
+        let plain = base.unprefixed();
         let key = Bytes::from_static(b"raw-key");
 
         let mut batch = StoreWriteBatch::new();

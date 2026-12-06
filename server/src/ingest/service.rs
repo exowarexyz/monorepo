@@ -35,7 +35,7 @@ pub struct PutConfig {
     pub max_timeout: std::time::Duration,
     /// Limits waits for upload progress without charging backend processing time.
     pub idle_timeout: Option<std::time::Duration>,
-    pub observer: Option<Arc<dyn super::IngestObserver>>,
+    pub observer: Option<Arc<dyn super::PutObserver>>,
 }
 
 impl Default for PutConfig {
@@ -166,7 +166,7 @@ impl<I, D> Clone for PutService<I, D> {
     }
 }
 
-impl<I: Ingest, D: Dispatcher> PutService<I, D> {
+impl<I, D> PutService<I, D> {
     pub fn new(state: IngestState<I>, other: ConnectRpcService<D>) -> Self {
         Self {
             state,
@@ -186,7 +186,7 @@ where
     I: Ingest,
     D: Dispatcher,
     B: http_body::Body<Data = bytes::Bytes> + Send + 'static,
-    B::Error: std::error::Error + Send + Sync + 'static,
+    B::Error: std::error::Error + Send + Sync,
 {
     type Response = Response<Body>;
     type Error = Infallible;
@@ -208,7 +208,7 @@ where
             let observer = state.put_config.observer.clone();
             let response = put(state, middleware, request.map(Body::new)).await;
             if let Some(observer) = observer {
-                observer.observe(super::IngestEvent::ResponseElapsed(started.elapsed()));
+                observer.observe(super::PutEvent::ResponseElapsed(started.elapsed()));
             }
             Ok(response)
         })
@@ -255,25 +255,19 @@ async fn put<I: Ingest>(
         .size_hint()
         .exact()
         .and_then(|length| usize::try_from(length).ok());
-    let known_bound = match (
-        declared_length.as_ref().ok().copied().flatten(),
-        exact_length,
-    ) {
+    let declared = declared_length.as_ref().ok().copied().flatten();
+    let known_bound = match (declared, exact_length) {
         (Some(declared), Some(exact)) => Some(declared.min(exact)),
         (declared, exact) => declared.or(exact),
     };
+    let compression = compressed(&parts);
     let metadata = PutMetadata {
-        encoding: if compressed(&parts).unwrap_or(false) {
+        encoding: if matches!(compression, Ok(true)) {
             PutEncoding::Zstd
         } else {
             PutEncoding::Identity
         },
-        content_length: declared_length
-            .as_ref()
-            .ok()
-            .copied()
-            .flatten()
-            .or(exact_length),
+        content_length: declared.or(exact_length),
     };
     let mut rejection = if let Err(error) = parsed_timeout {
         Some(error)
@@ -281,7 +275,7 @@ async fn put<I: Ingest>(
         Some(crate::connect::worker_not_ready_error())
     } else {
         validate_protocol(&parts)
-            .and_then(|()| compressed(&parts).map(|_| ()))
+            .and_then(|()| compression.map(|_| ()))
             .and_then(|()| declared_length.map(|_| ()))
             .and_then(|()| {
                 if metadata
@@ -372,16 +366,20 @@ async fn put<I: Ingest>(
         box_body(body),
         metadata,
         PutLimits {
-            wire_bytes: state.put_config.max_wire_bytes,
-            ingest: state.limits,
+            max_wire_bytes: state.put_config.max_wire_bytes,
+            ingest_limits: state.ingest_limits,
             ..Default::default()
         },
         request_deadline,
         admission,
     )
-    .with_idle_timeout(state.put_config.idle_timeout)
-    .with_parts(parts)
-    .with_notifier(state.notifier.clone());
+    .with_parts(parts);
+    if let Some(timeout) = state.put_config.idle_timeout {
+        input = input.with_idle_timeout(timeout);
+    }
+    if let Some(notifier) = &state.notifier {
+        input = input.with_notifier(notifier.clone());
+    }
     if let Some(observer) = &state.put_config.observer {
         input = input.with_observer(observer.clone());
     }

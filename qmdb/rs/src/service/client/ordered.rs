@@ -7,29 +7,26 @@ use super::rpc::{
 };
 use crate::{
     proof::{
-        VerifiedCurrentRange, VerifiedKeyLookup, VerifiedKeyRange, VerifiedKeyValue,
-        VerifiedOperationRange,
+        VerifiedCurrentOperationRange, VerifiedKeyLookup, VerifiedKeyRange, VerifiedKeyValue,
+        VerifiedOperationRange, VerifiedOperations,
     },
     service::proto::qmdb::v1::{
         current_key_lookup_result, CurrentKeyLookupResult, CurrentKeyValueProof,
-        GetCurrentOperationRangeRequest, GetManyRequest, GetOperationRangeRequest, GetRangeRequest,
-        GetRequest, SubscribeRequest,
+        GetCurrentOperationRangeRequest, GetManyRequest, GetOperationRangeRequest,
+        GetOperationsRequest, GetRangeRequest, GetRequest, SubscribeRequest,
     },
     QmdbError,
 };
 use bytes::Bytes;
-use commonware_codec::{Copying, Decode, DecodeExt, Encode, Read};
+use commonware_codec::{Copying, Decode, Encode, Read};
 use commonware_cryptography::Hasher;
 use commonware_storage::{
     merkle::{Graftable, Location},
     qmdb::{
-        any::{
-            ordered,
-            value::{ValueEncoding, VariableEncoding},
-        },
-        current::ordered::proof::constant::ExclusionProof,
+        any::ordered,
         operation::Key as QmdbKey,
         sync::Target as SyncTarget,
+        value::{ValueEncoding, VariableEncoding},
     },
 };
 use commonware_utils::range::NonEmptyRange;
@@ -43,9 +40,8 @@ use std::fmt::Display;
 pub struct OrderedLookupVerifier<F, H, K, V, const N: usize, E>
 where
     F: Graftable,
-    H: Hasher,
-    K: QmdbKey + commonware_codec::Codec,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    K: QmdbKey,
+    V: Decode,
     E: ValueEncoding<Value = V>,
     ordered::Operation<F, K, E>: Read,
     ordered::Update<K, E>: Read,
@@ -61,16 +57,13 @@ impl<F, H, K, V, const N: usize, E> OrderedLookupVerifier<F, H, K, V, N, E>
 where
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    K: QmdbKey + commonware_codec::Codec,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    K: QmdbKey,
+    V: commonware_codec::Codec + Clone,
     E: ValueEncoding<Value = V>,
-    ordered::Operation<F, K, E>: Decode + Encode + Read,
+    ordered::Operation<F, K, E>: Encode + Read,
     ordered::Update<K, E>: Read,
-    ExclusionProof<F, K, E, H::Digest, N>:
-        Read<Cfg = (usize, <ordered::Update<K, E> as Read>::Cfg, V::Cfg)>,
 {
-    pub fn new(
+    pub const fn new(
         op_cfg: <ordered::Operation<F, K, E> as Read>::Cfg,
         update_cfg: <ordered::Update<K, E> as Read>::Cfg,
         key_cfg: K::Cfg,
@@ -110,7 +103,7 @@ where
         };
         if update.key != *requested_key {
             return Err(QmdbError::ProofVerification {
-                kind: crate::ProofKind::CurrentKeyValue,
+                kind: crate::ProofKind::KeyValue,
             });
         }
         Ok(verified)
@@ -122,14 +115,11 @@ impl<F, H, K, V, const N: usize, E> super::rpc::LookupVerifier
 where
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    K: QmdbKey + commonware_codec::Codec,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    K: QmdbKey,
+    V: commonware_codec::Codec + Clone,
     E: ValueEncoding<Value = V>,
-    ordered::Operation<F, K, E>: Decode + Encode + Read,
+    ordered::Operation<F, K, E>: Encode + Read,
     ordered::Update<K, E>: Read,
-    ExclusionProof<F, K, E, H::Digest, N>:
-        Read<Cfg = (usize, <ordered::Update<K, E> as Read>::Cfg, V::Cfg)>,
 {
     type Digest = H::Digest;
     type Hit = VerifiedKeyValue<H::Digest, ordered::Operation<F, K, E>, F>;
@@ -147,13 +137,13 @@ where
 
     fn verify_get_many(
         &self,
-        requested_keys: &[Vec<u8>],
+        requested_keys: &[Bytes],
         results: &[CurrentKeyLookupResult],
         root: &H::Digest,
     ) -> Result<Vec<Self::Lookup>, QmdbError> {
         if results.len() != requested_keys.len() {
             return Err(QmdbError::ProofVerification {
-                kind: crate::ProofKind::CurrentKeyValue,
+                kind: crate::ProofKind::KeyValue,
             });
         }
         results
@@ -173,13 +163,14 @@ where
                     Some(current_key_lookup_result::Result::Miss(proof)) => {
                         verify_key_exclusion_from_proto::<F, H, K, V, N, E>(
                             proof,
-                            requested_key.as_slice(),
+                            requested_key.as_ref(),
                             root,
                             &self.update_cfg,
                             &self.key_cfg,
                             &self.value_cfg,
                         )?;
                         Ok(VerifiedKeyLookup::Miss {
+                            root: *root,
                             key: decoded_requested_key,
                         })
                     }
@@ -197,13 +188,13 @@ where
 pub struct Ordered<
     T,
     F: Graftable,
-    H: Hasher,
-    K: QmdbKey + commonware_codec::Codec,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    H,
+    K: QmdbKey,
+    V: Read,
     const N: usize,
     E: ValueEncoding<Value = V> = VariableEncoding<V>,
 > where
-    ordered::Operation<F, K, E>: Encode + Read,
+    ordered::Operation<F, K, E>: Read,
     ordered::Update<K, E>: Read,
 {
     key_lookup: KeyLookupClient<T, OrderedLookupVerifier<F, H, K, V, N, E>>,
@@ -216,15 +207,17 @@ impl<F, H, K, V, const N: usize, E> Ordered<PreferZstdHttpClient, F, H, K, V, N,
 where
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    K: QmdbKey + commonware_codec::Codec,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    K: QmdbKey,
+    V: commonware_codec::Codec + Clone,
     E: ValueEncoding<Value = V>,
-    ordered::Operation<F, K, E>: Decode + Encode + Read,
+    ordered::Operation<F, K, E>: Encode + Read,
     ordered::Update<K, E>: Read,
-    ExclusionProof<F, K, E, H::Digest, N>:
-        Read<Cfg = (usize, <ordered::Update<K, E> as Read>::Cfg, V::Cfg)>,
 {
+    /// Client for the endpoint at `base` over plaintext HTTP.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `base` is not a valid URI.
     pub fn plaintext(
         base: &str,
         op_cfg: <ordered::Operation<F, K, E> as Read>::Cfg,
@@ -245,19 +238,15 @@ where
 
 impl<T, F, H, K, V, const N: usize, E> Ordered<T, F, H, K, V, N, E>
 where
-    T: ClientTransport + Clone,
-    T::ResponseBody: Body<Data = Bytes> + Unpin,
+    T: ClientTransport,
     <T::ResponseBody as Body>::Error: Display,
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    K: QmdbKey + commonware_codec::Codec,
-    V: commonware_codec::Codec + Clone + Send + Sync,
+    K: QmdbKey,
+    V: commonware_codec::Codec + Clone,
     E: ValueEncoding<Value = V>,
-    ordered::Operation<F, K, E>: Decode + Encode + Read,
+    ordered::Operation<F, K, E>: Encode + Read,
     ordered::Update<K, E>: Read,
-    ExclusionProof<F, K, E, H::Digest, N>:
-        Read<Cfg = (usize, <ordered::Update<K, E> as Read>::Cfg, V::Cfg)>,
 {
     pub fn new(
         transport: T,
@@ -295,23 +284,23 @@ where
         }
     }
 
-    /// Verified current-state proof for `key` at `tip`.
+    /// Verified current-state value for `key` at `tip`.
     pub async fn get(
         &self,
         tip: Location<F>,
         key: &K,
         min_sequence_number: Option<u64>,
-        root: &H::Digest,
+        expected_root: &H::Digest,
     ) -> Result<VerifiedKeyValue<H::Digest, ordered::Operation<F, K, E>, F>, QmdbError> {
         self.key_lookup
             .get(
                 GetRequest {
-                    key: key.encode().to_vec(),
+                    key: key.encode(),
                     tip: tip.as_u64(),
                     min_sequence_number,
                     ..Default::default()
                 },
-                root,
+                expected_root,
             )
             .await
     }
@@ -323,17 +312,17 @@ where
         tip: Location<F>,
         keys: &[K],
         min_sequence_number: Option<u64>,
-        root: &H::Digest,
+        expected_root: &H::Digest,
     ) -> Result<Vec<VerifiedKeyLookup<H::Digest, K, V, F, E>>, QmdbError> {
         self.key_lookup
             .get_many(
                 GetManyRequest {
-                    keys: keys.iter().map(|key| key.encode().to_vec()).collect(),
+                    keys: keys.iter().map(|key| key.encode()).collect(),
                     tip: tip.as_u64(),
                     min_sequence_number,
                     ..Default::default()
                 },
-                root,
+                expected_root,
             )
             .await
     }
@@ -347,19 +336,19 @@ where
         end_key: Option<K>,
         limit: u32,
         min_sequence_number: Option<u64>,
-        root: &H::Digest,
+        expected_root: &H::Digest,
     ) -> Result<VerifiedKeyRange<H::Digest, K, V, F, E>, QmdbError> {
         self.key_range
             .get_range(
                 GetRangeRequest {
-                    start_key: start_key.encode().to_vec(),
-                    end_key: end_key.map(|key| key.encode().to_vec()),
+                    start_key: start_key.encode(),
+                    end_key: end_key.map(|key| key.encode()),
                     limit,
                     tip: tip.as_u64(),
                     min_sequence_number,
                     ..Default::default()
                 },
-                root,
+                expected_root,
             )
             .await
     }
@@ -372,10 +361,13 @@ where
         start_location: Location<F>,
         max_locations: u32,
         min_sequence_number: Option<u64>,
-        root: &H::Digest,
-    ) -> Result<VerifiedCurrentRange<H::Digest, ordered::Operation<F, K, E>, N, F>, QmdbError> {
+        expected_root: &H::Digest,
+    ) -> Result<
+        VerifiedCurrentOperationRange<H::Digest, ordered::Operation<F, K, E>, N, F>,
+        QmdbError,
+    > {
         self.current_operation
-            .get_current_operation_range(
+            .current_operation_range(
                 GetCurrentOperationRangeRequest {
                     tip: tip.as_u64(),
                     start_location: start_location.as_u64(),
@@ -383,19 +375,21 @@ where
                     min_sequence_number,
                     ..Default::default()
                 },
-                root,
+                expected_root,
             )
             .await
     }
 
     /// Commonware sync target for `range`, authenticated against the trusted
-    /// current `root`.
+    /// current `expected_root`.
     pub async fn current_sync_target(
         &self,
         range: NonEmptyRange<Location<F>>,
-        root: &H::Digest,
+        expected_root: &H::Digest,
     ) -> Result<SyncTarget<F, H::Digest>, QmdbError> {
-        self.operation_log.current_sync_target(range, root).await
+        self.operation_log
+            .current_sync_target(range, expected_root)
+            .await
     }
 
     /// Verified contiguous operations `[start_location, start_location + max_locations)`,
@@ -406,10 +400,10 @@ where
         start_location: Location<F>,
         max_locations: u32,
         min_sequence_number: Option<u64>,
-        root: &H::Digest,
+        expected_root: &H::Digest,
     ) -> Result<VerifiedOperationRange<H::Digest, ordered::Operation<F, K, E>, F>, QmdbError> {
         self.operation_log
-            .get_operation_range(
+            .operation_range(
                 GetOperationRangeRequest {
                     tip: tip.as_u64(),
                     start_location: start_location.as_u64(),
@@ -417,19 +411,44 @@ where
                     min_sequence_number,
                     ..Default::default()
                 },
-                root,
+                expected_root,
             )
             .await
     }
 
-    /// Subscribe to proof-carrying batches of the operation log.
+    /// Verified operations at `locations` of `tip`, in request order.
+    pub async fn operations(
+        &self,
+        tip: Location<F>,
+        locations: &[Location<F>],
+        min_sequence_number: Option<u64>,
+        expected_root: &H::Digest,
+    ) -> Result<VerifiedOperations<H::Digest, ordered::Operation<F, K, E>, F>, QmdbError> {
+        self.operation_log
+            .operations(
+                GetOperationsRequest {
+                    tip: tip.as_u64(),
+                    locations: locations.iter().map(|location| location.as_u64()).collect(),
+                    min_sequence_number,
+                    ..Default::default()
+                },
+                expected_root,
+            )
+            .await
+    }
+
+    /// Subscribe to proof-carrying batches of the operation log. `request` is passed
+    /// through to the service unchanged.
     pub async fn subscribe(
         &self,
         request: SubscribeRequest,
     ) -> Result<
         OperationLogSubscription<T::ResponseBody, F, H, ordered::Operation<F, K, E>>,
         QmdbError,
-    > {
+    >
+    where
+        T::ResponseBody: Unpin,
+    {
         self.operation_log.subscribe(request).await
     }
 }

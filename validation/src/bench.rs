@@ -1,9 +1,11 @@
 //! Exoware benchmark workload runner.
 //!
 //! Usage:
-//!   validation bench --url http://localhost:8080 --keys 10000 --ops 50000 --batch-size 100 --scenario balanced
+//!   validation bench --store-url http://localhost:8080 --keys 10000 --ops 50000 \
+//!     --batch-size 100 --scenario balanced
 //!
-//! Progress: `bench` emits `Benchmark progress` every `--progress-interval-secs` (default 10; 0 disables).
+//! Progress: `bench` emits `Benchmark progress` every `--progress-interval-secs` seconds. The
+//! default is 10, and 0 disables it.
 
 use crate::{
     client::{build_client, ClientArgs, ClientConfig},
@@ -18,7 +20,7 @@ use crate::{
     value::{value_for_index, DEFAULT_VALUE_SIZE, VALUE_GENERATOR_VERSION},
     workload::{
         resolve_mix, worker_operation_count, worker_write_index, KeyDistribution, Operation,
-        Scenario, WorkerPlan, WorkloadSpec, ZipfSampler, DEFAULT_BENCH_RNG_SEED,
+        Scenario, WorkerPlan, WorkloadSpec, ZipfSampler, DEFAULT_BENCH_SEED,
         WORKLOAD_GENERATOR_VERSION,
     },
 };
@@ -41,7 +43,7 @@ pub struct Args {
     #[arg(
         long,
         conflicts_with_all = [
-            "url",
+            "store_url",
             "keys",
             "ops",
             "batch_size",
@@ -55,7 +57,7 @@ pub struct Args {
             "read_ratio",
             "write_ratio",
             "scan_ratio",
-            "rng_seed",
+            "seed",
             "read_retry_attempts",
             "request_compression",
             "key_len",
@@ -66,13 +68,16 @@ pub struct Args {
     manifest: Option<PathBuf>,
     #[command(flatten)]
     client: ClientArgs,
+    /// Keys written by load before bench starts. Bench writes append after them.
     #[arg(long, default_value_t = 10000)]
     keys: u64,
+    /// Total number of benchmark operations across all workers.
     #[arg(long, default_value_t = 50000)]
     ops: u64,
     /// Number of key/value pairs in each benchmark write operation.
     #[arg(long, default_value_t = DEFAULT_INGEST_BATCH_SIZE)]
     batch_size: usize,
+    /// Number of concurrent benchmark workers.
     #[arg(long, default_value_t = 8)]
     concurrency: usize,
     /// Exoware scenario selector.
@@ -103,8 +108,8 @@ pub struct Args {
     #[arg(long)]
     scan_ratio: Option<f64>,
     /// Deterministic RNG seed used for benchmark operation selection.
-    #[arg(long, default_value_t = DEFAULT_BENCH_RNG_SEED)]
-    rng_seed: u64,
+    #[arg(long, default_value_t = DEFAULT_BENCH_SEED)]
+    seed: u64,
     #[command(flatten)]
     keyspace: KeyspaceArgs,
     /// Size in bytes of generated values written by ingest operations.
@@ -131,7 +136,7 @@ pub struct Config {
     concurrency: usize,
     scenario: Scenario,
     workload: WorkloadSpec,
-    rng_seed: u64,
+    seed: u64,
     progress_interval_secs: u64,
     output: Option<PathBuf>,
 }
@@ -182,7 +187,7 @@ impl TryFrom<Args> for Config {
             concurrency: args.concurrency,
             scenario: args.scenario,
             workload,
-            rng_seed: args.rng_seed,
+            seed: args.seed,
             progress_interval_secs: args.progress_interval_secs,
             output: args.output,
         })
@@ -218,8 +223,8 @@ impl Config {
             .request_compression
             .context("current manifest requires request_compression")?;
         ensure!(
-            manifest.config.key_space > 0,
-            "manifest key_space must be > 0"
+            manifest.config.initial_keys > 0,
+            "manifest initial_keys must be > 0"
         );
         ensure!(
             manifest.config.concurrency > 0,
@@ -237,7 +242,7 @@ impl Config {
 
         Ok(Self {
             client: ClientConfig::new(
-                manifest.config.endpoint,
+                manifest.config.store_url,
                 manifest.config.read_retry_attempts,
             )?
             .with_request_compression(request_compression),
@@ -246,14 +251,14 @@ impl Config {
                 manifest.config.namespace,
                 manifest.config.key_len,
             )?,
-            initial_keys: manifest.config.key_space,
+            initial_keys: manifest.config.initial_keys,
             value_size: manifest.config.value_size,
             batch_size: manifest.config.batch_size,
             total_ops: manifest.config.total_ops,
             concurrency: manifest.config.concurrency,
             scenario: manifest.config.scenario,
             workload: manifest.config.workload,
-            rng_seed: manifest.seed,
+            seed: manifest.seed,
             progress_interval_secs,
             output,
         })
@@ -277,16 +282,16 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         concurrency,
         scenario,
         workload,
-        rng_seed,
+        seed,
         progress_interval_secs,
         output,
     } = config;
 
     let client = Arc::new(build_client(&client_config)?);
     let report_config = BenchConfig {
-        endpoint: client_config.endpoint().to_owned(),
+        store_url: client_config.store_url().to_owned(),
         namespace,
-        key_space: initial_keys,
+        initial_keys,
         total_ops,
         concurrency,
         scenario,
@@ -300,17 +305,9 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         read_retry_attempts: client_config.read_retry_attempts(),
         request_compression: Some(client_config.request_compression()),
     };
+    // Shared so the progress task can read it. Everything else a worker counts
+    // stays in its own `WorkerTally` until it finishes.
     let ops_done = Arc::new(AtomicU64::new(0));
-    let reads_ok = Arc::new(AtomicU64::new(0));
-    let reads_miss = Arc::new(AtomicU64::new(0));
-    let writes_ok = Arc::new(AtomicU64::new(0));
-    let scans_ok = Arc::new(AtomicU64::new(0));
-    let scans_rows = Arc::new(AtomicU64::new(0));
-    let errors = Arc::new(AtomicU64::new(0));
-
-    // Latency is recorded for every SDK attempt, including failed backend
-    // calls, so error-heavy runs still explain where time was spent.
-    let latencies = Arc::new(LatencyHistogramsRecorder::default());
 
     // Uniform and Zipfian reads sample the prepared fixture. Latest reads also
     // sample prior writes from the current worker's deterministic lane.
@@ -321,7 +318,7 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
     let start = Instant::now();
 
     tracing::info!(
-        key_space = initial_keys,
+        initial_keys,
         total_ops,
         concurrency,
         namespace,
@@ -335,7 +332,7 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         latest_window = workload.latest_window,
         latest_prob = workload.latest_prob,
         zipf_theta = workload.zipf_theta,
-        rng_seed,
+        seed,
         progress_interval_secs,
         "Starting benchmark phase"
     );
@@ -346,20 +343,13 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         let client = client.clone();
         let keyspace = keyspace.clone();
         let ops_done = ops_done.clone();
-        let reads_ok = reads_ok.clone();
-        let reads_miss = reads_miss.clone();
-        let writes_ok = writes_ok.clone();
-        let scans_ok = scans_ok.clone();
-        let scans_rows = scans_rows.clone();
-        let errors = errors.clone();
-        let latencies = latencies.clone();
         let zipf_sampler = zipf_sampler.clone();
         let worker_ops = worker_operation_count(total_ops, concurrency, worker)?;
         let worker_workload = workload;
 
         workers.spawn(async move {
             let mut plan = WorkerPlan::with_zipf_sampler(
-                rng_seed,
+                seed,
                 worker as u64,
                 worker_workload,
                 zipf_sampler,
@@ -367,6 +357,7 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
                 batch_size,
             );
             let mut write_number = 0u64;
+            let mut tally = WorkerTally::default();
 
             for _ in 0..worker_ops {
                 match plan.next_operation(readable_key_count) {
@@ -374,17 +365,13 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
                         let key = keyspace.inserted_key(index);
                         let request_start = Instant::now();
                         let result = client.query().get(&key).await;
-                        latencies.record_read(request_start.elapsed());
+                        tally.latencies.record_read(request_start.elapsed());
                         match result {
-                            Ok(Some(_)) => {
-                                reads_ok.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Ok(None) => {
-                                reads_miss.fetch_add(1, Ordering::Relaxed);
-                            }
+                            Ok(Some(_)) => tally.reads_ok += 1,
+                            Ok(None) => tally.reads_miss += 1,
                             Err(e) => {
                                 tracing::debug!("Lookup error: {e}");
-                                errors.fetch_add(1, Ordering::Relaxed);
+                                tally.errors += 1;
                             }
                         }
                     }
@@ -393,15 +380,15 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
                         let end_key = keyspace.scan_upper_bound(&start_key);
                         let request_start = Instant::now();
                         let result = client.query().range(&start_key, &end_key, limit).await;
-                        latencies.record_scan(request_start.elapsed());
+                        tally.latencies.record_scan(request_start.elapsed());
                         match result {
                             Ok(rows) => {
-                                scans_ok.fetch_add(1, Ordering::Relaxed);
-                                scans_rows.fetch_add(rows.len() as u64, Ordering::Relaxed);
+                                tally.scans_ok += 1;
+                                tally.scans_rows += rows.len() as u64;
                             }
                             Err(e) => {
                                 tracing::debug!("Range error: {e}");
-                                errors.fetch_add(1, Ordering::Relaxed);
+                                tally.errors += 1;
                             }
                         }
                     }
@@ -426,16 +413,14 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
                         let refs = record_refs(&records);
 
                         let request_start = Instant::now();
-                        let result = client.ingest().put(&refs).await;
-                        latencies.record_write(request_start.elapsed());
+                        let result = client.ingest().put_many(&refs).await;
+                        tally.latencies.record_write(request_start.elapsed());
                         plan.record_write_result(batch_number, result.is_ok())?;
                         match result {
-                            Ok(_) => {
-                                writes_ok.fetch_add(1, Ordering::Relaxed);
-                            }
+                            Ok(_) => tally.writes_ok += 1,
                             Err(e) => {
                                 tracing::debug!("Ingest error: {e}");
-                                errors.fetch_add(1, Ordering::Relaxed);
+                                tally.errors += 1;
                             }
                         }
                     }
@@ -443,7 +428,7 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
 
                 ops_done.fetch_add(1, Ordering::Relaxed);
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<_, anyhow::Error>(tally)
         });
     }
 
@@ -464,7 +449,11 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
         },
     );
 
-    let workers_result = join_all_or_abort(&mut workers, "benchmark worker", |()| {}).await;
+    let mut totals = WorkerTally::default();
+    let workers_result = join_all_or_abort(&mut workers, "benchmark worker", |tally| {
+        totals.merge(&tally);
+    })
+    .await;
 
     stop_progress_task(progress_task).await;
     workers_result?;
@@ -472,19 +461,18 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
     let elapsed = start.elapsed();
     let finished_at = Utc::now();
     let total = ops_done.load(Ordering::Relaxed);
-    let read_misses = reads_miss.load(Ordering::Relaxed);
     let report = BenchReport {
         config: report_config,
-        seed: rng_seed,
+        seed,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         operations: total,
-        reads: reads_ok.load(Ordering::Relaxed) + read_misses,
-        writes: writes_ok.load(Ordering::Relaxed),
-        errors: errors.load(Ordering::Relaxed),
-        scans: scans_ok.load(Ordering::Relaxed),
-        scan_rows: scans_rows.load(Ordering::Relaxed),
-        read_misses,
-        latency_histograms: latencies.snapshot(),
+        reads: totals.reads_ok + totals.reads_miss,
+        writes: totals.writes_ok,
+        errors: totals.errors,
+        scans: totals.scans_ok,
+        scan_rows: totals.scans_rows,
+        read_misses: totals.reads_miss,
+        latency_histograms: totals.latencies.snapshot(),
     };
     print_bench_report(&report);
     if report.read_misses > 0 {
@@ -506,6 +494,32 @@ async fn run_workload(config: Config) -> anyhow::Result<BenchReport> {
     }
 
     Ok(report)
+}
+
+/// What one benchmark worker observed. Latency is recorded for every SDK
+/// attempt, including failed backend calls, so error-heavy runs still explain
+/// where time was spent.
+#[derive(Default)]
+struct WorkerTally {
+    reads_ok: u64,
+    reads_miss: u64,
+    writes_ok: u64,
+    scans_ok: u64,
+    scans_rows: u64,
+    errors: u64,
+    latencies: LatencyHistogramsRecorder,
+}
+
+impl WorkerTally {
+    fn merge(&mut self, other: &Self) {
+        self.reads_ok += other.reads_ok;
+        self.reads_miss += other.reads_miss;
+        self.writes_ok += other.writes_ok;
+        self.scans_ok += other.scans_ok;
+        self.scans_rows += other.scans_rows;
+        self.errors += other.errors;
+        self.latencies.merge(&other.latencies);
+    }
 }
 
 fn worker_batch_write_index(
@@ -530,7 +544,10 @@ fn worker_batch_write_index(
 mod tests {
     use super::*;
     use crate::{client::RequestCompression, keyspace::DEFAULT_KEY_LEN};
-    use axum::Router;
+    use axum::{
+        serve::{Listener, ListenerExt},
+        Router,
+    };
     use clap::Parser;
     use connectrpc::{Chain, ConnectError, ConnectRpcService, RequestContext, ServiceRequest};
     use exoware_sdk::{
@@ -539,10 +556,11 @@ mod tests {
             PutRequest, PutResponse, Service as IngestService, ServiceServer as IngestServiceServer,
         },
         query::{
-            GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame, RangeRequest,
-            ReduceRequest, ReduceResponse, Service as QueryService,
-            ServiceServer as QueryServiceServer,
+            GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame, RangeManyFrame,
+            RangeManyRequest, RangeRequest, ReduceManyFrame, ReduceManyRequest, ReduceRequest,
+            ReduceResponse, Service as QueryService, ServiceServer as QueryServiceServer,
         },
+        transport::set_tcp_nodelay,
     };
     use futures::stream;
     use std::{
@@ -655,6 +673,22 @@ mod tests {
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
             Err(ConnectError::unimplemented("test harness"))
         }
+
+        async fn range_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, RangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, ReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
     }
 
     #[allow(refining_impl_trait)]
@@ -724,6 +758,22 @@ mod tests {
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
             Err(ConnectError::unimplemented("test harness"))
         }
+
+        async fn range_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, RangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, ReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
     }
 
     async fn spawn_ingest_harness() -> (String, Arc<Mutex<Vec<usize>>>) {
@@ -735,7 +785,8 @@ mod tests {
         let app = Router::new().fallback_service(connect);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind test listener");
+            .expect("bind test listener")
+            .tap_io(set_tcp_nodelay);
         let url = format!(
             "http://{}",
             listener.local_addr().expect("listener address")
@@ -755,7 +806,8 @@ mod tests {
         let app = Router::new().fallback_service(connect);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind test listener");
+            .expect("bind test listener")
+            .tap_io(set_tcp_nodelay);
         let url = format!(
             "http://{}",
             listener.local_addr().expect("listener address")
@@ -778,7 +830,8 @@ mod tests {
         let app = Router::new().fallback_service(connect);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind test listener");
+            .expect("bind test listener")
+            .tap_io(set_tcp_nodelay);
         let url = format!(
             "http://{}",
             listener.local_addr().expect("listener address")
@@ -792,8 +845,8 @@ mod tests {
     fn sample_manifest() -> BenchManifest {
         BenchManifest::new(
             BenchConfig {
-                endpoint: "http://localhost:8080/".to_string(),
-                key_space: 1_000,
+                store_url: "http://localhost:8080/".to_string(),
+                initial_keys: 1_000,
                 namespace: 42,
                 total_ops: 10_000,
                 concurrency: 4,
@@ -827,7 +880,7 @@ mod tests {
     fn sample_args() -> Args {
         Args {
             client: ClientArgs {
-                url: "http://localhost:8080/".to_string(),
+                store_url: "http://localhost:8080/".to_string(),
                 read_retry_attempts: 3,
                 request_compression: RequestCompression::default(),
             },
@@ -845,7 +898,7 @@ mod tests {
             read_ratio: None,
             write_ratio: None,
             scan_ratio: None,
-            rng_seed: DEFAULT_BENCH_RNG_SEED,
+            seed: DEFAULT_BENCH_SEED,
             keyspace: KeyspaceArgs {
                 key_len: DEFAULT_KEY_LEN,
                 namespace: Some(42),
@@ -859,7 +912,7 @@ mod tests {
     #[test]
     fn config_normalizes_url() {
         let config = Config::try_from(sample_args()).expect("bench args should be valid");
-        assert_eq!(config.client.endpoint(), "http://localhost:8080");
+        assert_eq!(config.client.store_url(), "http://localhost:8080");
     }
 
     #[test]
@@ -965,7 +1018,7 @@ mod tests {
     async fn write_operations_send_configured_ingest_batches() {
         let (url, batch_sizes) = spawn_ingest_harness().await;
         let mut args = sample_args();
-        args.client.url = url;
+        args.client.store_url = url;
         args.keys = 1;
         args.ops = 4;
         args.batch_size = 3;
@@ -1022,7 +1075,7 @@ mod tests {
             .insert(keyspace.inserted_key(0).to_vec());
 
         let mut args = sample_args();
-        args.client.url = url;
+        args.client.store_url = url;
         args.keys = initial_keys;
         args.ops = total_ops;
         args.batch_size = batch_size;
@@ -1033,7 +1086,7 @@ mod tests {
         args.read_ratio = Some(mix.read_ratio);
         args.write_ratio = Some(mix.write_ratio);
         args.scan_ratio = Some(mix.scan_ratio);
-        args.rng_seed = seed;
+        args.seed = seed;
         args.progress_interval_secs = 0;
 
         let config = Config::try_from(args).expect("latest config should validate");
@@ -1066,7 +1119,7 @@ mod tests {
         }
 
         let mut args = sample_args();
-        args.client.url = url;
+        args.client.store_url = url;
         args.keys = initial_keys;
         args.ops = 256;
         args.batch_size = 3;
@@ -1077,7 +1130,7 @@ mod tests {
         args.read_ratio = Some(0.5);
         args.write_ratio = Some(0.5);
         args.scan_ratio = Some(0.0);
-        args.rng_seed = 42;
+        args.seed = 42;
         args.progress_interval_secs = 0;
 
         let config = Config::try_from(args).expect("latest config should validate");
@@ -1115,7 +1168,7 @@ mod tests {
         )
         .expect("scan workload should validate");
         let mut plan =
-            WorkerPlan::with_zipf_sampler(DEFAULT_BENCH_RNG_SEED, 0, workload, None, 1, batch_size);
+            WorkerPlan::with_zipf_sampler(DEFAULT_BENCH_SEED, 0, workload, None, 1, batch_size);
         let expected_start_index = match plan.next_operation(initial_keys) {
             Operation::Scan { start, .. } => start,
             operation => panic!("expected scan operation, got {operation:?}"),
@@ -1126,7 +1179,7 @@ mod tests {
         let expected_end = keyspace.scan_upper_bound(&expected_start);
 
         let mut args = sample_args();
-        args.client.url = url;
+        args.client.store_url = url;
         args.keys = initial_keys;
         args.ops = 1;
         args.batch_size = batch_size;
@@ -1177,7 +1230,7 @@ mod tests {
         let config = Config::try_from_manifest(sample_manifest(), output.clone(), 0)
             .expect("manifest should parse");
 
-        assert_eq!(config.client.endpoint(), "http://localhost:8080");
+        assert_eq!(config.client.store_url(), "http://localhost:8080");
         assert_eq!(config.namespace, 42);
         assert_eq!(config.initial_keys, 1_000);
         assert_eq!(config.total_ops, 10_000);
@@ -1189,7 +1242,7 @@ mod tests {
         );
         assert_eq!(config.scenario, Scenario::ScanHeavy);
         assert_eq!(config.workload.key_dist, KeyDistribution::Latest);
-        assert_eq!(config.rng_seed, 123);
+        assert_eq!(config.seed, 123);
         assert_eq!(config.progress_interval_secs, 0);
         assert_eq!(config.output, output);
     }

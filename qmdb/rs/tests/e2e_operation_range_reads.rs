@@ -12,10 +12,10 @@ use commonware_storage::{
         any::{
             ordered::{variable::Operation as OrderedOperation, Update as OrderedUpdate},
             unordered::variable::Operation as UnorderedOperation,
-            value::VariableEncoding,
         },
         immutable::variable::Operation as ImmutableOperation,
         keyless::variable::Operation as KeylessOperation,
+        value::VariableEncoding,
     },
 };
 use connectrpc::{ConnectError, ConnectRpcService, ErrorCode, RequestContext, ServiceRequest};
@@ -36,10 +36,12 @@ use exoware_sdk::{
     },
     query::{
         Detail, GetManyEntry, GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame,
-        RangeRequest, ReduceRequest, ReduceResponse, Service, ServiceServer, TraversalMode,
+        RangeManyFrame, RangeManyRequest, RangeManyResult, RangeRequest, ReduceManyFrame,
+        ReduceManyRequest, ReduceRequest, ReduceResponse, Service, ServiceServer, TraversalMode,
     },
     PrefixedStoreClient, RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
+use futures::future::FutureExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -86,6 +88,7 @@ enum Call {
     Get(GetRequest),
     GetMany(GetManyRequest),
     Range(RangeRequest),
+    RangeMany(RangeManyRequest),
 }
 
 #[derive(Default)]
@@ -240,23 +243,13 @@ impl Service for Store {
             let mut state = self.state.lock().unwrap();
             state.calls.push(Call::Range(request.clone()));
             self.changed.notify_one();
-            let mut rows = state
-                .rows
-                .iter()
-                .filter(|(key, _)| {
-                    key.as_slice() >= request.start.as_slice()
-                        && (request.end.is_empty() || key.as_slice() <= request.end.as_slice())
-                })
-                .map(|(key, value)| Entry {
-                    key: key.clone(),
-                    value: value.clone(),
-                    ..Default::default()
-                })
-                .collect::<Vec<_>>();
-            if request.mode == TraversalMode::Reverse {
-                rows.reverse();
-            }
-            rows.truncate(request.limit.unwrap_or(u32::MAX) as usize);
+            let rows = rows_in(
+                &state.rows,
+                &request.start,
+                &request.end,
+                request.limit,
+                request.mode == TraversalMode::Reverse,
+            );
             let (gate, sequence) = if request.mode == TraversalMode::Reverse {
                 (None, state.publication_sequence)
             } else {
@@ -284,6 +277,78 @@ impl Service for Store {
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
         panic!("operation proofs must not reduce Store rows")
     }
+
+    // Serves the update-index lookups of `get_many_at`, at the publication's sequence like the
+    // reverse lookups they replace.
+    async fn range_many(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, RangeManyRequest>,
+    ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+        let request = request.to_owned_message();
+        let (results, sequence) = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(Call::RangeMany(request.clone()));
+            self.changed.notify_one();
+            let results = request
+                .ranges
+                .iter()
+                .enumerate()
+                .map(|(index, range)| RangeManyResult {
+                    range_index: index as u32,
+                    entries: rows_in(
+                        &state.rows,
+                        &range.start,
+                        &range.end,
+                        range.limit,
+                        range.mode == TraversalMode::Reverse,
+                    ),
+                    ..Default::default()
+                })
+                .collect();
+            (results, state.publication_sequence)
+        };
+        require_floor(request.min_sequence_number, sequence)?;
+        Ok(connectrpc::Response::stream(futures::stream::iter([Ok(
+            RangeManyFrame {
+                results,
+                detail: detail(sequence).into(),
+                ..Default::default()
+            },
+        )])))
+    }
+
+    async fn reduce_many(
+        &self,
+        _: RequestContext,
+        _request: ServiceRequest<'_, ReduceManyRequest>,
+    ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
+        Err(ConnectError::unimplemented("qmdb never sends ReduceMany"))
+    }
+}
+
+/// Rows in `[start, end]`, an empty `end` being unbounded, in traversal order.
+fn rows_in(
+    rows: &BTreeMap<Vec<u8>, Bytes>,
+    start: &[u8],
+    end: &[u8],
+    limit: Option<u32>,
+    reverse: bool,
+) -> Vec<Entry> {
+    let mut entries = rows
+        .iter()
+        .filter(|(key, _)| key.as_slice() >= start && (end.is_empty() || key.as_slice() <= end))
+        .map(|(key, value)| Entry {
+            key: key.clone(),
+            value: value.clone(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    if reverse {
+        entries.reverse();
+    }
+    entries.truncate(limit.unwrap_or(u32::MAX) as usize);
+    entries
 }
 
 fn detail(sequence_number: u64) -> Detail {
@@ -528,8 +593,8 @@ fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
 fn ordered_operations() -> Vec<OrderedOp> {
     (0..15)
         .map(|index| match index {
-            0 => OrderedOp::CommitFloor(None, Location::new(0)),
-            14 => OrderedOp::CommitFloor(None, Location::new(4)),
+            0 => OrderedOp::Commit(None, Location::new(0)),
+            14 => OrderedOp::Commit(None, Location::new(4)),
             _ => OrderedOp::Update(OrderedUpdate {
                 key: vec![index],
                 value: vec![index + 32],
@@ -589,7 +654,7 @@ async fn verify_variant_range(
                 url,
                 ordered_cfg(),
             )
-            .get_operation_range(query, root)
+            .operation_range(query, root)
             .await
             .unwrap();
             assert_eq!(proof.operations, ordered_operations()[start..end]);
@@ -599,7 +664,7 @@ async fn verify_variant_range(
                 url,
                 immutable_cfg(),
             )
-            .get_operation_range(query, root)
+            .operation_range(query, root)
             .await
             .unwrap();
             assert_eq!(proof.operations, immutable_operations()[start..end]);
@@ -623,7 +688,7 @@ async fn boundary_singletons_batch_nodes_and_preserve_response_floors() {
         let mut query = request(14, 14, 1);
         query.min_sequence_number = Some(floor);
         let proof = proof_client(&url)
-            .get_operation_range(query, &root)
+            .operation_range(query, &root)
             .await
             .unwrap();
         assert_eq!(proof.operations, operations[14..]);
@@ -655,7 +720,7 @@ async fn historical_commit_uses_cached_greater_publication() {
     );
     let url = fixture.keyless(store).await;
     let proof = proof_client(&url)
-        .get_operation_range(request(3, 1, 1), &root)
+        .operation_range(request(3, 1, 1), &root)
         .await
         .unwrap();
     assert_eq!(proof.operations, operations[1..2]);
@@ -699,7 +764,7 @@ async fn unpublished_tip_precedes_bad_ranges_and_corrupt_rows_including_zero() {
     let root = fixture.stage(&store, &operations, &((0..=10000).into(), ()));
     let url = fixture.keyless(store).await;
     let proof = proof_client(&url)
-        .get_operation_range(request(0, 0, 1), &root)
+        .operation_range(request(0, 0, 1), &root)
         .await
         .unwrap();
     assert_eq!(proof.operations, operations);
@@ -734,7 +799,7 @@ async fn assert_operation_scan_overlap(publication: u64) {
     let url = fixture.keyless(store).await;
     let query = tokio::spawn(async move {
         proof_client(&url)
-            .get_operation_range(request(14, 2, 9), &root)
+            .operation_range(request(14, 2, 9), &root)
             .await
     });
     batch_gate.wait().await;
@@ -773,14 +838,11 @@ async fn cold_singleton_does_not_wait_for_another_proofs_operation_scan() {
     let url = fixture.keyless(store).await;
     let client = proof_client(&url);
     let range_client = client.clone();
-    let range = tokio::spawn(async move {
-        range_client
-            .get_operation_range(request(14, 2, 9), &root)
-            .await
-    });
+    let range =
+        tokio::spawn(async move { range_client.operation_range(request(14, 2, 9), &root).await });
     range_gate.wait().await;
     let mut singleton =
-        tokio::spawn(async move { client.get_operation_range(request(14, 14, 1), &root).await });
+        tokio::spawn(async move { client.operation_range(request(14, 14, 1), &root).await });
     fixture
         .store
         .wait_for_calls(2, |call| matches!(call, Call::GetMany(_)))
@@ -852,7 +914,7 @@ async fn clones_share_publication_roots_and_nodes() {
     let client = Keyless::new(store, ((0..=10000).into(), ()));
     let first = client.clone();
     let proof = first
-        .operation_range_checkpoint(Location::new(14), Location::new(1), 1, None)
+        .operation_range_proof(Location::new(14), Location::new(1), 1, None)
         .await
         .unwrap();
     assert_eq!(proof.ops_root, root);
@@ -863,7 +925,7 @@ async fn clones_share_publication_roots_and_nodes() {
     );
     fixture.store.state.lock().unwrap().calls.clear();
     let proof = client
-        .operation_range_checkpoint(Location::new(14), Location::new(1), 1, None)
+        .operation_range_proof(Location::new(14), Location::new(1), 1, None)
         .await
         .unwrap();
     assert_eq!(proof.ops_root, root);
@@ -883,7 +945,7 @@ async fn clones_share_publication_roots_and_nodes() {
 
     fixture.store.state.lock().unwrap().rows.remove(&key(3, 14));
     let proof = client
-        .operation_range_checkpoint(Location::new(14), Location::new(1), 1, None)
+        .operation_range_proof(Location::new(14), Location::new(1), 1, None)
         .await
         .unwrap();
     assert_eq!(proof.ops_root, root);
@@ -909,7 +971,7 @@ async fn operations_multi_proof_reads_rows_and_nodes_in_one_batch() {
     let locations = [1u64, 7, 14];
     let verify = || async {
         let proof = client
-            .get_operations(
+            .operations(
                 GetOperationsRequest {
                     tip: 14,
                     locations: locations.to_vec(),
@@ -930,7 +992,7 @@ async fn operations_multi_proof_reads_rows_and_nodes_in_one_batch() {
         );
     };
 
-    // Cold: the publication lookup, then rows, planned nodes, and the watermark row together.
+    // Cold: the watermark lookup, then rows, planned nodes, and the watermark row together.
     verify().await;
     let calls = fixture.store.calls();
     assert_eq!(calls.len(), 2);
@@ -963,6 +1025,15 @@ async fn reject_invalid_native_multi_proof_requests<F: Graftable>() {
         store.clone(),
         ((0..=10000).into(), ()),
     );
+    let ordered = exoware_qmdb::adapter::Ordered::<F, Sha256, Vec<u8>, Vec<u8>, 32>::new(
+        store.clone(),
+        ordered_cfg(),
+        key_cfg(),
+    );
+    let immutable = exoware_qmdb::adapter::Immutable::<F, Sha256, Vec<u8>, Vec<u8>>::new(
+        store.clone(),
+        immutable_cfg(),
+    );
     let unordered = exoware_qmdb::adapter::Unordered::<F, Sha256, Vec<u8>, Vec<u8>, 32>::new(
         store,
         ordered_cfg(),
@@ -986,6 +1057,14 @@ async fn reject_invalid_native_multi_proof_requests<F: Graftable>() {
                 .operation_multi_proof(Location::new(tip), &locations, Some(99))
                 .await
                 .unwrap_err(),
+            ordered
+                .operation_multi_proof(Location::new(tip), &locations, Some(99))
+                .await
+                .unwrap_err(),
+            immutable
+                .operation_multi_proof(Location::new(tip), &locations, Some(99))
+                .await
+                .unwrap_err(),
             unordered
                 .operation_multi_proof(Location::new(tip), &locations, Some(99))
                 .await
@@ -1001,7 +1080,7 @@ async fn reject_invalid_native_multi_proof_requests<F: Graftable>() {
         assert!(fixture.store.calls().is_empty());
     }
 
-    // Valid requests reach publication lookup, including those above the RPC count limit.
+    // Valid requests reach watermark lookup, including those above the RPC count limit.
     for (tip, locations) in [
         (maximum - 1, vec![maximum - 1]),
         (1024, (0..=1024).collect()),
@@ -1013,6 +1092,14 @@ async fn reject_invalid_native_multi_proof_requests<F: Graftable>() {
                 .operation_multi_proof(Location::new(tip), &locations, None)
                 .await
                 .unwrap_err(),
+            ordered
+                .operation_multi_proof(Location::new(tip), &locations, None)
+                .await
+                .unwrap_err(),
+            immutable
+                .operation_multi_proof(Location::new(tip), &locations, None)
+                .await
+                .unwrap_err(),
             unordered
                 .operation_multi_proof(Location::new(tip), &locations, None)
                 .await
@@ -1021,10 +1108,10 @@ async fn reject_invalid_native_multi_proof_requests<F: Graftable>() {
         for error in errors {
             assert!(matches!(
                 error,
-                exoware_qmdb::QmdbError::WatermarkTooLow { .. }
+                exoware_qmdb::QmdbError::NoPublishedWatermark { .. }
             ));
         }
-        assert_eq!(fixture.store.calls().len(), 2);
+        assert_eq!(fixture.store.calls().len(), 4);
     }
 }
 
@@ -1048,7 +1135,7 @@ async fn native_multi_proofs_authenticate_large_requests_and_preserve_publicatio
             let operations = (0..count)
                 .map(|index| {
                     if index == tip {
-                        UnorderedOp::CommitFloor(None, Location::new(4))
+                        UnorderedOp::Commit(None, Location::new(4))
                     } else {
                         UnorderedOp::Delete(index.to_be_bytes().to_vec())
                     }
@@ -1056,10 +1143,7 @@ async fn native_multi_proofs_authenticate_large_requests_and_preserve_publicatio
                 .collect::<Vec<_>>();
             (
                 fixture.stage(&store, &operations, &ordered_cfg()),
-                operations
-                    .iter()
-                    .map(|op| op.encode().to_vec())
-                    .collect::<Vec<_>>(),
+                operations.iter().map(|op| op.encode()).collect::<Vec<_>>(),
             )
         } else {
             let operations = (0..count)
@@ -1073,10 +1157,7 @@ async fn native_multi_proofs_authenticate_large_requests_and_preserve_publicatio
                 .collect::<Vec<_>>();
             (
                 fixture.stage(&store, &operations, &((0..=10000).into(), ())),
-                operations
-                    .iter()
-                    .map(|op| op.encode().to_vec())
-                    .collect::<Vec<_>>(),
+                operations.iter().map(|op| op.encode()).collect::<Vec<_>>(),
             )
         };
 
@@ -1107,11 +1188,11 @@ async fn native_multi_proofs_authenticate_large_requests_and_preserve_publicatio
         };
 
         // Authenticate every requested operation against the independently staged root.
-        assert_eq!(proof.watermark, Location::new(tip));
+        assert_eq!(proof.tip, Location::new(tip));
         assert_eq!(proof.ops_root, root);
         assert!(proof.verify::<Sha256>());
         assert_eq!(
-            proof.operations,
+            proof.encoded_operations,
             locations
                 .iter()
                 .map(|&location| (location, encoded[location.as_u64() as usize].clone()))
@@ -1125,14 +1206,192 @@ async fn native_multi_proofs_authenticate_large_requests_and_preserve_publicatio
         assert_eq!(boundary_batch(&calls, tip).min_sequence_number, Some(23));
 
         // Tampering with an operation must fail verification.
-        proof.operations[1].1[0] ^= 1;
+        let mut tampered = proof.encoded_operations[1].1.to_vec();
+        tampered[0] ^= 1;
+        proof.encoded_operations[1].1 = tampered.into();
         assert!(!proof.verify::<Sha256>());
+    }
+}
+
+/// Root and unproved value reads on a cold reader send the caller's floor to the watermark
+/// lookup, so a floor above the publication sequence aborts there.
+#[tokio::test]
+async fn cold_root_and_value_reads_send_floor_to_watermark_lookup() {
+    // Stage each database kind in its own Store. Each Store serves the publication and every
+    // later read at sequence 23.
+    let unordered_operations = (0..15)
+        .map(|index| {
+            if index == 14 {
+                UnorderedOp::Commit(None, Location::new(4))
+            } else {
+                UnorderedOp::Delete(vec![index])
+            }
+        })
+        .collect::<Vec<_>>();
+    let fixtures = [
+        Fixture::new().await,
+        Fixture::new().await,
+        Fixture::new().await,
+        Fixture::new().await,
+    ];
+    let [keyless, immutable, ordered, unordered] = &fixtures;
+    keyless.stage(
+        &keyless.prefixed(&[]),
+        &operations(),
+        &((0..=10000).into(), ()),
+    );
+    immutable.stage(
+        &immutable.prefixed(&[]),
+        &immutable_operations(),
+        &immutable_cfg(),
+    );
+    ordered.stage(
+        &ordered.prefixed(&[]),
+        &ordered_operations(),
+        &ordered_cfg(),
+    );
+    unordered.stage(
+        &unordered.prefixed(&[]),
+        &unordered_operations,
+        &ordered_cfg(),
+    );
+    for fixture in &fixtures {
+        let mut state = fixture.store.state.lock().unwrap();
+        state.publication_sequence = 23;
+        state.get_sequence = 23;
+        state.batch_sequences = vec![23];
+    }
+
+    // Each read builds a fresh reader, so its first Store call is the watermark lookup.
+    let cold_keyless = || Keyless::new(keyless.prefixed(&[]), ((0..=10000).into(), ()));
+    let cold_immutable = || Immutable::new(immutable.prefixed(&[]), immutable_cfg());
+    let cold_ordered = || Ordered::new(ordered.prefixed(&[]), ordered_cfg(), key_cfg());
+    let cold_unordered = || Unordered::new(unordered.prefixed(&[]), ordered_cfg());
+    let tip = Location::new(14);
+    let keys = [vec![1]];
+    for (floor, published) in [(Some(17), true), (Some(24), false)] {
+        let reads = [
+            (
+                "keyless root_at",
+                keyless,
+                async { cold_keyless().root_at(tip, floor).await.map(drop) }.boxed_local(),
+            ),
+            (
+                "keyless get_at",
+                keyless,
+                async {
+                    cold_keyless()
+                        .get_at(tip, Location::new(1), floor)
+                        .await
+                        .map(drop)
+                }
+                .boxed_local(),
+            ),
+            (
+                "immutable root_at",
+                immutable,
+                async { cold_immutable().root_at(tip, floor).await.map(drop) }.boxed_local(),
+            ),
+            (
+                "immutable get_at",
+                immutable,
+                async {
+                    cold_immutable()
+                        .get_at(tip, &keys[0], floor)
+                        .await
+                        .map(drop)
+                }
+                .boxed_local(),
+            ),
+            (
+                "ordered root_at",
+                ordered,
+                async { cold_ordered().root_at(tip, floor).await.map(drop) }.boxed_local(),
+            ),
+            (
+                "ordered ops_root_at",
+                ordered,
+                async { cold_ordered().ops_root_at(tip, floor).await.map(drop) }.boxed_local(),
+            ),
+            (
+                "ordered get_many_at",
+                ordered,
+                async {
+                    cold_ordered()
+                        .get_many_at(tip, &keys, floor)
+                        .await
+                        .map(drop)
+                }
+                .boxed_local(),
+            ),
+            (
+                "unordered root_at",
+                unordered,
+                async { cold_unordered().root_at(tip, floor).await.map(drop) }.boxed_local(),
+            ),
+            (
+                "unordered ops_root_at",
+                unordered,
+                async { cold_unordered().ops_root_at(tip, floor).await.map(drop) }.boxed_local(),
+            ),
+            (
+                "unordered get_many_at",
+                unordered,
+                async {
+                    cold_unordered()
+                        .get_many_at(tip, &keys, floor)
+                        .await
+                        .map(drop)
+                }
+                .boxed_local(),
+            ),
+        ];
+
+        // The floor reaches the watermark lookup, and a floor the publication does not meet ends
+        // the read there.
+        for (name, fixture, read) in reads {
+            fixture.store.state.lock().unwrap().calls.clear();
+            let result = read.await;
+            let calls = fixture.store.calls();
+            assert!(
+                matches!(
+                    calls.first(),
+                    Some(Call::Range(range)) if range.mode == TraversalMode::Reverse
+                        && range.min_sequence_number == floor
+                ),
+                "{name} must send its floor to the watermark lookup"
+            );
+            if published {
+                result.unwrap_or_else(|error| panic!("{name} must succeed: {error}"));
+                // Only the multi-key reads batch their update lookups, and those require the
+                // sequence that made the publication visible.
+                let floors = calls
+                    .iter()
+                    .filter_map(|call| match call {
+                        Call::RangeMany(range_many) => Some(range_many.min_sequence_number),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(!floors.is_empty(), name.ends_with("get_many_at"), "{name}");
+                assert!(floors.iter().all(|floor| *floor == Some(23)), "{name}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(exoware_qmdb::QmdbError::Client(ref error))
+                            if error.rpc_code() == Some(ErrorCode::Aborted)
+                    ),
+                    "{name} must abort in the watermark lookup"
+                );
+                assert_eq!(calls.len(), 1, "{name} must stop at the watermark lookup");
+            }
+        }
     }
 }
 
 #[tokio::test]
 async fn native_fixed_keyless_large_multi_proof_matches_browser_fixture() {
-    use commonware_storage::qmdb::{any::value::FixedEncoding, keyless::fixed};
+    use commonware_storage::qmdb::{keyless::fixed, value::FixedEncoding};
     use commonware_utils::sequence::FixedBytes;
     use exoware_qmdb::proof::encode_operation_multi_proof;
 
@@ -1155,17 +1414,14 @@ async fn native_fixed_keyless_large_multi_proof_matches_browser_fixture() {
         .operation_multi_proof(Location::new(tip), &locations, None)
         .await
         .unwrap();
-    assert_eq!(proof.operations.len(), 1025);
+    assert_eq!(proof.encoded_operations.len(), 1025);
     assert_eq!(proof.ops_root, root);
     assert!(proof.verify::<Sha256>());
     assert_eq!(
-        proof.operations,
+        proof.encoded_operations,
         locations
             .iter()
-            .map(|&location| (
-                location,
-                operations[location.as_u64() as usize].encode().to_vec()
-            ))
+            .map(|&location| (location, operations[location.as_u64() as usize].encode()))
             .collect::<Vec<_>>()
     );
 
@@ -1179,7 +1435,7 @@ async fn native_fixed_keyless_large_multi_proof_matches_browser_fixture() {
             .join(","),
         hex::encode(encode_operation_multi_proof(&proof)),
         proof
-            .operations
+            .encoded_operations
             .iter()
             .map(|(_, operation)| hex::encode(operation))
             .collect::<Vec<_>>()
@@ -1206,14 +1462,14 @@ async fn eleven_concurrent_singletons_fetch_each_node_once() {
     let mut queries = Vec::new();
     let first = client.clone();
     queries.push(tokio::spawn(async move {
-        first.get_operation_range(request(14, 0, 1), &root).await
+        first.operation_range(request(14, 0, 1), &root).await
     }));
     gate.wait().await;
     for location in 1..11 {
         let client = client.clone();
         queries.push(tokio::spawn(async move {
             client
-                .get_operation_range(request(14, location, 1), &root)
+                .operation_range(request(14, location, 1), &root)
                 .await
         }));
     }
@@ -1287,7 +1543,7 @@ async fn cancelled_node_leader_does_not_make_follower_wait_for_replacement() {
     let client = Keyless::new(store, ((0..=10000).into(), ()));
     let read = |client: Keyless| async move {
         client
-            .operation_range_checkpoint(Location::new(14), Location::new(1), 1, None)
+            .operation_range_proof(Location::new(14), Location::new(1), 1, None)
             .await
     };
     let leader_gate = Gate::new();
@@ -1418,7 +1674,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 let client = Ordered::new(store, ordered_cfg(), key_cfg());
                 let first = client.clone();
                 let proof = first
-                    .operation_range_checkpoint(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1429,7 +1685,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 );
                 fixture.store.state.lock().unwrap().calls.clear();
                 let proof = client
-                    .operation_range_checkpoint(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1440,7 +1696,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 );
                 fixture.store.state.lock().unwrap().rows.remove(&key(3, 14));
                 let proof = client
-                    .operation_range_checkpoint(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1454,7 +1710,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 let client = Immutable::new(store, immutable_cfg());
                 let first = client.clone();
                 let proof = first
-                    .operation_range_checkpoint(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1465,7 +1721,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 );
                 fixture.store.state.lock().unwrap().calls.clear();
                 let proof = client
-                    .operation_range_checkpoint(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1476,7 +1732,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 );
                 fixture.store.state.lock().unwrap().rows.remove(&key(3, 14));
                 let proof = client
-                    .operation_range_checkpoint(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1589,7 +1845,7 @@ async fn separate_namespaces_do_not_share_cached_nodes_or_roots() {
     assert_ne!(roots[0], roots[1]);
     for (index, prefix) in [0xa1, 0xb2].into_iter().enumerate() {
         let proof = proof_client(&urls[index])
-            .get_operation_range(request(1, 0, 1), &roots[index])
+            .operation_range(request(1, 0, 1), &roots[index])
             .await
             .unwrap();
         assert_eq!(proof.operations, vec![Operation::Append(vec![prefix])]);
@@ -1634,14 +1890,14 @@ async fn unordered_noncommit_tip_shares_floor_without_waiting_for_operation_scan
     let fixture = Fixture::new().await;
     let store = fixture.prefixed(&[]);
     let operations = vec![
-        UnorderedOp::CommitFloor(None, Location::new(0)),
+        UnorderedOp::Commit(None, Location::new(0)),
         UnorderedOp::Delete(b"first".to_vec()),
         UnorderedOp::Delete(b"second".to_vec()),
         UnorderedOp::Delete(b"third".to_vec()),
-        UnorderedOp::CommitFloor(None, Location::new(4)),
+        UnorderedOp::Commit(None, Location::new(4)),
         UnorderedOp::Delete(b"fourth".to_vec()),
         UnorderedOp::Delete(b"fifth".to_vec()),
-        UnorderedOp::CommitFloor(None, Location::new(4)),
+        UnorderedOp::Commit(None, Location::new(4)),
     ];
     let cfg = (((0..=10000).into(), ()), ((0..=10000).into(), ()));
     fixture.stage(&store, &operations, &cfg);
@@ -1652,13 +1908,13 @@ async fn unordered_noncommit_tip_shares_floor_without_waiting_for_operation_scan
     let range_client = client.clone();
     let range = tokio::spawn(async move {
         range_client
-            .operation_range_checkpoint(Location::new(6), Location::new(0), 2, None)
+            .operation_range_proof(Location::new(6), Location::new(0), 2, None)
             .await
     });
     range_gate.wait().await;
     let mut singleton = tokio::spawn(async move {
         client
-            .operation_range_checkpoint(Location::new(6), Location::new(6), 1, None)
+            .operation_range_proof(Location::new(6), Location::new(6), 1, None)
             .await
     });
     let result = tokio::time::timeout(Duration::from_secs(1), &mut singleton).await;
@@ -1706,13 +1962,13 @@ async fn unordered_noncommit_tip_shares_floor_without_waiting_for_operation_scan
 async fn missing_witness_is_reloaded_after_a_successful_cached_proof() {
     let mut fixture = Fixture::new().await;
     let store = fixture.prefixed(&[]);
-    let operations = vec![UnorderedOp::CommitFloor(None, Location::new(0))];
+    let operations = vec![UnorderedOp::Commit(None, Location::new(0))];
     let cfg = (((0..=10000).into(), ()), ((0..=10000).into(), ()));
     let root = fixture.stage(&store, &operations, &cfg);
     let url = fixture.unordered(store, cfg).await;
     let client = OperationLogClient::<_, mmr::Family, Sha256, UnorderedOp>::plaintext(&url, cfg);
     let _ = client
-        .get_operation_range(request(0, 0, 1), &root)
+        .operation_range(request(0, 0, 1), &root)
         .await
         .unwrap();
 

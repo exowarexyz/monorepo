@@ -2,7 +2,7 @@
 
 use super::{connect_error_to_qmdb, proof_digest_cap};
 use crate::{
-    proof::VerifiedCurrentRange,
+    proof::VerifiedCurrentOperationRange,
     request::OperationWindow,
     service::proto::qmdb::v1::{
         CurrentOperationRangeProof as ProtoCurrentOperationRangeProof,
@@ -10,7 +10,6 @@ use crate::{
     },
     QmdbError,
 };
-use bytes::Bytes;
 use commonware_codec::{Copying, Decode, DecodeExt, Encode, Read};
 use commonware_cryptography::Hasher;
 use commonware_storage::{
@@ -24,20 +23,37 @@ use std::{fmt::Display, marker::PhantomData, sync::Arc};
 
 /// Client for `qmdb.v1.CurrentOperationService`, parameterized on the Merkle
 /// family and current-state operation type.
-#[derive(Clone)]
-pub struct CurrentOperationClient<T, F: Graftable, H: Hasher, Op: Encode + Read, const N: usize> {
+pub struct CurrentOperationClient<T, F, H, Op: Read, const N: usize> {
     rpc: CurrentOperationServiceClient<T>,
     op_cfg: Arc<Op::Cfg>,
-    _marker: PhantomData<(F, H, Op)>,
+    _marker: PhantomData<(F, H)>,
+}
+
+impl<T, F, H, Op, const N: usize> Clone for CurrentOperationClient<T, F, H, Op, N>
+where
+    Op: Read,
+    CurrentOperationServiceClient<T>: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            rpc: self.rpc.clone(),
+            op_cfg: Arc::clone(&self.op_cfg),
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<F, H, Op, const N: usize> CurrentOperationClient<PreferZstdHttpClient, F, H, Op, N>
 where
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    Op: Decode + Encode + Read,
+    Op: Encode + Read,
 {
+    /// Client for the endpoint at `base` over plaintext HTTP.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `base` is not a valid URI.
     pub fn plaintext(base: &str, op_cfg: Op::Cfg) -> Self {
         Self::new(
             PreferZstdHttpClient::plaintext(),
@@ -50,12 +66,10 @@ where
 impl<T, F, H, Op, const N: usize> CurrentOperationClient<T, F, H, Op, N>
 where
     T: ClientTransport,
-    T::ResponseBody: Body<Data = Bytes> + Unpin,
     <T::ResponseBody as Body>::Error: Display,
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    Op: Decode + Encode + Read,
+    Op: Encode + Read,
 {
     pub fn new(transport: T, config: ClientConfig, op_cfg: Op::Cfg) -> Self {
         Self::from_service_client(
@@ -72,11 +86,11 @@ where
         }
     }
 
-    pub async fn get_current_operation_range(
+    pub async fn current_operation_range(
         &self,
         request: GetCurrentOperationRangeRequest,
         expected_root: &H::Digest,
-    ) -> Result<VerifiedCurrentRange<H::Digest, Op, N, F>, QmdbError> {
+    ) -> Result<VerifiedCurrentOperationRange<H::Digest, Op, N, F>, QmdbError> {
         let tip = Location::<F>::new(request.tip);
         let window =
             OperationWindow::new(request.tip, request.start_location, request.max_locations)?;
@@ -98,7 +112,7 @@ where
             expected_root,
             window,
         )?;
-        Ok(VerifiedCurrentRange {
+        Ok(VerifiedCurrentOperationRange {
             tip,
             root,
             start_location: Location::<F>::new(proof.start_location),
@@ -117,8 +131,7 @@ fn verify_current_operation_range_from_proto<F, H, Op, const N: usize>(
 where
     F: Graftable,
     H: Hasher,
-    H::Digest: DecodeExt<()>,
-    Op: Decode + Encode + Read,
+    Op: Encode + Read,
 {
     if proto.encoded_operations.is_empty() {
         return Err(QmdbError::CorruptData(
@@ -166,7 +179,7 @@ where
         .collect::<Result<Vec<_>, QmdbError>>()?;
     if !proof.verify::<H, _, N>(start, &decoded_operations, &chunks, root) {
         return Err(QmdbError::ProofVerification {
-            kind: crate::ProofKind::CurrentRange,
+            kind: crate::ProofKind::CurrentOperationRange,
         });
     }
     Ok((*root, decoded_operations, chunks))

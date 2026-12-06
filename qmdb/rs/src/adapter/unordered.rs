@@ -1,44 +1,37 @@
 use crate::{
     adapter::{
-        codec::{
-            decode_current_boundary_metadata, encode_current_meta_key, encode_ops_root_witness_key,
-            CurrentBoundaryMetadata,
-        },
         core,
         current::{self, CurrentTip, ProofReads},
-        operation_range::{load_operation_range_checkpoint, load_operations_multi_proof},
+        operation_range::{load_operation_range_proof, load_operations_multi_proof},
         read_cache::ReadCache,
     },
     error::{error_key, QmdbError},
     proof::{
-        CurrentOperationRangeProofResult, MultiProofOperations, OperationRangeCheckpoint,
-        RawBatchMultiProof, RawKeyValueProof, VerifiedCurrentRange, VerifiedKeyValue,
-        VerifiedOperationRange,
+        CurrentOperationRangeProof, KeyValueProof, MultiProofOperations, OperationMultiProof,
+        OperationRangeProof, VerifiedCurrentOperationRange, VerifiedKeyValue,
+        VerifiedOperationRange, VerifiedOperations,
     },
     request::OperationLocations,
-    OperationKv, PublishedWatermark, VersionedValue,
+    ResolvedTip, VersionedValue,
 };
-use commonware_codec::{Codec, Copying, Decode, DecodeExt, Encode};
+use commonware_codec::{Codec, Copying, Decode, Encode};
 use commonware_cryptography::Hasher;
 use commonware_storage::{
-    merkle::{Graftable, Location},
+    merkle::{Family, Graftable, Location},
     qmdb::{
-        any::{
-            unordered,
-            value::{ValueEncoding, VariableEncoding},
-        },
-        current::proof::OpsRootWitness,
+        any::unordered,
         operation::{Key as QmdbKey, Operation as _},
+        value::{ValueEncoding, VariableEncoding},
     },
 };
 use exoware_sdk::{PrefixedStoreClient, ReadSession};
-use std::{collections::BTreeSet, marker::PhantomData, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc};
 
 pub struct Unordered<
-    F: Graftable,
+    F: Family,
     H: Hasher,
-    K: QmdbKey + Codec,
-    V: Codec + Clone + Send + Sync,
+    K: QmdbKey,
+    V,
     const N: usize,
     E: ValueEncoding<Value = V> = VariableEncoding<V>,
 > where
@@ -48,17 +41,10 @@ pub struct Unordered<
     publication: Arc<core::PublicationCache<F>>,
     op_cfg: <unordered::Operation<F, K, E> as commonware_codec::Read>::Cfg,
     read_cache: Arc<ReadCache<F, H::Digest>>,
-    _marker: PhantomData<(F, H, K, E)>,
 }
 
-impl<
-        F: Graftable,
-        H: Hasher,
-        K: QmdbKey + Codec,
-        V: Codec + Clone + Send + Sync,
-        const N: usize,
-        E: ValueEncoding<Value = V>,
-    > Clone for Unordered<F, H, K, V, N, E>
+impl<F: Family, H: Hasher, K: QmdbKey, V, const N: usize, E: ValueEncoding<Value = V>> Clone
+    for Unordered<F, H, K, V, N, E>
 where
     unordered::Operation<F, K, E>: commonware_codec::Read,
 {
@@ -68,19 +54,12 @@ where
             publication: self.publication.clone(),
             op_cfg: self.op_cfg.clone(),
             read_cache: self.read_cache.clone(),
-            _marker: PhantomData,
         }
     }
 }
 
-impl<
-        F: Graftable,
-        H: Hasher,
-        K: QmdbKey + Codec,
-        V: Codec + Clone + Send + Sync,
-        const N: usize,
-        E: ValueEncoding<Value = V>,
-    > std::fmt::Debug for Unordered<F, H, K, V, N, E>
+impl<F: Family, H: Hasher, K: QmdbKey, V, const N: usize, E: ValueEncoding<Value = V>>
+    std::fmt::Debug for Unordered<F, H, K, V, N, E>
 where
     unordered::Operation<F, K, E>: commonware_codec::Read,
 {
@@ -94,22 +73,21 @@ impl<F, H, K, V, const N: usize, E> crate::adapter::core::LatestValueResolver<F,
 where
     F: Graftable,
     H: Hasher,
-    K: QmdbKey + Codec,
-    V: Codec + Clone + Send + Sync,
+    K: QmdbKey,
     E: ValueEncoding<Value = V>,
-    unordered::Operation<F, K, E>: Encode + Decode,
+    unordered::Operation<F, K, E>: Decode,
 {
     fn resolve_latest_value(
         &self,
         location: Location<F>,
         requested_key: &[u8],
-        op_bytes: Vec<u8>,
+        op_bytes: &[u8],
     ) -> Result<VersionedValue<K, V, F>, QmdbError> {
-        let operation = decode_operation::<F, K, V, E>(&self.op_cfg, location, &op_bytes)?;
+        let operation = decode_operation::<F, K, E>(&self.op_cfg, location, op_bytes)?;
         let (key, value) = match operation {
             unordered::Operation::Update(update) => (update.0, Some(update.1)),
             unordered::Operation::Delete(key) => (key, None),
-            unordered::Operation::CommitFloor(_, _) => {
+            unordered::Operation::Commit(_, _) => {
                 return Err(QmdbError::CorruptData(format!(
                     "latest update row at {location} points to a commit operation"
                 )));
@@ -132,8 +110,7 @@ impl<F, H, K, V, const N: usize, E> Unordered<F, H, K, V, N, E>
 where
     F: Graftable,
     H: Hasher,
-    K: QmdbKey + Codec,
-    V: Codec + Clone + Send + Sync,
+    K: QmdbKey,
     E: ValueEncoding<Value = V>,
     unordered::Operation<F, K, E>: commonware_codec::Read,
 {
@@ -147,7 +124,6 @@ where
             publication: Arc::new(core::PublicationCache::default()),
             op_cfg,
             read_cache: Arc::new(ReadCache::new()),
-            _marker: PhantomData,
         }
     }
 }
@@ -156,66 +132,77 @@ impl<F, H, K, V, const N: usize, E> Unordered<F, H, K, V, N, E>
 where
     F: Graftable,
     H: Hasher,
-    K: QmdbKey + Codec,
+    K: QmdbKey,
     V: Codec + Clone + Send + Sync,
     E: ValueEncoding<Value = V>,
     unordered::Operation<F, K, E>: Encode + Decode,
 {
-    pub(crate) fn extract_operation_kv(
+    pub(crate) fn inspect_operation_kv<T>(
         &self,
         location: Location<F>,
         bytes: &[u8],
-    ) -> Result<OperationKv, QmdbError>
+        inspect: impl FnOnce(Option<&[u8]>, Option<&[u8]>) -> T,
+    ) -> Result<T, QmdbError>
     where
         V: AsRef<[u8]>,
     {
-        let op = decode_operation::<F, K, V, E>(&self.op_cfg, location, bytes)?;
-        let key = op.key().map(|k| <K as AsRef<[u8]>>::as_ref(k).to_vec());
-        let value = match &op {
-            unordered::Operation::Update(update) => Some(update.1.as_ref().to_vec()),
-            unordered::Operation::CommitFloor(Some(value), _) => Some(value.as_ref().to_vec()),
-            unordered::Operation::Delete(_) | unordered::Operation::CommitFloor(None, _) => None,
+        let op = decode_operation::<F, K, E>(&self.op_cfg, location, bytes)?;
+        let key = op.key().map(<K as AsRef<[u8]>>::as_ref);
+        let value: Option<&[u8]> = match &op {
+            unordered::Operation::Update(update) => Some(update.1.as_ref()),
+            unordered::Operation::Commit(Some(value), _) => Some(value.as_ref()),
+            unordered::Operation::Delete(_) | unordered::Operation::Commit(None, _) => None,
         };
-        Ok(OperationKv { key, value })
+        Ok(inspect(key, value))
     }
 
-    /// Refresh publication evidence and return the greatest watermark observed by this client.
+    /// Refresh the watermark evidence and return the greatest watermark observed by this client.
     pub async fn latest_published_watermark(&self) -> Result<Option<Location<F>>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), None);
         self.publication.refresh(&session).await
     }
 
-    pub async fn query_many_at<Q: AsRef<[u8]>>(
+    /// Latest version of each key at or below `tip`, read from the update
+    /// index without a proof, in request order.
+    pub async fn get_many_at(
         &self,
-        keys: &[Q],
-        watermark: Location<F>,
+        tip: Location<F>,
+        keys: &[K],
+        min_sequence_number: Option<u64>,
     ) -> Result<Vec<Option<VersionedValue<K, V, F>>>, QmdbError> {
-        let watermark = self.resolve_watermark(watermark, None).await?;
-        let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
-        core::query_many_at(&session, keys, watermark.location, self).await
+        let resolved = self.resolve_tip(tip, min_sequence_number).await?;
+        core::get_many_at(&self.store, keys, resolved, self).await
     }
 
-    /// Canonical root at `watermark`, as the source database's `root()` returns
+    /// Canonical root at `tip`, as the source database's `root()` returns
     /// it: the current root when current-state rows were uploaded for this
     /// boundary, otherwise the operations-log root.
-    pub async fn root_at(&self, watermark: Location<F>) -> Result<H::Digest, QmdbError> {
-        let watermark = self.resolve_watermark(watermark, None).await?;
-        let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
-        if load_ops_root_witness::<F, H>(&session, watermark.location)
+    pub async fn root_at(
+        &self,
+        tip: Location<F>,
+        min_sequence_number: Option<u64>,
+    ) -> Result<H::Digest, QmdbError> {
+        let resolved = self.resolve_tip(tip, min_sequence_number).await?;
+        let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
+        if current::load_ops_root_witness::<F, H>(&session, resolved.tip)
             .await?
             .is_some()
         {
-            return load_current_boundary_root::<F, H>(&session, watermark.location).await;
+            return current::load_current_boundary_root::<F, H>(&session, resolved.tip).await;
         }
-        compute_ops_root::<F, H, K, V, E>(&self.op_cfg, &session, watermark.location).await
+        compute_ops_root::<F, H, K, E>(&self.op_cfg, &session, resolved.tip).await
     }
 
-    /// Operations-log root at `watermark`, as the source database's `ops_root()`
+    /// Operations-log root at `tip`, as the source database's `ops_root()`
     /// returns it.
-    pub async fn ops_root_at(&self, watermark: Location<F>) -> Result<H::Digest, QmdbError> {
-        let watermark = self.resolve_watermark(watermark, None).await?;
-        let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
-        compute_ops_root::<F, H, K, V, E>(&self.op_cfg, &session, watermark.location).await
+    pub async fn ops_root_at(
+        &self,
+        tip: Location<F>,
+        min_sequence_number: Option<u64>,
+    ) -> Result<H::Digest, QmdbError> {
+        let resolved = self.resolve_tip(tip, min_sequence_number).await?;
+        let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
+        compute_ops_root::<F, H, K, E>(&self.op_cfg, &session, resolved.tip).await
     }
 
     /// Record a watermark published at `sequence`, as seen by a subscription.
@@ -223,70 +210,70 @@ where
         self.publication.observe(location, sequence);
     }
 
-    pub(crate) async fn resolve_watermark(
+    pub(crate) async fn resolve_tip(
         &self,
-        watermark: Location<F>,
+        tip: Location<F>,
         min_sequence_number: Option<u64>,
-    ) -> Result<PublishedWatermark<F>, QmdbError> {
+    ) -> Result<ResolvedTip<F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), min_sequence_number);
-        self.publication.require(&session, watermark).await
+        self.publication.require(&session, tip).await
     }
 
-    /// Operation-range checkpoint: the proof, pinned nodes, and encoded operations.
-    pub async fn operation_range_checkpoint(
+    /// Verified proof for a contiguous operation range, with the pinned nodes
+    /// and encoded operations needed to verify and extend it.
+    pub async fn operation_range_proof(
         &self,
         tip: Location<F>,
         start_location: Location<F>,
         max_locations: u32,
         min_sequence_number: Option<u64>,
-    ) -> Result<OperationRangeCheckpoint<H::Digest, F>, QmdbError> {
-        let watermark = self.resolve_watermark(tip, min_sequence_number).await?;
-        self.operation_range_checkpoint_at(watermark, start_location, max_locations)
+    ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
+        let resolved = self.resolve_tip(tip, min_sequence_number).await?;
+        self.operation_range_proof_at(resolved, start_location, max_locations)
             .await
     }
 
-    pub(crate) async fn operation_range_checkpoint_at(
+    pub(crate) async fn operation_range_proof_at(
         &self,
-        watermark: PublishedWatermark<F>,
+        resolved: ResolvedTip<F>,
         start_location: Location<F>,
         max_locations: u32,
-    ) -> Result<OperationRangeCheckpoint<H::Digest, F>, QmdbError> {
-        let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
-        let watermark = watermark.location;
-        let end = crate::proof::resolve_range_bounds(watermark, start_location, max_locations)?;
+    ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
+        let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
+        let tip = resolved.tip;
+        let end = crate::proof::resolve_range_bounds(tip, start_location, max_locations)?;
         let session = &session;
-        let checkpoint = load_operation_range_checkpoint::<F, H, _>(
+        let proof = load_operation_range_proof::<F, H, _>(
             session,
             &self.read_cache,
-            watermark,
+            tip,
             start_location,
             end,
             true,
             |bytes| async move {
-                let operation =
-                    decode_operation::<F, K, V, E>(&self.op_cfg, watermark, bytes.as_ref())?;
-                let floor = load_ops_inactivity_floor_from::<F, K, V, E>(
+                let operation = decode_operation::<F, K, E>(&self.op_cfg, tip, bytes.as_ref())?;
+                let floor = load_ops_inactivity_floor_from::<F, K, E>(
                     &self.op_cfg,
                     session,
-                    watermark,
+                    tip,
                     operation,
                 )
                 .await?;
-                core::inactive_peaks(watermark, floor)
+                core::inactive_peaks(tip, floor)
             },
         )
         .await?;
-        Ok(checkpoint)
+        Ok(proof)
     }
 
     /// Prove a nonempty set of strictly ascending operation locations at or below `tip`.
-    /// `min_sequence_number` is the minimum Store sequence for the publication lookup.
+    /// `min_sequence_number` is the minimum Store sequence for the watermark lookup.
     pub async fn operation_multi_proof(
         &self,
         tip: Location<F>,
         locations: &[Location<F>],
         min_sequence_number: Option<u64>,
-    ) -> Result<RawBatchMultiProof<H::Digest, F>, QmdbError> {
+    ) -> Result<OperationMultiProof<H::Digest, F>, QmdbError> {
         // Validate the request and Merkle family bounds before reading the Store.
         let requested = locations
             .iter()
@@ -294,40 +281,39 @@ where
             .collect::<Vec<_>>();
         OperationLocations::with_max_leaves(tip.as_u64(), &requested, F::MAX_LEAVES.as_u64())?;
 
-        // `min_sequence_number` bounds the publication lookup. Proof reads use
-        // the observed publication sequence as their minimum.
-        let watermark = self.resolve_watermark(tip, min_sequence_number).await?;
-        self.multi_proof_at(watermark, MultiProofOperations::Read(locations))
+        // `min_sequence_number` bounds the watermark lookup. Proof reads use
+        // the observed watermark sequence as their minimum.
+        let resolved = self.resolve_tip(tip, min_sequence_number).await?;
+        self.operation_multi_proof_at(resolved, MultiProofOperations::Read(locations))
             .await
     }
 
-    /// Multi-proof at a published watermark, built from the same cached reads
-    /// as [`Self::operation_range_checkpoint_at`].
-    pub(crate) async fn multi_proof_at(
+    /// Multi-proof at a resolved tip, built from the same cached reads
+    /// as [`Self::operation_range_proof_at`].
+    pub(crate) async fn operation_multi_proof_at(
         &self,
-        watermark: PublishedWatermark<F>,
+        resolved: ResolvedTip<F>,
         operations: MultiProofOperations<'_, F>,
-    ) -> Result<RawBatchMultiProof<H::Digest, F>, QmdbError> {
-        let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
-        let watermark = watermark.location;
+    ) -> Result<OperationMultiProof<H::Digest, F>, QmdbError> {
+        let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
+        let tip = resolved.tip;
         let session = &session;
         load_operations_multi_proof::<F, H, _>(
             session,
             &self.read_cache,
-            watermark,
+            tip,
             operations,
             true,
             |bytes| async move {
-                let operation =
-                    decode_operation::<F, K, V, E>(&self.op_cfg, watermark, bytes.as_ref())?;
-                let floor = load_ops_inactivity_floor_from::<F, K, V, E>(
+                let operation = decode_operation::<F, K, E>(&self.op_cfg, tip, bytes.as_ref())?;
+                let floor = load_ops_inactivity_floor_from::<F, K, E>(
                     &self.op_cfg,
                     session,
-                    watermark,
+                    tip,
                     operation,
                 )
                 .await?;
-                core::inactive_peaks(watermark, floor)
+                core::inactive_peaks(tip, floor)
             },
         )
         .await
@@ -342,44 +328,67 @@ where
         min_sequence_number: Option<u64>,
     ) -> Result<VerifiedOperationRange<H::Digest, unordered::Operation<F, K, E>, F>, QmdbError>
     {
-        let checkpoint = self
-            .operation_range_checkpoint(tip, start_location, max_locations, min_sequence_number)
+        let proof = self
+            .operation_range_proof(tip, start_location, max_locations, min_sequence_number)
             .await?;
-        let mut operations = Vec::with_capacity(checkpoint.encoded_operations.len());
-        for (offset, value) in checkpoint.encoded_operations.iter().enumerate() {
-            let location = checkpoint.start_location + offset as u64;
-            let op = unordered::Operation::<F, K, E>::decode_cfg(
-                Copying(value.as_slice()),
-                &self.op_cfg,
-            )
-            .map_err(|e| {
-                QmdbError::CorruptData(format!(
-                    "failed to decode unordered operation at location {location}: {e}"
-                ))
-            })?;
-            operations.push(op);
-        }
+        let operations = proof
+            .encoded_operations
+            .iter()
+            .enumerate()
+            .map(|(offset, bytes)| {
+                let location = proof.start_location + offset as u64;
+                decode_operation::<F, K, E>(&self.op_cfg, location, bytes)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(VerifiedOperationRange {
-            tip: checkpoint.watermark,
-            root: checkpoint.canonical_root::<H>(),
-            start_location: checkpoint.start_location,
+            tip: proof.tip,
+            root: proof.canonical_root::<H>(),
+            start_location: proof.start_location,
             operations,
         })
     }
 
-    async fn current_operation_range_proof_raw_at_watermark(
+    /// Verified operations at `locations` of `tip`, in request order.
+    pub async fn operations(
         &self,
-        watermark: PublishedWatermark<F>,
+        tip: Location<F>,
+        locations: &[Location<F>],
+        min_sequence_number: Option<u64>,
+    ) -> Result<VerifiedOperations<H::Digest, unordered::Operation<F, K, E>, F>, QmdbError> {
+        let proof = self
+            .operation_multi_proof(tip, locations, min_sequence_number)
+            .await?;
+        let root = proof.canonical_root::<H>();
+        let operations = proof
+            .encoded_operations
+            .into_iter()
+            .map(|(location, bytes)| {
+                Ok((
+                    location,
+                    decode_operation::<F, K, E>(&self.op_cfg, location, &bytes)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, QmdbError>>()?;
+        Ok(VerifiedOperations {
+            tip: proof.tip,
+            root,
+            operations,
+        })
+    }
+
+    /// Verified current-state proof for a contiguous operation range.
+    pub async fn current_operation_range_proof(
+        &self,
+        tip: Location<F>,
         start_location: Location<F>,
         max_locations: u32,
-    ) -> Result<
-        CurrentOperationRangeProofResult<H::Digest, unordered::Operation<F, K, E>, N, F>,
-        QmdbError,
-    > {
-        let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
-        let watermark = watermark.location;
-        let end = crate::proof::resolve_range_bounds(watermark, start_location, max_locations)?;
-        let tip = self.current_tip(&session, watermark).await?;
+        min_sequence_number: Option<u64>,
+    ) -> Result<CurrentOperationRangeProof<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError>
+    {
+        let resolved = self.resolve_tip(tip, min_sequence_number).await?;
+        let end = crate::proof::resolve_range_bounds(resolved.tip, start_location, max_locations)?;
+        let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
+        let tip = self.current_tip(&session, resolved.tip).await?;
         let (reads, operations, chunks) = futures::try_join!(
             current::load_range_reads::<F, H, N>(
                 &session,
@@ -388,71 +397,49 @@ where
                 start_location,
                 end
             ),
-            load_operation_range::<F, K, V, E>(&self.op_cfg, &session, start_location, end),
+            load_operation_range::<F, K, E>(&self.op_cfg, &session, start_location, end),
             current::load_chunks::<F, H::Digest, N>(&session, &tip, start_location, end),
         )?;
         let proof = current::range_proof::<F, H, N>(&tip, reads)?;
-        let raw = CurrentOperationRangeProofResult {
-            watermark,
+        let proof = CurrentOperationRangeProof {
+            tip: resolved.tip,
             root: tip.root,
             start_location,
             proof,
             operations,
             chunks,
         };
-        if !raw.verify::<H>() {
+        if !proof.verify::<H>() {
             return Err(QmdbError::ProofVerification {
-                kind: crate::ProofKind::CurrentRange,
+                kind: crate::ProofKind::CurrentOperationRange,
             });
         }
-        Ok(raw)
+        Ok(proof)
     }
 
-    /// Verified raw current-state proof for a contiguous operation range.
-    pub async fn current_operation_range_raw(
-        &self,
-        watermark: Location<F>,
-        start_location: Location<F>,
-        max_locations: u32,
-        min_sequence_number: Option<u64>,
-    ) -> Result<
-        CurrentOperationRangeProofResult<H::Digest, unordered::Operation<F, K, E>, N, F>,
-        QmdbError,
-    > {
-        let watermark = self
-            .resolve_watermark(watermark, min_sequence_number)
-            .await?;
-        self.current_operation_range_proof_raw_at_watermark(
-            watermark,
-            start_location,
-            max_locations,
-        )
-        .await
-    }
-
-    /// The [`CurrentTip`] at the published batch boundary `watermark`.
+    /// The [`CurrentTip`] at `tip`, which must be a published batch boundary.
     async fn current_tip(
         &self,
         session: &ReadSession,
-        watermark: Location<F>,
+        tip: Location<F>,
     ) -> Result<CurrentTip<F, H::Digest>, QmdbError> {
-        current::current_tip::<F, H, N>(session, &self.read_cache, watermark, |bytes| {
-            match decode_operation::<F, K, V, E>(&self.op_cfg, watermark, bytes)? {
-                unordered::Operation::CommitFloor(_, floor) => Ok(floor),
+        current::current_tip::<F, H, N>(session, &self.read_cache, tip, |bytes| {
+            match decode_operation::<F, K, E>(&self.op_cfg, tip, bytes)? {
+                unordered::Operation::Commit(_, floor) => Ok(floor),
                 _ => Err(QmdbError::CorruptData(format!(
-                    "expected CommitFloor at watermark {watermark}"
+                    "expected Commit at tip {tip}"
                 ))),
             }
         })
         .await
     }
 
-    async fn key_value_proof_raw<Q: AsRef<[u8]>>(
+    async fn key_value_proof<Q: AsRef<[u8]>>(
         &self,
         session: &ReadSession,
         tip: &CurrentTip<F, H::Digest>,
         key: Q,
-    ) -> Result<RawKeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError> {
+    ) -> Result<KeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError> {
         let location = current::locate_active_key(session, tip, key.as_ref()).await?;
         let reads =
             current::load_proof_reads::<F, H, N>(session, &self.read_cache, tip, location).await?;
@@ -462,17 +449,17 @@ where
     /// Current proof for `key`, whose latest update at the tip is at `location`.
     fn active_key_proof<Q: AsRef<[u8]>>(
         &self,
-        tip: &CurrentTip<F, H::Digest>,
+        current_tip: &CurrentTip<F, H::Digest>,
         reads: ProofReads<F, N>,
         key: Q,
         location: Location<F>,
-    ) -> Result<RawKeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError> {
-        let watermark = tip.watermark;
+    ) -> Result<KeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError> {
+        let tip = current_tip.tip;
         let key_bytes = error_key(&key);
-        let operation = decode_operation::<F, K, V, E>(&self.op_cfg, location, &reads.operation)?;
+        let operation = decode_operation::<F, K, E>(&self.op_cfg, location, &reads.operation)?;
         let unordered::Operation::Update(update) = &operation else {
             return Err(QmdbError::KeyNotActive {
-                watermark: watermark.as_u64(),
+                tip: tip.as_u64(),
                 key: key_bytes,
             });
         };
@@ -482,57 +469,59 @@ where
             )));
         }
 
-        let proof = current::operation_proof::<F, H, N>(tip, reads)?;
-        let raw = RawKeyValueProof {
-            watermark,
-            root: tip.root,
+        let proof = current::operation_proof::<F, H, N>(current_tip, reads)?;
+        let proof = KeyValueProof {
+            tip,
+            root: current_tip.root,
             proof,
             operation,
         };
-        if !raw.verify::<H>() {
+        if !proof.verify::<H>() {
             return Err(QmdbError::ProofVerification {
-                kind: crate::ProofKind::CurrentKeyValue,
+                kind: crate::ProofKind::KeyValue,
             });
         }
-        Ok(raw)
-    }
-
-    /// Verified raw current-state proof for a single active unordered key.
-    pub async fn get_raw<Q: AsRef<[u8]>>(
-        &self,
-        watermark: Location<F>,
-        key: Q,
-        min_sequence_number: Option<u64>,
-    ) -> Result<RawKeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError> {
-        let watermark = self
-            .resolve_watermark(watermark, min_sequence_number)
-            .await?;
-        let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
-        let tip = self.current_tip(&session, watermark.location).await?;
-        self.key_value_proof_raw(&session, &tip, key).await
+        Ok(proof)
     }
 
     /// Verified current-state proof for a single active unordered key.
+    pub async fn get_proof(
+        &self,
+        tip: Location<F>,
+        key: &K,
+        min_sequence_number: Option<u64>,
+    ) -> Result<KeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError> {
+        let resolved = self.resolve_tip(tip, min_sequence_number).await?;
+        let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
+        let tip = self.current_tip(&session, resolved.tip).await?;
+        self.key_value_proof(&session, &tip, key).await
+    }
+
+    /// Verified current-state value for a single active unordered key, with
+    /// its proof checked and dropped.
     pub async fn get(
         &self,
         tip: Location<F>,
         key: &K,
         min_sequence_number: Option<u64>,
     ) -> Result<VerifiedKeyValue<H::Digest, unordered::Operation<F, K, E>, F>, QmdbError> {
-        let raw = self.get_raw(tip, key.as_ref(), min_sequence_number).await?;
-        Ok(verified_key_value(raw))
+        let proof = self.get_proof(tip, key, min_sequence_number).await?;
+        Ok(current::verified_key_value(proof))
     }
 
     /// Verified current-state hits for `keys`, in request order. Missing or
     /// inactive keys are omitted: unordered QMDB has no exclusion proofs.
-    pub async fn get_many(
+    pub async fn get_hits(
         &self,
         tip: Location<F>,
         keys: &[K],
         min_sequence_number: Option<u64>,
     ) -> Result<Vec<VerifiedKeyValue<H::Digest, unordered::Operation<F, K, E>, F>>, QmdbError> {
-        let raw = self.get_many_raw(tip, keys, min_sequence_number).await?;
-        Ok(raw.into_iter().map(verified_key_value).collect())
+        let proofs = self.get_hit_proofs(tip, keys, min_sequence_number).await?;
+        Ok(proofs
+            .into_iter()
+            .map(current::verified_key_value)
+            .collect())
     }
 
     /// Verified contiguous range from the current-state variant (with bitmap chunks).
@@ -542,17 +531,19 @@ where
         start_location: Location<F>,
         max_locations: u32,
         min_sequence_number: Option<u64>,
-    ) -> Result<VerifiedCurrentRange<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError>
-    {
-        let raw = self
-            .current_operation_range_raw(tip, start_location, max_locations, min_sequence_number)
+    ) -> Result<
+        VerifiedCurrentOperationRange<H::Digest, unordered::Operation<F, K, E>, N, F>,
+        QmdbError,
+    > {
+        let proof = self
+            .current_operation_range_proof(tip, start_location, max_locations, min_sequence_number)
             .await?;
-        Ok(VerifiedCurrentRange {
-            tip: raw.watermark,
-            root: raw.root,
-            start_location: raw.start_location,
-            operations: raw.operations,
-            chunks: raw.chunks,
+        Ok(VerifiedCurrentOperationRange {
+            tip: proof.tip,
+            root: proof.root,
+            start_location: proof.start_location,
+            operations: proof.operations,
+            chunks: proof.chunks,
         })
     }
 
@@ -560,22 +551,19 @@ where
     /// request order among returned hits. Unordered QMDB does not have
     /// missing-key exclusion proofs, so missing or inactive requested keys are
     /// omitted rather than proven.
-    pub async fn get_many_raw<Q: AsRef<[u8]>>(
+    pub async fn get_hit_proofs(
         &self,
-        watermark: Location<F>,
-        keys: &[Q],
+        tip: Location<F>,
+        keys: &[K],
         min_sequence_number: Option<u64>,
-    ) -> Result<Vec<RawKeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>>, QmdbError>
-    {
+    ) -> Result<Vec<KeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>>, QmdbError> {
         if keys.is_empty() {
             return Err(QmdbError::EmptyProofRequest);
         }
 
-        let watermark = self
-            .resolve_watermark(watermark, min_sequence_number)
-            .await?;
-        let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
-        let tip = self.current_tip(&session, watermark.location).await?;
+        let resolved = self.resolve_tip(tip, min_sequence_number).await?;
+        let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
+        let tip = self.current_tip(&session, resolved.tip).await?;
         let mut seen = BTreeSet::<Vec<u8>>::new();
         let mut proofs = Vec::with_capacity(keys.len());
         for key in keys {
@@ -583,9 +571,9 @@ where
             if !seen.insert(key_bytes.clone()) {
                 return Err(QmdbError::DuplicateRequestedKey { key: key_bytes });
             }
-            match self.key_value_proof_raw(&session, &tip, key.as_ref()).await {
+            match self.key_value_proof(&session, &tip, key.as_ref()).await {
                 Ok(proof) => proofs.push(proof),
-                Err(QmdbError::ProofKeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => {
+                Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => {
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -595,17 +583,16 @@ where
     }
 }
 
-fn decode_operation<F, K, V, E>(
+fn decode_operation<F, K, E>(
     op_cfg: &<unordered::Operation<F, K, E> as commonware_codec::Read>::Cfg,
     location: Location<F>,
     bytes: &[u8],
 ) -> Result<unordered::Operation<F, K, E>, QmdbError>
 where
-    F: Graftable,
-    K: QmdbKey + Codec,
-    V: Codec + Clone + Send + Sync,
-    E: ValueEncoding<Value = V>,
-    unordered::Operation<F, K, E>: Encode + Decode,
+    F: Family,
+    K: QmdbKey,
+    E: ValueEncoding,
+    unordered::Operation<F, K, E>: Decode,
 {
     unordered::Operation::<F, K, E>::decode_cfg(Copying(bytes), op_cfg).map_err(|e| {
         QmdbError::CorruptData(format!(
@@ -614,169 +601,112 @@ where
     })
 }
 
-async fn load_current_boundary_metadata<F: Graftable, H: Hasher>(
-    session: &ReadSession,
-    location: Location<F>,
-) -> Result<CurrentBoundaryMetadata<H::Digest>, QmdbError> {
-    let Some(bytes) = session.get(&encode_current_meta_key(location)).await? else {
-        return Err(QmdbError::CurrentBoundaryStateMissing {
-            location: location.as_u64(),
-        });
-    };
-    decode_current_boundary_metadata::<H::Digest>(
-        bytes.as_ref(),
-        format!("current boundary metadata at {location}"),
-    )
-}
-
-async fn load_current_boundary_root<F: Graftable, H: Hasher>(
-    session: &ReadSession,
-    location: Location<F>,
-) -> Result<H::Digest, QmdbError> {
-    Ok(load_current_boundary_metadata::<F, H>(session, location)
-        .await?
-        .root)
-}
-
-async fn load_ops_root_witness<F: Graftable, H: Hasher>(
-    session: &ReadSession,
-    location: Location<F>,
-) -> Result<Option<OpsRootWitness<F, H::Digest>>, QmdbError> {
-    let Some(bytes) = session.get(&encode_ops_root_witness_key(location)).await? else {
-        return Ok(None);
-    };
-    OpsRootWitness::<F, H::Digest>::decode(Copying(bytes.as_ref()))
-        .map(Some)
-        .map_err(|e| {
-            QmdbError::CorruptData(format!(
-                "current ops-root witness at {location} decode error: {e}"
-            ))
-        })
-}
-
-async fn load_ops_inactivity_floor_at<F, K, V, E>(
+async fn load_ops_inactivity_floor_at<F, K, E>(
     op_cfg: &<unordered::Operation<F, K, E> as commonware_codec::Read>::Cfg,
     session: &ReadSession,
-    watermark: Location<F>,
+    tip: Location<F>,
 ) -> Result<Location<F>, QmdbError>
 where
-    F: Graftable,
-    K: QmdbKey + Codec,
-    V: Codec + Clone + Send + Sync,
-    E: ValueEncoding<Value = V>,
-    unordered::Operation<F, K, E>: Encode + Decode,
+    F: Family,
+    K: QmdbKey,
+    E: ValueEncoding,
+    unordered::Operation<F, K, E>: Decode,
 {
-    let operation = load_operation_at::<F, K, V, E>(op_cfg, session, watermark).await?;
-    load_ops_inactivity_floor_from::<F, K, V, E>(op_cfg, session, watermark, operation).await
+    let operation = load_operation_at::<F, K, E>(op_cfg, session, tip).await?;
+    load_ops_inactivity_floor_from::<F, K, E>(op_cfg, session, tip, operation).await
 }
 
-async fn load_ops_inactivity_floor_from<F, K, V, E>(
+async fn load_ops_inactivity_floor_from<F, K, E>(
     op_cfg: &<unordered::Operation<F, K, E> as commonware_codec::Read>::Cfg,
     session: &ReadSession,
-    watermark: Location<F>,
+    tip: Location<F>,
     mut operation: unordered::Operation<F, K, E>,
 ) -> Result<Location<F>, QmdbError>
 where
-    F: Graftable,
-    K: QmdbKey + Codec,
-    V: Codec + Clone + Send + Sync,
-    E: ValueEncoding<Value = V>,
-    unordered::Operation<F, K, E>: Encode + Decode,
+    F: Family,
+    K: QmdbKey,
+    E: ValueEncoding,
+    unordered::Operation<F, K, E>: Decode,
 {
-    let mut location = watermark;
+    let mut location = tip;
     loop {
-        if let unordered::Operation::CommitFloor(_, floor) = operation {
+        if let unordered::Operation::Commit(_, floor) = operation {
             return Ok(floor);
         }
         if *location == 0 {
             return Err(QmdbError::CorruptData(format!(
-                "no CommitFloor found at or before watermark {watermark}"
+                "no Commit found at or before tip {tip}"
             )));
         }
         location -= 1;
-        operation = load_operation_at::<F, K, V, E>(op_cfg, session, location).await?;
+        operation = load_operation_at::<F, K, E>(op_cfg, session, location).await?;
     }
 }
 
-async fn compute_ops_root<F, H, K, V, E>(
+async fn compute_ops_root<F, H, K, E>(
     op_cfg: &<unordered::Operation<F, K, E> as commonware_codec::Read>::Cfg,
     session: &ReadSession,
-    watermark: Location<F>,
+    tip: Location<F>,
 ) -> Result<H::Digest, QmdbError>
 where
-    F: Graftable,
+    F: Family,
     H: Hasher,
-    K: QmdbKey + Codec,
-    V: Codec + Clone + Send + Sync,
-    E: ValueEncoding<Value = V>,
-    unordered::Operation<F, K, E>: Encode + Decode,
+    K: QmdbKey,
+    E: ValueEncoding,
+    unordered::Operation<F, K, E>: Decode,
 {
-    let inactive_peaks = ops_inactive_peaks_at::<F, K, V, E>(op_cfg, session, watermark).await?;
-    core::compute_ops_root::<F, H>(session, watermark, inactive_peaks).await
+    let inactive_peaks = ops_inactive_peaks_at::<F, K, E>(op_cfg, session, tip).await?;
+    core::compute_ops_root::<F, H>(session, tip, inactive_peaks).await
 }
 
-async fn ops_inactive_peaks_at<F, K, V, E>(
+async fn ops_inactive_peaks_at<F, K, E>(
     op_cfg: &<unordered::Operation<F, K, E> as commonware_codec::Read>::Cfg,
     session: &ReadSession,
-    watermark: Location<F>,
+    tip: Location<F>,
 ) -> Result<usize, QmdbError>
 where
-    F: Graftable,
-    K: QmdbKey + Codec,
-    V: Codec + Clone + Send + Sync,
-    E: ValueEncoding<Value = V>,
-    unordered::Operation<F, K, E>: Encode + Decode,
+    F: Family,
+    K: QmdbKey,
+    E: ValueEncoding,
+    unordered::Operation<F, K, E>: Decode,
 {
-    let inactivity_floor =
-        load_ops_inactivity_floor_at::<F, K, V, E>(op_cfg, session, watermark).await?;
-    core::inactive_peaks(watermark, inactivity_floor)
+    let inactivity_floor = load_ops_inactivity_floor_at::<F, K, E>(op_cfg, session, tip).await?;
+    core::inactive_peaks(tip, inactivity_floor)
 }
 
-async fn load_operation_at<F, K, V, E>(
+async fn load_operation_at<F, K, E>(
     op_cfg: &<unordered::Operation<F, K, E> as commonware_codec::Read>::Cfg,
     session: &ReadSession,
     location: Location<F>,
 ) -> Result<unordered::Operation<F, K, E>, QmdbError>
 where
-    F: Graftable,
-    K: QmdbKey + Codec,
-    V: Codec + Clone + Send + Sync,
-    E: ValueEncoding<Value = V>,
-    unordered::Operation<F, K, E>: Encode + Decode,
+    F: Family,
+    K: QmdbKey,
+    E: ValueEncoding,
+    unordered::Operation<F, K, E>: Decode,
 {
     let bytes = core::load_operation_bytes_at(session, location).await?;
-    decode_operation::<F, K, V, E>(op_cfg, location, &bytes)
+    decode_operation::<F, K, E>(op_cfg, location, &bytes)
 }
 
-async fn load_operation_range<F, K, V, E>(
+async fn load_operation_range<F, K, E>(
     op_cfg: &<unordered::Operation<F, K, E> as commonware_codec::Read>::Cfg,
     session: &ReadSession,
     start_location: Location<F>,
     end_location_exclusive: Location<F>,
 ) -> Result<Vec<unordered::Operation<F, K, E>>, QmdbError>
 where
-    F: Graftable,
-    K: QmdbKey + Codec,
-    V: Codec + Clone + Send + Sync,
-    E: ValueEncoding<Value = V>,
-    unordered::Operation<F, K, E>: Encode + Decode,
+    F: Family,
+    K: QmdbKey,
+    E: ValueEncoding,
+    unordered::Operation<F, K, E>: Decode,
 {
     core::load_operation_bytes_range(session, start_location, end_location_exclusive)
         .await?
         .into_iter()
         .enumerate()
         .map(|(offset, bytes)| {
-            decode_operation::<F, K, V, E>(op_cfg, start_location + offset as u64, &bytes)
+            decode_operation::<F, K, E>(op_cfg, start_location + offset as u64, &bytes)
         })
         .collect()
-}
-
-fn verified_key_value<D: commonware_cryptography::Digest, Op, F: Graftable, const N: usize>(
-    raw: RawKeyValueProof<D, Op, N, F>,
-) -> VerifiedKeyValue<D, Op, F> {
-    VerifiedKeyValue {
-        root: raw.root,
-        location: raw.proof.loc,
-        operation: raw.operation,
-    }
 }

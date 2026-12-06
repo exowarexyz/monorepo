@@ -1,5 +1,5 @@
 use datafusion::arrow::{datatypes::DataType, util::pretty::print_batches};
-use exoware_sdk::{StoreClient, StoreKeyPrefix};
+use exoware_sdk::StoreClient;
 use exoware_sql::{CellValue, IndexSpec, KvSchema, SqlContext, TableColumnConfig};
 
 #[tokio::main]
@@ -7,9 +7,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base_url =
         std::env::var("EXOWARE_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
     let client = StoreClient::new(&base_url);
-    let ctx = SqlContext::new(client.prefixed(StoreKeyPrefix::identity()));
+    let ctx = SqlContext::new(client.unprefixed());
 
-    let schema = KvSchema::new(client.prefixed(StoreKeyPrefix::identity()))
+    let schema = KvSchema::new(client.unprefixed())
         .table(
             "wallets",
             vec![
@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ctx.register_schema(schema)?;
 
     // Use BatchWriter to atomically insert across both tables
-    demo_batch_writer_insert().await;
+    demo_batch_writer_insert();
 
     // Demonstrate SQL INSERT with hex binary literals
     demo_sql_insert(&ctx).await?;
@@ -50,11 +50,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn demo_batch_writer_insert() {
+fn demo_batch_writer_insert() {
     println!("\n== BatchWriter: programmatic insert with FixedSizeBinary ==");
 
     let client = StoreClient::new("http://localhost:8080");
-    let schema = KvSchema::new(client.prefixed(StoreKeyPrefix::identity()))
+    let schema = KvSchema::new(client.unprefixed())
         .table(
             "wallets",
             vec![
@@ -80,26 +80,26 @@ async fn demo_batch_writer_insert() {
         )
         .unwrap();
 
-    let mut batch = schema.batch_writer();
+    let mut writer = schema.batch_writer();
 
     // Insert a wallet with a 20-byte Ethereum address
     let alice_addr = vec![0xAA; 20];
     let bob_addr = vec![0xBB; 20];
-    batch
+    writer
         .insert(
             "wallets",
             vec![
-                CellValue::FixedBinary(alice_addr.clone()),
+                CellValue::FixedSizeBinary(alice_addr.clone()),
                 CellValue::Utf8("Alice".to_string()),
                 CellValue::UInt64(1_000_000_000_000_000_000), // 1 ETH in wei
             ],
         )
         .unwrap();
-    batch
+    writer
         .insert(
             "wallets",
             vec![
-                CellValue::FixedBinary(bob_addr.clone()),
+                CellValue::FixedSizeBinary(bob_addr.clone()),
                 CellValue::Null, // no label
                 CellValue::UInt64(500_000_000_000_000_000),
             ],
@@ -108,13 +108,13 @@ async fn demo_batch_writer_insert() {
 
     // Insert a transfer with a 32-byte transaction hash
     let tx_hash = vec![0xDE; 32];
-    batch
+    writer
         .insert(
             "transfers",
             vec![
-                CellValue::FixedBinary(tx_hash),
-                CellValue::FixedBinary(alice_addr),
-                CellValue::FixedBinary(bob_addr),
+                CellValue::FixedSizeBinary(tx_hash),
+                CellValue::FixedSizeBinary(alice_addr),
+                CellValue::FixedSizeBinary(bob_addr),
                 CellValue::UInt64(250_000_000_000_000_000),
                 CellValue::UInt64(18_500_000),
             ],
@@ -123,7 +123,7 @@ async fn demo_batch_writer_insert() {
 
     println!(
         "  Queued {} KV entries across wallets + transfers (atomic batch)",
-        batch.pending_count()
+        writer.pending_entry_count()
     );
     println!("  (skipping flush -- no server in this demo)");
 }

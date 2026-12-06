@@ -1,7 +1,8 @@
-use axum::{routing::get, Router};
+use axum::{routing::get, serve::ListenerExt, Router};
 use clap::{Parser, Subcommand};
-use exoware_sdk::{StoreClient, StoreKeyPrefix};
-use exoware_sql::{default_orders_index_specs, sql_connect_stack, KvSchema, SqlServer};
+use datafusion::arrow::datatypes::DataType;
+use exoware_sdk::{transport::set_tcp_nodelay, PreferZstdLayer, StoreClient, StoreKeyPrefix};
+use exoware_sql::{sql_stack, IndexSpec, KvSchema, SqlServer, TableColumnConfig};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -21,20 +22,27 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     Run {
+        /// Store base URL.
         #[arg(long)]
         store_url: String,
+        /// Prefix for this instance's keys in the Store.
         #[arg(long, default_value = "")]
         store_prefix: String,
-        #[arg(long, default_value = "0.0.0.0")]
+        /// Address to listen on. The default accepts only connections from this machine.
+        #[arg(long, default_value = "127.0.0.1")]
         host: IpAddr,
+        /// Port to listen on.
         #[arg(long, default_value_t = 8082)]
         port: u16,
     },
     Seed {
+        /// Store base URL.
         #[arg(long)]
         store_url: String,
+        /// Prefix for this instance's keys in the Store.
         #[arg(long, default_value = "")]
         store_prefix: String,
+        /// Seconds between inserted batches.
         #[arg(long, default_value_t = 2)]
         interval_secs: u64,
     },
@@ -48,10 +56,22 @@ fn build_server(
     store_url: &str,
     store_prefix: String,
 ) -> Result<Arc<SqlServer>, Box<dyn std::error::Error + Send + Sync>> {
-    let client = StoreClient::new(store_url).prefixed(StoreKeyPrefix::new(store_prefix)?);
-    let schema = KvSchema::new(client)
-        .orders_table(TABLE_NAME, default_orders_index_specs())
-        .map_err(|e| format!("configure schema: {e}"))?;
+    let store = StoreClient::new(store_url).prefixed(StoreKeyPrefix::new(store_prefix)?);
+    let schema = KvSchema::new(store).table(
+        TABLE_NAME,
+        vec![
+            TableColumnConfig::new("region", DataType::Utf8, false),
+            TableColumnConfig::new("customer_id", DataType::Int64, false),
+            TableColumnConfig::new("order_id", DataType::Int64, false),
+            TableColumnConfig::new("amount_cents", DataType::Int64, false),
+            TableColumnConfig::new("status", DataType::Utf8, false),
+        ],
+        vec!["order_id".to_string()],
+        vec![IndexSpec::lexicographic(
+            "region_customer",
+            vec!["region".to_string(), "customer_id".to_string()],
+        )?],
+    )?;
     let server = SqlServer::new(schema)?;
     Ok(Arc::new(server))
 }
@@ -65,12 +85,15 @@ async fn run(
     let server = build_server(store_url, store_prefix)?;
     let app = Router::new()
         .route("/health", get(health))
-        .fallback_service(sql_connect_stack(server))
+        .fallback_service(sql_stack(server))
+        .layer(PreferZstdLayer)
         .layer(CorsLayer::very_permissive());
 
     let addr = SocketAddr::from((host, port));
     info!(%addr, store_url, "sql server listening");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await?
+        .tap_io(set_tcp_nodelay);
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -118,7 +141,7 @@ async fn seed(
         );
         offset = offset.saturating_add(5);
 
-        let df = server.session().sql(&sql).await?;
+        let df = server.context().sql(&sql).await?;
         let _ = df.collect().await?;
         println!("seeded 5 rows at order_id base {}", offset - 5);
     }
@@ -159,5 +182,25 @@ async fn main() -> std::process::ExitCode {
             eprintln!("sql failed: {err}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_host(host_args: &[&str]) -> IpAddr {
+        let args = ["sql", "run", "--store-url", "http://127.0.0.1:8080"];
+        let cli = Cli::try_parse_from(args.iter().chain(host_args)).unwrap();
+        let Command::Run { host, .. } = cli.command else {
+            panic!("the arguments must parse as the run command");
+        };
+        host
+    }
+
+    #[test]
+    fn run_listens_on_loopback_unless_a_host_is_given() {
+        assert_eq!(run_host(&[]), IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(run_host(&["--host", "0.0.0.0"]), IpAddr::from([0, 0, 0, 0]));
     }
 }

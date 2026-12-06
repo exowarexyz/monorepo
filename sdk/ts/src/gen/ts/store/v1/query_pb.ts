@@ -15,7 +15,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file store/v1/query.proto.
  */
 export const file_store_v1_query: GenFile = /*@__PURE__*/
-  fileDesc("ChRzdG9yZS92MS9xdWVyeS5wcm90bxIOc3RvcmUucXVlcnkudjEimQEKBkRldGFpbBIXCg9zZXF1ZW5jZV9udW1iZXIYASABKAQSMAoFZXh0cmEYAiADKAsyIS5zdG9yZS5xdWVyeS52MS5EZXRhaWwuRXh0cmFFbnRyeRpECgpFeHRyYUVudHJ5EgsKA2tleRgBIAEoCRIlCgV2YWx1ZRgCIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5WYWx1ZToCOAEixgQKCkt2RmllbGRSZWYSMgoDa2V5GAEgASgLMiMuc3RvcmUucXVlcnkudjEuS3ZGaWVsZFJlZi5LZXlGaWVsZEgAEkAKC3pfb3JkZXJfa2V5GAIgASgLMikuc3RvcmUucXVlcnkudjEuS3ZGaWVsZFJlZi5aT3JkZXJLZXlGaWVsZEgAEjYKBXZhbHVlGAMgASgLMiUuc3RvcmUucXVlcnkudjEuS3ZGaWVsZFJlZi5WYWx1ZUZpZWxkSAAaaQoIS2V5RmllbGQSEwoLYnl0ZV9vZmZzZXQYASABKA0SKQoEa2luZBgCIAEoDjIbLnN0b3JlLnF1ZXJ5LnYxLkt2RmllbGRLaW5kEh0KFWZpeGVkX3NpemVfYmluYXJ5X2xlbhgDIAEoDRqcAQoOWk9yZGVyS2V5RmllbGQSEgoKYml0X29mZnNldBgBIAEoDRIWCg5maWVsZF9wb3NpdGlvbhgCIAEoDRIUCgxmaWVsZF93aWR0aHMYAyADKA0SKQoEa2luZBgEIAEoDjIbLnN0b3JlLnF1ZXJ5LnYxLkt2RmllbGRLaW5kEh0KFWZpeGVkX3NpemVfYmluYXJ5X2xlbhgFIAEoDRp3CgpWYWx1ZUZpZWxkEg0KBWluZGV4GAEgASgNEikKBGtpbmQYAiABKA4yGy5zdG9yZS5xdWVyeS52MS5LdkZpZWxkS2luZBIQCghudWxsYWJsZRgDIAEoCBIdChVmaXhlZF9zaXplX2JpbmFyeV9sZW4YBCABKA1CBwoFZmllbGQitgIKDkt2UmVkdWNlZFZhbHVlEhUKC2ludDY0X3ZhbHVlGAEgASgDSAASFgoMdWludDY0X3ZhbHVlGAIgASgESAASFwoNZmxvYXQ2NF92YWx1ZRgDIAEoAUgAEhcKDWJvb2xlYW5fdmFsdWUYBCABKAhIABIUCgp1dGY4X3ZhbHVlGAUgASgJSAASFgoMZGF0ZTMyX3ZhbHVlGAYgASgFSAASFgoMZGF0ZTY0X3ZhbHVlGAcgASgDSAASGQoPdGltZXN0YW1wX3ZhbHVlGAggASgDSAASGgoQZGVjaW1hbDEyOF92YWx1ZRgJIAEoDEgAEiEKF2ZpeGVkX3NpemVfYmluYXJ5X3ZhbHVlGAogASgMSAASGgoQZGVjaW1hbDI1Nl92YWx1ZRgLIAEoDEgAQgcKBXZhbHVlIp4ECgZLdkV4cHISKwoFZmllbGQYASABKAsyGi5zdG9yZS5xdWVyeS52MS5LdkZpZWxkUmVmSAASMQoHbGl0ZXJhbBgCIAEoCzIeLnN0b3JlLnF1ZXJ5LnYxLkt2UmVkdWNlZFZhbHVlSAASMAoDYWRkGAMgASgLMiEuc3RvcmUucXVlcnkudjEuS3ZFeHByLkJpbmFyeUV4cHJIABIwCgNzdWIYBCABKAsyIS5zdG9yZS5xdWVyeS52MS5LdkV4cHIuQmluYXJ5RXhwckgAEjAKA211bBgFIAEoCzIhLnN0b3JlLnF1ZXJ5LnYxLkt2RXhwci5CaW5hcnlFeHBySAASMAoDZGl2GAYgASgLMiEuc3RvcmUucXVlcnkudjEuS3ZFeHByLkJpbmFyeUV4cHJIABInCgVsb3dlchgHIAEoCzIWLnN0b3JlLnF1ZXJ5LnYxLkt2RXhwckgAEjAKDmRhdGVfdHJ1bmNfZGF5GAggASgLMhYuc3RvcmUucXVlcnkudjEuS3ZFeHBySAASLgoMY2FzdF9mbG9hdDY0GAkgASgLMhYuc3RvcmUucXVlcnkudjEuS3ZFeHBySAAaWQoKQmluYXJ5RXhwchIkCgRsZWZ0GAEgASgLMhYuc3RvcmUucXVlcnkudjEuS3ZFeHByEiUKBXJpZ2h0GAIgASgLMhYuc3RvcmUucXVlcnkudjEuS3ZFeHByQgYKBGV4cHIilgsKFUt2UHJlZGljYXRlQ29uc3RyYWludBITCglzdHJpbmdfZXEYASABKAlIABIRCgdib29sX2VxGAIgASgISAASHgoUZml4ZWRfc2l6ZV9iaW5hcnlfZXEYAyABKAxIABJDCglpbnRfcmFuZ2UYBCABKAsyLi5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuSW50UmFuZ2VIABJJCgx1aW50NjRfcmFuZ2UYBSABKAsyMS5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuVUludDY0UmFuZ2VIABJHCgtmbG9hdF9yYW5nZRgGIAEoCzIwLnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlQ29uc3RyYWludC5GbG9hdFJhbmdlSAASUQoQZGVjaW1hbDEyOF9yYW5nZRgHIAEoCzI1LnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlQ29uc3RyYWludC5EZWNpbWFsMTI4UmFuZ2VIABIRCgdpc19udWxsGAggASgISAASFQoLaXNfbm90X251bGwYCSABKAhIABJDCglzdHJpbmdfaW4YCiABKAsyLi5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuU3RyaW5nSW5IABI9CgZpbnRfaW4YCyABKAsyKy5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuSW50SW5IABJDCgl1aW50NjRfaW4YDCABKAsyLi5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuVUludDY0SW5IABJXChRmaXhlZF9zaXplX2JpbmFyeV9pbhgNIAEoCzI3LnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlQ29uc3RyYWludC5GaXhlZFNpemVCaW5hcnlJbkgAElEKEGRlY2ltYWwyNTZfcmFuZ2UYDiABKAsyNS5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuRGVjaW1hbDI1NlJhbmdlSAAaPgoISW50UmFuZ2USEAoDbWluGAEgASgDSACIAQESEAoDbWF4GAIgASgDSAGIAQFCBgoEX21pbkIGCgRfbWF4GkEKC1VJbnQ2NFJhbmdlEhAKA21pbhgBIAEoBEgAiAEBEhAKA21heBgCIAEoBEgBiAEBQgYKBF9taW5CBgoEX21heBouCgpGbG9hdEJvdW5kEg0KBXZhbHVlGAEgASgBEhEKCWluY2x1c2l2ZRgCIAEoCBqkAQoKRmxvYXRSYW5nZRJCCgNtaW4YASABKAsyMC5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuRmxvYXRCb3VuZEgAiAEBEkIKA21heBgCIAEoCzIwLnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlQ29uc3RyYWludC5GbG9hdEJvdW5kSAGIAQFCBgoEX21pbkIGCgRfbWF4GkUKD0RlY2ltYWwxMjhSYW5nZRIQCgNtaW4YASABKAxIAIgBARIQCgNtYXgYAiABKAxIAYgBAUIGCgRfbWluQgYKBF9tYXgaRQoPRGVjaW1hbDI1NlJhbmdlEhAKA21pbhgBIAEoDEgAiAEBEhAKA21heBgCIAEoDEgBiAEBQgYKBF9taW5CBgoEX21heBoaCghTdHJpbmdJbhIOCgZ2YWx1ZXMYASADKAkaFwoFSW50SW4SDgoGdmFsdWVzGAEgAygDGhoKCFVJbnQ2NEluEg4KBnZhbHVlcxgBIAMoBBojChFGaXhlZFNpemVCaW5hcnlJbhIOCgZ2YWx1ZXMYASADKAxCDAoKY29uc3RyYWludCJ4ChBLdlByZWRpY2F0ZUNoZWNrEikKBWZpZWxkGAEgASgLMhouc3RvcmUucXVlcnkudjEuS3ZGaWVsZFJlZhI5Cgpjb25zdHJhaW50GAIgASgLMiUuc3RvcmUucXVlcnkudjEuS3ZQcmVkaWNhdGVDb25zdHJhaW50IlYKC0t2UHJlZGljYXRlEjAKBmNoZWNrcxgBIAMoCzIgLnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlQ2hlY2sSFQoNY29udHJhZGljdGlvbhgCIAEoCCKuAQoQUmFuZ2VSZWR1Y2VyU3BlYxIpCgJvcBgBIAEoDjIdLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlUmVkdWNlT3ASKQoEZXhwchgCIAEoCzIWLnN0b3JlLnF1ZXJ5LnYxLkt2RXhwckgAiAEBEjAKBmZpbHRlchgDIAEoCzIbLnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlSAGIAQFCBwoFX2V4cHJCCQoHX2ZpbHRlciKpAQoMUmVkdWNlUGFyYW1zEjIKCHJlZHVjZXJzGAEgAygLMiAuc3RvcmUucXVlcnkudjEuUmFuZ2VSZWR1Y2VyU3BlYxIoCghncm91cF9ieRgCIAMoCzIWLnN0b3JlLnF1ZXJ5LnYxLkt2RXhwchIwCgZmaWx0ZXIYAyABKAsyGy5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUgAiAEBQgkKB19maWx0ZXIiUQoRUmFuZ2VSZWR1Y2VSZXN1bHQSMgoFdmFsdWUYASABKAsyHi5zdG9yZS5xdWVyeS52MS5LdlJlZHVjZWRWYWx1ZUgAiAEBQggKBl92YWx1ZSKaAQoQUmFuZ2VSZWR1Y2VHcm91cBI0Cgxncm91cF92YWx1ZXMYASADKAsyHi5zdG9yZS5xdWVyeS52MS5LdlJlZHVjZWRWYWx1ZRIcChRncm91cF92YWx1ZXNfcHJlc2VudBgCIAMoCBIyCgdyZXN1bHRzGAMgAygLMiEuc3RvcmUucXVlcnkudjEuUmFuZ2VSZWR1Y2VSZXN1bHQiXQoKR2V0UmVxdWVzdBIVCgNrZXkYASABKAxCCLpIBXoDGP4BEiAKE21pbl9zZXF1ZW5jZV9udW1iZXIYAiABKARIAIgBAUIWChRfbWluX3NlcXVlbmNlX251bWJlciJTCgtHZXRSZXNwb25zZRISCgV2YWx1ZRgBIAEoDEgAiAEBEiYKBmRldGFpbBgCIAEoCzIWLnN0b3JlLnF1ZXJ5LnYxLkRldGFpbEIICgZfdmFsdWUihgEKDkdldE1hbnlSZXF1ZXN0Eh0KBGtleXMYASADKAxCD7pIDJIBCQgBIgV6Axj+ARIgChNtaW5fc2VxdWVuY2VfbnVtYmVyGAIgASgESACIAQESGwoKYmF0Y2hfc2l6ZRgDIAEoDUIHukgEKgIgAEIWChRfbWluX3NlcXVlbmNlX251bWJlciI5CgxHZXRNYW55RW50cnkSCwoDa2V5GAEgASgMEhIKBXZhbHVlGAIgASgMSACIAQFCCAoGX3ZhbHVlImUKDEdldE1hbnlGcmFtZRItCgdyZXN1bHRzGAEgAygLMhwuc3RvcmUucXVlcnkudjEuR2V0TWFueUVudHJ5EiYKBmRldGFpbBgCIAEoCzIWLnN0b3JlLnF1ZXJ5LnYxLkRldGFpbCLqAQoMUmFuZ2VSZXF1ZXN0EhcKBXN0YXJ0GAEgASgMQgi6SAV6Axj+ARIVCgNlbmQYAiABKAxCCLpIBXoDGP4BEhIKBWxpbWl0GAMgASgNSACIAQESGwoKYmF0Y2hfc2l6ZRgEIAEoDUIHukgEKgIgABI1CgRtb2RlGAUgASgOMh0uc3RvcmUucXVlcnkudjEuVHJhdmVyc2FsTW9kZUIIukgFggECEAESIAoTbWluX3NlcXVlbmNlX251bWJlchgGIAEoBEgBiAEBQggKBl9saW1pdEIWChRfbWluX3NlcXVlbmNlX251bWJlciJaCgpSYW5nZUZyYW1lEiQKB3Jlc3VsdHMYASADKAsyEy5jb21tb24ua3YudjEuRW50cnkSJgoGZGV0YWlsGAIgASgLMhYuc3RvcmUucXVlcnkudjEuRGV0YWlsIq8BCg1SZWR1Y2VSZXF1ZXN0EhcKBXN0YXJ0GAEgASgMQgi6SAV6Axj+ARIVCgNlbmQYAiABKAxCCLpIBXoDGP4BEjQKBnBhcmFtcxgDIAEoCzIcLnN0b3JlLnF1ZXJ5LnYxLlJlZHVjZVBhcmFtc0IGukgDyAEBEiAKE21pbl9zZXF1ZW5jZV9udW1iZXIYBCABKARIAIgBAUIWChRfbWluX3NlcXVlbmNlX251bWJlciKeAQoOUmVkdWNlUmVzcG9uc2USMgoHcmVzdWx0cxgBIAMoCzIhLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlUmVkdWNlUmVzdWx0EjAKBmdyb3VwcxgCIAMoCzIgLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlUmVkdWNlR3JvdXASJgoGZGV0YWlsGAMgASgLMhYuc3RvcmUucXVlcnkudjEuRGV0YWlsKkcKDVRyYXZlcnNhbE1vZGUSGgoWVFJBVkVSU0FMX01PREVfRk9SV0FSRBAAEhoKFlRSQVZFUlNBTF9NT0RFX1JFVkVSU0UQASrAAgoLS3ZGaWVsZEtpbmQSFwoTS1ZfRklFTERfS0lORF9JTlQ2NBAAEhgKFEtWX0ZJRUxEX0tJTkRfVUlOVDY0EAESGQoVS1ZfRklFTERfS0lORF9GTE9BVDY0EAISGQoVS1ZfRklFTERfS0lORF9CT09MRUFOEAMSFgoSS1ZfRklFTERfS0lORF9VVEY4EAQSGAoUS1ZfRklFTERfS0lORF9EQVRFMzIQBRIYChRLVl9GSUVMRF9LSU5EX0RBVEU2NBAGEhsKF0tWX0ZJRUxEX0tJTkRfVElNRVNUQU1QEAcSHAoYS1ZfRklFTERfS0lORF9ERUNJTUFMMTI4EAgSIwofS1ZfRklFTERfS0lORF9GSVhFRF9TSVpFX0JJTkFSWRAJEhwKGEtWX0ZJRUxEX0tJTkRfREVDSU1BTDI1NhAKKqwBCg1SYW5nZVJlZHVjZU9wEh0KGVJBTkdFX1JFRFVDRV9PUF9DT1VOVF9BTEwQABIfChtSQU5HRV9SRURVQ0VfT1BfQ09VTlRfRklFTEQQARIdChlSQU5HRV9SRURVQ0VfT1BfU1VNX0ZJRUxEEAISHQoZUkFOR0VfUkVEVUNFX09QX01JTl9GSUVMRBADEh0KGVJBTkdFX1JFRFVDRV9PUF9NQVhfRklFTEQQBDK4AgoHU2VydmljZRJDCgNHZXQSGi5zdG9yZS5xdWVyeS52MS5HZXRSZXF1ZXN0Ghsuc3RvcmUucXVlcnkudjEuR2V0UmVzcG9uc2UiA5ACARJOCgdHZXRNYW55Eh4uc3RvcmUucXVlcnkudjEuR2V0TWFueVJlcXVlc3QaHC5zdG9yZS5xdWVyeS52MS5HZXRNYW55RnJhbWUiA5ACATABEkgKBVJhbmdlEhwuc3RvcmUucXVlcnkudjEuUmFuZ2VSZXF1ZXN0Ghouc3RvcmUucXVlcnkudjEuUmFuZ2VGcmFtZSIDkAIBMAESTgoGUmVkdWNlEh0uc3RvcmUucXVlcnkudjEuUmVkdWNlUmVxdWVzdBoeLnN0b3JlLnF1ZXJ5LnYxLlJlZHVjZVJlc3BvbnNlIgOQAgEwAWIGcHJvdG8z", [file_buf_validate_validate, file_google_protobuf_struct, file_common_v1_kv]);
+  fileDesc("ChRzdG9yZS92MS9xdWVyeS5wcm90bxIOc3RvcmUucXVlcnkudjEimQEKBkRldGFpbBIXCg9zZXF1ZW5jZV9udW1iZXIYASABKAQSMAoFZXh0cmEYAiADKAsyIS5zdG9yZS5xdWVyeS52MS5EZXRhaWwuRXh0cmFFbnRyeRpECgpFeHRyYUVudHJ5EgsKA2tleRgBIAEoCRIlCgV2YWx1ZRgCIAEoCzIWLmdvb2dsZS5wcm90b2J1Zi5WYWx1ZToCOAEixgQKCkt2RmllbGRSZWYSMgoDa2V5GAEgASgLMiMuc3RvcmUucXVlcnkudjEuS3ZGaWVsZFJlZi5LZXlGaWVsZEgAEkAKC3pfb3JkZXJfa2V5GAIgASgLMikuc3RvcmUucXVlcnkudjEuS3ZGaWVsZFJlZi5aT3JkZXJLZXlGaWVsZEgAEjYKBXZhbHVlGAMgASgLMiUuc3RvcmUucXVlcnkudjEuS3ZGaWVsZFJlZi5WYWx1ZUZpZWxkSAAaaQoIS2V5RmllbGQSEwoLYnl0ZV9vZmZzZXQYASABKA0SKQoEa2luZBgCIAEoDjIbLnN0b3JlLnF1ZXJ5LnYxLkt2RmllbGRLaW5kEh0KFWZpeGVkX3NpemVfYmluYXJ5X2xlbhgDIAEoDRqcAQoOWk9yZGVyS2V5RmllbGQSEgoKYml0X29mZnNldBgBIAEoDRIWCg5maWVsZF9wb3NpdGlvbhgCIAEoDRIUCgxmaWVsZF93aWR0aHMYAyADKA0SKQoEa2luZBgEIAEoDjIbLnN0b3JlLnF1ZXJ5LnYxLkt2RmllbGRLaW5kEh0KFWZpeGVkX3NpemVfYmluYXJ5X2xlbhgFIAEoDRp3CgpWYWx1ZUZpZWxkEg0KBWluZGV4GAEgASgNEikKBGtpbmQYAiABKA4yGy5zdG9yZS5xdWVyeS52MS5LdkZpZWxkS2luZBIQCghudWxsYWJsZRgDIAEoCBIdChVmaXhlZF9zaXplX2JpbmFyeV9sZW4YBCABKA1CBwoFZmllbGQitgIKDkt2UmVkdWNlZFZhbHVlEhUKC2ludDY0X3ZhbHVlGAEgASgDSAASFgoMdWludDY0X3ZhbHVlGAIgASgESAASFwoNZmxvYXQ2NF92YWx1ZRgDIAEoAUgAEhcKDWJvb2xlYW5fdmFsdWUYBCABKAhIABIUCgp1dGY4X3ZhbHVlGAUgASgJSAASFgoMZGF0ZTMyX3ZhbHVlGAYgASgFSAASFgoMZGF0ZTY0X3ZhbHVlGAcgASgDSAASGQoPdGltZXN0YW1wX3ZhbHVlGAggASgDSAASGgoQZGVjaW1hbDEyOF92YWx1ZRgJIAEoDEgAEiEKF2ZpeGVkX3NpemVfYmluYXJ5X3ZhbHVlGAogASgMSAASGgoQZGVjaW1hbDI1Nl92YWx1ZRgLIAEoDEgAQgcKBXZhbHVlIp4ECgZLdkV4cHISKwoFZmllbGQYASABKAsyGi5zdG9yZS5xdWVyeS52MS5LdkZpZWxkUmVmSAASMQoHbGl0ZXJhbBgCIAEoCzIeLnN0b3JlLnF1ZXJ5LnYxLkt2UmVkdWNlZFZhbHVlSAASMAoDYWRkGAMgASgLMiEuc3RvcmUucXVlcnkudjEuS3ZFeHByLkJpbmFyeUV4cHJIABIwCgNzdWIYBCABKAsyIS5zdG9yZS5xdWVyeS52MS5LdkV4cHIuQmluYXJ5RXhwckgAEjAKA211bBgFIAEoCzIhLnN0b3JlLnF1ZXJ5LnYxLkt2RXhwci5CaW5hcnlFeHBySAASMAoDZGl2GAYgASgLMiEuc3RvcmUucXVlcnkudjEuS3ZFeHByLkJpbmFyeUV4cHJIABInCgVsb3dlchgHIAEoCzIWLnN0b3JlLnF1ZXJ5LnYxLkt2RXhwckgAEjAKDmRhdGVfdHJ1bmNfZGF5GAggASgLMhYuc3RvcmUucXVlcnkudjEuS3ZFeHBySAASLgoMY2FzdF9mbG9hdDY0GAkgASgLMhYuc3RvcmUucXVlcnkudjEuS3ZFeHBySAAaWQoKQmluYXJ5RXhwchIkCgRsZWZ0GAEgASgLMhYuc3RvcmUucXVlcnkudjEuS3ZFeHByEiUKBXJpZ2h0GAIgASgLMhYuc3RvcmUucXVlcnkudjEuS3ZFeHByQgYKBGV4cHIilgsKFUt2UHJlZGljYXRlQ29uc3RyYWludBITCglzdHJpbmdfZXEYASABKAlIABIRCgdib29sX2VxGAIgASgISAASHgoUZml4ZWRfc2l6ZV9iaW5hcnlfZXEYAyABKAxIABJDCglpbnRfcmFuZ2UYBCABKAsyLi5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuSW50UmFuZ2VIABJJCgx1aW50NjRfcmFuZ2UYBSABKAsyMS5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuVUludDY0UmFuZ2VIABJHCgtmbG9hdF9yYW5nZRgGIAEoCzIwLnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlQ29uc3RyYWludC5GbG9hdFJhbmdlSAASUQoQZGVjaW1hbDEyOF9yYW5nZRgHIAEoCzI1LnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlQ29uc3RyYWludC5EZWNpbWFsMTI4UmFuZ2VIABIRCgdpc19udWxsGAggASgISAASFQoLaXNfbm90X251bGwYCSABKAhIABJDCglzdHJpbmdfaW4YCiABKAsyLi5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuU3RyaW5nSW5IABI9CgZpbnRfaW4YCyABKAsyKy5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuSW50SW5IABJDCgl1aW50NjRfaW4YDCABKAsyLi5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuVUludDY0SW5IABJXChRmaXhlZF9zaXplX2JpbmFyeV9pbhgNIAEoCzI3LnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlQ29uc3RyYWludC5GaXhlZFNpemVCaW5hcnlJbkgAElEKEGRlY2ltYWwyNTZfcmFuZ2UYDiABKAsyNS5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuRGVjaW1hbDI1NlJhbmdlSAAaPgoISW50UmFuZ2USEAoDbWluGAEgASgDSACIAQESEAoDbWF4GAIgASgDSAGIAQFCBgoEX21pbkIGCgRfbWF4GkEKC1VJbnQ2NFJhbmdlEhAKA21pbhgBIAEoBEgAiAEBEhAKA21heBgCIAEoBEgBiAEBQgYKBF9taW5CBgoEX21heBouCgpGbG9hdEJvdW5kEg0KBXZhbHVlGAEgASgBEhEKCWluY2x1c2l2ZRgCIAEoCBqkAQoKRmxvYXRSYW5nZRJCCgNtaW4YASABKAsyMC5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUNvbnN0cmFpbnQuRmxvYXRCb3VuZEgAiAEBEkIKA21heBgCIAEoCzIwLnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlQ29uc3RyYWludC5GbG9hdEJvdW5kSAGIAQFCBgoEX21pbkIGCgRfbWF4GkUKD0RlY2ltYWwxMjhSYW5nZRIQCgNtaW4YASABKAxIAIgBARIQCgNtYXgYAiABKAxIAYgBAUIGCgRfbWluQgYKBF9tYXgaRQoPRGVjaW1hbDI1NlJhbmdlEhAKA21pbhgBIAEoDEgAiAEBEhAKA21heBgCIAEoDEgBiAEBQgYKBF9taW5CBgoEX21heBoaCghTdHJpbmdJbhIOCgZ2YWx1ZXMYASADKAkaFwoFSW50SW4SDgoGdmFsdWVzGAEgAygDGhoKCFVJbnQ2NEluEg4KBnZhbHVlcxgBIAMoBBojChFGaXhlZFNpemVCaW5hcnlJbhIOCgZ2YWx1ZXMYASADKAxCDAoKY29uc3RyYWludCJ4ChBLdlByZWRpY2F0ZUNoZWNrEikKBWZpZWxkGAEgASgLMhouc3RvcmUucXVlcnkudjEuS3ZGaWVsZFJlZhI5Cgpjb25zdHJhaW50GAIgASgLMiUuc3RvcmUucXVlcnkudjEuS3ZQcmVkaWNhdGVDb25zdHJhaW50IlYKC0t2UHJlZGljYXRlEjAKBmNoZWNrcxgBIAMoCzIgLnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlQ2hlY2sSFQoNY29udHJhZGljdGlvbhgCIAEoCCKuAQoQUmFuZ2VSZWR1Y2VyU3BlYxIpCgJvcBgBIAEoDjIdLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlUmVkdWNlT3ASKQoEZXhwchgCIAEoCzIWLnN0b3JlLnF1ZXJ5LnYxLkt2RXhwckgAiAEBEjAKBmZpbHRlchgDIAEoCzIbLnN0b3JlLnF1ZXJ5LnYxLkt2UHJlZGljYXRlSAGIAQFCBwoFX2V4cHJCCQoHX2ZpbHRlciKpAQoMUmVkdWNlUGFyYW1zEjIKCHJlZHVjZXJzGAEgAygLMiAuc3RvcmUucXVlcnkudjEuUmFuZ2VSZWR1Y2VyU3BlYxIoCghncm91cF9ieRgCIAMoCzIWLnN0b3JlLnF1ZXJ5LnYxLkt2RXhwchIwCgZmaWx0ZXIYAyABKAsyGy5zdG9yZS5xdWVyeS52MS5LdlByZWRpY2F0ZUgAiAEBQgkKB19maWx0ZXIiUQoRUmFuZ2VSZWR1Y2VSZXN1bHQSMgoFdmFsdWUYASABKAsyHi5zdG9yZS5xdWVyeS52MS5LdlJlZHVjZWRWYWx1ZUgAiAEBQggKBl92YWx1ZSKaAQoQUmFuZ2VSZWR1Y2VHcm91cBI0Cgxncm91cF92YWx1ZXMYASADKAsyHi5zdG9yZS5xdWVyeS52MS5LdlJlZHVjZWRWYWx1ZRIcChRncm91cF92YWx1ZXNfcHJlc2VudBgCIAMoCBIyCgdyZXN1bHRzGAMgAygLMiEuc3RvcmUucXVlcnkudjEuUmFuZ2VSZWR1Y2VSZXN1bHQiXQoKR2V0UmVxdWVzdBIVCgNrZXkYASABKAxCCLpIBXoDGP4BEiAKE21pbl9zZXF1ZW5jZV9udW1iZXIYAiABKARIAIgBAUIWChRfbWluX3NlcXVlbmNlX251bWJlciJTCgtHZXRSZXNwb25zZRISCgV2YWx1ZRgBIAEoDEgAiAEBEiYKBmRldGFpbBgCIAEoCzIWLnN0b3JlLnF1ZXJ5LnYxLkRldGFpbEIICgZfdmFsdWUihgEKDkdldE1hbnlSZXF1ZXN0Eh0KBGtleXMYASADKAxCD7pIDJIBCQgBIgV6Axj+ARIgChNtaW5fc2VxdWVuY2VfbnVtYmVyGAIgASgESACIAQESGwoKYmF0Y2hfc2l6ZRgDIAEoDUIHukgEKgIgAEIWChRfbWluX3NlcXVlbmNlX251bWJlciI5CgxHZXRNYW55RW50cnkSCwoDa2V5GAEgASgMEhIKBXZhbHVlGAIgASgMSACIAQFCCAoGX3ZhbHVlImUKDEdldE1hbnlGcmFtZRItCgdyZXN1bHRzGAEgAygLMhwuc3RvcmUucXVlcnkudjEuR2V0TWFueUVudHJ5EiYKBmRldGFpbBgCIAEoCzIWLnN0b3JlLnF1ZXJ5LnYxLkRldGFpbCLqAQoMUmFuZ2VSZXF1ZXN0EhcKBXN0YXJ0GAEgASgMQgi6SAV6Axj+ARIVCgNlbmQYAiABKAxCCLpIBXoDGP4BEhIKBWxpbWl0GAMgASgNSACIAQESGwoKYmF0Y2hfc2l6ZRgEIAEoDUIHukgEKgIgABI1CgRtb2RlGAUgASgOMh0uc3RvcmUucXVlcnkudjEuVHJhdmVyc2FsTW9kZUIIukgFggECEAESIAoTbWluX3NlcXVlbmNlX251bWJlchgGIAEoBEgBiAEBQggKBl9saW1pdEIWChRfbWluX3NlcXVlbmNlX251bWJlciJaCgpSYW5nZUZyYW1lEiQKB3Jlc3VsdHMYASADKAsyEy5jb21tb24ua3YudjEuRW50cnkSJgoGZGV0YWlsGAIgASgLMhYuc3RvcmUucXVlcnkudjEuRGV0YWlsIpUBCg5SYW5nZU1hbnlSYW5nZRIXCgVzdGFydBgBIAEoDEIIukgFegMY/gESFQoDZW5kGAIgASgMQgi6SAV6Axj+ARISCgVsaW1pdBgDIAEoDUgAiAEBEjUKBG1vZGUYBCABKA4yHS5zdG9yZS5xdWVyeS52MS5UcmF2ZXJzYWxNb2RlQgi6SAWCAQIQAUIICgZfbGltaXQipgEKEFJhbmdlTWFueVJlcXVlc3QSOwoGcmFuZ2VzGAEgAygLMh4uc3RvcmUucXVlcnkudjEuUmFuZ2VNYW55UmFuZ2VCC7pICJIBBQgBEIAgEiAKE21pbl9zZXF1ZW5jZV9udW1iZXIYAiABKARIAIgBARIbCgpiYXRjaF9zaXplGAMgASgNQge6SAQqAiAAQhYKFF9taW5fc2VxdWVuY2VfbnVtYmVyIkwKD1JhbmdlTWFueVJlc3VsdBITCgtyYW5nZV9pbmRleBgBIAEoDRIkCgdlbnRyaWVzGAIgAygLMhMuY29tbW9uLmt2LnYxLkVudHJ5ImoKDlJhbmdlTWFueUZyYW1lEjAKB3Jlc3VsdHMYASADKAsyHy5zdG9yZS5xdWVyeS52MS5SYW5nZU1hbnlSZXN1bHQSJgoGZGV0YWlsGAIgASgLMhYuc3RvcmUucXVlcnkudjEuRGV0YWlsIq8BCg1SZWR1Y2VSZXF1ZXN0EhcKBXN0YXJ0GAEgASgMQgi6SAV6Axj+ARIVCgNlbmQYAiABKAxCCLpIBXoDGP4BEjQKBnBhcmFtcxgDIAEoCzIcLnN0b3JlLnF1ZXJ5LnYxLlJlZHVjZVBhcmFtc0IGukgDyAEBEiAKE21pbl9zZXF1ZW5jZV9udW1iZXIYBCABKARIAIgBAUIWChRfbWluX3NlcXVlbmNlX251bWJlciKeAQoOUmVkdWNlUmVzcG9uc2USMgoHcmVzdWx0cxgBIAMoCzIhLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlUmVkdWNlUmVzdWx0EjAKBmdyb3VwcxgCIAMoCzIgLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlUmVkdWNlR3JvdXASJgoGZGV0YWlsGAMgASgLMhYuc3RvcmUucXVlcnkudjEuRGV0YWlsIlcKD1JlZHVjZU1hbnlSYW5nZRIXCgVzdGFydBgBIAEoDEIIukgFegMY/gESFQoDZW5kGAIgASgMQgi6SAV6Axj+ARIUCgxwYXJhbXNfaW5kZXgYAyABKA0iwwEKEVJlZHVjZU1hbnlSZXF1ZXN0EjYKBnBhcmFtcxgBIAMoCzIcLnN0b3JlLnF1ZXJ5LnYxLlJlZHVjZVBhcmFtc0IIukgFkgECCAESPAoGcmFuZ2VzGAIgAygLMh8uc3RvcmUucXVlcnkudjEuUmVkdWNlTWFueVJhbmdlQgu6SAiSAQUIARCAIBIgChNtaW5fc2VxdWVuY2VfbnVtYmVyGAMgASgESACIAQFCFgoUX21pbl9zZXF1ZW5jZV9udW1iZXIijQEKEFJlZHVjZU1hbnlSZXN1bHQSEwoLcmFuZ2VfaW5kZXgYASABKA0SMgoHcmVzdWx0cxgCIAMoCzIhLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlUmVkdWNlUmVzdWx0EjAKBmdyb3VwcxgDIAMoCzIgLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlUmVkdWNlR3JvdXAibAoPUmVkdWNlTWFueUZyYW1lEjEKB3Jlc3VsdHMYASADKAsyIC5zdG9yZS5xdWVyeS52MS5SZWR1Y2VNYW55UmVzdWx0EiYKBmRldGFpbBgCIAEoCzIWLnN0b3JlLnF1ZXJ5LnYxLkRldGFpbCpHCg1UcmF2ZXJzYWxNb2RlEhoKFlRSQVZFUlNBTF9NT0RFX0ZPUldBUkQQABIaChZUUkFWRVJTQUxfTU9ERV9SRVZFUlNFEAEqwAIKC0t2RmllbGRLaW5kEhcKE0tWX0ZJRUxEX0tJTkRfSU5UNjQQABIYChRLVl9GSUVMRF9LSU5EX1VJTlQ2NBABEhkKFUtWX0ZJRUxEX0tJTkRfRkxPQVQ2NBACEhkKFUtWX0ZJRUxEX0tJTkRfQk9PTEVBThADEhYKEktWX0ZJRUxEX0tJTkRfVVRGOBAEEhgKFEtWX0ZJRUxEX0tJTkRfREFURTMyEAUSGAoUS1ZfRklFTERfS0lORF9EQVRFNjQQBhIbChdLVl9GSUVMRF9LSU5EX1RJTUVTVEFNUBAHEhwKGEtWX0ZJRUxEX0tJTkRfREVDSU1BTDEyOBAIEiMKH0tWX0ZJRUxEX0tJTkRfRklYRURfU0laRV9CSU5BUlkQCRIcChhLVl9GSUVMRF9LSU5EX0RFQ0lNQUwyNTYQCiqsAQoNUmFuZ2VSZWR1Y2VPcBIdChlSQU5HRV9SRURVQ0VfT1BfQ09VTlRfQUxMEAASHwobUkFOR0VfUkVEVUNFX09QX0NPVU5UX0ZJRUxEEAESHQoZUkFOR0VfUkVEVUNFX09QX1NVTV9GSUVMRBACEh0KGVJBTkdFX1JFRFVDRV9PUF9NSU5fRklFTEQQAxIdChlSQU5HRV9SRURVQ0VfT1BfTUFYX0ZJRUxEEAQy5wMKB1NlcnZpY2USQwoDR2V0Ehouc3RvcmUucXVlcnkudjEuR2V0UmVxdWVzdBobLnN0b3JlLnF1ZXJ5LnYxLkdldFJlc3BvbnNlIgOQAgESTgoHR2V0TWFueRIeLnN0b3JlLnF1ZXJ5LnYxLkdldE1hbnlSZXF1ZXN0Ghwuc3RvcmUucXVlcnkudjEuR2V0TWFueUZyYW1lIgOQAgEwARJICgVSYW5nZRIcLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlUmVxdWVzdBoaLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlRnJhbWUiA5ACATABElQKCVJhbmdlTWFueRIgLnN0b3JlLnF1ZXJ5LnYxLlJhbmdlTWFueVJlcXVlc3QaHi5zdG9yZS5xdWVyeS52MS5SYW5nZU1hbnlGcmFtZSIDkAIBMAESTgoGUmVkdWNlEh0uc3RvcmUucXVlcnkudjEuUmVkdWNlUmVxdWVzdBoeLnN0b3JlLnF1ZXJ5LnYxLlJlZHVjZVJlc3BvbnNlIgOQAgEwARJXCgpSZWR1Y2VNYW55EiEuc3RvcmUucXVlcnkudjEuUmVkdWNlTWFueVJlcXVlc3QaHy5zdG9yZS5xdWVyeS52MS5SZWR1Y2VNYW55RnJhbWUiA5ACATABYgZwcm90bzM", [file_buf_validate_validate, file_google_protobuf_struct, file_common_v1_kv]);
 
 /**
  * Visible store sequence number plus server-defined metadata for query RPCs.
@@ -144,7 +144,7 @@ export type KvFieldRef_ZOrderKeyField = Message<"store.query.v1.KvFieldRef.ZOrde
   fieldPosition: number;
 
   /**
-   * Bit widths of each dimension in the Z-order curve, in order.
+   * Byte widths of each dimension in the Z-order curve, in order.
    *
    * @generated from field: repeated uint32 field_widths = 3;
    */
@@ -487,7 +487,7 @@ export type KvPredicateConstraint = Message<"store.query.v1.KvPredicateConstrain
     case: "decimal128Range";
   } | {
     /**
-     * True if the field must be NULL.
+     * The field must be NULL. The value is ignored.
      *
      * @generated from field: bool is_null = 8;
      */
@@ -495,7 +495,7 @@ export type KvPredicateConstraint = Message<"store.query.v1.KvPredicateConstrain
     case: "isNull";
   } | {
     /**
-     * True if the field must be non-NULL.
+     * The field must be non-NULL. The value is ignored.
      *
      * @generated from field: bool is_not_null = 9;
      */
@@ -650,7 +650,7 @@ export const KvPredicateConstraint_FloatRangeSchema: GenMessage<KvPredicateConst
   messageDesc(file_store_v1_query, 4, 3);
 
 /**
- * Inclusive Decimal128 range (16-byte little-endian).
+ * Inclusive Decimal128 range (16-byte big-endian).
  *
  * @generated from message store.query.v1.KvPredicateConstraint.Decimal128Range
  */
@@ -1191,6 +1191,149 @@ export const RangeFrameSchema: GenMessage<RangeFrame> = /*@__PURE__*/
   messageDesc(file_store_v1_query, 17);
 
 /**
+ * One range of a RangeMany request. Its fields mean what they mean in
+ * `RangeRequest`.
+ *
+ * @generated from message store.query.v1.RangeManyRange
+ */
+export type RangeManyRange = Message<"store.query.v1.RangeManyRange"> & {
+  /**
+   * Lower bound of the range, inclusive.
+   *
+   * @generated from field: bytes start = 1;
+   */
+  start: Uint8Array;
+
+  /**
+   * Upper bound of the range, inclusive. Empty means unbounded above.
+   *
+   * @generated from field: bytes end = 2;
+   */
+  end: Uint8Array;
+
+  /**
+   * Most rows to return from this range. Unset means no limit.
+   *
+   * @generated from field: optional uint32 limit = 3;
+   */
+  limit?: number;
+
+  /**
+   * Order in which the range's rows are returned.
+   *
+   * @generated from field: store.query.v1.TraversalMode mode = 4;
+   */
+  mode: TraversalMode;
+};
+
+/**
+ * Describes the message store.query.v1.RangeManyRange.
+ * Use `create(RangeManyRangeSchema)` to create a new message.
+ */
+export const RangeManyRangeSchema: GenMessage<RangeManyRange> = /*@__PURE__*/
+  messageDesc(file_store_v1_query, 18);
+
+/**
+ * RangeMany reads several ranges at one sequence number.
+ *
+ * @generated from message store.query.v1.RangeManyRequest
+ */
+export type RangeManyRequest = Message<"store.query.v1.RangeManyRequest"> & {
+  /**
+   * The ranges to read. Results name them by their index here.
+   *
+   * @generated from field: repeated store.query.v1.RangeManyRange ranges = 1;
+   */
+  ranges: RangeManyRange[];
+
+  /**
+   * Optional freshness gate. See service-level comment.
+   *
+   * @generated from field: optional uint64 min_sequence_number = 2;
+   */
+  minSequenceNumber?: bigint;
+
+  /**
+   * Most rows per frame across all ranges. An empty range's report counts as
+   * one row. The server caps this at 4,096. A smaller value sends rows
+   * sooner.
+   *
+   * @generated from field: uint32 batch_size = 3;
+   */
+  batchSize: number;
+};
+
+/**
+ * Describes the message store.query.v1.RangeManyRequest.
+ * Use `create(RangeManyRequestSchema)` to create a new message.
+ */
+export const RangeManyRequestSchema: GenMessage<RangeManyRequest> = /*@__PURE__*/
+  messageDesc(file_store_v1_query, 19);
+
+/**
+ * Rows read from one range of a RangeMany request.
+ *
+ * @generated from message store.query.v1.RangeManyResult
+ */
+export type RangeManyResult = Message<"store.query.v1.RangeManyResult"> & {
+  /**
+   * Index of the range in `RangeManyRequest.ranges`.
+   *
+   * @generated from field: uint32 range_index = 1;
+   */
+  rangeIndex: number;
+
+  /**
+   * Rows of the range, in its traversal order.
+   *
+   * @generated from field: repeated common.kv.v1.Entry entries = 2;
+   */
+  entries: Entry[];
+};
+
+/**
+ * Describes the message store.query.v1.RangeManyResult.
+ * Use `create(RangeManyResultSchema)` to create a new message.
+ */
+export const RangeManyResultSchema: GenMessage<RangeManyResult> = /*@__PURE__*/
+  messageDesc(file_store_v1_query, 20);
+
+/**
+ * One frame of a RangeMany response. Each result names its range by index, so
+ * ranges may finish in any order. The rows of one range keep that range's
+ * order. A range with no rows reports exactly once with empty `entries`, so
+ * every range appears in at least one result and a caller can check that none
+ * was skipped. A range is complete only when the stream ends without an
+ * error. A server may hold a frame until it is full, so the first frame may
+ * arrive only at the end.
+ *
+ * @generated from message store.query.v1.RangeManyFrame
+ */
+export type RangeManyFrame = Message<"store.query.v1.RangeManyFrame"> & {
+  /**
+   * A range can appear in several results and frames.
+   *
+   * @generated from field: repeated store.query.v1.RangeManyResult results = 1;
+   */
+  results: RangeManyResult[];
+
+  /**
+   * Present on every frame, with the same sequence number. `extra` may be
+   * empty.
+   *
+   * @generated from field: store.query.v1.Detail detail = 2;
+   */
+  detail?: Detail;
+};
+
+/**
+ * Describes the message store.query.v1.RangeManyFrame.
+ * Use `create(RangeManyFrameSchema)` to create a new message.
+ */
+export const RangeManyFrameSchema: GenMessage<RangeManyFrame> = /*@__PURE__*/
+  messageDesc(file_store_v1_query, 21);
+
+/**
  * Same key-range semantics as `RangeRequest`: inclusive `[start, end]` over raw bytes when `end` is
  * non-empty; empty `end` means unbounded above.
  *
@@ -1225,7 +1368,7 @@ export type ReduceRequest = Message<"store.query.v1.ReduceRequest"> & {
  * Use `create(ReduceRequestSchema)` to create a new message.
  */
 export const ReduceRequestSchema: GenMessage<ReduceRequest> = /*@__PURE__*/
-  messageDesc(file_store_v1_query, 18);
+  messageDesc(file_store_v1_query, 22);
 
 /**
  * A frame from a Reduce RPC. Scalar reductions return exactly one frame.
@@ -1264,10 +1407,158 @@ export type ReduceResponse = Message<"store.query.v1.ReduceResponse"> & {
  * Use `create(ReduceResponseSchema)` to create a new message.
  */
 export const ReduceResponseSchema: GenMessage<ReduceResponse> = /*@__PURE__*/
-  messageDesc(file_store_v1_query, 19);
+  messageDesc(file_store_v1_query, 23);
 
 /**
- * Default when `RangeRequest.mode` is unset (proto3 implicit enum).
+ * One range of a ReduceMany request. `start` and `end` mean what they mean in
+ * `ReduceRequest`.
+ *
+ * @generated from message store.query.v1.ReduceManyRange
+ */
+export type ReduceManyRange = Message<"store.query.v1.ReduceManyRange"> & {
+  /**
+   * Lower bound of the range, inclusive.
+   *
+   * @generated from field: bytes start = 1;
+   */
+  start: Uint8Array;
+
+  /**
+   * Upper bound of the range, inclusive. Empty means unbounded above.
+   *
+   * @generated from field: bytes end = 2;
+   */
+  end: Uint8Array;
+
+  /**
+   * Index of the params in `ReduceManyRequest.params` to reduce this range with.
+   *
+   * @generated from field: uint32 params_index = 3;
+   */
+  paramsIndex: number;
+};
+
+/**
+ * Describes the message store.query.v1.ReduceManyRange.
+ * Use `create(ReduceManyRangeSchema)` to create a new message.
+ */
+export const ReduceManyRangeSchema: GenMessage<ReduceManyRange> = /*@__PURE__*/
+  messageDesc(file_store_v1_query, 24);
+
+/**
+ * ReduceMany runs one reduction per range, all at one sequence number. Several
+ * ranges can share one params entry, so the params are sent once. Every params
+ * entry must be used by at least one range.
+ *
+ * @generated from message store.query.v1.ReduceManyRequest
+ */
+export type ReduceManyRequest = Message<"store.query.v1.ReduceManyRequest"> & {
+  /**
+   * What to compute. Ranges name an entry by its index here.
+   *
+   * @generated from field: repeated store.query.v1.ReduceParams params = 1;
+   */
+  params: ReduceParams[];
+
+  /**
+   * The ranges to reduce. Results name them by their index here.
+   *
+   * @generated from field: repeated store.query.v1.ReduceManyRange ranges = 2;
+   */
+  ranges: ReduceManyRange[];
+
+  /**
+   * Optional freshness gate. See service-level comment.
+   *
+   * @generated from field: optional uint64 min_sequence_number = 3;
+   */
+  minSequenceNumber?: bigint;
+};
+
+/**
+ * Describes the message store.query.v1.ReduceManyRequest.
+ * Use `create(ReduceManyRequestSchema)` to create a new message.
+ */
+export const ReduceManyRequestSchema: GenMessage<ReduceManyRequest> = /*@__PURE__*/
+  messageDesc(file_store_v1_query, 25);
+
+/**
+ * Results of one range of a ReduceMany request.
+ *
+ * @generated from message store.query.v1.ReduceManyResult
+ */
+export type ReduceManyResult = Message<"store.query.v1.ReduceManyResult"> & {
+  /**
+   * Index of the range in `ReduceManyRequest.ranges`.
+   *
+   * @generated from field: uint32 range_index = 1;
+   */
+  rangeIndex: number;
+
+  /**
+   * Scalar reducer results, one per reducer of the range's params. Set only
+   * when the params have no `group_by`.
+   *
+   * @generated from field: repeated store.query.v1.RangeReduceResult results = 2;
+   */
+  results: RangeReduceResult[];
+
+  /**
+   * Groups, set only when the params have a `group_by`.
+   *
+   * @generated from field: repeated store.query.v1.RangeReduceGroup groups = 3;
+   */
+  groups: RangeReduceGroup[];
+};
+
+/**
+ * Describes the message store.query.v1.ReduceManyResult.
+ * Use `create(ReduceManyResultSchema)` to create a new message.
+ */
+export const ReduceManyResultSchema: GenMessage<ReduceManyResult> = /*@__PURE__*/
+  messageDesc(file_store_v1_query, 26);
+
+/**
+ * One frame of a ReduceMany response. Results come in request order: every
+ * result of range 0, then of range 1, and so on, never interleaved. One frame
+ * can hold results of several ranges. A range with scalar params reports
+ * exactly one result. A range with grouped params may spread its groups over
+ * several results and frames, and reports one result with no groups when it
+ * has none. Each group of a range appears exactly once. A range is complete
+ * when a later range reports or the stream ends without an error. After an
+ * error, the last range reported may be missing groups. A server may hold
+ * results until a frame is full, so the first frame can arrive only when every
+ * range is done.
+ *
+ * @generated from message store.query.v1.ReduceManyFrame
+ */
+export type ReduceManyFrame = Message<"store.query.v1.ReduceManyFrame"> & {
+  /**
+   * A grouped range can appear in several results and frames.
+   *
+   * @generated from field: repeated store.query.v1.ReduceManyResult results = 1;
+   */
+  results: ReduceManyResult[];
+
+  /**
+   * Present on every frame, with the same sequence number. `extra` may be
+   * empty.
+   *
+   * @generated from field: store.query.v1.Detail detail = 2;
+   */
+  detail?: Detail;
+};
+
+/**
+ * Describes the message store.query.v1.ReduceManyFrame.
+ * Use `create(ReduceManyFrameSchema)` to create a new message.
+ */
+export const ReduceManyFrameSchema: GenMessage<ReduceManyFrame> = /*@__PURE__*/
+  messageDesc(file_store_v1_query, 27);
+
+/**
+ * Default when `RangeRequest.mode` or `RangeManyRange.mode` is unset (proto3
+ * implicit enum).
  *
  * @generated from enum store.query.v1.TraversalMode
  */
@@ -1452,6 +1743,16 @@ export const Service: GenService<{
     output: typeof RangeFrameSchema;
   },
   /**
+   * Several range scans read at one sequence number, streamed back in frames.
+   *
+   * @generated from rpc store.query.v1.Service.RangeMany
+   */
+  rangeMany: {
+    methodKind: "server_streaming";
+    input: typeof RangeManyRequestSchema;
+    output: typeof RangeManyFrameSchema;
+  },
+  /**
    * Server-side aggregation over a key range with optional grouping and
    * filtering.
    *
@@ -1461,6 +1762,17 @@ export const Service: GenService<{
     methodKind: "server_streaming";
     input: typeof ReduceRequestSchema;
     output: typeof ReduceResponseSchema;
+  },
+  /**
+   * Several aggregations, each over its own key range, read at one sequence
+   * number and streamed back in request order.
+   *
+   * @generated from rpc store.query.v1.Service.ReduceMany
+   */
+  reduceMany: {
+    methodKind: "server_streaming";
+    input: typeof ReduceManyRequestSchema;
+    output: typeof ReduceManyFrameSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_store_v1_query, 0);

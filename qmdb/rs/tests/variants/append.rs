@@ -1,5 +1,3 @@
-#![allow(clippy::type_complexity)]
-
 //! Full and compact append-only QMDB sources share the same Store and Connect adapters
 
 use crate::common;
@@ -11,10 +9,10 @@ use commonware_storage::{
     journal::contiguous::fixed::Config as FixedJournalConfig,
     merkle::{mmb, mmr, Family, Graftable, Location, Proof},
     qmdb::{
-        any::value::{FixedEncoding, ValueEncoding, VariableEncoding},
         immutable, keyless,
         operation::Key as QmdbKey,
-        verify_proof_and_pinned_nodes,
+        value::{FixedEncoding, ValueEncoding, VariableEncoding},
+        verify::ProofExt as _,
     },
     translator::TwoCap,
 };
@@ -52,7 +50,7 @@ fn byte_config() -> ByteConfig {
     ((0..=10_000).into(), ())
 }
 
-fn fixed_key(index: u8) -> FixedKey {
+const fn fixed_key(index: u8) -> FixedKey {
     FixedBytes::new([index; 32])
 }
 
@@ -60,7 +58,7 @@ fn variable_key(index: u8) -> Vec<u8> {
     vec![index; usize::from(index % 3 + 1)]
 }
 
-fn fixed_value(index: u8) -> FixedValue {
+const fn fixed_value(index: u8) -> FixedValue {
     FixedBytes::new([index; 16])
 }
 
@@ -85,18 +83,20 @@ fn fixed_journal_config(prefix: &str, cache: CacheRef) -> FixedJournalConfig {
 fn keyless_fixed_full_config(prefix: &str) -> keyless::fixed::Config<Sequential> {
     let cache = page_cache();
     keyless::Config {
-        merkle: common::merkle_config(prefix, cache.clone()),
+        merkle: common::merkle_config(prefix),
         log: fixed_journal_config(prefix, cache),
+        init_concurrency: NZUsize!(1),
     }
 }
 
 fn immutable_fixed_full_config(prefix: &str) -> immutable::fixed::Config<TwoCap, Sequential> {
     let cache = page_cache();
     immutable::Config {
-        merkle_config: common::merkle_config(prefix, cache.clone()),
+        merkle: common::merkle_config(prefix),
         log: fixed_journal_config(prefix, cache),
         translator: TwoCap,
         init_buffer: NZUsize!(1024),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -106,10 +106,9 @@ fn compact_config<C>(prefix: &str, codec: C) -> immutable::CompactConfig<C, Sequ
         witness: common::variable_journal_config(
             &format!("{prefix}-witness"),
             page_cache(),
-            (),
+            codec,
             NZU64!(7),
         ),
-        commit_codec_config: codec,
     }
 }
 
@@ -148,7 +147,9 @@ macro_rules! source {
                         index += 1;
                     }
                     let batch = batch
-                        .merkleize(&db, Some($value(200 + batch_index as u8)), floor)
+                        .with_metadata($value(200 + batch_index as u8))
+                        .with_inactivity_floor(floor)
+                        .merkleize(&db)
                         .await
                         .expect("merkleize source batch");
                     let (start, operations) = batch.operations();
@@ -158,7 +159,7 @@ macro_rules! source {
                     assert_eq!(
                         operations
                             .last()
-                            .and_then(|operation| operation.has_floor()),
+                            .and_then(|operation| operation.inactivity_floor()),
                         Some(floor)
                     );
                     if batch_index > 0 {
@@ -169,10 +170,9 @@ macro_rules! source {
                     // Capture and authenticate the source suffix before compact history is discarded
                     let proof = batch.proof(&db).expect("source batch proof");
                     let pinned_nodes = batch.pinned_nodes(&db).expect("source pinned frontier");
-                    assert!(verify_proof_and_pinned_nodes::<Sha256, _, _>(
-                        &proof,
+                    assert!(proof.verify_with_pinned_nodes::<Sha256, _>(
                         start,
-                        &operations,
+                        operations.iter(),
                         &pinned_nodes,
                         &root,
                     ));
@@ -422,7 +422,7 @@ async fn check_connect<F, Op>(
         ..Default::default()
     };
     let verified = client
-        .get_operation_range(suffix.clone(), &batch.root)
+        .operation_range(suffix.clone(), &batch.root)
         .await
         .expect("verify Connect suffix against Commonware root");
     assert_eq!(verified.root, batch.root);
@@ -430,7 +430,7 @@ async fn check_connect<F, Op>(
     assert_eq!(verified.operations, batch.operations);
 
     let verified_prefix = client
-        .get_operation_range(
+        .operation_range(
             GetOperationRangeRequest {
                 tip: latest.as_u64(),
                 start_location: 0,
@@ -476,7 +476,7 @@ async fn check_connect<F, Op>(
     let mut wrong_root = batch.root;
     wrong_root.0[0] ^= 1;
     let error = client
-        .get_operation_range(suffix, &wrong_root)
+        .operation_range(suffix, &wrong_root)
         .await
         .expect_err("reject a modified trusted root");
     assert!(matches!(error, QmdbError::ProofVerification { .. }));
@@ -497,7 +497,7 @@ async fn check_immutable<F, K, V, E>(
         .await
         .expect("join immutable source runner");
     let store = common::local_store_client().await;
-    let prefixed = PrefixedStoreClient::empty(store);
+    let prefixed = store.unprefixed();
     let reader = Arc::new(exoware_qmdb::adapter::Immutable::<F, Sha256, K, V, E>::new(
         prefixed.clone(),
         codec.clone(),
@@ -526,13 +526,13 @@ async fn check_immutable<F, K, V, E>(
                 .expect("published watermark"),
             Some(latest)
         );
-        let root = common::retry(|| reader.root_at(latest), "immutable variant root").await;
+        let root = common::retry(|| reader.root_at(latest, None), "immutable variant root").await;
         assert_eq!(root, batch.root);
 
         for (offset, operation) in batch.operations.iter().enumerate() {
             if let immutable::Operation::Set(key, value) = operation {
                 let found = reader
-                    .get_at(key, latest)
+                    .get_at(latest, key, None)
                     .await
                     .expect("read immutable key")
                     .expect("immutable key exists");
@@ -568,7 +568,7 @@ async fn check_keyless<F, V, E>(
         .await
         .expect("join keyless source runner");
     let store = common::local_store_client().await;
-    let prefixed = PrefixedStoreClient::empty(store);
+    let prefixed = store.unprefixed();
     let reader = Arc::new(exoware_qmdb::adapter::Keyless::<F, Sha256, V, E>::new(
         prefixed.clone(),
         codec.clone(),
@@ -597,7 +597,7 @@ async fn check_keyless<F, V, E>(
                 .expect("published watermark"),
             Some(latest)
         );
-        let root = common::retry(|| reader.root_at(latest), "keyless variant root").await;
+        let root = common::retry(|| reader.root_at(latest, None), "keyless variant root").await;
         assert_eq!(root, batch.root);
 
         for (offset, operation) in batch.operations.iter().enumerate() {
@@ -607,7 +607,7 @@ async fn check_keyless<F, V, E>(
             };
             assert_eq!(
                 reader
-                    .get_at(batch.start + offset as u64, latest)
+                    .get_at(latest, batch.start + offset as u64, None)
                     .await
                     .expect("read keyless location"),
                 expected,

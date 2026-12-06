@@ -3,7 +3,10 @@ use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Copying, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write,
 };
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
+
+/// Maximum list nesting accepted by the stored-value decoder.
+const MAX_STORED_LIST_DEPTH: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Utf8(pub String);
@@ -76,7 +79,7 @@ impl Read for Utf8 {
         let bytes = Vec::<u8>::read_cfg(buf, &(range, ()))?;
         let s =
             String::from_utf8(bytes).map_err(|_| CodecError::Invalid("Utf8", "invalid utf8"))?;
-        Ok(Utf8(s))
+        Ok(Self(s))
     }
 }
 
@@ -118,13 +121,13 @@ pub enum KvFieldRef {
 pub enum KvExpr {
     Field(KvFieldRef),
     Literal(KvReducedValue),
-    Add(Box<KvExpr>, Box<KvExpr>),
-    Sub(Box<KvExpr>, Box<KvExpr>),
-    Mul(Box<KvExpr>, Box<KvExpr>),
-    Div(Box<KvExpr>, Box<KvExpr>),
-    Lower(Box<KvExpr>),
-    DateTruncDay(Box<KvExpr>),
-    CastFloat64(Box<KvExpr>),
+    Add(Box<Self>, Box<Self>),
+    Sub(Box<Self>, Box<Self>),
+    Mul(Box<Self>, Box<Self>),
+    Div(Box<Self>, Box<Self>),
+    Lower(Box<Self>),
+    DateTruncDay(Box<Self>),
+    CastFloat64(Box<Self>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,6 +190,7 @@ pub enum KvReducedValue {
     FixedSizeBinary(Bytes),
 }
 
+/// A value in a stored row. Decoding rejects lists nested more than eight levels deep.
 #[derive(Debug, Clone)]
 pub enum StoredValue {
     Int64(i64),
@@ -195,37 +199,37 @@ pub enum StoredValue {
     Boolean(bool),
     Utf8(String),
     Bytes(Vec<u8>),
-    List(Vec<StoredValue>),
+    List(Vec<Self>),
 }
 
 impl Write for StoredValue {
     fn write(&self, buf: &mut impl BufMut) {
         match self {
-            StoredValue::Int64(v) => {
+            Self::Int64(v) => {
                 0u8.write(buf);
                 v.write(buf);
             }
-            StoredValue::UInt64(v) => {
+            Self::UInt64(v) => {
                 1u8.write(buf);
                 v.write(buf);
             }
-            StoredValue::Float64(v) => {
+            Self::Float64(v) => {
                 2u8.write(buf);
                 v.write(buf);
             }
-            StoredValue::Boolean(v) => {
+            Self::Boolean(v) => {
                 3u8.write(buf);
                 v.write(buf);
             }
-            StoredValue::Utf8(v) => {
+            Self::Utf8(v) => {
                 4u8.write(buf);
                 v.as_bytes().write(buf);
             }
-            StoredValue::Bytes(v) => {
+            Self::Bytes(v) => {
                 5u8.write(buf);
                 v.as_slice().write(buf);
             }
-            StoredValue::List(items) => {
+            Self::List(items) => {
                 6u8.write(buf);
                 items.as_slice().write(buf);
             }
@@ -236,13 +240,13 @@ impl Write for StoredValue {
 impl EncodeSize for StoredValue {
     fn encode_size(&self) -> usize {
         1 + match self {
-            StoredValue::Int64(_) => i64::SIZE,
-            StoredValue::UInt64(_) => u64::SIZE,
-            StoredValue::Float64(_) => f64::SIZE,
-            StoredValue::Boolean(_) => bool::SIZE,
-            StoredValue::Utf8(v) => v.as_bytes().encode_size(),
-            StoredValue::Bytes(v) => v.as_slice().encode_size(),
-            StoredValue::List(items) => items.as_slice().encode_size(),
+            Self::Int64(_) => i64::SIZE,
+            Self::UInt64(_) => u64::SIZE,
+            Self::Float64(_) => f64::SIZE,
+            Self::Boolean(_) => bool::SIZE,
+            Self::Utf8(v) => v.as_bytes().encode_size(),
+            Self::Bytes(v) => v.as_slice().encode_size(),
+            Self::List(items) => items.as_slice().encode_size(),
         }
     }
 }
@@ -250,20 +254,36 @@ impl EncodeSize for StoredValue {
 impl Read for StoredValue {
     type Cfg = ();
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        Self::read_with_depth(buf, 0)
+    }
+}
+
+impl StoredValue {
+    fn read_with_depth(buf: &mut impl Buf, depth: usize) -> Result<Self, CodecError> {
         let range: RangeCfg<usize> = (..).into();
         match u8::read(buf)? {
-            0 => Ok(StoredValue::Int64(i64::read(buf)?)),
-            1 => Ok(StoredValue::UInt64(u64::read(buf)?)),
-            2 => Ok(StoredValue::Float64(f64::read(buf)?)),
-            3 => Ok(StoredValue::Boolean(bool::read(buf)?)),
-            4 => Ok(StoredValue::Utf8(Utf8::read(buf)?.0)),
+            0 => Ok(Self::Int64(i64::read(buf)?)),
+            1 => Ok(Self::UInt64(u64::read(buf)?)),
+            2 => Ok(Self::Float64(f64::read(buf)?)),
+            3 => Ok(Self::Boolean(bool::read(buf)?)),
+            4 => Ok(Self::Utf8(Utf8::read(buf)?.0)),
             5 => {
                 let bytes = Vec::<u8>::read_cfg(buf, &(range, ()))?;
-                Ok(StoredValue::Bytes(bytes))
+                Ok(Self::Bytes(bytes))
             }
             6 => {
-                let items = Vec::<StoredValue>::read_cfg(buf, &(range, ()))?;
-                Ok(StoredValue::List(items))
+                if depth == MAX_STORED_LIST_DEPTH {
+                    return Err(CodecError::Invalid(
+                        "StoredValue",
+                        "list nesting exceeds limit",
+                    ));
+                }
+                let len = usize::read_cfg(buf, &range)?;
+                let mut items = Vec::new();
+                for _ in 0..len {
+                    items.push(Self::read_with_depth(buf, depth + 1)?);
+                }
+                Ok(Self::List(items))
             }
             v => Err(CodecError::InvalidEnum(v)),
         }
@@ -292,7 +312,7 @@ impl Read for StoredRow {
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let range: RangeCfg<usize> = (..).into();
         let values = Vec::<Option<StoredValue>>::read_cfg(buf, &(range, ()))?;
-        Ok(StoredRow { values })
+        Ok(Self { values })
     }
 }
 
@@ -446,18 +466,18 @@ pub fn extract_zorder_key_field(
     decode_ordered_key_field_bytes(bytes, kind)
 }
 
-fn extract_key_bytes(key: &Key, bit_offset: usize, width: usize) -> Option<Vec<u8>> {
+fn extract_key_bytes(key: &Key, bit_offset: usize, width: usize) -> Option<Cow<'_, [u8]>> {
     let end_bit = bit_offset.checked_add(width.checked_mul(8)?)?;
     if end_bit > key.len() * 8 {
         return None;
     }
     if bit_offset.is_multiple_of(8) {
         let byte_offset = bit_offset / 8;
-        return Some(key.get(byte_offset..byte_offset + width)?.to_vec());
+        return Some(Cow::Borrowed(key.get(byte_offset..byte_offset + width)?));
     }
     let mut out = vec![0u8; width];
     read_bits_to_bytes(key, bit_offset, &mut out, width * 8);
-    Some(out)
+    Some(Cow::Owned(out))
 }
 
 pub fn extract_stored_field(
@@ -650,11 +670,11 @@ fn in_f64_bounds(value: f64, min: &Option<(f64, bool)>, max: &Option<(f64, bool)
     })
 }
 
-fn decode_i64_ordered(bytes: [u8; 8]) -> i64 {
+const fn decode_i64_ordered(bytes: [u8; 8]) -> i64 {
     (u64::from_be_bytes(bytes) ^ 0x8000_0000_0000_0000) as i64
 }
 
-fn decode_f64_ordered(bytes: [u8; 8]) -> f64 {
+const fn decode_f64_ordered(bytes: [u8; 8]) -> f64 {
     let bits = u64::from_be_bytes(bytes);
     let decoded = if bits & 0x8000_0000_0000_0000 != 0 {
         bits ^ 0x8000_0000_0000_0000
@@ -664,11 +684,11 @@ fn decode_f64_ordered(bytes: [u8; 8]) -> f64 {
     f64::from_bits(decoded)
 }
 
-fn decode_i32_ordered(bytes: [u8; 4]) -> i32 {
+const fn decode_i32_ordered(bytes: [u8; 4]) -> i32 {
     (u32::from_be_bytes(bytes) ^ 0x8000_0000) as i32
 }
 
-fn decode_i128_ordered(bytes: [u8; 16]) -> i128 {
+const fn decode_i128_ordered(bytes: [u8; 16]) -> i128 {
     (u128::from_be_bytes(bytes) ^ (1u128 << 127)) as i128
 }
 
@@ -716,6 +736,61 @@ mod tests {
     use super::*;
     use crate::keys::MAX_KEY_LEN;
     use commonware_codec::Encode;
+
+    fn nested_list_bytes(depth: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for _ in 0..depth {
+            6u8.write(&mut bytes);
+            1usize.write(&mut bytes);
+        }
+        StoredValue::Int64(7).write(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn stored_value_round_trips_at_list_depth_limit() {
+        // Lists nested eight levels deep decode.
+        let mut value = StoredValue::Int64(7);
+        for _ in 0..8 {
+            value = StoredValue::List(vec![value]);
+        }
+        let bytes = value.encode();
+        let decoded = StoredValue::read(&mut Copying(&bytes))
+            .expect("a list nested to the depth limit must decode");
+        assert_eq!(decoded.encode(), bytes);
+    }
+
+    #[test]
+    fn stored_value_rejects_excessive_list_nesting() {
+        // Lists nested nine levels deep are one level too many.
+        let bytes = nested_list_bytes(9);
+        let error = StoredValue::read(&mut Copying(&bytes)).expect_err("excessive list nesting");
+        assert!(matches!(
+            error,
+            CodecError::Invalid("StoredValue", "list nesting exceeds limit")
+        ));
+    }
+
+    #[test]
+    fn stored_value_bounds_recursion_on_small_stack() {
+        let bytes = nested_list_bytes(100_000);
+
+        // On a 64 KiB stack, decoding 100,000 levels returns the nesting error and does not
+        // overflow.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let error =
+                    StoredValue::read(&mut Copying(&bytes)).expect_err("excessive list nesting");
+                assert!(matches!(
+                    error,
+                    CodecError::Invalid("StoredValue", "list nesting exceeds limit")
+                ));
+            })
+            .expect("the decoder thread must spawn")
+            .join()
+            .expect("the decoder thread must not panic");
+    }
 
     #[test]
     fn float_bounds_follow_total_order() {
@@ -781,6 +856,20 @@ mod tests {
         let err = extract_stored_field(&decoded, 0, KvFieldKind::Int64, false)
             .expect_err("missing non-nullable field should fail");
         assert!(err.contains("non-nullable"));
+    }
+
+    #[test]
+    fn extract_key_bytes_borrows_aligned_ranges_and_shifts_unaligned_ranges() {
+        let key = Key::from(vec![0x12, 0x34]);
+        assert!(matches!(
+            extract_key_bytes(&key, 8, 1),
+            Some(Cow::Borrowed([0x34]))
+        ));
+        assert_eq!(
+            extract_key_bytes(&key, 4, 1).as_deref(),
+            Some([0x23].as_slice())
+        );
+        assert_eq!(extract_key_bytes(&key, 9, 1), None);
     }
 
     #[test]

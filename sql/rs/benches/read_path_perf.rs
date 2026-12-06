@@ -10,6 +10,7 @@ use axum::{
     extract::{Request, State},
     middleware::Next,
     response::Response,
+    serve::{Listener, ListenerExt},
     Router,
 };
 use bytes::Bytes;
@@ -18,7 +19,7 @@ use datafusion::{
     arrow::datatypes::DataType,
     physical_plan::{collect, execution_plan::reset_plan_states, ExecutionPlan},
 };
-use exoware_sdk::{StoreClient, StoreKeyPrefix};
+use exoware_sdk::{transport::set_tcp_nodelay, StoreClient};
 use exoware_server::{
     Ingest, IngestState, PutError, PutInput, Query, QueryExtra, QueryResult, QueryState, RangeScan,
     RangeScanBatch, RangeScanResult, Sequence,
@@ -49,23 +50,29 @@ struct CountingAllocator;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 
+// SAFETY: Every method passes its arguments unchanged to `System`, which upholds the
+// `GlobalAlloc` contract. The bookkeeping only updates atomics and never allocates.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        // SAFETY: The caller's guarantees for `layout` pass straight through.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        // SAFETY: The caller's guarantees for `layout` pass straight through.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: The caller's guarantees for `ptr` and `layout` pass straight through.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+        // SAFETY: The caller's guarantees for `ptr`, `layout` and `new_size` pass straight through.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -177,7 +184,7 @@ async fn measure_traffic(
         Some("Range") => {
             traffic.range.fetch_add(1, Ordering::Relaxed);
         }
-        Some("Reduce") => {
+        Some("Reduce" | "ReduceMany") => {
             traffic.reduce.fetch_add(1, Ordering::Relaxed);
         }
         _ => {}
@@ -209,9 +216,12 @@ async fn measure_traffic(
     )
 }
 
+/// The fixture's rows, shared with the cursors that read them.
+type Rows = Arc<Mutex<BTreeMap<Bytes, Bytes>>>;
+
 #[derive(Default)]
 struct Backend {
-    kv: Arc<Mutex<BTreeMap<Bytes, Bytes>>>,
+    kv: Rows,
     sequence: AtomicU64,
     traffic: Arc<Traffic>,
 }
@@ -250,11 +260,49 @@ impl Ingest for Backend {
 
 struct Cursor {
     rows: std::vec::IntoIter<(Bytes, Bytes)>,
+    /// A range not read yet. `range_scan_many` cursors read on their first pull, as real
+    /// backends do, so opening many ranges costs nothing up front.
+    pending: Option<(Rows, exoware_server::ScanRange)>,
     traffic: Arc<Traffic>,
 }
 
+/// The rows of one range, copied out of the map.
+fn range_rows(
+    kv: &BTreeMap<Bytes, Bytes>,
+    start: &Bytes,
+    end: &Bytes,
+    limit: usize,
+    forward: bool,
+) -> Vec<(Bytes, Bytes)> {
+    let bounds = (
+        Included(start),
+        if end.is_empty() {
+            Unbounded
+        } else {
+            Included(end)
+        },
+    );
+    let rows = kv
+        .range::<Bytes, _>(bounds)
+        .map(|(key, value)| (key.clone(), value.clone()));
+    if forward {
+        rows.take(limit).collect()
+    } else {
+        rows.rev().take(limit).collect()
+    }
+}
+
 impl RangeScan for Cursor {
-    async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        _target_bytes: usize,
+    ) -> Result<RangeScanBatch, String> {
+        if let Some((kv, range)) = self.pending.take() {
+            let kv = kv.lock().unwrap();
+            self.rows =
+                range_rows(&kv, &range.start, &range.end, range.limit, range.forward).into_iter();
+        }
         let rows = self
             .rows
             .by_ref()
@@ -312,6 +360,27 @@ impl Query for Backend {
             extra: QueryExtra::new(),
         })
     }
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<exoware_server::ScanRange>,
+    ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+        // Test data only changes between queries, so each cursor reads the same state when
+        // it first pulls. ReduceMany reaches this through the server.
+        let sequence_number = self.current_sequence();
+        let scans = ranges
+            .into_iter()
+            .map(|range| Cursor {
+                rows: Vec::new().into_iter(),
+                pending: Some((self.kv.clone(), range)),
+                traffic: self.traffic.clone(),
+            })
+            .collect();
+        Ok(exoware_server::RangeScanManyResult {
+            scans,
+            sequence_number,
+        })
+    }
+
     async fn range_scan(
         &self,
         start: Bytes,
@@ -321,29 +390,11 @@ impl Query for Backend {
     ) -> Result<RangeScanResult<Cursor>, String> {
         let kv = self.kv.lock().unwrap();
         let sequence_number = self.current_sequence();
-        let bounds = (
-            Included(&start),
-            if end.is_empty() {
-                Unbounded
-            } else {
-                Included(&end)
-            },
-        );
-        let rows: Vec<_> = if forward {
-            kv.range::<Bytes, _>(bounds)
-                .take(limit)
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        } else {
-            kv.range::<Bytes, _>(bounds)
-                .rev()
-                .take(limit)
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect()
-        };
+        let rows = range_rows(&kv, &start, &end, limit, forward);
         Ok(RangeScanResult {
             scan: Cursor {
                 rows: rows.into_iter(),
+                pending: None,
                 traffic: self.traffic.clone(),
             },
             sequence_number,
@@ -359,6 +410,11 @@ struct Fixture {
     servers: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// Worker threads of the multi-thread fixture, fixed so runs on different machines compare.
+const MULTI_THREAD_WORKERS: usize = 8;
+/// DataFusion partitions of the SQL session, fixed so runs on different machines compare.
+const TARGET_PARTITIONS: usize = 16;
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         for server in &self.servers {
@@ -368,11 +424,30 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
+    /// Client and in-process server on one runtime thread, so profiles see every allocation.
     fn new() -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        Self::on(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// Client and server on a multi-thread runtime, as in production binaries. The Store then
+    /// runs Reduce requests and ReduceMany reductions on several cores.
+    fn multi_thread() -> Self {
+        Self::on(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(MULTI_THREAD_WORKERS)
+                .enable_all()
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// A fixture whose client and in-process server run on `runtime`.
+    fn on(runtime: tokio::runtime::Runtime) -> Self {
         let backend = Arc::new(Backend::default());
         let traffic = backend.traffic.clone();
         let app = Router::new()
@@ -387,7 +462,8 @@ impl Fixture {
             ));
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-            .unwrap();
+            .unwrap()
+            .tap_io(set_tcp_nodelay);
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = StoreClient::builder()
@@ -395,7 +471,7 @@ impl Fixture {
             .client_transport(connectrpc::client::HttpClient::plaintext_http2_only())
             .build()
             .unwrap();
-        let mut schema = KvSchema::new(client.prefixed(StoreKeyPrefix::identity()));
+        let mut schema = KvSchema::new(client.unprefixed());
         for name in ["orders", "covered_orders", "text_orders"] {
             let mut indexes = vec![
                 IndexSpec::lexicographic("status_idx", vec!["status".into()])
@@ -458,16 +534,35 @@ impl Fixture {
             writer.flush().await.unwrap();
         });
         let sql_server = Arc::new(exoware_sql::SqlServer::new(schema).unwrap());
-        let ctx = sql_server.session().clone();
+        let ctx = sql_server.context().clone();
+        // Fixed so runs compare across machines. Before ReduceMany, SQL kept this many Reduce
+        // requests in flight per aggregate, and it matches the Store's default ReduceMany
+        // concurrency.
+        runtime.block_on(async {
+            ctx.datafusion()
+                .sql(&format!(
+                    "SET datafusion.execution.target_partitions = {TARGET_PARTITIONS}"
+                ))
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            ctx.datafusion().state().config().target_partitions(),
+            TARGET_PARTITIONS
+        );
         let app = Router::new()
-            .fallback_service(exoware_sql::sql_connect_stack(sql_server))
+            .fallback_service(exoware_sql::sql_stack(sql_server))
             .layer(axum::middleware::from_fn_with_state(
                 (traffic.clone(), true),
                 measure_traffic,
             ));
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-            .unwrap();
+            .unwrap()
+            .tap_io(set_tcp_nodelay);
         let sql_uri = format!("http://{}", listener.local_addr().unwrap());
         let sql_server = runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
         let sql_client = ServiceClient::new(
@@ -554,6 +649,10 @@ fn read_path_perf(c: &mut Criterion) {
         ("aggregate_filtered_index", "SELECT SUM(amount_cents) FILTER (WHERE status = 'open' AND amount_cents >= 59960) FROM covered_orders".to_string(), 1),
         ("aggregate_filtered_index_grouped", "SELECT id, SUM(amount_cents) FILTER (WHERE status = 'open' AND amount_cents >= 59960) FROM covered_orders GROUP BY id".to_string(), 6000),
         ("aggregate_grouped_ranges", "SELECT status, SUM(amount_cents), AVG(amount_cents) FROM orders WHERE id IN (0, 100, 200, 300, 400, 500, 600, 700) GROUP BY status".to_string(), 1),
+        // Several Reduce jobs over the same rows, and one job over 257 point ranges.
+        ("aggregate_filtered_jobs", "SELECT SUM(amount_cents) FILTER (WHERE id < 2000), SUM(amount_cents) FILTER (WHERE id >= 2000 AND id < 4000), SUM(amount_cents) FILTER (WHERE id >= 4000) FROM orders".to_string(), 1),
+        ("aggregate_seeded_jobs", "SELECT status, SUM(CASE WHEN id < 3000 THEN amount_cents * 2 END), SUM(CASE WHEN id >= 3000 THEN amount_cents * 2 END) FROM orders GROUP BY status".to_string(), 2),
+        ("aggregate_points_257", format!("SELECT SUM(amount_cents) FROM orders WHERE id IN ({points})"), 1),
         ("aggregate_sparse", format!("SELECT id, {} FROM orders GROUP BY id", (0..8).map(|i| format!("SUM(amount_cents) FILTER (WHERE amount_cents >= {})", i * 1000)).collect::<Vec<_>>().join(", ")), 6000),
     ];
     // Profiles include client and in-process server allocations on one runtime thread
@@ -581,6 +680,33 @@ fn read_path_perf(c: &mut Criterion) {
             },
         );
     }
+    // Pushed aggregates again on a multi-thread runtime, where the Store's reductions use
+    // several cores. The single-thread numbers above count per-request work only.
+    let multi_thread = Fixture::multi_thread();
+    for (name, sql, expected_rows) in cases.iter().filter(|(name, _, _)| {
+        [
+            "aggregate_fused",
+            "aggregate_scalar",
+            "aggregate_grouped",
+            "aggregate_float_ranges",
+            "aggregate_grouped_ranges",
+            "aggregate_filtered_jobs",
+            "aggregate_seeded_jobs",
+            "aggregate_points_257",
+        ]
+        .contains(name)
+    }) {
+        let plan = multi_thread.plan(sql);
+        assert_eq!(multi_thread.execute(plan.clone()), *expected_rows, "{name}");
+        c.bench_with_input(
+            BenchmarkId::new("exoware_sql_execution_mt", name),
+            &plan,
+            |b, plan| {
+                b.iter(|| assert_eq!(multi_thread.execute(plan.clone()), *expected_rows));
+            },
+        );
+    }
+    drop(multi_thread);
     c.bench_function("exoware_sql_end_to_end_index_scan", |b| {
         b.iter(|| assert_eq!(fixture.execute(fixture.plan(&cases[0].1)), 1000));
     });

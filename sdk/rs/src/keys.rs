@@ -59,9 +59,9 @@ impl Prefix {
         Ok(Self(prefix))
     }
 
-    /// The empty prefix: the composition identity. It matches every key and
-    /// passes payloads through unchanged.
-    pub const fn empty() -> Self {
+    /// The zero-width prefix: the composition identity. It matches every key
+    /// and passes payloads through unchanged.
+    pub const fn identity() -> Self {
         Self(Bytes::new())
     }
 
@@ -80,25 +80,25 @@ impl Prefix {
 
     /// The raw prefix bytes.
     #[inline]
-    pub fn as_bytes(&self) -> &Bytes {
+    pub const fn as_bytes(&self) -> &Bytes {
         &self.0
     }
 
     /// Length of the prefix in bytes.
     #[inline]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.0.len()
     }
 
     /// True when this is the empty (identity) prefix.
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// Maximum payload length that still yields a key within [`MAX_KEY_LEN`].
     #[inline]
-    pub fn max_payload_len(&self) -> usize {
+    pub const fn max_payload_len(&self) -> usize {
         MAX_KEY_LEN - self.0.len()
     }
 
@@ -134,7 +134,7 @@ impl Prefix {
         self.encode(key)
     }
 
-    /// True when `key` belongs to this prefix. The empty prefix matches all.
+    /// True when `key` belongs to this prefix. The identity prefix matches all.
     #[inline]
     pub fn matches(&self, key: &[u8]) -> bool {
         key.starts_with(&self.0)
@@ -172,7 +172,7 @@ impl Prefix {
 
     /// Compose two prefixes by concatenation. Always valid and associative;
     /// fails only if the concatenation exceeds [`MAX_KEY_LEN`].
-    pub fn join(&self, other: &Prefix) -> Result<Prefix, PrefixError> {
+    pub fn join(&self, other: &Self) -> Result<Self, PrefixError> {
         let total = self.0.len() + other.0.len();
         if total > MAX_KEY_LEN {
             return Err(PrefixError::PrefixTooLong {
@@ -189,7 +189,7 @@ impl Prefix {
         let mut buf = BytesMut::with_capacity(total);
         buf.extend_from_slice(&self.0);
         buf.extend_from_slice(&other.0);
-        Ok(Prefix(buf.freeze()))
+        Ok(Self(buf.freeze()))
     }
 }
 
@@ -424,8 +424,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_prefix_encode_key_rejects_oversized_key() {
-        let prefix = Prefix::empty();
+    fn identity_prefix_encode_key_rejects_oversized_key() {
+        let prefix = Prefix::identity();
         let key = Bytes::from(vec![0u8; MAX_KEY_LEN + 1]);
         let err = prefix.encode_key(&key).expect_err("key should not fit");
         assert!(matches!(err, PrefixError::KeyTooLong { .. }));
