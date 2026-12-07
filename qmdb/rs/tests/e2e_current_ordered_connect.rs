@@ -923,6 +923,18 @@ async fn test_ordered_connect_get_many_returns_miss_proofs_and_rejects_duplicate
         .await
         .expect_err("duplicate get_many keys should fail");
     assert!(err.to_string().contains("duplicate key"));
+
+    // The typed client rejects duplicates before it sends, so only a raw request reaches the
+    // server.
+    let err = rpc_client(&qmdb_url)
+        .get_many(ProtoGetManyRequest {
+            keys: vec![encoded_key(b"alpha"), encoded_key(b"alpha")],
+            tip: source.latest_location.as_u64(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("the server must reject duplicate keys");
+    assert_eq!(err.code, connectrpc::ErrorCode::InvalidArgument);
 }
 
 #[tokio::test]

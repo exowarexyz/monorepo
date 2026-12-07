@@ -1587,28 +1587,32 @@ async fn test_unordered_current_proofs_store_calls() {
     let client = new_client().await;
     let tip = source.latest_location;
 
-    let calls = |get, get_many, range| common::StoreCalls {
-        get,
+    let calls = |get_many, range, range_many| common::StoreCalls {
+        get: 0,
         get_many,
         range,
-        ..Default::default()
+        range_many,
     };
-    // The first proof loads the tip; later ones read only their own rows and nodes
+
+    // The first proof loads the tip and reads its tail chunks with one RangeMany. Later proofs read
+    // only their own rows and nodes.
     assert_eq!(
         store_calls(&query, client.get_proof(tip, &source.alpha, None)).await,
-        calls(0, 2, 2),
+        calls(2, 1, 1),
     );
     assert_eq!(
         store_calls(&query, client.get_proof(tip, &source.alpha, None)).await,
-        calls(0, 1, 1),
+        calls(1, 1, 0),
     );
+
+    // One RangeMany locates every key.
     assert_eq!(
         store_calls(
             &query,
             client.get_hit_proofs(tip, &[source.alpha, source.beta], None),
         )
         .await,
-        calls(0, 2, 2),
+        calls(2, 0, 1),
     );
     assert_eq!(
         store_calls(
@@ -1616,8 +1620,31 @@ async fn test_unordered_current_proofs_store_calls() {
             client.current_operation_range_proof(tip, tip - 2, NZU32!(2), None),
         )
         .await,
-        calls(0, 0, 1),
+        calls(0, 1, 0),
     );
+
+    // Past the RangeMany cap, two requests locate the keys. A hit on each side of the split
+    // keeps its place.
+    use commonware_cryptography::Hasher as _;
+    let cap = exoware_sdk::limits::MAX_RANGE_MANY_RANGES;
+    let mut keys = (0..=cap as u64)
+        .map(|index| Sha256::hash(&[&index.to_be_bytes()]))
+        .collect::<Vec<_>>();
+    keys[0] = source.alpha;
+    keys[cap] = source.beta;
+    let split = store_calls(&query, async {
+        let hits = client.get_hits(tip, &keys, None).await?;
+        let found = hits
+            .into_iter()
+            .map(|hit| (hit.location, hit.operation))
+            .collect::<Vec<_>>();
+        let expected = [source.alpha, source.beta]
+            .map(|key| latest_operation_for_fixed_key(&source.operations, key.as_ref()));
+        assert_eq!(found, expected);
+        Ok(())
+    })
+    .await;
+    assert_eq!(split, calls(2, 0, 2));
 
     // A request proving several keys loads a cold tip once
     assert_eq!(
@@ -1628,7 +1655,7 @@ async fn test_unordered_current_proofs_store_calls() {
                 .get_hit_proofs(tip, &[source.alpha, source.beta], None),
         )
         .await,
-        calls(0, 3, 3),
+        calls(3, 0, 2),
     );
     for server in servers {
         server.abort();

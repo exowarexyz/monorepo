@@ -14,6 +14,7 @@ use crate::{
     request::OperationLocations,
     ResolvedTip, VersionedValue,
 };
+use bytes::Bytes;
 use commonware_codec::{Codec, Copying, Decode, Encode};
 use commonware_cryptography::Hasher;
 use commonware_storage::{
@@ -24,8 +25,8 @@ use commonware_storage::{
         value::{ValueEncoding, VariableEncoding},
     },
 };
-use exoware_sdk::{PrefixedStoreClient, ReadSession};
-use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc};
+use exoware_sdk::{keys::Key, PrefixedStoreClient, ReadSession};
+use std::{num::NonZeroU32, sync::Arc};
 
 pub struct Unordered<
     F: Family,
@@ -434,13 +435,15 @@ where
         .await
     }
 
+    /// Current proof for `key`. `row` is its latest update row at the tip.
     async fn key_value_proof<Q: AsRef<[u8]>>(
         &self,
         session: &ReadSession,
         tip: &CurrentTip<F, H::Digest>,
         key: Q,
+        row: Option<(Key, Bytes)>,
     ) -> Result<KeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError> {
-        let location = current::locate_active_key(session, tip, key.as_ref()).await?;
+        let location = current::active_location(tip, key.as_ref(), row)?;
         let reads =
             current::load_proof_reads::<F, H, N>(session, &self.read_cache, tip, location).await?;
         self.active_key_proof(tip, reads, key, location)
@@ -455,12 +458,11 @@ where
         location: Location<F>,
     ) -> Result<KeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>, QmdbError> {
         let tip = current_tip.tip;
-        let key_bytes = error_key(&key);
         let operation = decode_operation::<F, K, E>(&self.op_cfg, location, &reads.operation)?;
         let unordered::Operation::Update(update) = &operation else {
             return Err(QmdbError::KeyNotActive {
                 tip: tip.as_u64(),
-                key: key_bytes,
+                key: error_key(&key),
             });
         };
         if update.0.as_ref() != key.as_ref() {
@@ -494,7 +496,8 @@ where
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
-        self.key_value_proof(&session, &tip, key).await
+        let row = core::load_latest_update_row(&session, tip.tip, key.as_ref()).await?;
+        self.key_value_proof(&session, &tip, key, row).await
     }
 
     /// Verified current-state value for a single active unordered key, with
@@ -557,29 +560,25 @@ where
         keys: &[K],
         min_sequence_number: Option<u64>,
     ) -> Result<Vec<KeyValueProof<H::Digest, unordered::Operation<F, K, E>, N, F>>, QmdbError> {
-        if keys.is_empty() {
-            return Err(QmdbError::EmptyProofRequest);
-        }
+        core::validate_get_many_keys(keys)?;
 
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
-        let mut seen = BTreeSet::<Vec<u8>>::new();
-        let mut proofs = Vec::with_capacity(keys.len());
-        for key in keys {
-            let key_bytes = error_key(key);
-            if !seen.insert(key_bytes.clone()) {
-                return Err(QmdbError::DuplicateRequestedKey { key: key_bytes });
+        let rows = core::load_latest_update_rows(&session, tip.tip, keys).await?;
+
+        // Keys are independent at a fixed session and tip, so prove them together.
+        let located = keys.iter().zip(rows);
+        let proofs = core::try_join_bounded(located, async |(key, row)| {
+            let proof = self.key_value_proof(&session, &tip, key.as_ref(), row);
+            match proof.await {
+                Ok(proof) => Ok(Some(proof)),
+                Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => Ok(None),
+                Err(err) => Err(err),
             }
-            match self.key_value_proof(&session, &tip, key.as_ref()).await {
-                Ok(proof) => proofs.push(proof),
-                Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => {
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(proofs)
+        })
+        .await?;
+        Ok(proofs.into_iter().flatten().collect())
     }
 }
 
