@@ -20,8 +20,8 @@ use commonware_storage::merkle::{
     hasher::Hasher as MerkleHasher, mem::Mem, Family, Location, Position,
 };
 use exoware_sdk::{
-    keys::Key, limits::MAX_RANGE_MANY_RANGES, PrefixedStoreClient, RangeManyRange, RangeMode,
-    ReadSession,
+    keys::Key, limits::MAX_RANGE_MANY_RANGES, ClientError, PrefixedStoreClient, RangeManyRange,
+    RangeMode, ReadSession,
 };
 use std::sync::Mutex;
 
@@ -168,20 +168,38 @@ impl<F: Family> PublicationCache<F> {
     }
 }
 
+/// Store keys bounding every version of `key`'s update row at or below `tip`.
+fn update_row_bounds<F: Family>(key: &[u8], tip: Location<F>) -> Result<(Key, Key), QmdbError> {
+    Ok((
+        encode_update_key(key, Location::<F>::new(0))?,
+        encode_update_key(key, tip)?,
+    ))
+}
+
+/// `key`'s latest update row at or below `tip`.
 pub(crate) async fn load_latest_update_row<F: Family>(
     session: &ReadSession,
     tip: Location<F>,
     key: &[u8],
-) -> Result<Option<(Key, Vec<u8>)>, QmdbError> {
-    let start = encode_update_key(key, Location::<F>::new(0))?;
-    let end = encode_update_key(key, tip)?;
+) -> Result<Option<(Key, Bytes)>, QmdbError> {
+    let (start, end) = update_row_bounds(key, tip)?;
     let rows = session
         .range_with_mode(&start, &end, 1, RangeMode::Reverse)
         .await?;
-    Ok(rows
-        .into_iter()
-        .next()
-        .map(|(key, value)| (key, value.to_vec())))
+    Ok(rows.into_iter().next())
+}
+
+/// Each key's latest update row at or below `tip`, in the order of `keys`.
+pub(crate) async fn load_latest_update_rows<F: Family, Q: AsRef<[u8]>>(
+    session: &ReadSession,
+    tip: Location<F>,
+    keys: &[Q],
+) -> Result<Vec<Option<(Key, Bytes)>>, QmdbError> {
+    let bounds = keys
+        .iter()
+        .map(|key| update_row_bounds(key.as_ref(), tip))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(load_last_rows(session, bounds).await?)
 }
 
 /// Most operations one `GetMany` request fetches. At the maximum encoded operation size that
@@ -191,6 +209,44 @@ const OPERATIONS_PER_REQUEST: usize = 1024;
 /// first frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait
 /// short. A `GetMany` frame of operations is about 16 MiB at the maximum operation size.
 const FRAME_ROWS: usize = 256;
+
+/// The last row of each `(start, end)` key range, in the order of `bounds`, or `None` where a
+/// range holds no row. Versioned rows end their key with a location, so the last row of a
+/// range from location 0 to a tip is the latest version at that tip:
+///
+/// ```text
+///   node 7:   7@12   7@40   7@93           bounds (7@0, 7@50)  ->  7@40
+///   node 9:                 9@93           bounds (9@0, 9@50)  ->  None
+/// ```
+///
+/// One `RangeMany` reads the ranges together. More than [`MAX_RANGE_MANY_RANGES`] ranges go
+/// in further requests, one after another. Empty `bounds` send no request.
+#[boxed]
+pub(crate) async fn load_last_rows(
+    session: &ReadSession,
+    bounds: impl IntoIterator<Item = (Key, Key)>,
+) -> Result<Vec<Option<(Key, Bytes)>>, ClientError> {
+    let ranges = bounds
+        .into_iter()
+        .map(|(start, end)| RangeManyRange {
+            start,
+            end,
+            limit: 1,
+            mode: RangeMode::Reverse,
+        })
+        .collect::<Vec<_>>();
+    let mut last_rows = Vec::with_capacity(ranges.len());
+    for ranges in ranges.chunks(MAX_RANGE_MANY_RANGES) {
+        let rows = session.range_many(ranges, FRAME_ROWS).await?;
+        last_rows.extend(
+            rows.collect()
+                .await?
+                .into_iter()
+                .map(|rows| rows.into_iter().next()),
+        );
+    }
+    Ok(last_rows)
+}
 
 /// Loads each key's latest operation at `resolved.tip` and decodes it with `resolver`.
 /// The reads are at or after the sequence that made the watermark visible.
@@ -244,28 +300,13 @@ where
     Q: AsRef<[u8]>,
     R: LatestValueResolver<F, K, V>,
 {
-    let ranges = keys
-        .iter()
-        .map(|key| {
-            Ok(RangeManyRange {
-                start: encode_update_key(key.as_ref(), Location::<F>::new(0))?,
-                end: encode_update_key(key.as_ref(), tip)?,
-                limit: 1,
-                mode: RangeMode::Reverse,
-            })
-        })
-        .collect::<Result<Vec<_>, QmdbError>>()?;
-    let rows = session
-        .range_many(&ranges, FRAME_ROWS)
-        .await?
-        .collect()
-        .await?;
+    let rows = load_latest_update_rows(session, tip, keys).await?;
 
+    // Each key's row is dropped here, before the operations are fetched.
     let mut hits = Vec::new();
-    // Each range's rows are dropped here, before the operations are fetched.
-    for (index, rows) in rows.into_iter().enumerate() {
-        if let Some((row_key, _)) = rows.first() {
-            let location = decode_update_location::<F>(row_key)?;
+    for (index, row) in rows.into_iter().enumerate() {
+        if let Some((row_key, _)) = row {
+            let location = decode_update_location::<F>(&row_key)?;
             hits.push(Hit {
                 index,
                 location,

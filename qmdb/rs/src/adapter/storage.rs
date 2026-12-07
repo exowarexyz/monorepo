@@ -1,5 +1,6 @@
 use crate::adapter::{
     codec::{chunk_index_for_location, encode_grafted_node_key, encode_node_key},
+    core::load_last_rows,
     operation_range::fetch_rows,
     read_cache::ReadCache,
 };
@@ -13,7 +14,7 @@ use commonware_storage::{
     },
     qmdb::current::{grafting, proof::required_chunks},
 };
-use exoware_sdk::{keys::Key, RangeMode, ReadSession};
+use exoware_sdk::{keys::Key, ReadSession};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     marker::PhantomData,
@@ -165,10 +166,10 @@ pub(crate) struct ProofNodes<F: Family> {
 /// Returns the rows found at `keys`, with absent rows left out, and the proof's [`ProofNodes`].
 ///
 /// Each round reads operation-tree nodes in one batch through the node cache,
-/// alongside one range read per grafted node; `keys` join the first round's
-/// batch. A node rebuilt from its children adds them to the next round: before
-/// reading when it spans the pruning boundary, after reading when its stored
-/// grafted row is absent.
+/// alongside one batch of the round's grafted nodes. `keys` join the first
+/// round's node batch. A node that spans the pruning boundary is rebuilt from
+/// its children, and they join the same round. A parent whose stored grafted
+/// row is absent is rebuilt too, and its children join the next round.
 pub(crate) async fn load_proof_nodes<F: Graftable, D: Digest, const N: usize>(
     session: &ReadSession,
     cache: &Arc<ReadCache<F, D>>,
@@ -204,9 +205,7 @@ pub(crate) async fn load_proof_nodes<F: Graftable, D: Digest, const N: usize>(
         let round_keys = keys.take().unwrap_or_default();
         let ((round_rows, ops_rows), grafted_rows) = futures::try_join!(
             fetch_rows(session, cache, &ops, round_keys),
-            futures::future::try_join_all(grafted.keys().map(|&grafted_position| async move {
-                Ok::<_, crate::QmdbError>(load_grafted_node(session, tip, grafted_position).await?)
-            })),
+            load_grafted_nodes(session, tip, grafted.keys().copied()),
         )?;
         rows.extend(round_rows);
         for (position, row) in ops_rows {
@@ -229,19 +228,25 @@ fn children<F: Family>(position: Position<F>) -> [Position<F>; 2] {
     [left, right]
 }
 
-/// The stored grafted node at `grafted_position`, latest version at or below
-/// `tip`.
-async fn load_grafted_node<F: Family>(
+/// Each grafted node's latest stored version at or below `tip`, in the order
+/// of `grafted_positions`, or `None` where none is stored. [`load_last_rows`]
+/// reads them together.
+async fn load_grafted_nodes<F: Family>(
     session: &ReadSession,
     tip: Location<F>,
-    grafted_position: Position<F>,
-) -> Result<Option<Bytes>, exoware_sdk::ClientError> {
-    let start = encode_grafted_node_key(grafted_position, Location::new(0));
-    let end = encode_grafted_node_key(grafted_position, tip);
-    let rows = session
-        .range_with_mode(&start, &end, 1, RangeMode::Reverse)
-        .await?;
-    Ok(rows.into_iter().next().map(|(_, bytes)| bytes))
+    grafted_positions: impl IntoIterator<Item = Position<F>>,
+) -> Result<Vec<Option<Bytes>>, crate::QmdbError> {
+    let bounds = grafted_positions.into_iter().map(|grafted_position| {
+        (
+            encode_grafted_node_key(grafted_position, Location::new(0)),
+            encode_grafted_node_key(grafted_position, tip),
+        )
+    });
+    let rows = load_last_rows(session, bounds).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| row.map(|(_, bytes)| bytes))
+        .collect())
 }
 
 impl<F: Graftable> ProofNodes<F> {
@@ -455,8 +460,9 @@ mod tests {
         keys::Key,
         store::query::v1::{
             Detail, GetManyEntry, GetManyFrame, GetManyRequest, GetRequest, GetResponse,
-            RangeFrame, RangeManyFrame, RangeManyRequest, RangeRequest, ReduceManyFrame,
-            ReduceManyRequest, ReduceRequest, ReduceResponse, Service, ServiceServer,
+            RangeFrame, RangeManyFrame, RangeManyRequest, RangeManyResult, RangeRequest,
+            ReduceManyFrame, ReduceManyRequest, ReduceRequest, ReduceResponse, Service,
+            ServiceServer,
         },
         transport::set_tcp_nodelay,
         PrefixedStoreClient, StoreClient, StoreKeyPrefix,
@@ -606,7 +612,10 @@ mod tests {
     struct NodeQueries {
         rows: BTreeMap<Key, Bytes>,
         calls: Arc<Mutex<Vec<(&'static str, usize)>>>,
-        range_barrier: Option<Arc<tokio::sync::Barrier>>,
+
+        /// Holds a `GetMany` and a `RangeMany` until both have started.
+        overlap: Option<Arc<tokio::sync::Barrier>>,
+
         requests: Arc<Mutex<Vec<GetManyRequest>>>,
         sequence: Option<u64>,
         fail_stream: bool,
@@ -644,6 +653,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(request.to_owned_message());
+            if let Some(overlap) = &self.overlap {
+                overlap.wait().await;
+            }
             let sequence = self.sequence.unwrap_or(1);
             if let Some(required) = request.min_sequence_number {
                 if sequence < required {
@@ -683,35 +695,9 @@ mod tests {
         async fn range(
             &self,
             _: RequestContext,
-            request: ServiceRequest<'_, RangeRequest>,
+            _: ServiceRequest<'_, RangeRequest>,
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeFrame>> {
-            self.calls.lock().unwrap().push(("range", 1));
-            if let Some(barrier) = &self.range_barrier {
-                barrier.wait().await;
-            }
-            let results = self
-                .rows
-                .iter()
-                .rev()
-                .filter(|(key, _)| key.as_ref() >= request.start && key.as_ref() <= request.end)
-                .take(1)
-                .map(|(key, value)| Entry {
-                    key: key.to_vec(),
-                    value: value.clone(),
-                    ..Default::default()
-                })
-                .collect();
-            Ok(connectrpc::Response::stream(futures::stream::iter([Ok(
-                RangeFrame {
-                    results,
-                    detail: Some(Detail {
-                        sequence_number: 1,
-                        ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                },
-            )])))
+            Err(ConnectError::unimplemented("node read test"))
         }
 
         async fn reduce(
@@ -725,9 +711,50 @@ mod tests {
         async fn range_many(
             &self,
             _: RequestContext,
-            _: ServiceRequest<'_, RangeManyRequest>,
+            request: ServiceRequest<'_, RangeManyRequest>,
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
-            Err(ConnectError::unimplemented("node read test"))
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("range_many", request.ranges.len()));
+            if let Some(overlap) = &self.overlap {
+                overlap.wait().await;
+            }
+
+            // Every range these tests send asks for its last row, so the mock ignores each
+            // range's limit and mode.
+            let results = request
+                .ranges
+                .iter()
+                .enumerate()
+                .map(|(index, range)| RangeManyResult {
+                    range_index: index as u32,
+                    entries: self
+                        .rows
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| key.as_ref() >= range.start && key.as_ref() <= range.end)
+                        .map(|(key, value)| Entry {
+                            key: key.to_vec(),
+                            value: value.clone(),
+                            ..Default::default()
+                        })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect();
+            Ok(connectrpc::Response::stream(futures::stream::iter([Ok(
+                RangeManyFrame {
+                    results,
+                    detail: Some(Detail {
+                        sequence_number: 1,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+            )])))
         }
 
         async fn reduce_many(
@@ -858,7 +885,8 @@ mod tests {
                     (key, Bytes::copy_from_slice(digest.as_ref()))
                 })
                 .collect(),
-            range_barrier: Some(Arc::new(tokio::sync::Barrier::new(2))),
+            // A round that sends both batches must have them in flight together.
+            overlap: (expected_calls.len() == 2).then(|| Arc::new(tokio::sync::Barrier::new(2))),
             ..Default::default()
         };
         let calls = queries.calls.clone();
@@ -877,7 +905,7 @@ mod tests {
             ),
         )
         .await
-        .expect("grafted reads must reach the barrier concurrently")
+        .expect("the node batch and the grafted batch must overlap")
         .unwrap();
         let resolved = read.digests::<Sha256, 1>(0, &positions).unwrap();
         let nodes = positions
@@ -892,9 +920,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_current_nodes_batch_operations_and_overlap_grafted_reads() {
-        assert_current_nodes(&[0, 14, 15, 29], &[("many", 2), ("range", 1), ("range", 1)]).await;
-        assert_current_nodes(&[14, 29], &[("range", 1), ("range", 1)]).await;
+    async fn test_current_nodes_batch_operations_and_grafted_reads() {
+        assert_current_nodes(&[0, 14, 15, 29], &[("many", 2), ("range_many", 2)]).await;
+        assert_current_nodes(&[14, 29], &[("range_many", 2)]).await;
     }
 
     #[tokio::test]
@@ -939,13 +967,16 @@ mod tests {
         .await
         .unwrap();
         // The absent parent's row, then both children in a second round
-        assert_eq!(*calls.lock().unwrap(), [("range", 1); 3]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [("range_many", 1), ("range_many", 2)]
+        );
 
         let expected =
             commonware_storage::qmdb::hasher::<Sha256>().node_digest(root, &left.1, &right.1);
         let resolved = read.digests::<Sha256, 1>(0, &[root]).unwrap();
         assert_eq!(resolved[&root], expected);
-        assert_eq!(calls.lock().unwrap().len(), 3, "resolving reads nothing");
+        assert_eq!(calls.lock().unwrap().len(), 2, "resolving reads nothing");
         server.abort();
     }
 
