@@ -355,8 +355,9 @@ impl<Q> QueryState<Q> {
     /// it for a backend whose pulls wait on storage. The pulls in flight share the frame's row
     /// limit and byte target, so more of them means smaller ones. A pull returns at least one
     /// row whatever its byte target, so one request can hold this many rows of up to
-    /// `MAX_VALUE_LEN` each. On a multi-thread runtime each pull runs in its own task, so this
-    /// is also how many pulls of one request can run in parallel.
+    /// `MAX_VALUE_LEN` each. On a multi-thread runtime each pull of a request with more than
+    /// one range runs in its own task, so this is also how many of its pulls can run in
+    /// parallel.
     pub const fn with_range_many_concurrency(mut self, concurrency: NonZeroUsize) -> Self {
         self.range_many_concurrency = concurrency;
         self
