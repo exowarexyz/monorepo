@@ -35,6 +35,18 @@ key order matches a requested order that the primary key cannot serve, so
 `ORDER BY s LIMIT 7` over an index on `s` reads seven index entries. Equality on a
 `Float64` zero matches both signed zeros, so it does not fix a prefix.
 
+A scan over several primary-key or covering-index ranges can read them with `RangeMany`.
+With no `LIMIT` and no pushed-down order, one request reads up to 4096 ranges at one
+Store sequence, and rows of different ranges interleave. A scan with more ranges sends
+several requests, one after another, and each reads its own sequence. With a `LIMIT` or
+a pushed-down order, each request reads the range being emitted as far as the `LIMIT`
+allows and reads ahead up to 63 ranges after it. It reads ahead fewer ranges than rows
+still needed. The scan holds at most one output batch of entries read ahead and at most
+16 MiB of them. It drops entries past that and reads them again when their range's turn
+comes. A range read ahead that returns fewer entries than it was asked for, all of them
+held, needs no request of its own. A scan for one row and a scan through a non-covering
+index read their ranges one at a time.
+
 ## Predicate pushdown
 
 SQL predicates retain DataFusion semantics, including casts, functions, and null
