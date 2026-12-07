@@ -33,7 +33,7 @@ use commonware_storage::{
 };
 use commonware_utils::range::contains_cyclic;
 use exoware_sdk::{keys::Key, PrefixedStoreClient, RangeMode, ReadSession};
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 /// Maximum number of entries in one key range proof request.
 const MAX_RANGE_LIMIT: u32 = 1000;
@@ -966,32 +966,27 @@ where
         keys: &[K],
         min_sequence_number: Option<u64>,
     ) -> Result<Vec<KeyLookupProof<H::Digest, K, V, N, F, E>>, QmdbError> {
-        if keys.is_empty() {
-            return Err(QmdbError::EmptyProofRequest);
-        }
+        core::validate_get_many_keys(keys)?;
 
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
         let rows = core::load_latest_update_rows(&session, tip.tip, keys).await?;
-        let mut seen = BTreeSet::<Vec<u8>>::new();
-        let mut proofs = Vec::with_capacity(keys.len());
-        for (key, row) in keys.iter().zip(rows) {
-            let key_bytes = error_key(key);
-            if !seen.insert(key_bytes.clone()) {
-                return Err(QmdbError::DuplicateRequestedKey { key: key_bytes });
-            }
+
+        // Keys are independent at a fixed session and tip, so prove them together.
+        let located = keys.iter().zip(rows);
+        core::try_join_bounded(located, async |(key, row)| {
             let proof = self.key_value_proof(&session, &tip, key.as_ref(), row);
             match proof.await {
-                Ok(proof) => proofs.push(KeyLookupProof::Hit(proof)),
-                Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => {
-                    let proof = self.key_exclusion_proof(&session, &tip, key).await?;
-                    proofs.push(KeyLookupProof::Miss(proof));
-                }
-                Err(err) => return Err(err),
+                Ok(proof) => Ok(KeyLookupProof::Hit(proof)),
+                Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => self
+                    .key_exclusion_proof(&session, &tip, key)
+                    .await
+                    .map(KeyLookupProof::Miss),
+                Err(err) => Err(err),
             }
-        }
-        Ok(proofs)
+        })
+        .await
     }
 
     /// Verified ordered current-state range proof for `[start_key, end_key)`.
@@ -1057,23 +1052,27 @@ where
             },
         )
         .await?;
-        // The walk found each entry's location, so entries skip the key lookup.
-        let mut entries = Vec::with_capacity(active.len());
-        for (key, location) in &active {
-            let reads = self.proof_reads(&session, &tip, *location).await?;
-            let proof =
-                Self::active_key_proof(&self.op_cfg, &tip, reads, key.as_slice(), *location)?;
-            entries.push(proof);
-        }
 
-        let start_proof = if entries
-            .first()
-            .is_some_and(|entry| entry.operation.key() == Some(&start_key))
-        {
-            None
-        } else {
-            Some(self.key_exclusion_proof(&session, &tip, &start_key).await?)
+        // The walk found each entry's location, so entries skip the key lookup. The entry
+        // proofs and the start proof need only the session and tip, so they run together.
+        let entries = core::try_join_bounded(&active, async |(key, location)| {
+            let reads = self.proof_reads(&session, &tip, *location).await?;
+            Self::active_key_proof(&self.op_cfg, &tip, reads, key.as_slice(), *location)
+        });
+        let start_proof = async {
+            // A start key the walk found needs no exclusion proof. Its entry's proof checks that
+            // the operation holds that key.
+            if active
+                .first()
+                .is_some_and(|(key, _)| key.as_slice() == start_key.as_ref())
+            {
+                return Ok(None);
+            }
+            self.key_exclusion_proof(&session, &tip, &start_key)
+                .await
+                .map(Some)
         };
+        let (entries, start_proof) = futures::future::try_join(entries, start_proof).await?;
 
         Ok(KeyRangeProof {
             tip: resolved.tip,
