@@ -136,6 +136,12 @@ longer caps CPU. Reads in flight finish even while the client is not reading,
 and their results hold their slots until it reads again. On other runtimes, and
 for a request with one range, reads run on the request's task.
 
+This helps while the server has idle cores. With as many concurrent RangeMany
+requests as cores or more, the cores are already busy and the extra tasks cost
+time. In a benchmark of a backend whose reads decode, that cost was about 10% to
+30% when its cache missed, and nothing when everything was cached. Lowering the
+number above reduces how many tasks each request uses.
+
 ### Reduce memory
 
 The Reduce RPC uses DataFusion aggregation. By default, group state stays in
