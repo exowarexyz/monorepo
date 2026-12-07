@@ -198,12 +198,10 @@ pub(crate) fn decode_ordered_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, QmdbErro
     Ok(out)
 }
 
-pub(crate) fn encode_update_key<F: Family>(
-    raw_key: &[u8],
-    location: Location<F>,
-) -> Result<Key, QmdbError> {
-    let encoded = encode_ordered_key_bytes(raw_key);
-    let payload_len = encoded.len() + UPDATE_VERSION_LEN;
+/// Length of `raw_key`'s update-row payload, or an error if it does not fit after the update
+/// prefix.
+pub(crate) fn update_key_payload_len(raw_key: &[u8]) -> Result<usize, QmdbError> {
+    let payload_len = ordered_key_encoded_len(raw_key) + UPDATE_VERSION_LEN;
     let max = UPDATE_PREFIX.max_payload_len();
     if payload_len > max {
         return Err(QmdbError::SortableKeyTooLarge {
@@ -212,6 +210,15 @@ pub(crate) fn encode_update_key<F: Family>(
             max,
         });
     }
+    Ok(payload_len)
+}
+
+pub(crate) fn encode_update_key<F: Family>(
+    raw_key: &[u8],
+    location: Location<F>,
+) -> Result<Key, QmdbError> {
+    let payload_len = update_key_payload_len(raw_key)?;
+    let encoded = encode_ordered_key_bytes(raw_key);
     let mut key = KeyMut::with_capacity(UPDATE_PREFIX.len() + payload_len);
     key.extend_from_slice(UPDATE_PREFIX.as_bytes());
     key.extend_from_slice(&encoded);

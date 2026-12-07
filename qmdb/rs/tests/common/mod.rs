@@ -140,6 +140,7 @@ pub fn immutable_variable_config<C>(
 }
 
 /// Spawns a local simulator and returns a client for it.
+#[allow(dead_code)]
 pub async fn local_store_client() -> StoreClient {
     let (_task, url) = exoware_simulator::open_temp()
         .await
@@ -330,6 +331,8 @@ pub struct CountingQuery {
     /// Store requests of each kind.
     pub calls: std::sync::Mutex<StoreCalls>,
     overlap: std::sync::Mutex<Option<OverlapGate>>,
+    /// Wait before answering each query.
+    pub delay: std::sync::Mutex<std::time::Duration>,
 }
 
 /// Store requests served by a [`CountingQuery`], by kind.
@@ -343,6 +346,15 @@ pub struct StoreCalls {
 }
 
 impl CountingQuery {
+    async fn apply_delay(&self) {
+        let delay = *self.delay.lock().unwrap();
+
+        // A zero sleep still waits for a timer tick.
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     /// Record a scan that starts at `start`. Returns the update-row counter when it scans the
     /// update index.
     fn record_scan(&self, start: &[u8]) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
@@ -452,6 +464,7 @@ impl exoware_server::Query for CountingQuery {
         key: bytes::Bytes,
     ) -> Result<exoware_server::QueryResult<Option<bytes::Bytes>>, String> {
         self.calls.lock().unwrap().get += 1;
+        self.apply_delay().await;
         exoware_server::Query::get(self.store.as_ref(), key).await
     }
 
@@ -461,6 +474,7 @@ impl exoware_server::Query for CountingQuery {
     ) -> Result<exoware_server::QueryResult<Vec<(bytes::Bytes, Option<bytes::Bytes>)>>, String>
     {
         self.calls.lock().unwrap().get_many += 1;
+        self.apply_delay().await;
         if let Some(barrier) = self.overlap_barrier(true, None) {
             barrier.wait().await;
         }
@@ -475,6 +489,7 @@ impl exoware_server::Query for CountingQuery {
         forward: bool,
     ) -> Result<exoware_server::RangeScanResult<Self::RangeScan>, String> {
         self.calls.lock().unwrap().range += 1;
+        self.apply_delay().await;
         if let Some(barrier) = self.overlap_barrier(false, start.first().copied()) {
             barrier.wait().await;
         }
@@ -496,6 +511,7 @@ impl exoware_server::Query for CountingQuery {
         ranges: Vec<exoware_server::ScanRange>,
     ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
         self.calls.lock().unwrap().range_many += 1;
+        self.apply_delay().await;
         let update_rows = ranges
             .iter()
             .map(|range| self.record_scan(&range.start))
@@ -548,6 +564,7 @@ pub async fn counting_store() -> (
         update_rows: Default::default(),
         calls: Default::default(),
         overlap: Default::default(),
+        delay: Default::default(),
     });
     let (store_server, store_url) = spawn_connect_service(exoware_server::connect_stack(
         exoware_server::AppState::new(store),

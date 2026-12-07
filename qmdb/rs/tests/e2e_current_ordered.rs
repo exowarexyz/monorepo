@@ -1194,24 +1194,28 @@ async fn test_ordered_current_proofs_store_calls() {
     let key = |index: usize| format!("k-{index:08}").into_bytes();
     let present = [key(7), key(150), key(290)];
     let missing = b"k-00000150x".to_vec();
-    let calls = |get, get_many, range| common::StoreCalls {
-        get,
+    let calls = |get_many, range, range_many| common::StoreCalls {
+        get: 0,
         get_many,
         range,
-        ..Default::default()
+        range_many,
     };
-    // The first proof loads the tip; later ones read only their own rows and nodes
+
+    // The first proof loads the tip and reads its tail chunks with one RangeMany. Later proofs read
+    // only their own rows and nodes.
     assert_eq!(
         store_calls(&query, client.get_proof(tip, &key(7), None)).await,
-        calls(0, 2, 3),
+        calls(2, 2, 1),
     );
     assert_eq!(
         store_calls(&query, client.get_proof(tip, &key(7), None)).await,
-        calls(0, 1, 2),
+        calls(1, 2, 0),
     );
+
+    // One RangeMany locates every key, and another reads the one grafted node these proofs need.
     assert_eq!(
         store_calls(&query, client.get_many_proofs(tip, &present, None)).await,
-        calls(0, 3, 6),
+        calls(3, 2, 2),
     );
     assert_eq!(
         store_calls(
@@ -1219,11 +1223,11 @@ async fn test_ordered_current_proofs_store_calls() {
             client.get_many_proofs(tip, std::slice::from_ref(&missing), None),
         )
         .await,
-        calls(0, 1, 3),
+        calls(1, 2, 1),
     );
     assert_eq!(
         store_calls(&query, client.get_range_proof(tip, key(10), None, 5, None)).await,
-        calls(0, 5, 6),
+        calls(5, 6, 0),
     );
     assert_eq!(
         store_calls(
@@ -1231,7 +1235,7 @@ async fn test_ordered_current_proofs_store_calls() {
             client.current_operation_range_proof(tip, tip - 4, 4, None),
         )
         .await,
-        calls(0, 1, 2),
+        calls(1, 1, 1),
     );
 
     // Requests proving several keys load a cold tip once
@@ -1241,7 +1245,7 @@ async fn test_ordered_current_proofs_store_calls() {
             new_client().await.get_many_proofs(tip, &present, None)
         )
         .await,
-        calls(0, 4, 7),
+        calls(4, 2, 3),
     );
     assert_eq!(
         store_calls(
@@ -1251,7 +1255,60 @@ async fn test_ordered_current_proofs_store_calls() {
                 .get_range_proof(tip, key(10), None, 5, None),
         )
         .await,
-        calls(0, 6, 7),
+        calls(6, 6, 1),
+    );
+    for server in servers {
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_ordered_range_proof_reads_its_chunks_in_one_request() {
+    let (query, store_client, servers) = common::counting_store().await;
+    let source = build_variable_source_with_write_count::<mmr::Family, N>(
+        "current_ordered_variable_range_chunks_source",
+        2048,
+    )
+    .await;
+    common::commit_publications(&store_client.unprefixed(), &source.publications)
+        .await
+        .unwrap();
+    let client: VariableClient<mmr::Family> = exoware_qmdb::adapter::Ordered::new(
+        store_client.unprefixed(),
+        op_cfg::<mmr::Family>(),
+        key_cfg(),
+    );
+    let tip = source.latest_location;
+
+    // Load the tip first, so the counted reads are the range proof's own.
+    let warm = client
+        .get_proof(tip, &b"k-00000007".to_vec(), None)
+        .await
+        .unwrap();
+    assert_eq!(warm.root, source.root);
+
+    // The range covers the whole log, so its proof needs no nodes. The chunks the tip did not
+    // cache share one RangeMany, beside the scan of the operations.
+    let chunk_bits = (N * 8) as u64;
+    let complete_chunks = (*tip + 1) / chunk_bits;
+    assert!(complete_chunks > 3);
+    query.bitmap_chunks.lock().unwrap().clear();
+    let calls = store_calls(
+        &query,
+        client.current_operation_range_proof(tip, Location::new(0), u32::MAX, None),
+    )
+    .await;
+    assert_eq!(
+        calls,
+        common::StoreCalls {
+            range: 1,
+            range_many: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        *query.bitmap_chunks.lock().unwrap(),
+        (0..complete_chunks).collect()
     );
     for server in servers {
         server.abort();
