@@ -427,6 +427,24 @@ pub fn interleave_ordered_key_fields(fields: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// Visit the bits of the interleaved key in storage order. A field stops
+/// contributing once all its bits have been consumed.
+fn visit_zorder_bits(
+    field_widths: &[u8],
+    bit_planes: usize,
+    mut visit: impl FnMut(usize, usize, usize),
+) {
+    let mut key_bit = 0;
+    for field_bit in 0..bit_planes {
+        for (field, &width) in field_widths.iter().enumerate() {
+            if field_bit < usize::from(width) * 8 {
+                visit(field, field_bit, key_bit);
+                key_bit += 1;
+            }
+        }
+    }
+}
+
 pub fn deinterleave_ordered_key_fields(
     interleaved: &[u8],
     field_widths: &[u8],
@@ -447,16 +465,13 @@ pub fn deinterleave_ordered_key_fields(
         .iter()
         .map(|width| vec![0u8; usize::from(*width)])
         .collect::<Vec<_>>();
-    let mut in_bit = 0usize;
-    for bit_idx in 0..max_bits {
-        for field in &mut out {
-            if bit_idx < field.len() * 8 {
-                let bit = read_bit_be(interleaved, in_bit);
-                write_bit_be(field, bit_idx, bit);
-                in_bit += 1;
-            }
-        }
-    }
+    visit_zorder_bits(field_widths, max_bits, |field, field_bit, key_bit| {
+        write_bit_be(
+            &mut out[field],
+            field_bit,
+            read_bit_be(interleaved, key_bit),
+        );
+    });
     Some(out)
 }
 
@@ -483,9 +498,14 @@ pub fn extract_zorder_key_field(
         .map(|width| usize::from(*width))
         .sum::<usize>();
     let interleaved = extract_key_bytes(key, bit_offset, total_width)?;
-    let fields = deinterleave_ordered_key_fields(&interleaved, field_widths)?;
-    let bytes = fields.get(field_position)?;
-    decode_ordered_key_field_bytes(bytes, kind)
+    let width = usize::from(*field_widths.get(field_position)?);
+    let mut bytes = vec![0; width];
+    visit_zorder_bits(field_widths, width * 8, |field, field_bit, key_bit| {
+        if field == field_position {
+            write_bit_be(&mut bytes, field_bit, read_bit_be(&interleaved, key_bit));
+        }
+    });
+    decode_ordered_key_field_bytes(&bytes, kind)
 }
 
 fn extract_key_bytes(key: &Key, bit_offset: usize, width: usize) -> Option<Cow<'_, [u8]>> {
@@ -941,6 +961,30 @@ mod tests {
         let decoded =
             deinterleave_ordered_key_fields(&interleaved, &[4, 2, 1]).expect("deinterleave");
         assert_eq!(decoded, fields);
+    }
+
+    #[test]
+    fn zorder_decoders_agree_when_shorter_fields_end() {
+        let widths = [1, 0, 2];
+        // 0xa5 and 0x3c alternate bits for two bytes, then 0x96 stands alone.
+        let packed = [0x8d, 0x72, 0x96];
+        let fields = deinterleave_ordered_key_fields(&packed, &widths).unwrap();
+        assert_eq!(fields, [vec![0xa5], vec![], vec![0x3c, 0x96]]);
+
+        // The same packed bytes starting three bits into a key.
+        let key = Key::from_static(&[0x11, 0xae, 0x52, 0xc0]);
+        for (position, (&width, expected)) in widths.iter().zip(fields).enumerate() {
+            assert_eq!(
+                extract_zorder_key_field(
+                    &key,
+                    3,
+                    position,
+                    &widths,
+                    KvFieldKind::FixedSizeBinary(width)
+                ),
+                Some(KvReducedValue::FixedSizeBinary(expected.into()))
+            );
+        }
     }
 
     #[test]
