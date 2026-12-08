@@ -16,7 +16,7 @@ use axum::{
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use datafusion::{
-    arrow::datatypes::DataType,
+    arrow::{array::Int64Array, datatypes::DataType},
     physical_plan::{collect, execution_plan::reset_plan_states, ExecutionPlan},
 };
 use exoware_sdk::{transport::set_tcp_nodelay, StoreClient};
@@ -618,8 +618,79 @@ impl Fixture {
     }
 }
 
+fn in_list_intersection(c: &mut Criterion, fixture: &Fixture) {
+    let mut group = c.benchmark_group("in_list_intersection");
+    for (kind, table) in [("text", "text_orders"), ("int64", "orders")] {
+        let literals = |ids: &[i64]| {
+            ids.iter()
+                .map(|i| match kind {
+                    "text" => format!("'order{i:05}'"),
+                    _ => i.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let mut bench =
+            |left: &[i64], right: &[i64], adjacent: bool, expected: std::ops::Range<i64>| {
+                // DataFusion folds the adjacent lists before they reach the provider.
+                let (layout, middle) = if adjacent {
+                    ("adjacent", "")
+                } else {
+                    ("intervening", " AND amount_cents > 1")
+                };
+                let id = BenchmarkId::new(
+                    format!("{kind}_{layout}"),
+                    format!("{}x{}", left.len(), right.len()),
+                );
+                let sql = format!(
+                    "SELECT amount_cents FROM {table} WHERE id IN ({}){middle} AND id IN ({})",
+                    literals(left),
+                    literals(right)
+                );
+                let expected = expected.map(|i| i * 10).collect::<Vec<_>>();
+                group.bench_function(id, |b| {
+                    let query = || {
+                        let plan = fixture.plan(&sql);
+                        fixture
+                            .runtime
+                            .block_on(collect(plan, fixture.ctx.datafusion().task_ctx()))
+                            .unwrap()
+                    };
+                    let mut amounts = Vec::new();
+                    for batch in query() {
+                        let column = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap();
+                        amounts.extend_from_slice(column.values());
+                    }
+                    amounts.sort_unstable();
+                    assert_eq!(amounts, expected);
+                    b.iter(query);
+                });
+            };
+
+        for size in [16, 128, 512, 1024, 4096] {
+            let left: Vec<_> = (0..size).collect();
+            let right: Vec<_> = (size / 2..size + size / 2).rev().collect();
+            bench(&left, &right, false, size / 2..size);
+            if size == 4096 {
+                bench(&left, &right, true, size / 2..size);
+            }
+        }
+
+        // Four matches at the start of the long list favor early exits in a linear scan.
+        let long: Vec<_> = (1..=4096).collect();
+        let short = &long[..4];
+        bench(short, &long, false, 1..5);
+        bench(&long, short, false, 1..5);
+    }
+}
+
 fn read_path_perf(c: &mut Criterion) {
     let fixture = Fixture::new();
+    in_list_intersection(c, &fixture);
     let points = (0..257)
         .map(|i| (i * 20).to_string())
         .collect::<Vec<_>>()
