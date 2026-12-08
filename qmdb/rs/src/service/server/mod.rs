@@ -20,7 +20,7 @@ mod unordered;
 use crate::QmdbError;
 use connectrpc::{ConnectError, ConnectRpcService, Limits};
 use current_operation::{CurrentOperationReader, CurrentOperationServer};
-use exoware_sdk::ClientError;
+use exoware_sdk::{limits::MAX_REQUEST_MESSAGE_BYTES, ClientError};
 pub use immutable::immutable_operation_log_stack;
 use key_lookup::{KeyLookupReader, KeyLookupServer};
 use key_range::{KeyRangeReader, KeyRangeServer};
@@ -29,7 +29,8 @@ use operation_log::{OperationLogReader, OperationLogServer};
 pub use ordered::{ordered_operation_log_stack, ordered_stack};
 pub use unordered::{unordered_operation_log_stack, unordered_stack};
 
-const MAX_CONNECTRPC_BODY_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum ConnectRPC request body and unary response size (256 MiB).
+pub(super) const MAX_CONNECTRPC_BODY_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 
 fn connect_limits() -> Limits {
     Limits::default()
@@ -158,5 +159,11 @@ mod tests {
             "type.googleapis.com/example.RawDetail"
         );
         assert_eq!(decoded.other_details[0].value.as_ref(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn response_too_large_maps_to_resource_exhausted() {
+        let converted = qmdb_error_to_connect(crate::error::response_too_large(10, 5));
+        assert_eq!(converted.code, ErrorCode::ResourceExhausted);
     }
 }

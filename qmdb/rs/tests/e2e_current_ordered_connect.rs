@@ -2097,12 +2097,13 @@ async fn test_ordered_connect_supports_multi_mib_operations() {
     assert_eq!(proof.location, expected_a.0);
     assert_eq!(proof.operation, expected_a.1);
 
-    // Request 2 contiguous operations so the Store range stream path runs.
-    assert_eq!(expected_b.0, expected_a.0 + 1);
+    // Inserting large-b updates predecessor large-a's next_key, so large-b sits
+    // immediately before large-a. Request both so the Store range stream path runs.
+    assert_eq!(expected_a.0, expected_b.0 + 1);
     let range = connect_client
-        .operation_range(source.latest_location, expected_a.0, 2, None, &source.root)
+        .operation_range(source.latest_location, expected_b.0, 2, None, &source.root)
         .await
         .expect("operation range for large values over connect");
-    assert_eq!(range.operations, vec![expected_a.1, expected_b.1]);
+    assert_eq!(range.operations, vec![expected_b.1, expected_a.1]);
     qmdb_server.abort();
 }

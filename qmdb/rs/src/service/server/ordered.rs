@@ -68,17 +68,25 @@ where
         watermark: PublishedWatermark<F>,
         start_location: Location<F>,
         max_locations: u32,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<OperationRangeCheckpoint<Self::Digest, F>, QmdbError>> + Send
     {
-        Self::operation_range_checkpoint_at(self, watermark, start_location, max_locations)
+        Self::operation_range_checkpoint_at(
+            self,
+            watermark,
+            start_location,
+            max_locations,
+            max_response_bytes,
+        )
     }
 
     fn multi_proof_at(
         &self,
         watermark: PublishedWatermark<F>,
         operations: MultiProofOperations<'_, F>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<RawBatchMultiProof<Self::Digest, F>, QmdbError>> + Send {
-        Self::multi_proof_at(self, watermark, operations)
+        Self::multi_proof_at(self, watermark, operations, max_response_bytes)
     }
 }
 
@@ -101,18 +109,20 @@ where
         start_location: Location<F>,
         max_locations: u32,
         min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<
         Output = Result<
             CurrentOperationRangeProofResult<Self::Digest, Self::Operation, N, F>,
             QmdbError,
         >,
     > + Send {
-        Self::current_operation_range_raw(
+        Self::current_operation_range_raw_bounded(
             self,
             watermark,
             start_location,
             max_locations,
             min_sequence_number,
+            max_response_bytes,
         )
     }
 }
@@ -148,8 +158,9 @@ where
         tip: Location<F>,
         keys: &[K],
         min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<Vec<Self::Lookup>, QmdbError>> + Send {
-        Self::get_many_raw(self, tip, keys, min_sequence_number)
+        Self::get_many_raw_bounded(self, tip, keys, min_sequence_number, max_response_bytes)
     }
 }
 
@@ -176,9 +187,18 @@ where
         end_key: Option<K>,
         limit: u32,
         min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<RawKeyRangeProof<H::Digest, K, V, N, F, E>, QmdbError>> + Send
     {
-        Self::get_range_raw(self, tip, start_key, end_key, limit, min_sequence_number)
+        Self::get_range_raw_bounded(
+            self,
+            tip,
+            start_key,
+            end_key,
+            limit,
+            min_sequence_number,
+            max_response_bytes,
+        )
     }
 }
 

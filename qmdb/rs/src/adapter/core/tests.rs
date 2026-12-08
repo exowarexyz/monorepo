@@ -16,6 +16,26 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, Semaphore};
 
+#[test]
+fn response_budget_enforces_limit_and_saturates() {
+    let budget = ResponseBudget::new(10);
+    budget.charge(4).unwrap();
+    budget.charge(6).unwrap();
+    let err = budget.charge(1).unwrap_err();
+    assert!(matches!(
+        err,
+        QmdbError::Client(error) if error.rpc_code() == Some(connectrpc::ErrorCode::ResourceExhausted)
+    ));
+
+    let saturated = ResponseBudget::new(10);
+    saturated.charge(5).unwrap();
+    let err = saturated.charge(usize::MAX).unwrap_err();
+    assert!(matches!(
+        err,
+        QmdbError::Client(error) if error.rpc_code() == Some(connectrpc::ErrorCode::ResourceExhausted)
+    ));
+}
+
 #[derive(Clone)]
 struct CountRequests {
     calls: Arc<AtomicUsize>,

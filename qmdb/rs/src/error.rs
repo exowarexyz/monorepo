@@ -37,6 +37,13 @@ pub(crate) fn error_key<K: AsRef<[u8]> + ?Sized>(key: &K) -> Vec<u8> {
     key.as_ref().to_vec()
 }
 
+pub(crate) fn response_too_large(bytes: usize, max: usize) -> QmdbError {
+    ClientError::Rpc(Box::new(ConnectError::resource_exhausted(format!(
+        "qmdb response exceeds byte limit ({bytes} > {max})"
+    ))))
+    .into()
+}
+
 /// Which proof shape failed verification. Carried on
 /// [`QmdbError::ProofVerification`] so callers and tests can discriminate
 /// without string matching on the error message.

@@ -57,17 +57,25 @@ where
         watermark: PublishedWatermark<F>,
         start_location: Location<F>,
         max_locations: u32,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<OperationRangeCheckpoint<Self::Digest, F>, QmdbError>> + Send
     {
-        Self::operation_range_checkpoint_at(self, watermark, start_location, max_locations)
+        Self::operation_range_checkpoint_at(
+            self,
+            watermark,
+            start_location,
+            max_locations,
+            max_response_bytes,
+        )
     }
 
     fn multi_proof_at(
         &self,
         watermark: PublishedWatermark<F>,
         operations: MultiProofOperations<'_, F>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<RawBatchMultiProof<Self::Digest, F>, QmdbError>> + Send {
-        Self::multi_proof_at(self, watermark, operations)
+        Self::multi_proof_at(self, watermark, operations, max_response_bytes)
     }
 }
 

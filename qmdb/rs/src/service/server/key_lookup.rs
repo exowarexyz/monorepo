@@ -1,7 +1,7 @@
 //! `qmdb.v1.KeyLookupService`: current-state proofs for explicit keys.
 
 pub(crate) use super::encode::LookupResult;
-use super::{encode, qmdb_error_to_connect};
+use super::{encode, qmdb_error_to_connect, MAX_CONNECTRPC_BODY_BYTES};
 use crate::{
     proof::RawKeyValueProof,
     service::proto::qmdb::v1::{
@@ -13,6 +13,9 @@ use commonware_codec::{Copying, Decode, Encode, Read};
 use commonware_storage::merkle::{Graftable, Location};
 use connectrpc::{ConnectError, PreEncoded, RequestContext as Context, ServiceRequest};
 use std::{future::Future, sync::Arc};
+
+/// Maximum keys in one `GetManyRequest`, matching `proto/qmdb/v1/key_lookup.proto`.
+const MAX_GET_MANY_KEYS: usize = 1024;
 
 /// Read capabilities needed by [`KeyLookupServer`].
 pub(crate) trait KeyLookupReader<const N: usize>: Send + Sync + 'static {
@@ -41,6 +44,7 @@ pub(crate) trait KeyLookupReader<const N: usize>: Send + Sync + 'static {
         tip: Location<Self::Family>,
         keys: &[Self::Key],
         min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<Vec<Self::Lookup>, QmdbError>> + Send;
 }
 
@@ -48,6 +52,7 @@ pub(crate) trait KeyLookupReader<const N: usize>: Send + Sync + 'static {
 pub(crate) struct KeyLookupServer<R: KeyLookupReader<N>, const N: usize> {
     reader: Arc<R>,
     key_cfg: Arc<<R::Key as Read>::Cfg>,
+    max_response_bytes: usize,
 }
 
 impl<R: KeyLookupReader<N>, const N: usize> Clone for KeyLookupServer<R, N> {
@@ -55,6 +60,7 @@ impl<R: KeyLookupReader<N>, const N: usize> Clone for KeyLookupServer<R, N> {
         Self {
             reader: self.reader.clone(),
             key_cfg: self.key_cfg.clone(),
+            max_response_bytes: self.max_response_bytes,
         }
     }
 }
@@ -64,6 +70,7 @@ impl<R: KeyLookupReader<N>, const N: usize> KeyLookupServer<R, N> {
         Self {
             reader,
             key_cfg: Arc::new(key_cfg),
+            max_response_bytes: MAX_CONNECTRPC_BODY_BYTES,
         }
     }
 }
@@ -81,6 +88,7 @@ impl<R: KeyLookupReader<N>, const N: usize> KeyLookupService for KeyLookupServer
     ) -> impl Future<Output = connectrpc::ServiceResult<PreEncoded<GetResponse>>> + Send {
         let reader = self.reader.clone();
         let key_cfg = self.key_cfg.clone();
+        let max_response_bytes = self.max_response_bytes;
         async move {
             let key = decode_key::<R::Key>(request.key, &key_cfg)?;
             let proof = reader
@@ -91,7 +99,7 @@ impl<R: KeyLookupReader<N>, const N: usize> KeyLookupService for KeyLookupServer
                 )
                 .await
                 .map_err(qmdb_error_to_connect)?;
-            connectrpc::Response::ok(encode::get_response(&proof))
+            connectrpc::Response::ok(encode::get_response(&proof, max_response_bytes)?)
         }
     }
 
@@ -102,7 +110,14 @@ impl<R: KeyLookupReader<N>, const N: usize> KeyLookupService for KeyLookupServer
     ) -> impl Future<Output = connectrpc::ServiceResult<PreEncoded<GetManyResponse>>> + Send {
         let reader = self.reader.clone();
         let key_cfg = self.key_cfg.clone();
+        let max_response_bytes = self.max_response_bytes;
         async move {
+            if request.keys.len() > MAX_GET_MANY_KEYS {
+                return Err(ConnectError::invalid_argument(format!(
+                    "get_many request has {} keys, exceeding limit of {MAX_GET_MANY_KEYS}",
+                    request.keys.len()
+                )));
+            }
             let keys = request
                 .keys
                 .iter()
@@ -113,10 +128,11 @@ impl<R: KeyLookupReader<N>, const N: usize> KeyLookupService for KeyLookupServer
                     Location::new(request.tip),
                     &keys,
                     request.min_sequence_number,
+                    Some(max_response_bytes),
                 )
                 .await
                 .map_err(qmdb_error_to_connect)?;
-            connectrpc::Response::ok(encode::get_many_response(&proofs))
+            connectrpc::Response::ok(encode::get_many_response(&proofs, max_response_bytes)?)
         }
     }
 }
