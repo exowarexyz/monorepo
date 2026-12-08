@@ -1765,28 +1765,38 @@ async fn run_range_many_samples(
     Ok(())
 }
 
-/// Retry the whole request after a transient failure, including a stalled frame.
+/// A RangeMany or ReduceMany phase ran out of budget. The wording opens with the phrase
+/// [`budget_spent_detail`] documents, so the hosted Store's scripts read it as lag.
+fn many_deadline_error(detail: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!("range scan deadline exceeded: phase budget spent, {detail}")
+}
+
+/// Retry the whole request after a transient failure, including a stalled frame, until the
+/// phase runs out of budget.
 async fn poll_many_request<F: Future<Output = Result<(), RangeScanError>>>(
     ctx: &ValidationCtx<'_>,
     label: &str,
     mut request: impl FnMut() -> F,
 ) -> anyhow::Result<()> {
-    poll_until(ctx, label, |_| {
-        let attempt = Box::pin(request());
-        async move {
-            match attempt.await {
-                Ok(()) => PollOutcome::Complete(()),
-                Err(RangeScanError::Transient(err)) => PollOutcome::Pending(err.to_string()),
-                Err(RangeScanError::Permanent(err)) => {
-                    PollOutcome::Permanent(err.context(format!(
-                        "{label} on {} at sequence floor {}",
-                        ctx.query_url, ctx.min_sequence_number
-                    )))
-                }
-            }
+    let context = || {
+        format!(
+            "{label} on {} at sequence floor {}",
+            ctx.query_url, ctx.min_sequence_number
+        )
+    };
+    loop {
+        // Boxed to keep the callers' futures small.
+        let failure = match Box::pin(request()).await {
+            Ok(()) => return Ok(()),
+            Err(RangeScanError::Transient(err)) => err,
+            Err(RangeScanError::Permanent(err)) => return Err(err.context(context())),
+        };
+        tokio::time::sleep(ctx.poll_interval.min(ctx.remaining())).await;
+        if ctx.remaining().is_zero() {
+            let detail = format!("last failure: {failure:#}");
+            return Err(many_deadline_error(detail).context(context()));
         }
-    })
-    .await
+    }
 }
 
 /// Bound each stream open and frame read by both the stall timeout and the phase deadline.
@@ -1794,8 +1804,7 @@ async fn within_page<T>(
     ctx: &ValidationCtx<'_>,
     step: impl Future<Output = Result<T, ClientError>>,
 ) -> Result<T, RangeScanError> {
-    let deadline_error =
-        || RangeScanError::Permanent(anyhow!("validation phase deadline exceeded"));
+    let deadline_error = || RangeScanError::Permanent(many_deadline_error("waiting on a response"));
     let remaining = ctx.remaining();
     if remaining.is_zero() {
         return Err(deadline_error());
@@ -2232,6 +2241,9 @@ mod tests {
             _ctx: RequestContext,
             _request: ServiceRequest<'_, RangeManyRequest>,
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+            if let Self::Delayed { delay } = self {
+                tokio::time::sleep(*delay).await;
+            }
             Err(ConnectError::unimplemented("test harness"))
         }
 
@@ -2430,6 +2442,54 @@ mod tests {
         assert!(
             detail.contains("range page exceeded its 200ms bound"),
             "the stall that spent the budget must still be named: {detail}"
+        );
+    }
+
+    /// Runs one RangeMany lookup against a Store that never answers and returns the failure.
+    async fn stalled_range_many_failure(timings: PhaseTimings) -> String {
+        let keyspace = Keyspace::validation_from_u64_namespace(42, DEFAULT_KEY_LEN).unwrap();
+        let client = spawn_range_harness(RangeHarness::Delayed {
+            delay: Duration::from_secs(30),
+        })
+        .await;
+        let ctx = ValidationCtx::new(&client, "test", 1, timings);
+        let err = run_range_many_samples(&ctx, &[(keyspace.missing_key(0), None)])
+            .await
+            .expect_err("a Store that never answers must fail the phase");
+        format!("{err:#}")
+    }
+
+    /// The budget runs out while a response is awaited.
+    #[tokio::test]
+    async fn range_many_cut_short_by_the_budget_reports_the_deadline_phrase() {
+        let detail = stalled_range_many_failure(PhaseTimings {
+            budget: Duration::from_millis(200),
+            page: Duration::from_secs(1),
+            poll: Duration::from_millis(1),
+        })
+        .await;
+        assert!(
+            detail.contains("range scan deadline exceeded"),
+            "the e2e liveness classifier greps for this phrase: {detail}"
+        );
+    }
+
+    /// The budget runs out in the wait between a stalled attempt and its retry.
+    #[tokio::test]
+    async fn range_many_out_of_retries_reports_the_deadline_phrase() {
+        let detail = stalled_range_many_failure(PhaseTimings {
+            budget: Duration::from_millis(300),
+            page: Duration::from_millis(200),
+            poll: Duration::from_millis(250),
+        })
+        .await;
+        assert!(
+            detail.contains("range scan deadline exceeded"),
+            "the e2e liveness classifier greps for this phrase: {detail}"
+        );
+        assert!(
+            detail.contains("response stalled for 200ms"),
+            "the failure that spent the budget must still be named: {detail}"
         );
     }
 
