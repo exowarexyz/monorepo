@@ -80,8 +80,6 @@ use std::{future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc};
 /// Size limit for Connect request bodies and messages on the SQL service.
 const MAX_CONNECTRPC_BODY_BYTES: usize = 256 * 1024 * 1024;
 
-type SubscribeStream = Pin<Box<dyn Stream<Item = Result<SubscribeResponse, ConnectError>> + Send>>;
-
 /// Table metadata and column access for decoding subscription batches.
 #[derive(Clone)]
 struct TableStream {
@@ -292,7 +290,8 @@ impl Service for SqlConnect {
         &self,
         _ctx: Context,
         request: ServiceRequest<'_, SubscribeRequest>,
-    ) -> impl Future<Output = connectrpc::ServiceResult<SubscribeStream>> + Send {
+    ) -> impl Future<Output = connectrpc::ServiceResult<connectrpc::ServiceStream<SubscribeResponse>>>
+           + Send {
         let server = self.server.clone();
         async move {
             // Enforce the buf.validate lengths declared in stream.proto.
@@ -322,8 +321,9 @@ impl Service for SqlConnect {
                 .await
                 .map_err(|err| client_error_to_connect(&err))?;
 
-            let output = Box::pin(BatchPredicateStream::new(sub, stream, predicate));
-            Ok(connectrpc::Response::stream(output as SubscribeStream))
+            Ok(connectrpc::Response::stream(BatchPredicateStream::new(
+                sub, stream, predicate,
+            )))
         }
     }
 
@@ -486,15 +486,17 @@ impl BatchPredicateStream {
     }
 }
 
-fn subscription_stream(sub: StreamSubscription) -> SubscriptionStream {
-    Box::pin(stream::unfold(Some(sub), |sub| async move {
+fn subscription_stream(
+    sub: StreamSubscription,
+) -> impl Stream<Item = Result<StoreBatch, ConnectError>> + Send {
+    stream::unfold(Some(sub), |sub| async move {
         let mut sub = sub?;
         match sub.next().await {
             Ok(Some(frame)) => Some((Ok(frame), Some(sub))),
             Ok(None) => None,
             Err(err) => Some((Err(client_error_to_connect(&err)), None)),
         }
-    }))
+    })
 }
 
 impl Stream for BatchPredicateStream {

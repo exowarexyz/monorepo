@@ -144,7 +144,7 @@ fn ensure_min_sequence_number(
 fn range_stream<S>(
     result: RangeScanResult<S>,
     batch_size: usize,
-) -> Pin<Box<dyn Stream<Item = Result<RangeFrame, ConnectError>> + Send>>
+) -> impl Stream<Item = Result<RangeFrame, ConnectError>> + Send
 where
     S: RangeScan + 'static,
 {
@@ -153,46 +153,43 @@ where
         sequence_number,
     } = result;
 
-    Box::pin(stream_util::unfold(
-        Some((entries, false)),
-        move |state| async move {
-            let (mut entries, emitted_frame) = state?;
-            let batch = match entries.next_batch(batch_size).await {
-                Ok(batch) => batch,
-                Err(e) => return Some((Err(ConnectError::internal(e)), None)),
-            };
-            let detail = query_detail(sequence_number, batch.extra);
-            if batch.rows.is_empty() {
-                if emitted_frame && detail.extra.is_empty() {
-                    return None;
-                }
-                return Some((
-                    Ok(RangeFrame {
-                        detail: Some(detail).into(),
-                        ..Default::default()
-                    }),
-                    None,
-                ));
+    stream_util::unfold(Some((entries, false)), move |state| async move {
+        let (mut entries, emitted_frame) = state?;
+        let batch = match entries.next_batch(batch_size).await {
+            Ok(batch) => batch,
+            Err(e) => return Some((Err(ConnectError::internal(e)), None)),
+        };
+        let detail = query_detail(sequence_number, batch.extra);
+        if batch.rows.is_empty() {
+            if emitted_frame && detail.extra.is_empty() {
+                return None;
             }
-
-            let mut chunk = Vec::with_capacity(batch.rows.len());
-            for (key, value) in batch.rows {
-                chunk.push(Entry {
-                    key,
-                    value,
-                    ..Default::default()
-                });
-            }
-            Some((
+            return Some((
                 Ok(RangeFrame {
-                    results: chunk,
                     detail: Some(detail).into(),
                     ..Default::default()
                 }),
-                Some((entries, true)),
-            ))
-        },
-    ))
+                None,
+            ));
+        }
+
+        let mut chunk = Vec::with_capacity(batch.rows.len());
+        for (key, value) in batch.rows {
+            chunk.push(Entry {
+                key,
+                value,
+                ..Default::default()
+            });
+        }
+        Some((
+            Ok(RangeFrame {
+                results: chunk,
+                detail: Some(detail).into(),
+                ..Default::default()
+            }),
+            Some((entries, true)),
+        ))
+    })
 }
 
 /// All-in-one single-process composition for a backend that serves every store capability.
@@ -1089,10 +1086,8 @@ where
         }
     }
 
-    fn into_stream(
-        self,
-    ) -> Pin<Box<dyn Stream<Item = Result<SubscribeResponse, ConnectError>> + Send>> {
-        Box::pin(stream_util::unfold(self, |mut state| async move {
+    fn into_stream(self) -> impl Stream<Item = Result<SubscribeResponse, ConnectError>> + Send {
+        stream_util::unfold(self, |mut state| async move {
             loop {
                 if state.replay.is_some() {
                     match state.next_replay_frame().await {
@@ -1113,7 +1108,7 @@ where
                     Err(err) => return Some((state.terminate(err), state)),
                 }
             }
-        }))
+        })
     }
 
     fn terminate(&mut self, err: ConnectError) -> Result<SubscribeResponse, ConnectError> {
@@ -1367,15 +1362,15 @@ pub(crate) type StreamService<L> = ConnectRpcService<StreamServiceServer<StreamC
 pub(crate) type QueryStack<Q, L> = ConnectRpcService<
     Chain<QueryServiceServer<QueryConnect<Q>>, StreamServiceServer<StreamConnect<L>>>,
 >;
-pub type ConnectStack<I, Q, P, R, L> = crate::ingest::service::PutService<
-    I,
+pub type ConnectStack<E> = crate::ingest::service::PutService<
+    E,
     Chain<
-        QueryServiceServer<QueryConnect<Q>>,
+        QueryServiceServer<QueryConnect<E>>,
         Chain<
-            PruneServiceServer<PruneConnect<P>>,
+            PruneServiceServer<PruneConnect<E>>,
             Chain<
-                RetentionServiceServer<RetentionConnect<R>>,
-                StreamServiceServer<StreamConnect<L>>,
+                RetentionServiceServer<RetentionConnect<E>>,
+                StreamServiceServer<StreamConnect<E>>,
             >,
         >,
     >,
@@ -1468,7 +1463,7 @@ where
     .with_compression(connect_compression_registry())
 }
 
-pub fn connect_stack<E>(state: AppState<E>) -> ConnectStack<E, E, E, E, E>
+pub fn connect_stack<E>(state: AppState<E>) -> ConnectStack<E>
 where
     E: StoreEngine,
 {
