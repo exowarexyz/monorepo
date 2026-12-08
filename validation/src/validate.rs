@@ -307,7 +307,7 @@ where
             detail = %last_detail,
             "Validation retry"
         );
-        tokio::time::sleep(ctx.poll_interval).await;
+        tokio::time::sleep(ctx.poll_interval.min(ctx.remaining())).await;
     }
 }
 
@@ -1757,103 +1757,118 @@ async fn run_range_many_samples(
             })
             .collect();
         let label = format!("RangeMany lookup request {request_idx}");
-        poll_until(ctx, &label, |_| {
-            let ranges = &ranges;
-            async move {
-                // Boxed to keep the validation future small.
-                let Some(rows) = Box::pin(range_many_rows(ctx, ranges)).await else {
-                    return PollOutcome::Pending("RangeMany response stalled".to_string());
-                };
-                match rows {
-                    Ok(rows) => match check_range_many_rows(lookups, &rows) {
-                        Ok(()) => PollOutcome::Complete(()),
-                        Err(err) => PollOutcome::Permanent(
-                            err.context(format!("RangeMany lookup mismatch on {}", ctx.query_url)),
-                        ),
-                    },
-                    Err(err) if is_transient_query_error(&err) => {
-                        PollOutcome::Pending(format!("RangeMany transient failure: {err}"))
-                    }
-                    Err(err) => PollOutcome::Permanent(
-                        anyhow!(err)
-                            .context(format!("RangeMany request failed on {}", ctx.query_url)),
-                    ),
-                }
-            }
+        poll_many_request(ctx, &label, || {
+            check_range_many_request(ctx, &ranges, lookups)
         })
         .await?;
     }
     Ok(())
 }
 
-/// `step`'s output, or `None` if it takes longer than the range page timeout. Nothing else
-/// bounds a response that stalls.
-async fn within_page<T>(ctx: &ValidationCtx<'_>, step: impl Future<Output = T>) -> Option<T> {
-    tokio::time::timeout(ctx.page_timeout, step).await.ok()
+/// Retry the whole request after a transient failure, including a stalled frame.
+async fn poll_many_request<F: Future<Output = Result<(), RangeScanError>>>(
+    ctx: &ValidationCtx<'_>,
+    label: &str,
+    mut request: impl FnMut() -> F,
+) -> anyhow::Result<()> {
+    poll_until(ctx, label, |_| {
+        let attempt = Box::pin(request());
+        async move {
+            match attempt.await {
+                Ok(()) => PollOutcome::Complete(()),
+                Err(RangeScanError::Transient(err)) => PollOutcome::Pending(err.to_string()),
+                Err(RangeScanError::Permanent(err)) => {
+                    PollOutcome::Permanent(err.context(format!(
+                        "{label} on {} at sequence floor {}",
+                        ctx.query_url, ctx.min_sequence_number
+                    )))
+                }
+            }
+        }
+    })
+    .await
 }
 
-/// Every range's rows from one RangeMany request, indexed like `ranges`. `None` means that
-/// opening the response, which reads its first frame, or a later frame stalled.
-async fn range_many_rows(
+/// Bound each stream open and frame read by both the stall timeout and the phase deadline.
+async fn within_page<T>(
+    ctx: &ValidationCtx<'_>,
+    step: impl Future<Output = Result<T, ClientError>>,
+) -> Result<T, RangeScanError> {
+    let deadline_error =
+        || RangeScanError::Permanent(anyhow!("validation phase deadline exceeded"));
+    let remaining = ctx.remaining();
+    if remaining.is_zero() {
+        return Err(deadline_error());
+    }
+    let result = tokio::time::timeout(remaining.min(ctx.page_timeout), step).await;
+    if ctx.remaining().is_zero() {
+        return Err(deadline_error());
+    }
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) if is_transient_query_error(&err) => {
+            Err(RangeScanError::Transient(err.into()))
+        }
+        Ok(Err(err)) => Err(RangeScanError::Permanent(err.into())),
+        Err(_) => Err(RangeScanError::Transient(anyhow!(
+            "response stalled for {:?}",
+            ctx.page_timeout
+        ))),
+    }
+}
+
+/// Check each result as it arrives. The SDK checks the range index, row limit and that
+/// every requested range reported before the stream ended.
+async fn check_range_many_request(
     ctx: &ValidationCtx<'_>,
     ranges: &[RangeManyRange],
-) -> Option<Result<Vec<Vec<(Key, Value)>>, ClientError>> {
+    lookups: &[Lookup<'_>],
+) -> Result<(), RangeScanError> {
     let query = ctx.client.query();
     let open = query.range_many_with_min_sequence_number(
         ranges,
         RANGE_MANY_BATCH_SIZE,
         ctx.min_sequence_number,
     );
-    let mut stream = match within_page(ctx, open).await? {
-        Ok(stream) => stream,
-        Err(err) => return Some(Err(err)),
-    };
-    let mut rows = vec![Vec::new(); ranges.len()];
-    loop {
-        match within_page(ctx, stream.next_chunk()).await? {
-            Ok(Some(chunk)) => {
-                for (range, range_rows) in chunk.results {
-                    rows[range].extend(range_rows);
-                }
-            }
-            Ok(None) => return Some(Ok(rows)),
-            Err(err) => return Some(Err(err)),
+    let mut stream = within_page(ctx, open).await?;
+    while let Some(chunk) = within_page(ctx, stream.next_chunk()).await? {
+        for (index, rows) in chunk.results {
+            check_range_many_lookup(&lookups[index], &rows).map_err(RangeScanError::Permanent)?;
         }
     }
+    Ok(())
 }
 
-/// Checks that each lookup's range returned exactly its record, or no row for a missing key.
-fn check_range_many_rows(lookups: &[Lookup<'_>], rows: &[Vec<(Key, Value)>]) -> anyhow::Result<()> {
-    ensure!(
-        rows.len() == lookups.len(),
-        "{} ranges returned for {} requested",
-        rows.len(),
-        lookups.len()
-    );
-    for ((key, record), rows) in lookups.iter().zip(rows) {
-        let key = hex::encode(key);
-        match (record, rows.as_slice()) {
-            (Some(record), [(row_key, value)]) => {
-                ensure!(
-                    *row_key == record.key,
-                    "key {key} returned key {}",
-                    hex::encode(row_key)
-                );
-                ensure!(
-                    value.as_ref() == record.value.as_slice(),
-                    "key {key} returned a different value"
-                );
-            }
-            (Some(_), rows) => bail!(
-                "key {key} returned {} rows, expected its one record",
-                rows.len()
-            ),
-            (None, []) => {}
-            (None, rows) => bail!(
-                "missing key {key} returned {} rows, expected none",
-                rows.len()
-            ),
+/// Check the rows reported for a single lookup.
+fn check_range_many_lookup(
+    (key, record): &Lookup<'_>,
+    rows: &[(Key, Value)],
+) -> anyhow::Result<()> {
+    match (record, rows) {
+        (Some(record), [(row_key, value)]) => {
+            ensure!(
+                *row_key == record.key,
+                "key {} returned key {}",
+                hex::encode(key),
+                hex::encode(row_key)
+            );
+            ensure!(
+                value.as_ref() == record.value.as_slice(),
+                "key {} returned a different value",
+                hex::encode(key)
+            );
         }
+        (Some(_), rows) => bail!(
+            "key {} returned {} rows, expected its one record",
+            hex::encode(key),
+            rows.len()
+        ),
+        (None, []) => {}
+        (None, rows) => bail!(
+            "missing key {} returned {} rows, expected none",
+            hex::encode(key),
+            rows.len()
+        ),
     }
     Ok(())
 }
@@ -1868,6 +1883,17 @@ enum ExpectedCount {
     AtLeast(u64),
 }
 
+impl RangePlan {
+    /// A singleton has exactly one row even on a shared Store.
+    const fn expected_count(&self) -> ExpectedCount {
+        if self.start_idx == self.end_idx {
+            ExpectedCount::Exactly(1)
+        } else {
+            ExpectedCount::AtLeast((self.end_idx - self.start_idx + 1) as u64)
+        }
+    }
+}
+
 /// Counts the rows of every sampled key and range window in ReduceMany requests.
 async fn run_reduce_many_samples(
     ctx: &ValidationCtx<'_>,
@@ -1880,11 +1906,10 @@ async fn run_reduce_many_samples(
         (key.clone(), key.clone(), count)
     });
     let windows = range_plans.iter().map(|plan| {
-        let rows = (plan.end_idx - plan.start_idx + 1) as u64;
         (
             sorted_records[plan.start_idx].key.clone(),
             sorted_records[plan.end_idx].key.clone(),
-            ExpectedCount::AtLeast(rows),
+            plan.expected_count(),
         )
     });
     let checks: Vec<_> = keys.chain(windows).collect();
@@ -1905,61 +1930,31 @@ async fn run_reduce_many_samples(
             .collect();
         let expected: Vec<_> = checks.iter().map(|(_, _, count)| *count).collect();
         let label = format!("ReduceMany count request {request_idx}");
-        poll_until(ctx, &label, |_| {
-            let (params, ranges, expected) = (&params, &ranges, &expected);
-            async move {
-                let Some(results) = Box::pin(reduce_many_results(ctx, params, ranges)).await else {
-                    return PollOutcome::Pending("ReduceMany response stalled".to_string());
-                };
-                match results {
-                    Ok(results) => match check_reduce_many_counts(ranges, expected, &results) {
-                        Ok(()) => PollOutcome::Complete(()),
-                        Err(err) => PollOutcome::Permanent(err.context(format!(
-                            "ReduceMany count mismatch on {} at sequence floor {}",
-                            ctx.query_url, ctx.min_sequence_number
-                        ))),
-                    },
-                    Err(err) if is_transient_query_error(&err) => {
-                        PollOutcome::Pending(format!("ReduceMany transient failure: {err}"))
-                    }
-                    Err(err) => PollOutcome::Permanent(
-                        anyhow!(err)
-                            .context(format!("ReduceMany request failed on {}", ctx.query_url)),
-                    ),
-                }
-            }
+        poll_many_request(ctx, &label, || {
+            check_reduce_many_request(ctx, &params, &ranges, &expected)
         })
         .await?;
     }
     Ok(())
 }
 
-/// Every range's reducer results from one ReduceMany request of scalar reductions, in request
-/// order. `None` means that opening the response, which reads its first frame, or a later
-/// frame stalled.
-async fn reduce_many_results(
+/// Check scalar counts in request order. The SDK checks each result's index and shape.
+async fn check_reduce_many_request(
     ctx: &ValidationCtx<'_>,
     params: &[RangeReduceParams],
     ranges: &[ReduceManyRange],
-) -> Option<Result<Vec<Vec<Option<KvReducedValue>>>, ClientError>> {
+    expected: &[ExpectedCount],
+) -> Result<(), RangeScanError> {
     let query = ctx.client.query();
     let open = query.range_reduce_many_stream_with_min_sequence_number(
         params,
         ranges,
         ctx.min_sequence_number,
     );
-    let mut stream = match within_page(ctx, open).await? {
-        Ok(stream) => stream,
-        Err(err) => return Some(Err(err)),
-    };
-    let mut results = Vec::with_capacity(ranges.len());
-    loop {
-        let frame = match within_page(ctx, stream.next()).await? {
-            Some(Ok(frame)) => frame,
-            Some(Err(err)) => return Some(Err(err)),
-            None => return Some(Ok(results)),
-        };
+    let mut stream = within_page(ctx, open).await?;
+    while let Some(frame) = within_page(ctx, async { stream.next().await.transpose() }).await? {
         for result in frame.view().results.iter() {
+            let index = result.range_index as usize;
             let values = result
                 .results
                 .iter()
@@ -1970,47 +1965,41 @@ async fn reduce_many_results(
                         .map(to_domain_reduced_value_from_view)
                         .transpose()
                 })
-                .collect::<Result<_, _>>();
-            match values {
-                Ok(values) => results.push(values),
-                Err(err) => return Some(Err(ClientError::WireFormat(err))),
-            }
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| RangeScanError::Permanent(ClientError::WireFormat(err).into()))?;
+            check_reduce_many_count(&ranges[index], expected[index], &values)
+                .map_err(RangeScanError::Permanent)?;
         }
     }
+    Ok(())
 }
 
-/// Checks each range's count against what it must report.
-fn check_reduce_many_counts(
-    ranges: &[ReduceManyRange],
-    expected: &[ExpectedCount],
-    results: &[Vec<Option<KvReducedValue>>],
+/// Check the scalar count against the expected cardinality of this range.
+fn check_reduce_many_count(
+    range: &ReduceManyRange,
+    expected: ExpectedCount,
+    values: &[Option<KvReducedValue>],
 ) -> anyhow::Result<()> {
-    ensure!(
-        results.len() == ranges.len(),
-        "{} results returned for {} ranges",
-        results.len(),
-        ranges.len()
-    );
-    for ((range, expected), values) in ranges.iter().zip(expected).zip(results) {
-        let range = format!(
+    let range = || {
+        format!(
             "{}..={}",
             hex::encode(&range.start),
             hex::encode(&range.end)
-        );
-        let count = reduced_count(values)
-            .with_context(|| format!("range {range} returned {values:?}, not a count"))?;
-        match *expected {
-            ExpectedCount::Exactly(want) => {
-                ensure!(
-                    count == want,
-                    "range {range} counted {count} rows, expected {want}"
-                )
-            }
-            ExpectedCount::AtLeast(want) => ensure!(
-                count >= want,
-                "range {range} counted {count} rows, expected at least {want}"
-            ),
-        }
+        )
+    };
+    let count = reduced_count(values)
+        .with_context(|| format!("range {} returned {values:?}, not a count", range()))?;
+    match expected {
+        ExpectedCount::Exactly(want) => ensure!(
+            count == want,
+            "range {} counted {count} rows, expected {want}",
+            range()
+        ),
+        ExpectedCount::AtLeast(want) => ensure!(
+            count >= want,
+            "range {} counted {count} rows, expected at least {want}",
+            range()
+        ),
     }
     Ok(())
 }
@@ -2803,80 +2792,72 @@ mod tests {
     }
 
     #[test]
-    fn range_many_rows_must_be_each_lookups_record_or_nothing() {
+    fn range_many_lookup_checks_hits_and_misses() {
+        let key = Key::from_static(b"a");
         let record = Record {
-            key: Key::from_static(b"a"),
+            key: key.clone(),
             value: b"value".to_vec(),
         };
-        let lookups = [
-            (record.key.clone(), Some(&record)),
-            (Key::from_static(b"b"), None),
-        ];
-        let row = |key: &'static [u8], value: &'static [u8]| {
-            (Key::from_static(key), Value::from_static(value))
-        };
-        let check = |rows: Vec<Vec<(Key, Value)>>| {
-            check_range_many_rows(&lookups, &rows).map_err(|err| err.to_string())
-        };
-
-        assert_eq!(check(vec![vec![row(b"a", b"value")], vec![]]), Ok(()));
-        for (rows, error) in [
-            (
-                vec![vec![row(b"a", b"value")]],
-                "1 ranges returned for 2 requested",
-            ),
-            (
-                vec![vec![], vec![]],
-                "returned 0 rows, expected its one record",
-            ),
-            (vec![vec![row(b"c", b"value")], vec![]], "returned key 63"),
-            (
-                vec![vec![row(b"a", b"other")], vec![]],
-                "returned a different value",
-            ),
-            (
-                vec![vec![row(b"a", b"value")], vec![row(b"b", b"value")]],
-                "missing key 62 returned 1 rows",
-            ),
-        ] {
-            let result = check(rows);
-            assert!(
-                result.as_ref().is_err_and(|err| err.contains(error)),
-                "expected an error containing {error:?}, got {result:?}"
-            );
-        }
+        let hit = (key.clone(), Some(&record));
+        let miss = (Key::from_static(b"b"), None);
+        let rows = [(key.clone(), Value::from_static(b"value"))];
+        assert!(check_range_many_lookup(&hit, &rows).is_ok());
+        assert!(check_range_many_lookup(&miss, &[]).is_ok());
+        assert!(check_range_many_lookup(&hit, &[]).is_err());
+        assert!(check_range_many_lookup(&miss, &rows).is_err());
+        assert!(check_range_many_lookup(&hit, &[(key, Value::from_static(b"other"))]).is_err());
+        assert!(check_range_many_lookup(&hit, &[(miss.0, Value::from_static(b"value"))]).is_err());
     }
 
     #[test]
-    fn reduce_many_counts_must_match_exactly_or_reach_their_floor() {
-        let range = |key: &'static [u8]| ReduceManyRange {
-            start: Key::from_static(key),
-            end: Key::from_static(key),
+    fn reduce_many_sample_windows_require_exact_counts_only_for_single_keys() {
+        let mut plan = RangePlan {
+            start_idx: 3,
+            end_idx: 3,
+            page_size: 1,
+        };
+        let mut range = ReduceManyRange {
+            start: Key::from_static(b"a"),
+            end: Key::from_static(b"a"),
             params_index: 0,
         };
-        let ranges = [range(b"a"), range(b"b")];
-        let expected = [ExpectedCount::Exactly(1), ExpectedCount::AtLeast(2)];
-        let count = |n: u64| vec![Some(KvReducedValue::UInt64(n))];
-        let check = |results: Vec<Vec<Option<KvReducedValue>>>| {
-            check_reduce_many_counts(&ranges, &expected, &results).map_err(|err| err.to_string())
-        };
+        let count = |n| [Some(KvReducedValue::UInt64(n))];
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &count(1)).is_ok());
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &count(2)).is_err());
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &[None]).is_err());
+        range.end = Key::from_static(b"b");
+        plan.end_idx += 1;
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &count(1)).is_err());
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &count(2)).is_ok());
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &count(5)).is_ok());
+    }
 
-        assert_eq!(check(vec![count(1), count(2)]), Ok(()));
-        assert_eq!(check(vec![count(1), count(5)]), Ok(()));
-        for (results, error) in [
-            (vec![count(1)], "1 results returned for 2 ranges"),
-            (vec![count(0), count(2)], "counted 0 rows, expected 1"),
-            (
-                vec![count(1), count(1)],
-                "counted 1 rows, expected at least 2",
-            ),
-            (vec![vec![None], count(2)], "not a count"),
-        ] {
-            let result = check(results);
-            assert!(
-                result.as_ref().is_err_and(|err| err.contains(error)),
-                "expected an error containing {error:?}, got {result:?}"
-            );
-        }
+    #[tokio::test]
+    async fn many_frame_wait_distinguishes_a_stall_from_the_phase_deadline() {
+        let client = build_client(&ClientConfig::new("http://localhost:8080", 1).unwrap()).unwrap();
+        let mut ctx = ValidationCtx::new(
+            &client,
+            "test",
+            1,
+            test_timings(Duration::from_secs(20), Duration::from_millis(5)),
+        );
+        assert!(matches!(
+            within_page::<()>(&ctx, std::future::pending()).await,
+            Err(RangeScanError::Transient(_))
+        ));
+        // A later frame has less phase budget available than its individual timeout.
+        ctx.deadline = Instant::now() + Duration::from_millis(5);
+        ctx.page_timeout = Duration::from_secs(10);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            within_page::<()>(&ctx, std::future::pending()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(RangeScanError::Permanent(_))));
+        assert!(matches!(
+            within_page(&ctx, async { Ok(()) }).await,
+            Err(RangeScanError::Permanent(_))
+        ));
     }
 }

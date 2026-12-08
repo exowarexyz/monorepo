@@ -128,10 +128,6 @@ row whatever its byte budget, so one request can hold that many rows of up to
 backend whose reads wait on storage, since a request of one-row ranges takes
 about its range count divided by this number of reads in a row.
 
-The number bounds reads in flight, not cores. The server polls a request's
-reads from one task, and `RangeScan::next_batch_bounded` says what that means
-for a backend.
-
 ### Reduce memory
 
 The Reduce RPC uses DataFusion aggregation. By default, group state stays in
