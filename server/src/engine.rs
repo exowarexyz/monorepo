@@ -59,6 +59,21 @@ pub trait RangeScan: Send {
         &mut self,
         max_items: usize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
+
+    /// Pull up to `max_items` rows whose keys and values total at most
+    /// `target_bytes`, which can be `usize::MAX`. The first row is always
+    /// returned, however large, because an empty `rows` batch marks EOF.
+    ///
+    /// Defaults to [`Self::next_batch`] so existing implementations keep
+    /// compiling. Backends serving large values should override this to bound
+    /// per-pull memory.
+    fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        _target_bytes: usize,
+    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send {
+        self.next_batch(max_items)
+    }
 }
 
 /// Local sequence frontier visible to this process.

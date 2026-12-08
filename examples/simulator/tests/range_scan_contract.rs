@@ -343,3 +343,43 @@ fn get_many_values_match_their_batch_sequence_during_commits() {
     }
     done.join().expect("writer");
 }
+
+#[test]
+fn range_scan_byte_target_preserves_rows_across_pages() {
+    let dir = tempdir().unwrap();
+    let store = RocksStore::open(dir.path(), None).unwrap();
+    seed_abc(&store); // Each key/value pair is two bytes.
+    for (target, expected) in [
+        (0, vec![1, 1, 1]),
+        (1, vec![1, 1, 1]),
+        (3, vec![1, 1, 1]),
+        (4, vec![2, 1]),
+    ] {
+        let mut cursor =
+            block_on(store.range_scan(Bytes::from_static(b"a"), Bytes::from_static(b"c"), 3, true))
+                .unwrap()
+                .scan;
+        let mut rows = Vec::new();
+        for size in expected {
+            let page = block_on(cursor.next_batch_bounded(100, target)).unwrap();
+            assert_eq!(page.rows.len(), size);
+            rows.extend(page.rows);
+        }
+        assert_eq!(keys(&rows), [b"a", b"b", b"c"]);
+        assert!(block_on(cursor.next_batch_bounded(100, target))
+            .unwrap()
+            .rows
+            .is_empty());
+    }
+
+    // A deferred row from a bounded pull is still delivered if the next call is unbounded.
+    let mut cursor =
+        block_on(store.range_scan(Bytes::from_static(b"a"), Bytes::from_static(b"c"), 3, true))
+            .unwrap()
+            .scan;
+    let first = block_on(cursor.next_batch_bounded(100, 3)).unwrap();
+    assert_eq!(keys(&first.rows), [b"a"]);
+    let rest = block_on(cursor.next_batch(100)).unwrap();
+    assert_eq!(keys(&rest.rows), [b"b", b"c"]);
+    assert!(block_on(cursor.next_batch(100)).unwrap().rows.is_empty());
+}

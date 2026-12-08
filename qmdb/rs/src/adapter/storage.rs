@@ -95,13 +95,23 @@ async fn load_node_rows<F: Family>(
         .map(|&position| encode_node_key(position))
         .collect::<Vec<_>>();
     let refs = keys.iter().collect::<Vec<_>>();
-    let rows = session
-        .get_many(&refs, u32::try_from(keys.len()).unwrap_or(u32::MAX))
-        .await
-        .map_err(|error| crate::error::store_read_error(error, "exoware-qmdb node fetch failed"))?
-        .collect()
-        .await
-        .map_err(|error| crate::error::store_read_error(error, "exoware-qmdb node fetch failed"))?;
+    let mut rows = HashMap::with_capacity(keys.len());
+    for chunk_refs in refs.chunks(exoware_sdk::limits::MAX_GET_MANY_KEYS) {
+        let batch_size = u32::try_from(chunk_refs.len()).unwrap_or(u32::MAX);
+        rows.extend(
+            session
+                .get_many(chunk_refs, batch_size)
+                .await
+                .map_err(|error| {
+                    crate::error::store_read_error(error, "exoware-qmdb node fetch failed")
+                })?
+                .collect()
+                .await
+                .map_err(|error| {
+                    crate::error::store_read_error(error, "exoware-qmdb node fetch failed")
+                })?,
+        );
+    }
     Ok(keys.iter().map(|key| rows.get(key).cloned()).collect())
 }
 
