@@ -63,6 +63,7 @@ where
     L: LookupVerifier,
 {
     pub fn new(transport: T, config: ClientConfig, verifier: L) -> Self {
+        let config = super::super::with_default_response_limits(config);
         Self::from_service_client(KeyLookupServiceClient::new(transport, config), verifier)
     }
 

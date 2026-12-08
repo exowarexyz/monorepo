@@ -122,14 +122,11 @@ fn key_lookup_client(base: &str) -> ConnectClient {
 }
 
 fn op_cfg() -> <BatchOperation as commonware_codec::Read>::Cfg {
-    (
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-    )
+    (key_cfg(), ((0..=MAX_OPERATION_SIZE).into(), ()))
 }
 
 fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+    ((0..=exoware_sdk::limits::MAX_KEY_LEN).into(), ())
 }
 
 /// One tip of the source database. `publications` extend the uploaded log from the previous tip
@@ -177,15 +174,8 @@ async fn build_source_tips(
         cw_tokio::Runner::default().start(|context| async move {
             use commonware_runtime::{buffer::paged::CacheRef, Supervisor as _};
             let page_cache = CacheRef::new(NZU16!(64), NZUsize!(8));
-            let cfg = common::current_variable_config(
-                partition_prefix,
-                page_cache,
-                (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                ),
-                NZU64!(8),
-            );
+            let cfg =
+                common::current_variable_config(partition_prefix, page_cache, op_cfg(), NZU64!(8));
             let mut db: Db = Db::init(context.child(partition_prefix), cfg, None)
                 .await
                 .expect("init");
@@ -2076,11 +2066,15 @@ async fn test_ordered_connect_client_rejects_get_range_page_shorter_than_limit()
 #[tokio::test]
 async fn test_ordered_connect_supports_multi_mib_operations() {
     // Exceeds 64 KiB and ConnectRPC's 4 MiB default response message limit.
-    let large_value = vec![0x5Au8; 5 * 1024 * 1024];
+    let large_a = vec![0x5Au8; 5 * 1024 * 1024];
+    let large_b = vec![0xA5u8; 5 * 1024 * 1024];
     let store_client = common::local_store_client().await;
     let source = build_source_batch_with_writes(
         "current_ordered_variable_mmr_large_op_source",
-        &[(b"large".to_vec(), large_value.clone())],
+        &[
+            (b"large-a".to_vec(), large_a),
+            (b"large-b".to_vec(), large_b),
+        ],
     )
     .await;
     commit_upload(&store_client, &source).await;
@@ -2091,21 +2085,24 @@ async fn test_ordered_connect_supports_multi_mib_operations() {
     let proof = connect_client
         .get(
             source.latest_location,
-            &b"large".to_vec(),
+            &b"large-a".to_vec(),
             None,
             &source.root,
         )
         .await
         .expect("get large value over connect");
-    let expected = latest_operation_for_key(&source.operations, b"large");
+    let expected_a = latest_operation_for_key(&source.operations, b"large-a");
+    let expected_b = latest_operation_for_key(&source.operations, b"large-b");
     assert_eq!(proof.root, source.root);
-    assert_eq!(proof.location, expected.0);
-    assert_eq!(proof.operation, expected.1);
+    assert_eq!(proof.location, expected_a.0);
+    assert_eq!(proof.operation, expected_a.1);
 
+    // Request 2 contiguous operations so the Store range stream path runs.
+    assert_eq!(expected_b.0, expected_a.0 + 1);
     let range = connect_client
-        .operation_range(source.latest_location, expected.0, 1, None, &source.root)
+        .operation_range(source.latest_location, expected_a.0, 2, None, &source.root)
         .await
-        .expect("operation range for large value over connect");
-    assert_eq!(range.operations, vec![expected.1]);
+        .expect("operation range for large values over connect");
+    assert_eq!(range.operations, vec![expected_a.1, expected_b.1]);
     qmdb_server.abort();
 }

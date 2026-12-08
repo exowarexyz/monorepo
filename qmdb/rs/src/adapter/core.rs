@@ -304,8 +304,8 @@ pub(crate) async fn load_operation_bytes_at<F: Family>(
 }
 
 /// Most operation rows one Store response frame holds. At `MAX_VALUE_LEN` (32 MiB) per operation,
-/// 8 rows fit within half of `MAX_RESPONSE_MESSAGE_BYTES` (512 MiB).
-const OPERATION_FRAME_ROWS: usize = 8;
+/// 8 rows are about 256 MiB, well under `MAX_RESPONSE_MESSAGE_BYTES` (512 MiB).
+pub(crate) const OPERATION_FRAME_ROWS: usize = 8;
 
 #[boxed]
 pub(crate) async fn load_operation_bytes_range<F: Family>(
