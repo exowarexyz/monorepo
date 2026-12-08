@@ -107,7 +107,7 @@ where
         view: notarization.view().get(),
         parent: notarization.proposal.parent.get(),
         payload: notarization.proposal.payload.as_ref().to_vec(),
-        certificate: notarization.certificate.encode().to_vec(),
+        certificate: Vec::from(notarization.certificate.encode()),
         header,
     })
 }
@@ -130,7 +130,7 @@ where
         view: finalization.view().get(),
         parent: finalization.proposal.parent.get(),
         payload: finalization.proposal.payload.as_ref().to_vec(),
-        certificate: finalization.certificate.encode().to_vec(),
+        certificate: Vec::from(finalization.certificate.encode()),
         header,
     })
 }

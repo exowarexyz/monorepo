@@ -131,6 +131,17 @@ retried. Store and session reads and writes take Connect call options as their
 last argument, where a `timeoutMs` or abort `signal` spans every attempt and
 backoff. An aborted call rejects with an `HttpError` whose `status` is 499.
 
+Other calls retry `aborted`, `unavailable`, and `resource_exhausted` errors,
+including those mapped from an HTTP status such as 503, and wait as long as the
+server's `RetryInfo` asks, up to `maxBackoffMs`. Range, GetMany, RangeMany,
+Reduce, and ReduceMany also retry such an error when it arrives before their
+first frame. To do this they
+wait for that frame before returning, so Connect's `onHeader` callback runs only
+then. Errors after the first frame, and errors inside a Subscribe stream, go to
+the caller, so a retry never repeats results the caller has seen. Network
+failures are not retried. Each retry sends the server only the time left on the
+call's timeout.
+
 ## Status
 
 `@exowarexyz/sdk` is **ALPHA** software and is not yet recommended for production use.
