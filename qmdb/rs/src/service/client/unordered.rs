@@ -186,7 +186,7 @@ where
     pub fn plaintext(base: &str, op_cfg: <unordered::Operation<F, K, E> as Read>::Cfg) -> Self {
         Self::new(
             PreferZstdHttpClient::plaintext(),
-            ClientConfig::new(base.parse().expect("qmdb uri")),
+            super::plaintext_client_config(base),
             op_cfg,
         )
     }

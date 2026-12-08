@@ -303,6 +303,10 @@ pub(crate) async fn load_operation_bytes_at<F: Family>(
     Ok(bytes.to_vec())
 }
 
+/// Most operation rows one Store response frame holds. At `MAX_VALUE_LEN` (32 MiB) per operation,
+/// 8 rows fit within half of `MAX_RESPONSE_MESSAGE_BYTES` (512 MiB).
+const OPERATION_FRAME_ROWS: usize = 8;
+
 #[boxed]
 pub(crate) async fn load_operation_bytes_range<F: Family>(
     session: &ReadSession,
@@ -314,12 +318,11 @@ pub(crate) async fn load_operation_bytes_range<F: Family>(
     }
     let start = encode_operation_key(start_location);
     let end = encode_operation_key(end_location_exclusive - 1);
+    let count = (*end_location_exclusive - *start_location) as usize;
     let rows = session
-        .range(
-            &start,
-            &end,
-            (*end_location_exclusive - *start_location) as usize,
-        )
+        .range_stream(&start, &end, count, OPERATION_FRAME_ROWS)
+        .await?
+        .collect()
         .await?;
     if rows.len() != (*end_location_exclusive - *start_location) as usize {
         return Err(QmdbError::CorruptData(format!(

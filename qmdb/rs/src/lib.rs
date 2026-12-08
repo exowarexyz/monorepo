@@ -66,8 +66,9 @@ use commonware_cryptography::Digest;
 use commonware_storage::merkle::{Family, Location};
 pub use error::{ProofKind, QmdbError};
 
-/// Maximum encoded operation size for QMDB key and value payloads (u16 length on the wire).
-pub const MAX_OPERATION_SIZE: usize = u16::MAX as usize;
+/// Maximum encoded operation size accepted by the QMDB adapter, matching the Store's
+/// per-value limit ([`exoware_sdk::limits::MAX_VALUE_LEN`]).
+pub const MAX_OPERATION_SIZE: usize = exoware_sdk::limits::MAX_VALUE_LEN;
 
 /// Historical value resolved for one logical key.
 #[derive(Clone, Debug, PartialEq, Eq)]
