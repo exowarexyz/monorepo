@@ -85,6 +85,15 @@ pub trait RangeScan: Send {
     /// RangeMany and ReduceMany rely on the target to bound their memory, so a
     /// backend that cannot see row sizes before reading should still return
     /// small batches.
+    ///
+    /// The server polls a pull on an async worker thread, so a pull must not
+    /// block that thread. RangeMany polls the pulls of several cursors from
+    /// the request's one task, so the work they do inline shares one core. A
+    /// backend whose pulls do long CPU work, or that wants one request to use
+    /// more cores, runs that work in its own tasks or thread pool. The server
+    /// may leave a pull unpolled while a client is slow to read its response,
+    /// so a pull should not hold capacity shared with other requests across an
+    /// await unless it can finish without being polled.
     fn next_batch_bounded(
         &mut self,
         max_items: usize,

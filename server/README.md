@@ -128,6 +128,14 @@ row whatever its byte budget, so one request can hold that many rows of up to
 backend whose reads wait on storage, since a request of one-row ranges takes
 about its range count divided by this number of reads in a row.
 
+The number bounds reads in flight and the rows a response holds, not cores. The
+server polls a request's reads from that request's one task, so the work they
+do without waiting shares one core. A backend whose reads use CPU decides for
+itself whether to run that work in its own tasks or thread pool. The server
+also stops polling reads in flight while a client is slow to read its
+response, so a read should not hold capacity that other requests need unless
+it can finish without being polled.
+
 ### Reduce memory
 
 The Reduce RPC uses DataFusion aggregation. By default, group state stays in
