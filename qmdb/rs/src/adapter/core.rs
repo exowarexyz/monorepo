@@ -19,7 +19,11 @@ use commonware_parallel::Strategy;
 use commonware_storage::merkle::{
     hasher::Hasher as MerkleHasher, mem::Mem, Family, Location, Position,
 };
-use exoware_sdk::{keys::Key, RangeMode, ReadSession};
+use exoware_sdk::{
+    keys::Key,
+    limits::{MAX_RESPONSE_MESSAGE_BYTES, MAX_VALUE_LEN},
+    RangeMode, ReadSession,
+};
 use std::sync::Mutex;
 
 pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
@@ -303,9 +307,9 @@ pub(crate) async fn load_operation_bytes_at<F: Family>(
     Ok(bytes.to_vec())
 }
 
-/// Most operation rows one Store response frame holds. At `MAX_VALUE_LEN` (32 MiB) per operation,
-/// 8 rows are about 256 MiB, well under `MAX_RESPONSE_MESSAGE_BYTES` (512 MiB).
-pub(crate) const OPERATION_FRAME_ROWS: usize = 8;
+/// Most operation rows one Store response frame holds, sizing each frame to about half of
+/// [`MAX_RESPONSE_MESSAGE_BYTES`] at [`MAX_VALUE_LEN`] per operation.
+pub(crate) const OPERATION_FRAME_ROWS: usize = MAX_RESPONSE_MESSAGE_BYTES / 2 / MAX_VALUE_LEN;
 
 #[boxed]
 pub(crate) async fn load_operation_bytes_range<F: Family>(
