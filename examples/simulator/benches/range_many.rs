@@ -15,7 +15,6 @@ const RANGES: u32 = 4_096;
 /// Requests in flight together in the loaded measurement.
 const CONCURRENT: usize = 64;
 
-/// The key at `index`.
 fn key(index: u32) -> Bytes {
     Bytes::from(format!("key-{index:08}"))
 }

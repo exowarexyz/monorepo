@@ -6,8 +6,8 @@
 //! - sampled point lookups
 //! - sampled not-found lookups
 //! - sampled range query correctness
-//! - the sampled lookups through RangeMany, and their counts and the sampled
-//!   ranges' counts through ReduceMany
+//! - the same point and not-found lookups through RangeMany
+//! - row counts of those keys and of the sampled ranges through ReduceMany
 //!
 //! Overlap-ledger appends retry transient failures until the process is
 //! interrupted, so a chaos writer survives temporary outages.
@@ -64,8 +64,8 @@ const DEFAULT_RANGE_PAGE_TIMEOUT_SECS: u64 = 10;
 // sequential, so the validator holds at most this many page reads in flight.
 const RANGE_SUBSECTION_CONCURRENCY: usize = 4;
 
-// Rows per RangeMany frame. Small, so the default samples span several frames.
-const RANGE_MANY_BATCH_SIZE: usize = 16;
+// Rows per RangeMany frame. Small, so even CI's 15 lookups span several frames.
+const RANGE_MANY_BATCH_SIZE: usize = 4;
 
 // Standard validation owns the full write-then-read lifecycle for one run.
 // The overlap ledger modes split that lifecycle across processes so a chaos run
