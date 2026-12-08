@@ -2065,7 +2065,7 @@ async fn test_ordered_connect_client_rejects_get_range_page_shorter_than_limit()
 
 #[tokio::test]
 async fn test_ordered_connect_supports_multi_mib_operations() {
-    // Exceeds 64 KiB and ConnectRPC's 4 MiB default response message limit.
+    // Exceeds ConnectRPC's 4 MiB default response message limit.
     let large_a = vec![0x5Au8; 5 * 1024 * 1024];
     let large_b = vec![0xA5u8; 5 * 1024 * 1024];
     let store_client = common::local_store_client().await;
