@@ -6,6 +6,8 @@
 //! - sampled point lookups
 //! - sampled not-found lookups
 //! - sampled range query correctness
+//! - the sampled lookups through RangeMany, and their counts and the sampled
+//!   ranges' counts through ReduceMany
 //!
 //! Overlap-ledger appends retry transient failures until the process is
 //! interrupted, so a chaos writer survives temporary outages.
@@ -36,7 +38,9 @@ use clap::ValueEnum;
 use exoware_sdk::{
     keys::{next_key, Key, MAX_KEY_LEN},
     kv_codec::KvReducedValue,
-    PrefixedStoreClient, RangeMode, RangeReduceOp, RangeReduceParams, RangeReducerSpec,
+    limits::{MAX_RANGE_MANY_RANGES, MAX_REDUCE_MANY_RANGES},
+    to_domain_reduced_value_from_view, ClientError, PrefixedStoreClient, RangeManyRange, RangeMode,
+    RangeReduceOp, RangeReduceParams, RangeReducerSpec, ReduceManyRange, Value,
 };
 use futures::stream::{self, StreamExt};
 use rand::{rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
@@ -59,6 +63,9 @@ const DEFAULT_RANGE_PAGE_TIMEOUT_SECS: u64 = 10;
 // Subsection checks of one range sample run this many at a time. Samples stay
 // sequential, so the validator holds at most this many page reads in flight.
 const RANGE_SUBSECTION_CONCURRENCY: usize = 4;
+
+// Rows per RangeMany frame. Small, so the default samples span several frames.
+const RANGE_MANY_BATCH_SIZE: usize = 16;
 
 // Standard validation owns the full write-then-read lifecycle for one run.
 // The overlap ledger modes split that lifecycle across processes so a chaos run
@@ -683,6 +690,9 @@ async fn run_standard_validation(
     run_point_samples(&ctx(), &records, &point_indices).await?;
     run_missing_samples(&ctx(), &keyspace, &missing_indices).await?;
     run_range_samples(&ctx(), &sorted_records, &range_plans).await?;
+    let lookups = sampled_lookups(&records, &point_indices, &keyspace, &missing_indices);
+    run_range_many_samples(&ctx(), &lookups).await?;
+    run_reduce_many_samples(&ctx(), &lookups, &sorted_records, &range_plans).await?;
 
     tracing::info!(
         inserted_keys = records.len(),
@@ -1026,15 +1036,7 @@ async fn wait_for_reduce_count_match(
     let last = expected_records
         .last()
         .context("expected_records must not be empty for range reduction match")?;
-    let request = RangeReduceParams {
-        reducers: vec![RangeReducerSpec {
-            op: RangeReduceOp::CountAll,
-            expr: None,
-            filter: None,
-        }],
-        group_by: Vec::new(),
-        filter: None,
-    };
+    let request = count_all_params();
     let expected_count = expected_records.len() as u64;
 
     poll_until(ctx, "range reduce", |attempt| {
@@ -1052,16 +1054,12 @@ async fn wait_for_reduce_count_match(
             .await
         {
             Ok(values) => {
-                let actual = match values.as_slice() {
-                    [Some(KvReducedValue::UInt64(v))] => *v,
-                    [Some(KvReducedValue::Int64(v))] if *v >= 0 => *v as u64,
-                    other => {
-                        return PollOutcome::Permanent(anyhow!(
-                            "unexpected range reduce count response on {}: {:?}",
-                            ctx.query_url,
-                            other
-                        ));
-                    }
+                let Some(actual) = reduced_count(&values) else {
+                    return PollOutcome::Permanent(anyhow!(
+                        "unexpected range reduce count response on {}: {:?}",
+                        ctx.query_url,
+                        values
+                    ));
                 };
                 if actual >= expected_count {
                     tracing::info!(
@@ -1093,6 +1091,29 @@ async fn wait_for_reduce_count_match(
         }
     })
     .await
+}
+
+/// A reduction that counts every row of a range.
+fn count_all_params() -> RangeReduceParams {
+    RangeReduceParams {
+        reducers: vec![RangeReducerSpec {
+            op: RangeReduceOp::CountAll,
+            expr: None,
+            filter: None,
+        }],
+        group_by: Vec::new(),
+        filter: None,
+    }
+}
+
+/// The row count in the results of a [`count_all_params`] reduction, or `None` if they hold
+/// anything else.
+fn reduced_count(values: &[Option<KvReducedValue>]) -> Option<u64> {
+    match values {
+        [Some(KvReducedValue::UInt64(v))] => Some(*v),
+        [Some(KvReducedValue::Int64(v))] => u64::try_from(*v).ok(),
+        _ => None,
+    }
 }
 
 async fn overlap_shutdown_signal() {
@@ -1690,6 +1711,306 @@ async fn run_range_samples(
             ))
         })
         .await?;
+    }
+    Ok(())
+}
+
+/// A sampled key and the record it must return, or `None` for a key no run writes.
+type Lookup<'a> = (Key, Option<&'a Record>);
+
+/// The point and missing-key samples as one list of lookups.
+fn sampled_lookups<'a>(
+    records: &'a [Record],
+    point_indices: &[usize],
+    keyspace: &Keyspace,
+    missing_indices: &[u64],
+) -> Vec<Lookup<'a>> {
+    let inserted = point_indices.iter().map(|&idx| {
+        let record = &records[idx];
+        (record.key.clone(), Some(record))
+    });
+    let missing = missing_indices
+        .iter()
+        .map(|&idx| (keyspace.missing_key(idx), None));
+    inserted.chain(missing).collect()
+}
+
+/// Looks up every sampled key in RangeMany requests of one-row reverse ranges, the way a
+/// client reads many keys at one sequence number.
+async fn run_range_many_samples(
+    ctx: &ValidationCtx<'_>,
+    lookups: &[Lookup<'_>],
+) -> anyhow::Result<()> {
+    tracing::info!(
+        query_url = %ctx.query_url,
+        samples = lookups.len(),
+        "Running RangeMany lookup samples"
+    );
+    for (request_idx, lookups) in lookups.chunks(MAX_RANGE_MANY_RANGES).enumerate() {
+        let ranges: Vec<_> = lookups
+            .iter()
+            .map(|(key, _)| RangeManyRange {
+                start: key.clone(),
+                end: key.clone(),
+                limit: 1,
+                mode: RangeMode::Reverse,
+            })
+            .collect();
+        let label = format!("RangeMany lookup request {request_idx}");
+        poll_until(ctx, &label, |_| {
+            let ranges = &ranges;
+            async move {
+                // Boxed to keep the validation future small.
+                let Some(rows) = Box::pin(range_many_rows(ctx, ranges)).await else {
+                    return PollOutcome::Pending("RangeMany response stalled".to_string());
+                };
+                match rows {
+                    Ok(rows) => match check_range_many_rows(lookups, &rows) {
+                        Ok(()) => PollOutcome::Complete(()),
+                        Err(err) => PollOutcome::Permanent(
+                            err.context(format!("RangeMany lookup mismatch on {}", ctx.query_url)),
+                        ),
+                    },
+                    Err(err) if is_transient_query_error(&err) => {
+                        PollOutcome::Pending(format!("RangeMany transient failure: {err}"))
+                    }
+                    Err(err) => PollOutcome::Permanent(
+                        anyhow!(err)
+                            .context(format!("RangeMany request failed on {}", ctx.query_url)),
+                    ),
+                }
+            }
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// `step`'s output, or `None` if it takes longer than the range page timeout. Nothing else
+/// bounds a response that stalls.
+async fn within_page<T>(ctx: &ValidationCtx<'_>, step: impl Future<Output = T>) -> Option<T> {
+    tokio::time::timeout(ctx.page_timeout, step).await.ok()
+}
+
+/// Every range's rows from one RangeMany request, indexed like `ranges`. `None` means that
+/// opening the response, which reads its first frame, or a later frame stalled.
+async fn range_many_rows(
+    ctx: &ValidationCtx<'_>,
+    ranges: &[RangeManyRange],
+) -> Option<Result<Vec<Vec<(Key, Value)>>, ClientError>> {
+    let query = ctx.client.query();
+    let open = query.range_many_with_min_sequence_number(
+        ranges,
+        RANGE_MANY_BATCH_SIZE,
+        ctx.min_sequence_number,
+    );
+    let mut stream = match within_page(ctx, open).await? {
+        Ok(stream) => stream,
+        Err(err) => return Some(Err(err)),
+    };
+    let mut rows = vec![Vec::new(); ranges.len()];
+    loop {
+        match within_page(ctx, stream.next_chunk()).await? {
+            Ok(Some(chunk)) => {
+                for (range, range_rows) in chunk.results {
+                    rows[range].extend(range_rows);
+                }
+            }
+            Ok(None) => return Some(Ok(rows)),
+            Err(err) => return Some(Err(err)),
+        }
+    }
+}
+
+/// Checks that each lookup's range returned exactly its record, or no row for a missing key.
+fn check_range_many_rows(lookups: &[Lookup<'_>], rows: &[Vec<(Key, Value)>]) -> anyhow::Result<()> {
+    ensure!(
+        rows.len() == lookups.len(),
+        "{} ranges returned for {} requested",
+        rows.len(),
+        lookups.len()
+    );
+    for ((key, record), rows) in lookups.iter().zip(rows) {
+        let key = hex::encode(key);
+        match (record, rows.as_slice()) {
+            (Some(record), [(row_key, value)]) => {
+                ensure!(
+                    *row_key == record.key,
+                    "key {key} returned key {}",
+                    hex::encode(row_key)
+                );
+                ensure!(
+                    value.as_ref() == record.value.as_slice(),
+                    "key {key} returned a different value"
+                );
+            }
+            (Some(_), rows) => bail!(
+                "key {key} returned {} rows, expected its one record",
+                rows.len()
+            ),
+            (None, []) => {}
+            (None, rows) => bail!(
+                "missing key {key} returned {} rows, expected none",
+                rows.len()
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// The row count a ReduceMany range must report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExpectedCount {
+    /// A single key: 1 if this run wrote it, 0 if not.
+    Exactly(u64),
+    /// A sampled window: at least this run's rows in it, since other runs on a shared store
+    /// can add rows.
+    AtLeast(u64),
+}
+
+/// Counts the rows of every sampled key and range window in ReduceMany requests.
+async fn run_reduce_many_samples(
+    ctx: &ValidationCtx<'_>,
+    lookups: &[Lookup<'_>],
+    sorted_records: &[&Record],
+    range_plans: &[RangePlan],
+) -> anyhow::Result<()> {
+    let keys = lookups.iter().map(|(key, record)| {
+        let count = ExpectedCount::Exactly(u64::from(record.is_some()));
+        (key.clone(), key.clone(), count)
+    });
+    let windows = range_plans.iter().map(|plan| {
+        let rows = (plan.end_idx - plan.start_idx + 1) as u64;
+        (
+            sorted_records[plan.start_idx].key.clone(),
+            sorted_records[plan.end_idx].key.clone(),
+            ExpectedCount::AtLeast(rows),
+        )
+    });
+    let checks: Vec<_> = keys.chain(windows).collect();
+    tracing::info!(
+        query_url = %ctx.query_url,
+        samples = checks.len(),
+        "Running ReduceMany count samples"
+    );
+    let params = [count_all_params()];
+    for (request_idx, checks) in checks.chunks(MAX_REDUCE_MANY_RANGES).enumerate() {
+        let ranges: Vec<_> = checks
+            .iter()
+            .map(|(start, end, _)| ReduceManyRange {
+                start: start.clone(),
+                end: end.clone(),
+                params_index: 0,
+            })
+            .collect();
+        let expected: Vec<_> = checks.iter().map(|(_, _, count)| *count).collect();
+        let label = format!("ReduceMany count request {request_idx}");
+        poll_until(ctx, &label, |_| {
+            let (params, ranges, expected) = (&params, &ranges, &expected);
+            async move {
+                let Some(results) = Box::pin(reduce_many_results(ctx, params, ranges)).await else {
+                    return PollOutcome::Pending("ReduceMany response stalled".to_string());
+                };
+                match results {
+                    Ok(results) => match check_reduce_many_counts(ranges, expected, &results) {
+                        Ok(()) => PollOutcome::Complete(()),
+                        Err(err) => PollOutcome::Permanent(err.context(format!(
+                            "ReduceMany count mismatch on {} at sequence floor {}",
+                            ctx.query_url, ctx.min_sequence_number
+                        ))),
+                    },
+                    Err(err) if is_transient_query_error(&err) => {
+                        PollOutcome::Pending(format!("ReduceMany transient failure: {err}"))
+                    }
+                    Err(err) => PollOutcome::Permanent(
+                        anyhow!(err)
+                            .context(format!("ReduceMany request failed on {}", ctx.query_url)),
+                    ),
+                }
+            }
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// Every range's reducer results from one ReduceMany request of scalar reductions, in request
+/// order. `None` means that opening the response, which reads its first frame, or a later
+/// frame stalled.
+async fn reduce_many_results(
+    ctx: &ValidationCtx<'_>,
+    params: &[RangeReduceParams],
+    ranges: &[ReduceManyRange],
+) -> Option<Result<Vec<Vec<Option<KvReducedValue>>>, ClientError>> {
+    let query = ctx.client.query();
+    let open = query.range_reduce_many_stream_with_min_sequence_number(
+        params,
+        ranges,
+        ctx.min_sequence_number,
+    );
+    let mut stream = match within_page(ctx, open).await? {
+        Ok(stream) => stream,
+        Err(err) => return Some(Err(err)),
+    };
+    let mut results = Vec::with_capacity(ranges.len());
+    loop {
+        let frame = match within_page(ctx, stream.next()).await? {
+            Some(Ok(frame)) => frame,
+            Some(Err(err)) => return Some(Err(err)),
+            None => return Some(Ok(results)),
+        };
+        for result in frame.view().results.iter() {
+            let values = result
+                .results
+                .iter()
+                .map(|result| {
+                    result
+                        .value
+                        .as_option()
+                        .map(to_domain_reduced_value_from_view)
+                        .transpose()
+                })
+                .collect::<Result<_, _>>();
+            match values {
+                Ok(values) => results.push(values),
+                Err(err) => return Some(Err(ClientError::WireFormat(err))),
+            }
+        }
+    }
+}
+
+/// Checks each range's count against what it must report.
+fn check_reduce_many_counts(
+    ranges: &[ReduceManyRange],
+    expected: &[ExpectedCount],
+    results: &[Vec<Option<KvReducedValue>>],
+) -> anyhow::Result<()> {
+    ensure!(
+        results.len() == ranges.len(),
+        "{} results returned for {} ranges",
+        results.len(),
+        ranges.len()
+    );
+    for ((range, expected), values) in ranges.iter().zip(expected).zip(results) {
+        let range = format!(
+            "{}..={}",
+            hex::encode(&range.start),
+            hex::encode(&range.end)
+        );
+        let count = reduced_count(values)
+            .with_context(|| format!("range {range} returned {values:?}, not a count"))?;
+        match *expected {
+            ExpectedCount::Exactly(want) => {
+                ensure!(
+                    count == want,
+                    "range {range} counted {count} rows, expected {want}"
+                )
+            }
+            ExpectedCount::AtLeast(want) => ensure!(
+                count >= want,
+                "range {range} counted {count} rows, expected at least {want}"
+            ),
+        }
     }
     Ok(())
 }
@@ -2479,5 +2800,83 @@ mod tests {
         assert!(validate_config(&config).is_err());
         config.namespace = Some(42);
         assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn range_many_rows_must_be_each_lookups_record_or_nothing() {
+        let record = Record {
+            key: Key::from_static(b"a"),
+            value: b"value".to_vec(),
+        };
+        let lookups = [
+            (record.key.clone(), Some(&record)),
+            (Key::from_static(b"b"), None),
+        ];
+        let row = |key: &'static [u8], value: &'static [u8]| {
+            (Key::from_static(key), Value::from_static(value))
+        };
+        let check = |rows: Vec<Vec<(Key, Value)>>| {
+            check_range_many_rows(&lookups, &rows).map_err(|err| err.to_string())
+        };
+
+        assert_eq!(check(vec![vec![row(b"a", b"value")], vec![]]), Ok(()));
+        for (rows, error) in [
+            (
+                vec![vec![row(b"a", b"value")]],
+                "1 ranges returned for 2 requested",
+            ),
+            (
+                vec![vec![], vec![]],
+                "returned 0 rows, expected its one record",
+            ),
+            (vec![vec![row(b"c", b"value")], vec![]], "returned key 63"),
+            (
+                vec![vec![row(b"a", b"other")], vec![]],
+                "returned a different value",
+            ),
+            (
+                vec![vec![row(b"a", b"value")], vec![row(b"b", b"value")]],
+                "missing key 62 returned 1 rows",
+            ),
+        ] {
+            let result = check(rows);
+            assert!(
+                result.as_ref().is_err_and(|err| err.contains(error)),
+                "expected an error containing {error:?}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reduce_many_counts_must_match_exactly_or_reach_their_floor() {
+        let range = |key: &'static [u8]| ReduceManyRange {
+            start: Key::from_static(key),
+            end: Key::from_static(key),
+            params_index: 0,
+        };
+        let ranges = [range(b"a"), range(b"b")];
+        let expected = [ExpectedCount::Exactly(1), ExpectedCount::AtLeast(2)];
+        let count = |n: u64| vec![Some(KvReducedValue::UInt64(n))];
+        let check = |results: Vec<Vec<Option<KvReducedValue>>>| {
+            check_reduce_many_counts(&ranges, &expected, &results).map_err(|err| err.to_string())
+        };
+
+        assert_eq!(check(vec![count(1), count(2)]), Ok(()));
+        assert_eq!(check(vec![count(1), count(5)]), Ok(()));
+        for (results, error) in [
+            (vec![count(1)], "1 results returned for 2 ranges"),
+            (vec![count(0), count(2)], "counted 0 rows, expected 1"),
+            (
+                vec![count(1), count(1)],
+                "counted 1 rows, expected at least 2",
+            ),
+            (vec![vec![None], count(2)], "not a count"),
+        ] {
+            let result = check(results);
+            assert!(
+                result.as_ref().is_err_and(|err| err.contains(error)),
+                "expected an error containing {error:?}, got {result:?}"
+            );
+        }
     }
 }
