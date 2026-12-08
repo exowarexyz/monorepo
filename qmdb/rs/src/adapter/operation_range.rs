@@ -4,7 +4,7 @@ use crate::{
             encode_node_key, encode_operation_key, encode_ops_root_witness_key,
             merkle_size_for_tip, op_count_for_tip,
         },
-        core::load_operation_bytes_range,
+        core::{load_operation_bytes_range, OPERATION_FRAME_ROWS},
         read_cache::{ReadCache, RootContext},
     },
     decode_digest,
@@ -343,13 +343,19 @@ pub(crate) async fn fetch_rows<F: Family, D: Digest>(
             .iter()
             .map(|(&position, bytes)| (position, Some(bytes.clone()))),
     );
+    let has_rows = !keys.is_empty();
     for &position in &reservation.owned {
         keys.insert(encode_node_key(position));
     }
     let keys = keys.into_iter().collect::<Vec<_>>();
     if !keys.is_empty() {
         let refs = keys.iter().collect::<Vec<_>>();
-        rows.extend(session.get_many(&refs, keys.len()).await?.collect().await?);
+        let batch_size = if has_rows {
+            OPERATION_FRAME_ROWS
+        } else {
+            keys.len()
+        };
+        rows.extend(session.get_many(&refs, batch_size).await?.collect().await?);
     }
     let mut positive = Vec::new();
     for &position in &reservation.owned {

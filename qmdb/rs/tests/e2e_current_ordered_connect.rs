@@ -2088,11 +2088,15 @@ async fn test_ordered_connect_client_rejects_get_range_page_shorter_than_limit()
 #[tokio::test]
 async fn test_ordered_connect_supports_multi_mib_operations() {
     // Exceeds 64 KiB and ConnectRPC's 4 MiB default response message limit.
-    let large_value = vec![0x5Au8; 5 * 1024 * 1024];
+    let large_a = vec![0x5Au8; 5 * 1024 * 1024];
+    let large_b = vec![0xA5u8; 5 * 1024 * 1024];
     let store_client = common::local_store_client().await;
     let source = build_source_batch_with_writes(
         "current_ordered_variable_mmr_large_op_source",
-        &[(b"large".to_vec(), large_value.clone())],
+        &[
+            (b"large-a".to_vec(), large_a),
+            (b"large-b".to_vec(), large_b),
+        ],
     )
     .await;
     commit_upload(&store_client, &source).await;
@@ -2102,21 +2106,24 @@ async fn test_ordered_connect_supports_multi_mib_operations() {
     let proof = connect_client
         .get(
             source.latest_location,
-            &b"large".to_vec(),
+            &b"large-a".to_vec(),
             None,
             &source.root,
         )
         .await
         .expect("get large value over connect");
-    let expected = latest_operation_for_key(&source.operations, b"large");
+    let expected_a = latest_operation_for_key(&source.operations, b"large-a");
+    let expected_b = latest_operation_for_key(&source.operations, b"large-b");
     assert_eq!(proof.root, source.root);
-    assert_eq!(proof.location, expected.0);
-    assert_eq!(proof.operation, expected.1);
+    assert_eq!(proof.location, expected_a.0);
+    assert_eq!(proof.operation, expected_a.1);
 
+    // Request 2 contiguous operations so the Store range stream path runs.
+    assert_eq!(expected_b.0, expected_a.0 + 1);
     let range = connect_client
-        .operation_range(source.latest_location, expected.0, 1, None, &source.root)
+        .operation_range(source.latest_location, expected_a.0, 2, None, &source.root)
         .await
-        .expect("operation range for large value over connect");
-    assert_eq!(range.operations, vec![expected.1]);
+        .expect("operation range for large values over connect");
+    assert_eq!(range.operations, vec![expected_a.1, expected_b.1]);
     qmdb_server.abort();
 }

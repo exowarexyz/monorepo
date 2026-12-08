@@ -72,6 +72,7 @@ where
     Op: Encode + Read,
 {
     pub fn new(transport: T, config: ClientConfig, op_cfg: Op::Cfg) -> Self {
+        let config = super::super::with_default_response_limits(config);
         Self::from_service_client(
             CurrentOperationServiceClient::new(transport, config),
             op_cfg,

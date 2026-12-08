@@ -208,8 +208,8 @@ const OPERATIONS_PER_REQUEST: usize = 1024;
 /// frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait short.
 const FRAME_ROWS: usize = 256;
 /// Most operation rows one Store response frame holds. At `MAX_VALUE_LEN` (32 MiB) per operation,
-/// 8 rows fit within half of `MAX_RESPONSE_MESSAGE_BYTES` (512 MiB).
-const OPERATION_FRAME_ROWS: usize = 8;
+/// 8 rows are about 256 MiB, well under `MAX_RESPONSE_MESSAGE_BYTES` (512 MiB).
+pub(crate) const OPERATION_FRAME_ROWS: usize = 8;
 
 /// The last row of each `(start, end)` key range, in the order of `bounds`, or `None` where a
 /// range holds no row. Versioned rows end their key with a location, so the last row of a
