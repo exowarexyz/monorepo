@@ -131,10 +131,11 @@ Those pools require prior-knowledge h2c for HTTP, where the connection starts
 with HTTP/2 without an upgrade, or HTTP/2 negotiated through ALPN for HTTPS.
 
 Every request has a timeout, which defaults to 30 seconds and is set with
-`request_timeout`. It bounds a unary call, the opening of a stream through its
-first frame, and each later wait for the next frame of a query stream. It never
-ends a stream that keeps delivering. An open subscription has no timeout,
-because one with nothing to deliver is healthy. `balanced_http2_transport`
+`request_timeout`. It bounds a unary call, the opening of a query stream
+through its first frame, each later wait for the next frame of a query stream,
+and the opening of a subscription through its response headers. It never ends a
+stream that keeps delivering. An open subscription has no timeout, because one
+with nothing to deliver is healthy. `balanced_http2_transport`
 detects a dead connection under an open subscription with HTTP/2 keepalive
 pings. The default transport does not.
 

@@ -618,6 +618,7 @@ impl PrefixedStoreClient {
                         options.observed_sequence.clone(),
                         self.prefix.clone(),
                         self.client.credential,
+                        self.client.rpc_timeout,
                     );
                     // Every range reports, so a response with no frames is a failed attempt.
                     let first = stream.read_frame().await?.ok_or_else(|| {
@@ -1736,6 +1737,8 @@ pub struct RangeManyStream {
     key_prefix: StoreKeyPrefix,
     /// The client's credential, used to explain authentication errors.
     credential: Credential,
+    /// Bounds each wait for a frame after the first.
+    frame_timeout: Duration,
 }
 
 impl RangeManyStream {
@@ -1749,6 +1752,7 @@ impl RangeManyStream {
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: StoreKeyPrefix,
         credential: Credential,
+        frame_timeout: Duration,
     ) -> Self {
         Self {
             stream,
@@ -1769,6 +1773,7 @@ impl RangeManyStream {
             observed_sequence,
             key_prefix,
             credential,
+            frame_timeout,
         }
     }
 
@@ -1793,7 +1798,7 @@ impl RangeManyStream {
         if let Some(chunk) = self.pending.take() {
             return Ok(Some(chunk));
         }
-        let chunk = match self.read_frame().await {
+        let chunk = match within_timeout(self.frame_timeout, self.read_frame()).await {
             Ok(Some(frame)) => self.accept_frame(frame).map(Some),
             Ok(None) => match self.ranges.iter().position(|range| !range.reported) {
                 Some(range) => Err(ClientError::WireFormat(format!(
@@ -2267,9 +2272,9 @@ impl StoreClientBuilder {
     /// A unary call must finish within the timeout. A query stream must open and deliver its
     /// first frame within it. After that each wait for the next frame is bounded by it, so a
     /// stream that keeps delivering is never cut off. A stream that fails a wait is finished and
-    /// yields nothing more. A subscription must return its response
-    /// headers within it and is unbounded afterwards, because a subscription with nothing to
-    /// deliver is healthy.
+    /// delivers nothing more. Reading it again returns the end of the stream, or an error from a
+    /// [`RangeManyStream`]. A subscription must return its response headers within it and is
+    /// unbounded afterwards, because a subscription with nothing to deliver is healthy.
     ///
     /// Defaults to 30 seconds on every transport, so a call on a dead connection fails instead of
     /// waiting forever. Overrides the timeout supplied by [`Self::balanced_http2_transport`].
@@ -3067,6 +3072,7 @@ impl StoreClient {
             first.view().detail.as_option(),
         );
         let credential = self.credential;
+        let frame_timeout = self.rpc_timeout;
         Ok(futures::stream::try_unfold(
             (stream, Some(first), order),
             move |(mut stream, first, mut order)| {
@@ -3075,8 +3081,7 @@ impl StoreClient {
                     if let Some(frame) = first {
                         return Ok(Some((frame, (stream, None, order))));
                     }
-                    let Some(frame) = stream
-                        .message()
+                    let Some(frame) = within_timeout(frame_timeout, stream.message())
                         .await
                         .map_err(|err| client_error_from_connect(err, credential))?
                     else {
@@ -5955,6 +5960,22 @@ mod tests {
             &count_request(),
         ))
         .await;
+
+        let (client, _body) = client_stalled_after(None, timeout);
+        assert_streaming_deadline(
+            client
+                .query()
+                .range_many(&many_ranges(1), NonZeroUsize::MIN),
+        )
+        .await;
+
+        let (client, _body) = client_stalled_after(None, timeout);
+        assert_streaming_deadline(
+            client
+                .query()
+                .range_reduce_many_stream(&[count_request()], &reduce_ranges(&[0])),
+        )
+        .await;
     }
 
     type PendingBodySender = futures::channel::mpsc::UnboundedSender<
@@ -6037,6 +6058,29 @@ mod tests {
         let mut stream = client
             .query()
             .range_reduce_stream(&start, &end, &count_request())
+            .await
+            .unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        assert_streaming_deadline(async { stream.next().await.transpose() }).await;
+        assert!(stream.next().await.is_none());
+
+        // A failed RangeMany stream keeps failing instead of reading as ended.
+        let frame = range_many_frame_at(1);
+        let (client, _body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
+        let mut stream = client
+            .query()
+            .range_many(&many_ranges(1), NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        assert_streaming_deadline(stream.next_chunk()).await;
+        assert!(stream.next_chunk().await.is_err());
+
+        let frame = count_many_frame(&[0], 1);
+        let (client, _body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
+        let mut stream = client
+            .query()
+            .range_reduce_many_stream(&[count_request()], &reduce_ranges(&[0]))
             .await
             .unwrap();
         assert!(stream.next().await.unwrap().is_ok());
