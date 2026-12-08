@@ -17,7 +17,7 @@ use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use datafusion::{
     arrow::{array::Int64Array, datatypes::DataType},
-    physical_plan::{collect, execution_plan::reset_plan_states, ExecutionPlan},
+    physical_plan::{collect, displayable, execution_plan::reset_plan_states, ExecutionPlan},
 };
 use exoware_sdk::{transport::set_tcp_nodelay, StoreClient};
 use exoware_server::{
@@ -414,6 +414,8 @@ struct Fixture {
 const MULTI_THREAD_WORKERS: usize = 8;
 /// DataFusion partitions of the SQL session, fixed so runs on different machines compare.
 const TARGET_PARTITIONS: usize = 16;
+/// Rows in each Z-order table.
+const ZORDER_ROWS: i64 = 8192;
 
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -510,8 +512,45 @@ impl Fixture {
                 )
                 .unwrap();
         }
+        // Z-order tables, whose range predicates decode single fields out of each index key.
+        for (name, second, second_kind) in [
+            ("zorder_points", "y", DataType::Int64),
+            ("zorder_flags", "flag", DataType::Boolean),
+        ] {
+            schema = schema
+                .table(
+                    name,
+                    vec![
+                        TableColumnConfig::new("x", DataType::Int64, false),
+                        TableColumnConfig::new(second, second_kind, false),
+                        TableColumnConfig::new("id", DataType::Int64, false),
+                        TableColumnConfig::new("value", DataType::Int64, false),
+                    ],
+                    vec!["id".into()],
+                    vec![IndexSpec::z_order("z_idx", vec!["x".into(), second.into()])
+                        .unwrap()
+                        .with_cover_columns(vec!["value".into()])],
+                )
+                .unwrap();
+        }
         runtime.block_on(async {
             let mut writer = schema.batch_writer();
+            for i in 0..ZORDER_ROWS {
+                let row = |x, second| {
+                    vec![
+                        CellValue::Int64(x),
+                        second,
+                        CellValue::Int64(i),
+                        CellValue::Int64(i * 10),
+                    ]
+                };
+                writer
+                    .insert("zorder_points", row(i % 128, CellValue::Int64(i / 128)))
+                    .unwrap();
+                writer
+                    .insert("zorder_flags", row(i, CellValue::Boolean(i % 7 != 0)))
+                    .unwrap();
+            }
             for name in ["orders", "covered_orders", "text_orders"] {
                 for i in 0..6000i64 {
                     writer
@@ -725,11 +764,24 @@ fn read_path_perf(c: &mut Criterion) {
         ("aggregate_filtered_jobs", "SELECT SUM(amount_cents) FILTER (WHERE id < 2000), SUM(amount_cents) FILTER (WHERE id >= 2000 AND id < 4000), SUM(amount_cents) FILTER (WHERE id >= 4000) FROM orders".to_string(), 1),
         ("aggregate_seeded_jobs", "SELECT status, SUM(CASE WHEN id < 3000 THEN amount_cents * 2 END), SUM(CASE WHEN id >= 3000 THEN amount_cents * 2 END) FROM orders GROUP BY status".to_string(), 2),
         ("aggregate_points_257", format!("SELECT SUM(amount_cents) FROM orders WHERE id IN ({points})"), 1),
+        // Range predicates on Z-order index fields. `zorder_points` has x = i % 128 and
+        // y = i / 128, and `zorder_flags` has x = i and flag = i % 7 != 0.
+        ("zorder_range_aggregate", "SELECT COUNT(*), SUM(value) FROM zorder_points WHERE x >= 16 AND x < 112 AND y >= 8 AND y < 56".to_string(), 1),
+        ("zorder_covering_ids", "SELECT id FROM zorder_points WHERE x >= 16 AND x < 112 AND y >= 8 AND y < 56".to_string(), 4608),
+        ("zorder_covering_xy_id", "SELECT x, y, id FROM zorder_points WHERE x >= 16 AND x < 112 AND y >= 8 AND y < 56".to_string(), 4608),
+        ("zorder_covering_bool", "SELECT id FROM zorder_flags WHERE x >= 1024 AND x < 7168 AND flag = true".to_string(), 5267),
         ("aggregate_sparse", format!("SELECT id, {} FROM orders GROUP BY id", (0..8).map(|i| format!("SUM(amount_cents) FILTER (WHERE amount_cents >= {})", i * 1000)).collect::<Vec<_>>().join(", ")), 6000),
     ];
     // Profiles include client and in-process server allocations on one runtime thread
     for (name, sql, expected_rows) in &cases {
         let plan = fixture.plan(sql);
+        if name.starts_with("zorder_") {
+            let text = displayable(plan.as_ref()).indent(true).to_string();
+            assert!(
+                text.contains("z_order"),
+                "{name} skips the Z-order index:\n{text}"
+            );
+        }
         assert_eq!(fixture.execute(plan), *expected_rows, "{name}");
         fixture.traffic.reset();
         let plan = fixture.plan(sql);
