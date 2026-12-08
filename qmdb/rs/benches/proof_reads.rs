@@ -26,8 +26,11 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{NZUsize, NZU16, NZU64};
-use exoware_qmdb::{adapter::upload::Publication, proof::KeyLookupProof, MAX_OPERATION_SIZE};
-use exoware_sdk::StoreClient;
+use exoware_qmdb::{adapter::upload::Publication, proof::KeyLookupProof};
+use exoware_sdk::{
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    StoreClient,
+};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -79,8 +82,12 @@ async fn delayed_store(delay: Duration) -> (Arc<CountingQuery>, StoreClient) {
     (query, client)
 }
 
-fn bytes_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
+    ((0..=MAX_KEY_LEN).into(), ())
+}
+
+fn value_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
+    ((0..=MAX_VALUE_LEN).into(), ())
 }
 
 fn ordered_key(index: usize) -> Vec<u8> {
@@ -103,7 +110,7 @@ async fn ordered_source() -> Source<OrderedPublication> {
             let cfg = common::current_variable_config(
                 "proof_reads_ordered",
                 CacheRef::new(NZU16!(64), NZUsize!(8)),
-                (bytes_cfg(), bytes_cfg()),
+                (key_cfg(), value_cfg()),
                 NZU64!(8),
             );
             let mut db = OrderedSourceDb::init(context.child("proof_reads_ordered"), cfg, None)
@@ -135,7 +142,7 @@ async fn unordered_source() -> Source<UnorderedPublication> {
             let cfg = common::current_variable_config(
                 "proof_reads_unordered",
                 CacheRef::new(NZU16!(64), NZUsize!(8)),
-                ((), bytes_cfg()),
+                ((), value_cfg()),
                 NZU64!(8),
             );
             let mut db = UnorderedSourceDb::init(context.child("proof_reads_unordered"), cfg, None)
@@ -218,8 +225,8 @@ async fn run(delay: Duration, runs: usize) {
     let new_ordered = || {
         OrderedClient::new(
             ordered_store.unprefixed(),
-            (bytes_cfg(), bytes_cfg()),
-            bytes_cfg(),
+            (key_cfg(), value_cfg()),
+            key_cfg(),
         )
     };
     let hits: Vec<Vec<u8>> = (0..BATCH).map(|i| ordered_key(FIRST + 7 * i)).collect();
@@ -296,7 +303,7 @@ async fn run(delay: Duration, runs: usize) {
         "unordered_get_many_100_hits",
         runs,
         &unordered_query,
-        || UnorderedClient::new(unordered_store.unprefixed(), ((), bytes_cfg())),
+        || UnorderedClient::new(unordered_store.unprefixed(), ((), value_cfg())),
         async |client: UnorderedClient| {
             let proofs = client.get_hit_proofs(latest, &keys, None).await.unwrap();
             assert_eq!(proofs.len(), keys.len());

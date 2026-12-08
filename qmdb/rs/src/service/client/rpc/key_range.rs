@@ -92,7 +92,7 @@ where
     ) -> Self {
         Self::new(
             PreferZstdHttpClient::plaintext(),
-            ClientConfig::new(base.parse().expect("qmdb uri")),
+            super::super::plaintext_client_config(base),
             op_cfg,
             update_cfg,
             key_cfg,
@@ -121,6 +121,7 @@ where
         key_cfg: K::Cfg,
         value_cfg: V::Cfg,
     ) -> Self {
+        let config = super::super::with_default_response_limits(config);
         Self::from_service_client(
             OrderedKeyRangeServiceClient::new(transport, config),
             op_cfg,
