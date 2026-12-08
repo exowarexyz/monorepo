@@ -204,10 +204,12 @@ pub(crate) async fn load_latest_update_rows<F: Family, Q: AsRef<[u8]>>(
 
 /// Most operations one `GetMany` request fetches, bounding how many rows are loaded at once.
 const OPERATIONS_PER_REQUEST: usize = 1024;
-/// Most rows one frame of either response holds. The Rust SDK's deadline covers the wait for the
-/// first frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait
-/// short.
+/// Most rows one `RangeMany` frame holds. The Rust SDK's deadline covers the wait for the first
+/// frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait short.
 const FRAME_ROWS: usize = 256;
+/// Most operation rows one Store response frame holds. At `MAX_VALUE_LEN` (32 MiB) per operation,
+/// 8 rows fit within half of `MAX_RESPONSE_MESSAGE_BYTES` (512 MiB).
+const OPERATION_FRAME_ROWS: usize = 8;
 
 /// The last row of each `(start, end)` key range, in the order of `bounds`, or `None` where a
 /// range holds no row. Versioned rows end their key with a location, so the last row of a
@@ -319,7 +321,7 @@ where
             .map(|hit| &hit.operation_key)
             .collect::<Vec<_>>();
         let operations = session
-            .get_many(&operation_keys, FRAME_ROWS)
+            .get_many(&operation_keys, OPERATION_FRAME_ROWS)
             .await?
             .collect()
             .await?;
@@ -481,12 +483,11 @@ pub(crate) async fn load_operation_bytes_range<F: Family>(
     }
     let start = encode_operation_key(start_location);
     let end = encode_operation_key(end_location_exclusive - 1);
+    let count = (*end_location_exclusive - *start_location) as usize;
     let rows = session
-        .range(
-            &start,
-            &end,
-            (*end_location_exclusive - *start_location) as usize,
-        )
+        .range_stream(&start, &end, count, OPERATION_FRAME_ROWS)
+        .await?
+        .collect()
         .await?;
     if rows.len() != (*end_location_exclusive - *start_location) as usize {
         return Err(QmdbError::CorruptData(format!(

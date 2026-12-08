@@ -24,7 +24,10 @@ use exoware_qmdb::{
         proto::qmdb::v1::{GetCurrentOperationRangeRequest, GetOperationRangeRequest},
     },
 };
-use exoware_sdk::{limits::MAX_VALUE_LEN, StoreWriteBatch};
+use exoware_sdk::{
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    StoreWriteBatch,
+};
 use std::{fmt::Debug, num::NonZeroU64, sync::Arc};
 
 const N: usize = 32;
@@ -439,17 +442,20 @@ macro_rules! values {
 }
 
 macro_rules! codec_cfg {
-    (variable) => {
+    (key, variable) => {
+        ((0..=MAX_KEY_LEN).into(), ())
+    };
+    (value, variable) => {
         ((0..=MAX_VALUE_LEN).into(), ())
     };
-    (fixed) => {
+    ($role:ident, fixed) => {
         ()
     };
 }
 
 macro_rules! op_cfg {
     (variable, $key:ident, $value:ident) => {
-        (codec_cfg!($key), codec_cfg!($value))
+        (codec_cfg!(key, $key), codec_cfg!(value, $value))
     };
     (fixed, fixed, fixed) => {
         ()
@@ -605,7 +611,7 @@ macro_rules! case {
                 snapshots,
                 keys,
                 op_cfg!($encoding, $key, $value),
-                codec_cfg!($key),
+                codec_cfg!(key, $key),
             )
             .await;
         }

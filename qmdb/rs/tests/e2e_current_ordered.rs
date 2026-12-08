@@ -36,7 +36,10 @@ use exoware_qmdb::{
     proof::KeyLookupProof,
     ProofKind, QmdbError,
 };
-use exoware_sdk::{limits::MAX_VALUE_LEN, StoreClient};
+use exoware_sdk::{
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    StoreClient,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
@@ -71,14 +74,11 @@ where
 }
 
 fn op_cfg<F: Family>() -> <BatchOperation<F> as commonware_codec::Read>::Cfg {
-    (
-        ((0..=MAX_VALUE_LEN).into(), ()),
-        ((0..=MAX_VALUE_LEN).into(), ()),
-    )
+    (key_cfg(), ((0..=MAX_VALUE_LEN).into(), ()))
 }
 
 fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_VALUE_LEN).into(), ())
+    ((0..=MAX_KEY_LEN).into(), ())
 }
 
 struct VariableSource<F: Graftable> {

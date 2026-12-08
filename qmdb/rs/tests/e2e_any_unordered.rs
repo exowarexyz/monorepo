@@ -18,7 +18,7 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{NZUsize, NZU16, NZU64};
-use exoware_sdk::limits::MAX_VALUE_LEN;
+use exoware_sdk::limits::{MAX_KEY_LEN, MAX_VALUE_LEN};
 use std::num::NonZeroU64;
 
 type Digest = commonware_cryptography::sha256::Digest;
@@ -51,7 +51,7 @@ type FixedDb = LocalFixedUnorderedDb<
 
 fn op_cfg() -> <UnorderedBatchOperation as commonware_codec::Read>::Cfg {
     (
-        ((0..=MAX_VALUE_LEN).into(), ()),
+        ((0..=MAX_KEY_LEN).into(), ()),
         ((0..=MAX_VALUE_LEN).into(), ()),
     )
 }
@@ -77,7 +77,7 @@ async fn build_variable_source() -> VariableSource {
                 "any_unordered_variable_mmr_source",
                 page_cache,
                 (
-                    ((0..=MAX_VALUE_LEN).into(), ()),
+                    ((0..=MAX_KEY_LEN).into(), ()),
                     ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),

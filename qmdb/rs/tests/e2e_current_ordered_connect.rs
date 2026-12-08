@@ -37,8 +37,9 @@ use exoware_qmdb::{
     QmdbError,
 };
 use exoware_sdk::{
-    limits::MAX_VALUE_LEN, proto::PreferZstdHttpClient, PrefixedStoreClient, RetryConfig,
-    StoreClient, StoreWriteBatch,
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    proto::PreferZstdHttpClient,
+    PrefixedStoreClient, RetryConfig, StoreClient, StoreWriteBatch,
 };
 use exoware_server::{
     Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanManyResult,
@@ -123,14 +124,11 @@ fn key_lookup_client(base: &str) -> ConnectClient {
 }
 
 fn op_cfg() -> <BatchOperation as commonware_codec::Read>::Cfg {
-    (
-        ((0..=MAX_VALUE_LEN).into(), ()),
-        ((0..=MAX_VALUE_LEN).into(), ()),
-    )
+    (key_cfg(), ((0..=MAX_VALUE_LEN).into(), ()))
 }
 
 fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_VALUE_LEN).into(), ())
+    ((0..=MAX_KEY_LEN).into(), ())
 }
 
 /// One tip of the source database. `publications` extend the uploaded log from the previous tip
@@ -178,15 +176,8 @@ async fn build_source_tips(
         cw_tokio::Runner::default().start(|context| async move {
             use commonware_runtime::{buffer::paged::CacheRef, Supervisor as _};
             let page_cache = CacheRef::new(NZU16!(64), NZUsize!(8));
-            let cfg = common::current_variable_config(
-                partition_prefix,
-                page_cache,
-                (
-                    ((0..=MAX_VALUE_LEN).into(), ()),
-                    ((0..=MAX_VALUE_LEN).into(), ()),
-                ),
-                NZU64!(8),
-            );
+            let cfg =
+                common::current_variable_config(partition_prefix, page_cache, op_cfg(), NZU64!(8));
             let mut db: Db = Db::init(context.child(partition_prefix), cfg, None)
                 .await
                 .expect("init");

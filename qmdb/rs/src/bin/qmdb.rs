@@ -27,8 +27,9 @@ use exoware_qmdb::adapter::upload::{
     prepare_publication, stage_authenticated_range, stage_watermark, Publication,
 };
 use exoware_sdk::{
-    limits::MAX_VALUE_LEN, transport::set_tcp_nodelay, PreferZstdLayer, PrefixedStoreClient,
-    StoreClient, StoreKeyPrefix, StoreWriteBatch,
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    transport::set_tcp_nodelay,
+    PreferZstdLayer, PrefixedStoreClient, StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -125,14 +126,11 @@ async fn upload(
 }
 
 fn op_cfg() -> <Operation as commonware_codec::Read>::Cfg {
-    (
-        ((0..=MAX_VALUE_LEN).into(), ()),
-        ((0..=MAX_VALUE_LEN).into(), ()),
-    )
+    (key_cfg(), ((0..=MAX_VALUE_LEN).into(), ()))
 }
 
 fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_VALUE_LEN).into(), ())
+    ((0..=MAX_KEY_LEN).into(), ())
 }
 
 async fn run(

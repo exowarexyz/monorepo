@@ -5,8 +5,9 @@ use commonware_storage::merkle::mmr;
 use commonware_utils::sequence::FixedBytes;
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport};
 use exoware_sdk::{
-    limits::MAX_VALUE_LEN, proto::PreferZstdHttpClient, RetryConfig, StoreClient, StoreKeyPrefix,
-    StoreWriteBatch,
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    proto::PreferZstdHttpClient,
+    RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -134,7 +135,7 @@ async fn get_many_at_rejects_an_overlong_key_before_fetching_operations() {
     let client: Unordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Unordered::new(
         store,
         (
-            ((0..=MAX_VALUE_LEN).into(), ()),
+            ((0..=MAX_KEY_LEN).into(), ()),
             ((0..=MAX_VALUE_LEN).into(), ()),
         ),
     );
@@ -365,15 +366,15 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
     let ordered: Ordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Ordered::new(
         store.clone(),
         (
-            ((0..=MAX_VALUE_LEN).into(), ()),
+            ((0..=MAX_KEY_LEN).into(), ()),
             ((0..=MAX_VALUE_LEN).into(), ()),
         ),
-        ((0..=MAX_VALUE_LEN).into(), ()),
+        ((0..=MAX_KEY_LEN).into(), ()),
     );
     let unordered: Unordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Unordered::new(
         store.clone(),
         (
-            ((0..=MAX_VALUE_LEN).into(), ()),
+            ((0..=MAX_KEY_LEN).into(), ()),
             ((0..=MAX_VALUE_LEN).into(), ()),
         ),
     );

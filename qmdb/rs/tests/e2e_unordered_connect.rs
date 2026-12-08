@@ -37,7 +37,9 @@ use exoware_qmdb::{
     QmdbError,
 };
 use exoware_sdk::{
-    limits::MAX_VALUE_LEN, proto::PreferZstdHttpClient, PrefixedStoreClient, StoreClient,
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    proto::PreferZstdHttpClient,
+    PrefixedStoreClient, StoreClient,
 };
 use std::{num::NonZeroU64, time::Duration};
 
@@ -192,7 +194,7 @@ fn ordered_range_rpc_client(base: &str) -> OrderedKeyRangeServiceClient<PreferZs
 
 fn op_cfg() -> <BatchOperation as commonware_codec::Read>::Cfg {
     (
-        ((0..=MAX_VALUE_LEN).into(), ()),
+        ((0..=MAX_KEY_LEN).into(), ()),
         ((0..=MAX_VALUE_LEN).into(), ()),
     )
 }
@@ -231,7 +233,7 @@ async fn build_any_source_batch() -> AnySourceBatch {
                 "any_unordered_variable_mmr_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_VALUE_LEN).into(), ()),
+                    ((0..=MAX_KEY_LEN).into(), ()),
                     ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
@@ -311,7 +313,7 @@ async fn build_mmb_any_source_batch() -> MmbAnySourceBatch {
                 "any_unordered_variable_mmb_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_VALUE_LEN).into(), ()),
+                    ((0..=MAX_KEY_LEN).into(), ()),
                     ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
