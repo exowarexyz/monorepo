@@ -250,46 +250,6 @@ pub fn previous_key(key: &Key) -> Option<Key> {
     Some(Bytes::from(bytes))
 }
 
-pub(crate) fn read_bits_to_bytes(
-    src: &[u8],
-    src_bit_offset: usize,
-    dst: &mut [u8],
-    bit_len: usize,
-) {
-    dst.fill(0);
-    if bit_len == 0 {
-        return;
-    }
-
-    if bit_len.is_multiple_of(8) {
-        let byte_len = bit_len / 8;
-        let byte_offset = src_bit_offset / 8;
-        let bit_shift = src_bit_offset % 8;
-        if byte_len <= dst.len() {
-            if let Some(end) = byte_offset.checked_add(byte_len) {
-                if bit_shift == 0 && end <= src.len() {
-                    dst[..byte_len].copy_from_slice(&src[byte_offset..end]);
-                    return;
-                }
-
-                if bit_shift != 0 && end < src.len() {
-                    let head_bits = 8 - bit_shift;
-                    for idx in 0..byte_len {
-                        dst[idx] = (src[byte_offset + idx] << bit_shift)
-                            | (src[byte_offset + idx + 1] >> head_bits);
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    for bit_idx in 0..bit_len {
-        let value = read_bit_be(src, src_bit_offset + bit_idx);
-        write_bit_be(dst, bit_idx, value);
-    }
-}
-
 pub(crate) fn read_bit_be(bytes: &[u8], bit_idx: usize) -> bool {
     let byte_idx = bit_idx / 8;
     let bit_in_byte = 7 - (bit_idx % 8);
@@ -380,33 +340,6 @@ mod tests {
         assert_eq!(joined.strip(&combined).unwrap(), expected);
         let outer = a.strip(&layered).unwrap();
         assert_eq!(b.strip(&outer).unwrap(), expected);
-    }
-
-    fn read_bits_to_bytes_naive(src: &[u8], src_bit_offset: usize, dst: &mut [u8], bit_len: usize) {
-        dst.fill(0);
-        for bit_idx in 0..bit_len {
-            let value = read_bit_be(src, src_bit_offset + bit_idx);
-            write_bit_be(dst, bit_idx, value);
-        }
-    }
-
-    #[test]
-    fn read_bits_to_bytes_matches_bit_by_bit_copy() {
-        let src: Vec<u8> = (0..24)
-            .map(|idx| (idx as u8).wrapping_mul(19).wrapping_add(7))
-            .collect();
-        for src_bit_offset in 0..16 {
-            for bit_len in 0..=16 * 8 {
-                let mut expected = vec![0x5A; 16];
-                let mut actual = expected.clone();
-                read_bits_to_bytes_naive(&src, src_bit_offset, &mut expected, bit_len);
-                read_bits_to_bytes(&src, src_bit_offset, &mut actual, bit_len);
-                assert_eq!(
-                    actual, expected,
-                    "src_bit_offset={src_bit_offset} bit_len={bit_len}"
-                );
-            }
-        }
     }
 
     #[test]

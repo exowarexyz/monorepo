@@ -1,9 +1,9 @@
-use crate::keys::{read_bit_be, read_bits_to_bytes, write_bit_be, Key};
+use crate::keys::{read_bit_be, write_bit_be, Key};
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
     Buf, Copying, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write,
 };
-use std::{borrow::Cow, cmp::Ordering};
+use std::cmp::Ordering;
 
 /// Maximum list nesting accepted by the stored-value decoder.
 const MAX_STORED_LIST_DEPTH: usize = 8;
@@ -427,8 +427,9 @@ pub fn interleave_ordered_key_fields(fields: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// Visit the bits of the interleaved key in storage order. A field stops
-/// contributing once all its bits have been consumed.
+/// Visit the bits of the interleaved key in storage order, calling
+/// `visit(field, field_bit, key_bit)` for the first `bit_planes` planes. A field
+/// stops contributing once all its bits have been consumed.
 fn visit_zorder_bits(
     field_widths: &[u8],
     bit_planes: usize,
@@ -493,33 +494,26 @@ pub fn extract_zorder_key_field(
     field_widths: &[u8],
     kind: KvFieldKind,
 ) -> Option<KvReducedValue> {
-    let total_width = field_widths
+    let total_bits = field_widths
         .iter()
-        .map(|width| usize::from(*width))
+        .map(|width| usize::from(*width) * 8)
         .sum::<usize>();
-    let interleaved = extract_key_bytes(key, bit_offset, total_width)?;
+    if bit_offset.checked_add(total_bits)? > key.len() * 8 {
+        return None;
+    }
     let width = usize::from(*field_widths.get(field_position)?);
     let mut bytes = vec![0; width];
+    // The field's last bit is in plane `width * 8 - 1`, so later planes are skipped.
     visit_zorder_bits(field_widths, width * 8, |field, field_bit, key_bit| {
         if field == field_position {
-            write_bit_be(&mut bytes, field_bit, read_bit_be(&interleaved, key_bit));
+            write_bit_be(
+                &mut bytes,
+                field_bit,
+                read_bit_be(key, bit_offset + key_bit),
+            );
         }
     });
     decode_ordered_key_field_bytes(&bytes, kind)
-}
-
-fn extract_key_bytes(key: &Key, bit_offset: usize, width: usize) -> Option<Cow<'_, [u8]>> {
-    let end_bit = bit_offset.checked_add(width.checked_mul(8)?)?;
-    if end_bit > key.len() * 8 {
-        return None;
-    }
-    if bit_offset.is_multiple_of(8) {
-        let byte_offset = bit_offset / 8;
-        return Some(Cow::Borrowed(key.get(byte_offset..byte_offset + width)?));
-    }
-    let mut out = vec![0u8; width];
-    read_bits_to_bytes(key, bit_offset, &mut out, width * 8);
-    Some(Cow::Owned(out))
 }
 
 pub fn extract_stored_field(
@@ -941,26 +935,38 @@ mod tests {
     }
 
     #[test]
-    fn extract_key_bytes_borrows_aligned_ranges_and_shifts_unaligned_ranges() {
-        let key = Key::from(vec![0x12, 0x34]);
-        assert!(matches!(
-            extract_key_bytes(&key, 8, 1),
-            Some(Cow::Borrowed([0x34]))
-        ));
-        assert_eq!(
-            extract_key_bytes(&key, 4, 1).as_deref(),
-            Some([0x23].as_slice())
-        );
-        assert_eq!(extract_key_bytes(&key, 9, 1), None);
-    }
-
-    #[test]
     fn zorder_interleave_round_trips_mixed_width_fields() {
+        let widths = [4, 2, 1];
         let fields = vec![vec![0x80, 0x01, 0x02, 0x03], vec![0xAA, 0xBB], vec![0xCC]];
         let interleaved = interleave_ordered_key_fields(&fields);
-        let decoded =
-            deinterleave_ordered_key_fields(&interleaved, &[4, 2, 1]).expect("deinterleave");
+        let decoded = deinterleave_ordered_key_fields(&interleaved, &widths).expect("deinterleave");
         assert_eq!(decoded, fields);
+
+        // Place the interleaved bits at every bit offset, with set bits on both
+        // sides so a read outside the fields shows up.
+        let total_bits = interleaved.len() * 8;
+        for offset in 0..8 {
+            let mut key = vec![0xff; (offset + total_bits).div_ceil(8) + 1];
+            for bit in 0..total_bits {
+                write_bit_be(&mut key, offset + bit, read_bit_be(&interleaved, bit));
+            }
+            let key = Key::from(key);
+            for (position, (&width, expected)) in widths.iter().zip(&fields).enumerate() {
+                let kind = KvFieldKind::FixedSizeBinary(width);
+                assert_eq!(
+                    extract_zorder_key_field(&key, offset, position, &widths, kind),
+                    Some(KvReducedValue::FixedSizeBinary(expected.clone().into())),
+                    "offset={offset} position={position}"
+                );
+            }
+            // A key one bit too short for the whole tuple is rejected.
+            let short_offset = key.len() * 8 - total_bits + 1;
+            let kind = KvFieldKind::FixedSizeBinary(widths[0]);
+            assert_eq!(
+                extract_zorder_key_field(&key, short_offset, 0, &widths, kind),
+                None
+            );
+        }
     }
 
     #[test]
