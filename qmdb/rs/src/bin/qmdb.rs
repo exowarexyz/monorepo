@@ -30,8 +30,8 @@ use exoware_qmdb::{
     MAX_OPERATION_SIZE,
 };
 use exoware_sdk::{
-    transport::set_tcp_nodelay, PreferZstdLayer, PrefixedStoreClient, StoreClient, StoreKeyPrefix,
-    StoreWriteBatch,
+    limits::MAX_KEY_LEN, transport::set_tcp_nodelay, PreferZstdLayer, PrefixedStoreClient,
+    StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -121,14 +121,11 @@ async fn upload(
 }
 
 fn op_cfg() -> <Operation as commonware_codec::Read>::Cfg {
-    (
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-    )
+    (key_cfg(), ((0..=MAX_OPERATION_SIZE).into(), ()))
 }
 
 fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+    ((0..=MAX_KEY_LEN).into(), ())
 }
 
 async fn run(

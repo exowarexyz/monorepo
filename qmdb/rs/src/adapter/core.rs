@@ -19,7 +19,11 @@ use commonware_parallel::Strategy;
 use commonware_storage::merkle::{
     hasher::Hasher as MerkleHasher, mem::Mem, Family, Location, Position,
 };
-use exoware_sdk::{keys::Key, RangeMode, ReadSession};
+use exoware_sdk::{
+    keys::Key,
+    limits::{MAX_RESPONSE_MESSAGE_BYTES, MAX_VALUE_LEN},
+    RangeMode, ReadSession,
+};
 use std::sync::Mutex;
 
 pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
@@ -303,6 +307,10 @@ pub(crate) async fn load_operation_bytes_at<F: Family>(
     Ok(bytes.to_vec())
 }
 
+/// Most operation rows one Store response frame holds, sizing each frame to about half of
+/// [`MAX_RESPONSE_MESSAGE_BYTES`] at [`MAX_VALUE_LEN`] per operation.
+pub(crate) const OPERATION_FRAME_ROWS: usize = MAX_RESPONSE_MESSAGE_BYTES / 2 / MAX_VALUE_LEN;
+
 #[boxed]
 pub(crate) async fn load_operation_bytes_range<F: Family>(
     session: &ReadSession,
@@ -314,12 +322,11 @@ pub(crate) async fn load_operation_bytes_range<F: Family>(
     }
     let start = encode_operation_key(start_location);
     let end = encode_operation_key(end_location_exclusive - 1);
+    let count = (*end_location_exclusive - *start_location) as usize;
     let rows = session
-        .range(
-            &start,
-            &end,
-            (*end_location_exclusive - *start_location) as usize,
-        )
+        .range_stream(&start, &end, count, OPERATION_FRAME_ROWS)
+        .await?
+        .collect()
         .await?;
     if rows.len() != (*end_location_exclusive - *start_location) as usize {
         return Err(QmdbError::CorruptData(format!(

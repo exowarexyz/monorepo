@@ -232,7 +232,7 @@ where
     ) -> Self {
         Self::new(
             PreferZstdHttpClient::plaintext(),
-            ClientConfig::new(base.parse().expect("qmdb uri")),
+            super::plaintext_client_config(base),
             op_cfg,
             update_cfg,
             key_cfg,

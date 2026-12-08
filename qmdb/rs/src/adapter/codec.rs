@@ -398,6 +398,18 @@ mod tests {
     use commonware_storage::merkle::mmr;
 
     #[test]
+    fn test_max_operation_size_matches_store_value_limit() {
+        assert_eq!(MAX_OPERATION_SIZE, exoware_sdk::limits::MAX_VALUE_LEN);
+        assert!(ensure_encoded_value_size(usize::from(u16::MAX) + 1).is_ok());
+        assert!(ensure_encoded_value_size(MAX_OPERATION_SIZE).is_ok());
+        assert!(matches!(
+            ensure_encoded_value_size(MAX_OPERATION_SIZE + 1),
+            Err(QmdbError::EncodedValueTooLarge { len, max })
+                if len == MAX_OPERATION_SIZE + 1 && max == MAX_OPERATION_SIZE
+        ));
+    }
+
+    #[test]
     fn test_current_boundary_metadata_uses_commonware_codec_layout() {
         let root = Sha256::fill(0xA5);
         let metadata = CurrentBoundaryMetadata {

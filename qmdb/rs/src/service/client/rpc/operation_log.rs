@@ -154,7 +154,7 @@ where
     pub fn plaintext(base: &str, op_cfg: Op::Cfg) -> Self {
         Self::new(
             PreferZstdHttpClient::plaintext(),
-            ClientConfig::new(base.parse().expect("qmdb uri")),
+            super::super::plaintext_client_config(base),
             op_cfg,
         )
     }
@@ -171,6 +171,7 @@ where
     Op: Decode + Encode + Read,
 {
     pub fn new(transport: T, config: ClientConfig, op_cfg: Op::Cfg) -> Self {
+        let config = super::super::with_default_response_limits(config);
         Self::from_service_client(OperationLogServiceClient::new(transport, config), op_cfg)
     }
 
