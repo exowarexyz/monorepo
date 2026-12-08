@@ -144,7 +144,7 @@ fn ensure_min_sequence_number(
 fn range_stream<S>(
     result: RangeScanResult<S>,
     batch_size: usize,
-) -> Pin<Box<dyn Stream<Item = Result<RangeFrame, ConnectError>> + Send>>
+) -> impl Stream<Item = Result<RangeFrame, ConnectError>> + Send
 where
     S: RangeScan + 'static,
 {
@@ -153,46 +153,43 @@ where
         sequence_number,
     } = result;
 
-    Box::pin(stream_util::unfold(
-        Some((entries, false)),
-        move |state| async move {
-            let (mut entries, emitted_frame) = state?;
-            let batch = match entries.next_batch(batch_size).await {
-                Ok(batch) => batch,
-                Err(e) => return Some((Err(ConnectError::internal(e)), None)),
-            };
-            let detail = query_detail(sequence_number, batch.extra);
-            if batch.rows.is_empty() {
-                if emitted_frame && detail.extra.is_empty() {
-                    return None;
-                }
-                return Some((
-                    Ok(RangeFrame {
-                        detail: Some(detail).into(),
-                        ..Default::default()
-                    }),
-                    None,
-                ));
+    stream_util::unfold(Some((entries, false)), move |state| async move {
+        let (mut entries, emitted_frame) = state?;
+        let batch = match entries.next_batch(batch_size).await {
+            Ok(batch) => batch,
+            Err(e) => return Some((Err(ConnectError::internal(e)), None)),
+        };
+        let detail = query_detail(sequence_number, batch.extra);
+        if batch.rows.is_empty() {
+            if emitted_frame && detail.extra.is_empty() {
+                return None;
             }
-
-            let mut chunk = Vec::with_capacity(batch.rows.len());
-            for (key, value) in batch.rows {
-                chunk.push(Entry {
-                    key: key.into(),
-                    value,
-                    ..Default::default()
-                });
-            }
-            Some((
+            return Some((
                 Ok(RangeFrame {
-                    results: chunk,
                     detail: Some(detail).into(),
                     ..Default::default()
                 }),
-                Some((entries, true)),
-            ))
-        },
-    ))
+                None,
+            ));
+        }
+
+        let mut chunk = Vec::with_capacity(batch.rows.len());
+        for (key, value) in batch.rows {
+            chunk.push(Entry {
+                key,
+                value,
+                ..Default::default()
+            });
+        }
+        Some((
+            Ok(RangeFrame {
+                results: chunk,
+                detail: Some(detail).into(),
+                ..Default::default()
+            }),
+            Some((entries, true)),
+        ))
+    })
 }
 
 /// All-in-one single-process composition for a backend that serves every store capability.
@@ -598,7 +595,7 @@ where
         let mut chunk = Vec::new();
         for (key, value) in result.value {
             chunk.push(GetManyEntry {
-                key: key.to_vec(),
+                key,
                 value,
                 ..Default::default()
             });
@@ -1089,10 +1086,8 @@ where
         }
     }
 
-    fn into_stream(
-        self,
-    ) -> Pin<Box<dyn Stream<Item = Result<SubscribeResponse, ConnectError>> + Send>> {
-        Box::pin(stream_util::unfold(self, |mut state| async move {
+    fn into_stream(self) -> impl Stream<Item = Result<SubscribeResponse, ConnectError>> + Send {
+        stream_util::unfold(self, |mut state| async move {
             loop {
                 if state.replay.is_some() {
                     match state.next_replay_frame().await {
@@ -1113,7 +1108,7 @@ where
                     Err(err) => return Some((state.terminate(err), state)),
                 }
             }
-        }))
+        })
     }
 
     fn terminate(&mut self, err: ConnectError) -> Result<SubscribeResponse, ConnectError> {
@@ -1367,15 +1362,15 @@ pub(crate) type StreamService<L> = ConnectRpcService<StreamServiceServer<StreamC
 pub(crate) type QueryStack<Q, L> = ConnectRpcService<
     Chain<QueryServiceServer<QueryConnect<Q>>, StreamServiceServer<StreamConnect<L>>>,
 >;
-pub type ConnectStack<I, Q, P, R, L> = crate::ingest::service::PutService<
-    I,
+pub type ConnectStack<E> = crate::ingest::service::PutService<
+    E,
     Chain<
-        QueryServiceServer<QueryConnect<Q>>,
+        QueryServiceServer<QueryConnect<E>>,
         Chain<
-            PruneServiceServer<PruneConnect<P>>,
+            PruneServiceServer<PruneConnect<E>>,
             Chain<
-                RetentionServiceServer<RetentionConnect<R>>,
-                StreamServiceServer<StreamConnect<L>>,
+                RetentionServiceServer<RetentionConnect<E>>,
+                StreamServiceServer<StreamConnect<E>>,
             >,
         >,
     >,
@@ -1468,7 +1463,7 @@ where
     .with_compression(connect_compression_registry())
 }
 
-pub fn connect_stack<E>(state: AppState<E>) -> ConnectStack<E, E, E, E, E>
+pub fn connect_stack<E>(state: AppState<E>) -> ConnectStack<E>
 where
     E: StoreEngine,
 {
@@ -2164,7 +2159,7 @@ mod tests {
             } else {
                 let (key, value) = matching_kv(b"filtered", b"selected");
                 vec![Entry {
-                    key: key.to_vec(),
+                    key,
                     value,
                     ..Default::default()
                 }]
@@ -2408,7 +2403,7 @@ mod tests {
     fn put_request(value_len: usize) -> Bytes {
         exoware_proto::ingest::PutRequest {
             kvs: vec![exoware_proto::common::Entry {
-                key: b"k".to_vec(),
+                key: Bytes::from_static(b"k"),
                 value: Bytes::from(vec![1u8; value_len]),
                 ..Default::default()
             }],
@@ -2636,7 +2631,7 @@ mod tests {
         });
         let connect = QueryConnect::new(QueryState::new(query));
         let bytes = exoware_proto::query::GetRequest {
-            key: b"k".to_vec(),
+            key: Bytes::from_static(b"k"),
             ..Default::default()
         }
         .encode_to_vec();
@@ -2666,7 +2661,7 @@ mod tests {
         )]));
         let connect = QueryConnect::new(AppState::new(engine));
         let bytes = exoware_proto::query::GetRequest {
-            key: b"k".to_vec(),
+            key: Bytes::from_static(b"k"),
             ..Default::default()
         }
         .encode_to_vec();
@@ -2765,7 +2760,7 @@ mod tests {
         min_sequence_number: Option<u64>,
     ) -> [u64; 6] {
         let bytes = exoware_proto::query::GetRequest {
-            key: b"k".to_vec(),
+            key: Bytes::from_static(b"k"),
             min_sequence_number,
             ..Default::default()
         }
@@ -2785,7 +2780,7 @@ mod tests {
             .sequence_number;
 
         let bytes = exoware_proto::query::GetManyRequest {
-            keys: vec![b"k".to_vec()],
+            keys: vec![Bytes::from_static(b"k")],
             min_sequence_number,
             batch_size: 1,
             ..Default::default()
@@ -2811,8 +2806,8 @@ mod tests {
             .sequence_number;
 
         let bytes = exoware_proto::query::RangeRequest {
-            start: Vec::new(),
-            end: Vec::new(),
+            start: Bytes::new(),
+            end: Bytes::new(),
             min_sequence_number,
             batch_size: 1,
             ..Default::default()
@@ -2838,8 +2833,8 @@ mod tests {
             .sequence_number;
 
         let bytes = exoware_proto::query::ReduceRequest {
-            start: Vec::new(),
-            end: Vec::new(),
+            start: Bytes::new(),
+            end: Bytes::new(),
             params: Some(exoware_proto::query::ReduceParams {
                 reducers: vec![exoware_proto::query::RangeReducerSpec {
                     op: exoware_proto::query::RangeReduceOp::RANGE_REDUCE_OP_COUNT_ALL.into(),
@@ -2912,7 +2907,7 @@ mod tests {
         empty: bool,
     ) -> [ConnectError; 6] {
         let bytes = exoware_proto::query::GetRequest {
-            key: b"k".to_vec(),
+            key: Bytes::from_static(b"k"),
             min_sequence_number: Some(8),
             ..Default::default()
         }
@@ -2927,7 +2922,7 @@ mod tests {
             .expect_err("reject before returning the value");
 
         let bytes = exoware_proto::query::GetManyRequest {
-            keys: vec![b"k".to_vec()],
+            keys: vec![Bytes::from_static(b"k")],
             min_sequence_number: Some(8),
             batch_size: 1,
             ..Default::default()
@@ -3062,8 +3057,8 @@ mod tests {
         let connect = QueryConnect::new(AppState::new(engine.clone()));
 
         let bytes = exoware_proto::query::RangeRequest {
-            start: Vec::new(),
-            end: Vec::new(),
+            start: Bytes::new(),
+            end: Bytes::new(),
             batch_size: 1,
             ..Default::default()
         }
@@ -3079,8 +3074,8 @@ mod tests {
             .body;
 
         let bytes = exoware_proto::query::ReduceRequest {
-            start: Vec::new(),
-            end: Vec::new(),
+            start: Bytes::new(),
+            end: Bytes::new(),
             params: Some(exoware_proto::query::ReduceParams {
                 reducers: vec![exoware_proto::query::RangeReducerSpec {
                     op: exoware_proto::query::RangeReduceOp::RANGE_REDUCE_OP_COUNT_ALL.into(),
@@ -3474,8 +3469,8 @@ mod tests {
         ]);
         let connect = QueryConnect::new(AppState::new(engine.clone()));
         let bytes = exoware_proto::query::ReduceRequest {
-            start: b"a".to_vec(),
-            end: b"z".to_vec(),
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"z"),
             params: Some(exoware_proto::query::ReduceParams {
                 reducers: vec![exoware_proto::query::RangeReducerSpec {
                     op: exoware_proto::query::RangeReduceOp::RANGE_REDUCE_OP_COUNT_ALL.into(),
@@ -3526,8 +3521,8 @@ mod tests {
         engine.set_range_eof_extra(numeric_query_extra("final_rows", 2.0));
         let connect = QueryConnect::new(AppState::new(engine));
         let bytes = exoware_proto::query::ReduceRequest {
-            start: b"a".to_vec(),
-            end: b"z".to_vec(),
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"z"),
             params: Some(exoware_proto::query::ReduceParams {
                 reducers: vec![exoware_proto::query::RangeReducerSpec {
                     op: exoware_proto::query::RangeReduceOp::RANGE_REDUCE_OP_COUNT_ALL.into(),
@@ -3827,7 +3822,7 @@ mod tests {
             for result in &frame.results {
                 reports[result.range_index as usize] += 1;
                 rows[result.range_index as usize]
-                    .extend(result.entries.iter().map(|entry| entry.key.as_slice()));
+                    .extend(result.entries.iter().map(|entry| &entry.key[..]));
             }
         }
         assert_eq!(rows[0], [b"a", b"b", b"c"]);
@@ -3988,7 +3983,11 @@ mod tests {
         engine.set_current_sequence(11);
         let connect = QueryConnect::new(AppState::new(engine));
         let bytes = exoware_proto::query::GetManyRequest {
-            keys: vec![b"a".to_vec(), b"bb".to_vec(), b"ccc".to_vec()],
+            keys: vec![
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"bb"),
+                Bytes::from_static(b"ccc"),
+            ],
             batch_size: 2,
             ..Default::default()
         }
@@ -4034,8 +4033,8 @@ mod tests {
         );
         let connect = QueryConnect::new(AppState::new(engine.clone()));
         let bytes = exoware_proto::query::RangeRequest {
-            start: b"a".to_vec(),
-            end: b"z".to_vec(),
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"z"),
             limit: Some(1000),
             batch_size: 1,
             ..Default::default()
@@ -4089,8 +4088,8 @@ mod tests {
         engine.set_range_eof_extra(numeric_query_extra("final_rows", 2.0));
         let connect = QueryConnect::new(AppState::new(engine));
         let bytes = exoware_proto::query::RangeRequest {
-            start: b"a".to_vec(),
-            end: b"z".to_vec(),
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"z"),
             limit: Some(2),
             batch_size: 2,
             ..Default::default()

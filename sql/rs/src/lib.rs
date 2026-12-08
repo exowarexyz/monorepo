@@ -308,8 +308,8 @@ mod tests {
             .ranges
             .into_iter()
             .map(|range| exoware_sdk::query::ReduceRequest {
-                start: range.start.to_vec(),
-                end: range.end.to_vec(),
+                start: range.start,
+                end: range.end,
                 params: Some(request.params[range.params_index as usize].clone()).into(),
                 min_sequence_number: request.min_sequence_number,
                 ..Default::default()
@@ -444,7 +444,7 @@ mod tests {
             results: results
                 .into_iter()
                 .map(|(key, value)| ProtoEntry {
-                    key: key.to_vec(),
+                    key,
                     value: value.into(),
                     ..Default::default()
                 })
@@ -697,7 +697,7 @@ mod tests {
         assert!(explain.contains("full_scan_like=true"));
         assert_explain_includes_query_stats_surface(
             &explain,
-            QueryStatsExplainSurface::StreamedRangeDetail,
+            QueryStatsExplainSurface::StreamedRange,
         );
 
         let _ = shutdown_tx.send(());
@@ -1015,7 +1015,7 @@ mod tests {
         assert!(explain.contains("full_scan_like=false"));
         assert_explain_includes_query_stats_surface(
             &explain,
-            QueryStatsExplainSurface::StreamedRangeDetail,
+            QueryStatsExplainSurface::StreamedRange,
         );
 
         let _ = shutdown_tx.send(());
@@ -1109,10 +1109,7 @@ mod tests {
         assert!(explain.contains("job0{mode=secondary_index(status_idx, lexicographic)"));
         assert!(explain.contains("predicate=status = 'open'"));
         assert!(explain.contains("exact=true, row_recheck=false"));
-        assert_explain_includes_query_stats_surface(
-            &explain,
-            QueryStatsExplainSurface::ReduceManyDetail,
-        );
+        assert_explain_includes_query_stats_surface(&explain, QueryStatsExplainSurface::ReduceMany);
 
         let _ = shutdown_tx.send(());
     }

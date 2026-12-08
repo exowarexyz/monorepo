@@ -1,5 +1,5 @@
 use crate::keys::{read_bit_be, read_bits_to_bytes, write_bit_be, Key};
-use bytes::{BufMut, Bytes};
+use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
     Buf, Copying, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write,
 };
@@ -313,6 +313,28 @@ impl Read for StoredRow {
         let range: RangeCfg<usize> = (..).into();
         let values = Vec::<Option<StoredValue>>::read_cfg(buf, &(range, ()))?;
         Ok(Self { values })
+    }
+}
+
+impl StoredRow {
+    /// Encodes the row with each slot whose `keep` entry is false written as null. The
+    /// layout is the same as `encode`, so `decode_stored_row` reads it back. Panics if
+    /// `keep` and `values` differ in length.
+    pub fn encode_masked(&self, keep: &[bool]) -> Bytes {
+        assert_eq!(self.values.len(), keep.len());
+        let slots = self
+            .values
+            .iter()
+            .zip(keep)
+            .map(|(value, &keep)| if keep { value } else { &None });
+        let size = self.values.len().encode_size()
+            + slots.clone().map(EncodeSize::encode_size).sum::<usize>();
+        let mut buf = BytesMut::with_capacity(size);
+        self.values.len().write(&mut buf);
+        for slot in slots {
+            slot.write(&mut buf);
+        }
+        buf.freeze()
     }
 }
 
@@ -745,6 +767,46 @@ mod tests {
         }
         StoredValue::Int64(7).write(&mut bytes);
         bytes
+    }
+
+    fn mixed_row() -> StoredRow {
+        StoredRow {
+            values: vec![
+                Some(StoredValue::Int64(-7)),
+                None,
+                Some(StoredValue::Utf8("é\0x".into())),
+                Some(StoredValue::Bytes(vec![0x12, 0xfe])),
+                Some(StoredValue::List(vec![
+                    StoredValue::Int64(1),
+                    StoredValue::Utf8("a".into()),
+                ])),
+            ],
+        }
+    }
+
+    #[test]
+    fn encode_masked_keeping_every_slot_matches_encode() {
+        // Pins the masked writer to `StoredRow`'s own, so a layout change can't reach one and
+        // miss the other.
+        let row = mixed_row();
+        assert_eq!(row.encode_masked(&[true; 5]), row.encode());
+    }
+
+    #[test]
+    fn encode_masked_round_trips_with_dropped_slots_null() {
+        let row = mixed_row();
+        let keep = [false, true, true, false, true];
+        let decoded = decode_stored_row(&row.encode_masked(&keep)).unwrap();
+        let expected = StoredRow {
+            values: row
+                .values
+                .iter()
+                .zip(keep)
+                .map(|(value, keep)| value.clone().filter(|_| keep))
+                .collect(),
+        };
+        assert_eq!(decoded.encode(), expected.encode());
+        assert!(decoded.values[0].is_none() && decoded.values[3].is_none());
     }
 
     #[test]
