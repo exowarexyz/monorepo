@@ -322,6 +322,7 @@ impl Sequence for RoutedCurrentQuery {
 
 impl Query for RoutedCurrentQuery {
     type RangeScan = RoutedCursor;
+    type GetManyScan = exoware_server::VecGetManyScan;
 
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         let sequence_number = self.route();
@@ -362,18 +363,18 @@ impl Query for RoutedCurrentQuery {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
         let sequence_number = self.route();
-        Ok(QueryResult {
-            value: keys
-                .into_iter()
-                .map(|key| {
-                    let value = self.rows.get(&key).cloned();
-                    (key, value)
-                })
-                .collect(),
+        let entries = keys
+            .into_iter()
+            .map(|key| {
+                let value = self.rows.get(&key).cloned();
+                (key, value)
+            })
+            .collect();
+        Ok(exoware_server::GetManyScanResult {
+            scan: exoware_server::VecGetManyScan::new(entries, QueryExtra::default()),
             sequence_number,
-            extra: QueryExtra::default(),
         })
     }
 }

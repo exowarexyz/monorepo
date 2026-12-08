@@ -50,8 +50,9 @@ use exoware_sdk::{
 };
 use exoware_server::{
     ingest::{BudgetConfig, ByteLease, DecodeBuffers, IngestBudget, RequestLease},
-    Ingest, IngestError, Log, LogBatch, Prune, PutError, PutInput, Query, QueryExtra, QueryResult,
-    RangeScan, RangeScanBatch, RangeScanResult, Retention, Sequence, StreamNotifier,
+    GetManyScan, GetManyScanBatch, GetManyScanResult, Ingest, IngestError, Log, LogBatch, Prune,
+    PutError, PutInput, Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanResult,
+    Retention, Sequence, StreamNotifier,
 };
 use parking_lot::Mutex;
 use regex::bytes::Regex;
@@ -302,6 +303,123 @@ impl RangeScan for RocksRangeScanCursor {
         self.state = Some(state);
         result.map(|rows| RangeScanBatch {
             rows,
+            extra: QueryExtra::default(),
+        })
+    }
+}
+
+/// Maximum keys passed to one RocksDB `multi_get` call per cursor pull.
+const MULTI_GET_CHUNK_KEYS: usize = 8;
+
+struct RocksGetManyState {
+    snapshot: OwnedRocksSnapshot,
+    keys: Vec<Bytes>,
+    pos: usize,
+    /// Largest entry observed so far, used to shrink chunks so large values are read one by one.
+    max_entry_bytes: usize,
+}
+
+impl RocksGetManyState {
+    const fn new(snapshot: OwnedRocksSnapshot, keys: Vec<Bytes>) -> Self {
+        Self {
+            snapshot,
+            keys,
+            pos: 0,
+            max_entry_bytes: 0,
+        }
+    }
+
+    const fn is_done(&self) -> bool {
+        self.pos >= self.keys.len()
+    }
+
+    /// Reads one batch of entries from the pinned snapshot in request order, stopping at
+    /// `max_items` or `target_bytes`. Always returns the first entry so an oversized value makes
+    /// progress.
+    fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        target_bytes: usize,
+    ) -> Result<Vec<(Bytes, Option<Bytes>)>, String> {
+        if max_items == 0 || self.is_done() {
+            return Ok(Vec::new());
+        }
+
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        while batch.len() < max_items
+            && (batch.is_empty() || bytes < target_bytes)
+            && !self.is_done()
+        {
+            let remaining_items = (max_items - batch.len()).min(self.keys.len() - self.pos);
+            let remaining_budget = target_bytes.saturating_sub(bytes);
+            let by_size = remaining_budget
+                .checked_div(self.max_entry_bytes)
+                .map_or(MULTI_GET_CHUNK_KEYS, |n| n.max(1));
+            let chunk_len = remaining_items.min(MULTI_GET_CHUNK_KEYS).min(by_size);
+            let chunk_keys = &self.keys[self.pos..self.pos + chunk_len];
+
+            let results = self
+                .snapshot
+                .snapshot
+                .multi_get(chunk_keys.iter().map(|key| key.as_ref()));
+            let mut consumed = 0usize;
+            let mut hit_target = false;
+            for (key, value) in chunk_keys.iter().zip(results) {
+                let value = value.map_err(|e| e.to_string())?;
+                let value_len = value.as_deref().map_or(0, <[u8]>::len);
+                let entry_bytes = key.len().saturating_add(value_len);
+                self.max_entry_bytes = self.max_entry_bytes.max(entry_bytes);
+                if !batch.is_empty() && bytes.saturating_add(entry_bytes) > target_bytes {
+                    hit_target = true;
+                    break;
+                }
+                bytes = bytes.saturating_add(entry_bytes);
+                batch.push((key.clone(), value.map(Bytes::from)));
+                consumed += 1;
+            }
+            self.pos += consumed;
+            if hit_target {
+                break;
+            }
+        }
+        Ok(batch)
+    }
+}
+
+pub struct RocksGetManyCursor {
+    /// `None` once the lookup has no keys left to return.
+    state: Option<RocksGetManyState>,
+}
+
+impl RocksGetManyCursor {
+    fn new(snapshot: OwnedRocksSnapshot, keys: Vec<Bytes>) -> Self {
+        Self {
+            state: (!keys.is_empty()).then(|| RocksGetManyState::new(snapshot, keys)),
+        }
+    }
+}
+
+impl GetManyScan for RocksGetManyCursor {
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        target_bytes: usize,
+    ) -> Result<GetManyScanBatch, String> {
+        let Some(mut scan) = self.state.take() else {
+            return Ok(GetManyScanBatch::default());
+        };
+        let (state, result) = tokio::task::spawn_blocking(move || {
+            let result = scan.next_batch_bounded(max_items, target_bytes);
+            // Drop finished or failed state here so the snapshot releases immediately and EOF
+            // needs no blocking-pool hop.
+            ((result.is_ok() && !scan.is_done()).then_some(scan), result)
+        })
+        .await
+        .map_err(|e| format!("get_many scan task failed: {e}"))?;
+        self.state = state;
+        result.map(|entries| GetManyScanBatch {
+            entries,
             extra: QueryExtra::default(),
         })
     }
@@ -1695,6 +1813,7 @@ impl Ingest for RocksStore {
 
 impl Query for RocksStore {
     type RangeScan = RocksRangeScanCursor;
+    type GetManyScan = RocksGetManyCursor;
 
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         let snapshot = OwnedRocksSnapshot::capture(self.db.clone(), &self.frontiers);
@@ -1728,23 +1847,12 @@ impl Query for RocksStore {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+    ) -> Result<GetManyScanResult<Self::GetManyScan>, String> {
         let snapshot = OwnedRocksSnapshot::capture(self.db.clone(), &self.frontiers);
-        let results = snapshot
-            .snapshot
-            .multi_get(keys.iter().map(|key| key.as_ref()));
-        let entries = keys
-            .into_iter()
-            .zip(results)
-            .map(|(k, r)| {
-                let value = r.map_err(|e| e.to_string())?;
-                Ok((k, value.map(Bytes::from)))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(QueryResult {
-            value: entries,
-            sequence_number: snapshot.sequence_number,
-            extra: QueryExtra::default(),
+        let sequence_number = snapshot.sequence_number;
+        Ok(GetManyScanResult {
+            scan: RocksGetManyCursor::new(snapshot, keys),
+            sequence_number,
         })
     }
 }
