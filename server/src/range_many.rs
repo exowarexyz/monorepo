@@ -232,7 +232,7 @@ impl Frame {
                     self.push(
                         range,
                         Some(Entry {
-                            key: key.into(),
+                            key,
                             value,
                             ..Default::default()
                         }),
@@ -343,7 +343,7 @@ mod tests {
                     result
                         .entries
                         .iter()
-                        .map(|entry| String::from_utf8(entry.key.clone()).unwrap()),
+                        .map(|entry| String::from_utf8(entry.key.to_vec()).unwrap()),
                 );
             }
         }

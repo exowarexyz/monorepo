@@ -5633,7 +5633,7 @@ mod tests {
         buckets: &[i64],
     ) -> (
         ControlledReduceTransport,
-        Vec<Vec<u8>>,
+        Vec<Bytes>,
         futures::channel::mpsc::UnboundedSender<ReduceBody>,
     ) {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
@@ -5676,7 +5676,6 @@ mod tests {
                     false,
                 )
                 .unwrap()
-                .to_vec()
             })
             .collect();
         (transport, starts, sender)
