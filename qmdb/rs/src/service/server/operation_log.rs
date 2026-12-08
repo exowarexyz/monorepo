@@ -494,15 +494,12 @@ impl<R: OperationLogReader> OperationLogService for OperationLogServer<R> {
             let sub = sub::open_store_subscription(&store, sub::row_filter(), since)
                 .await
                 .map_err(qmdb_error_to_connect)?;
-            let stream: Pin<
-                Box<dyn Stream<Item = Result<PreEncoded<SubscribeResponse>, ConnectError>> + Send>,
-            > = Box::pin(BatchSubscribeStream::new(
+            Ok(connectrpc::Response::stream(BatchSubscribeStream::new(
                 key_matcher,
                 value_matcher,
                 reader,
                 sub,
-            ));
-            Ok(connectrpc::Response::stream(stream))
+            )))
         }
     }
 }
