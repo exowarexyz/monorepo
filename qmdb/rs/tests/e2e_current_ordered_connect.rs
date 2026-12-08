@@ -2143,7 +2143,13 @@ async fn test_ordered_connect_supports_multi_mib_operations() {
     // Request 2 contiguous operations so the Store range stream path runs.
     assert_eq!(expected_b.0, expected_a.0 + 1);
     let range = connect_client
-        .operation_range(source.latest_location, expected_a.0, NZU32!(2), None, &source.root)
+        .operation_range(
+            source.latest_location,
+            expected_a.0,
+            NZU32!(2),
+            None,
+            &source.root,
+        )
         .await
         .expect("operation range for large values over connect");
     assert_eq!(range.operations, vec![expected_a.1, expected_b.1]);
