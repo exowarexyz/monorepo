@@ -21,10 +21,7 @@ use commonware_storage::merkle::{
 };
 use exoware_sdk::{
     keys::Key,
-    limits::{
-        MAX_RANGE_MANY_RANGES, MAX_RESPONSE_ELEMENT_MEMORY_BYTES, MAX_RESPONSE_MESSAGE_BYTES,
-        MAX_VALUE_LEN,
-    },
+    limits::{MAX_RANGE_MANY_RANGES, MAX_RESPONSE_ELEMENT_MEMORY_BYTES},
     ClientError, PrefixedStoreClient, RangeManyRange, RangeMode, ReadSession,
 };
 use std::{
@@ -214,12 +211,10 @@ pub(crate) async fn load_latest_update_rows<F: Family, Q: AsRef<[u8]>>(
 
 /// Most operations one `GetMany` request fetches, bounding how many rows are loaded at once.
 const OPERATIONS_PER_REQUEST: usize = 1024;
-/// Most rows one `RangeMany` frame holds. The Rust SDK's deadline covers the wait for the first
-/// frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait short.
+/// Most rows one Store `Range`, `RangeMany`, or `GetMany` frame holds. The Rust SDK's deadline
+/// covers the wait for the first frame, and Store splits frames early at its byte target when
+/// operations are large.
 const FRAME_ROWS: usize = 256;
-/// Most operation rows one Store response frame holds, sizing each frame to about half of
-/// [`MAX_RESPONSE_MESSAGE_BYTES`] at [`MAX_VALUE_LEN`] per operation.
-pub(crate) const OPERATION_FRAME_ROWS: usize = MAX_RESPONSE_MESSAGE_BYTES / 2 / MAX_VALUE_LEN;
 
 /// Reject a bounded unary range whose operation count exceeds the client's repeated-element
 /// decode budget (`MAX_RESPONSE_ELEMENT_MEMORY_BYTES`).
@@ -388,7 +383,7 @@ where
             .map(|hit| &hit.operation_key)
             .collect::<Vec<_>>();
         let operations = session
-            .get_many(&operation_keys, OPERATION_FRAME_ROWS)
+            .get_many(&operation_keys, FRAME_ROWS)
             .await?
             .collect()
             .await?;
@@ -554,9 +549,9 @@ pub(crate) async fn load_operation_bytes_range<F: Family>(
     let count = (*end_location_exclusive - *start_location) as usize;
     let budget = max_bytes.map(ResponseBudget::new);
     let mut stream = session
-        .range_stream(&start, &end, count, OPERATION_FRAME_ROWS)
+        .range_stream(&start, &end, count, FRAME_ROWS)
         .await?;
-    let mut encoded = Vec::with_capacity(count.min(OPERATION_FRAME_ROWS));
+    let mut encoded = Vec::with_capacity(count.min(FRAME_ROWS));
     while let Some(chunk) = stream.next_chunk().await? {
         for (key, value) in chunk.rows {
             let expected_location = start_location + encoded.len() as u64;
