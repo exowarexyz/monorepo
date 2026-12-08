@@ -257,7 +257,10 @@ mod tests {
     use futures::stream::BoxStream;
     use std::{
         collections::HashMap,
-        sync::{Arc, Mutex},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
         time::Duration,
     };
 
@@ -462,6 +465,49 @@ mod tests {
         assert_eq!(frames.len(), 1);
         let error = frames[0].as_ref().unwrap_err();
         assert_eq!(error.code, connectrpc::ErrorCode::Internal);
+        assert_eq!(error.message.as_deref(), Some("disk on fire"));
+    }
+
+    /// A cursor whose pulls never finish. It counts the pulls started and the cursors dropped.
+    struct Stuck {
+        /// Pulls started so far.
+        started: Arc<AtomicUsize>,
+        /// Cursors dropped so far.
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl RangeScan for Stuck {
+        async fn next_batch_bounded(
+            &mut self,
+            _max_items: usize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            futures::future::pending().await
+        }
+    }
+
+    #[test]
+    fn dropping_the_response_drops_cursors_in_flight_and_never_pulled() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let scans = (0..8)
+            .map(|_| Stuck {
+                started: started.clone(),
+                dropped: dropped.clone(),
+            })
+            .collect();
+        let mut frames = frame_stream(scans, 4096, usize::MAX);
+        assert!(frames.next().now_or_never().is_none());
+        assert_eq!(started.load(Ordering::SeqCst), PULLS.get());
+        drop(frames);
+        assert_eq!(dropped.load(Ordering::SeqCst), 8);
     }
 
     /// A cursor whose every pull waits for a permit, then returns one row or EOF.
