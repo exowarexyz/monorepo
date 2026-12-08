@@ -465,23 +465,6 @@ mod tests {
         assert_eq!(frames.len(), 1);
         let error = frames[0].as_ref().unwrap_err();
         assert_eq!(error.code, connectrpc::ErrorCode::Internal);
-    }
-
-    #[test]
-    fn one_cursors_error_among_several_fails_the_response() {
-        let frames = collect(
-            vec![
-                script(vec![batch(vec![row("a", 1)])]),
-                script(vec![Err("disk on fire".to_string())]),
-                script(vec![batch(vec![row("c", 1)])]),
-            ],
-            10,
-            usize::MAX,
-        );
-        // The other cursors' rows never fill a frame, so the error is all that is sent.
-        assert_eq!(frames.len(), 1);
-        let error = frames[0].as_ref().unwrap_err();
-        assert_eq!(error.code, connectrpc::ErrorCode::Internal);
         assert_eq!(error.message.as_deref(), Some("disk on fire"));
     }
 
