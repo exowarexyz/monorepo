@@ -22,7 +22,8 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{sequence::FixedBytes, NZUsize, NZU16, NZU64};
-use exoware_qmdb::{adapter::upload::Publication, MAX_OPERATION_SIZE};
+use exoware_qmdb::adapter::upload::Publication;
+use exoware_sdk::limits::MAX_VALUE_LEN;
 use std::num::NonZeroU64;
 
 type Digest = commonware_cryptography::sha256::Digest;
@@ -42,14 +43,14 @@ async fn test_mirror_keyless_from_local() {
     common::commit_operations::<mmr::Family, _>(
         &upload_client,
         &ops1,
-        &((0..=MAX_OPERATION_SIZE).into(), ()),
+        &((0..=MAX_VALUE_LEN).into(), ()),
     )
     .await
     .expect("upload 1");
     let qmdb_client: exoware_qmdb::adapter::Keyless<mmr::Family, Sha256, Vec<u8>> =
         exoware_qmdb::adapter::Keyless::new(
             store_client.unprefixed(),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         );
     assert_eq!(
         qmdb_client.root_at(latest1, None).await.expect("root_at 1"),
@@ -66,7 +67,7 @@ async fn test_mirror_keyless_from_local() {
     common::commit_operations::<mmr::Family, _>(
         &upload_client,
         &ops_total,
-        &((0..=MAX_OPERATION_SIZE).into(), ()),
+        &((0..=MAX_VALUE_LEN).into(), ()),
     )
     .await
     .expect("upload 2");
@@ -90,7 +91,7 @@ async fn build_keyless_source(
             let cfg = common::keyless_variable_config(
                 "keyless_variable_full_mmr_mirror_source",
                 page_cache,
-                ((0..=MAX_OPERATION_SIZE).into(), ()),
+                ((0..=MAX_VALUE_LEN).into(), ()),
                 NZU64!(7),
             );
             let mut db: Keyless<
@@ -148,8 +149,8 @@ async fn test_mirror_unordered_from_local() {
         &upload_client,
         &ops1,
         &(
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         ),
     )
     .await
@@ -158,8 +159,8 @@ async fn test_mirror_unordered_from_local() {
         exoware_qmdb::adapter::Unordered::new(
             store_client.unprefixed(),
             (
-                ((0..=MAX_OPERATION_SIZE).into(), ()),
-                ((0..=MAX_OPERATION_SIZE).into(), ()),
+                ((0..=MAX_VALUE_LEN).into(), ()),
+                ((0..=MAX_VALUE_LEN).into(), ()),
             ),
         );
     assert_eq!(
@@ -183,8 +184,8 @@ async fn test_mirror_unordered_from_local() {
         &upload_client,
         &ops_total,
         &(
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         ),
     )
     .await
@@ -208,8 +209,8 @@ async fn build_any_unordered_source(
                 "any_unordered_variable_mmr_mirror_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );
@@ -268,14 +269,14 @@ async fn test_mirror_immutable_from_local() {
     common::commit_operations::<mmr::Family, _>(
         &upload_client,
         &ops1,
-        &((), ((0..=MAX_OPERATION_SIZE).into(), ())),
+        &((), ((0..=MAX_VALUE_LEN).into(), ())),
     )
     .await
     .expect("upload 1");
     let qmdb_client: exoware_qmdb::adapter::Immutable<mmr::Family, Sha256, ImmK, Vec<u8>> =
         exoware_qmdb::adapter::Immutable::new(
             store_client.unprefixed(),
-            ((), ((0..=MAX_OPERATION_SIZE).into(), ())),
+            ((), ((0..=MAX_VALUE_LEN).into(), ())),
         );
     assert_eq!(
         qmdb_client.root_at(latest1, None).await.expect("root_at 1"),
@@ -294,7 +295,7 @@ async fn test_mirror_immutable_from_local() {
     common::commit_operations::<mmr::Family, _>(
         &upload_client,
         &ops_total,
-        &((), ((0..=MAX_OPERATION_SIZE).into(), ())),
+        &((), ((0..=MAX_VALUE_LEN).into(), ())),
     )
     .await
     .expect("upload 2");
@@ -318,7 +319,7 @@ async fn build_immutable_source(
             let cfg = common::immutable_variable_config(
                 "immutable_variable_full_mmr_mirror_source",
                 page_cache,
-                ((), ((0..=MAX_OPERATION_SIZE).into(), ())),
+                ((), ((0..=MAX_VALUE_LEN).into(), ())),
                 NZU64!(5),
             );
             let mut db: Immutable<
@@ -385,10 +386,10 @@ async fn test_mirror_ordered_from_local() {
         exoware_qmdb::adapter::Ordered::new(
             store_client.unprefixed(),
             (
-                ((0..=MAX_OPERATION_SIZE).into(), ()),
-                ((0..=MAX_OPERATION_SIZE).into(), ()),
+                ((0..=MAX_VALUE_LEN).into(), ()),
+                ((0..=MAX_VALUE_LEN).into(), ()),
             ),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         );
     assert_eq!(
         qmdb_client.root_at(latest1, None).await.expect("root_at 1"),
@@ -434,8 +435,8 @@ async fn build_current_ordered_source(
                 "current_ordered_variable_mmr_mirror_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );

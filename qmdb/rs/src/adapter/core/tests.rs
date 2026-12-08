@@ -1,14 +1,12 @@
 use super::*;
-use crate::{
-    adapter::{Immutable, Keyless, Ordered, Unordered},
-    MAX_OPERATION_SIZE,
-};
+use crate::adapter::{Immutable, Keyless, Ordered, Unordered};
 use commonware_cryptography::Sha256;
 use commonware_storage::merkle::mmr;
 use commonware_utils::sequence::FixedBytes;
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport};
 use exoware_sdk::{
-    proto::PreferZstdHttpClient, RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
+    limits::MAX_VALUE_LEN, proto::PreferZstdHttpClient, RetryConfig, StoreClient, StoreKeyPrefix,
+    StoreWriteBatch,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -136,8 +134,8 @@ async fn get_many_at_rejects_an_overlong_key_before_fetching_operations() {
     let client: Unordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Unordered::new(
         store,
         (
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         ),
     );
     // Alone, that key fails on its missing operation.
@@ -367,22 +365,22 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
     let ordered: Ordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Ordered::new(
         store.clone(),
         (
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         ),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
+        ((0..=MAX_VALUE_LEN).into(), ()),
     );
     let unordered: Unordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Unordered::new(
         store.clone(),
         (
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         ),
     );
     let immutable: Immutable<mmr::Family, Sha256, FixedBytes<32>, Vec<u8>> =
-        Immutable::new(store.clone(), ((), ((0..=MAX_OPERATION_SIZE).into(), ())));
+        Immutable::new(store.clone(), ((), ((0..=MAX_VALUE_LEN).into(), ())));
     let keyless: Keyless<mmr::Family, Sha256, Vec<u8>> =
-        Keyless::new(store.clone(), ((0..=MAX_OPERATION_SIZE).into(), ()));
+        Keyless::new(store.clone(), ((0..=MAX_VALUE_LEN).into(), ()));
 
     macro_rules! warm_resolver {
         ($client:expr) => {{

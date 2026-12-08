@@ -23,9 +23,8 @@ use exoware_qmdb::{
         client::rpc::{CurrentOperationClient, OperationLogClient},
         proto::qmdb::v1::{GetCurrentOperationRangeRequest, GetOperationRangeRequest},
     },
-    MAX_OPERATION_SIZE,
 };
-use exoware_sdk::StoreWriteBatch;
+use exoware_sdk::{limits::MAX_VALUE_LEN, StoreWriteBatch};
 use std::{fmt::Debug, num::NonZeroU64, sync::Arc};
 
 const N: usize = 32;
@@ -441,7 +440,7 @@ macro_rules! values {
 
 macro_rules! codec_cfg {
     (variable) => {
-        ((0..=MAX_OPERATION_SIZE).into(), ())
+        ((0..=MAX_VALUE_LEN).into(), ())
     };
     (fixed) => {
         ()

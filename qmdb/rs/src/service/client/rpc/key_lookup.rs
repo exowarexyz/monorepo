@@ -65,7 +65,7 @@ impl<L: LookupVerifier> KeyLookupClient<PreferZstdHttpClient, L> {
     pub fn plaintext(base: &str, verifier: L) -> Self {
         Self::new(
             PreferZstdHttpClient::plaintext(),
-            ClientConfig::new(base.parse().expect("qmdb uri")),
+            super::super::plaintext_client_config(base),
             verifier,
         )
     }

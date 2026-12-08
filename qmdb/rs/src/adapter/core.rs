@@ -202,12 +202,11 @@ pub(crate) async fn load_latest_update_rows<F: Family, Q: AsRef<[u8]>>(
     Ok(load_last_rows(session, bounds).await?)
 }
 
-/// Most operations one `GetMany` request fetches. At the maximum encoded operation size that
-/// is about 64 MiB, which bounds the raw operation bytes held at once.
+/// Most operations one `GetMany` request fetches, bounding how many rows are loaded at once.
 const OPERATIONS_PER_REQUEST: usize = 1024;
 /// Most rows one frame of either response holds. The Rust SDK's deadline covers the wait for the
 /// first frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait
-/// short. A `GetMany` frame of operations is about 16 MiB at the maximum operation size.
+/// short.
 const FRAME_ROWS: usize = 256;
 
 /// The last row of each `(start, end)` key range, in the order of `bounds`, or `None` where a

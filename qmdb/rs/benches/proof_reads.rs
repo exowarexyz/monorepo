@@ -26,8 +26,8 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{NZUsize, NZU16, NZU64};
-use exoware_qmdb::{adapter::upload::Publication, proof::KeyLookupProof, MAX_OPERATION_SIZE};
-use exoware_sdk::StoreClient;
+use exoware_qmdb::{adapter::upload::Publication, proof::KeyLookupProof};
+use exoware_sdk::{limits::MAX_VALUE_LEN, StoreClient};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -80,7 +80,7 @@ async fn delayed_store(delay: Duration) -> (Arc<CountingQuery>, StoreClient) {
 }
 
 fn bytes_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+    ((0..=MAX_VALUE_LEN).into(), ())
 }
 
 fn ordered_key(index: usize) -> Vec<u8> {

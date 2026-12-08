@@ -33,9 +33,8 @@ use exoware_qmdb::{
             GetRangeRequest, GetRequest, SubscribeRequest,
         },
     },
-    MAX_OPERATION_SIZE,
 };
-use exoware_sdk::{proto::PreferZstdHttpClient, StoreWriteBatch};
+use exoware_sdk::{limits::MAX_VALUE_LEN, proto::PreferZstdHttpClient, StoreWriteBatch};
 use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 
 const N: usize = 32;
@@ -53,7 +52,7 @@ const KEY_BYTES: [&[u8]; 7] = [
 ];
 
 fn byte_cfg() -> <Vec<u8> as Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+    ((0..=MAX_VALUE_LEN).into(), ())
 }
 
 fn fixed_key(index: usize) -> FixedBytes<32> {

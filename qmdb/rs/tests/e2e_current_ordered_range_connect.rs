@@ -34,10 +34,11 @@ use exoware_qmdb::{
             SubscribeRequest as ProtoSubscribeRequest,
         },
     },
-    QmdbError, MAX_OPERATION_SIZE,
+    QmdbError,
 };
 use exoware_sdk::{
     common::kv::v1::{filter as proto_filter, Filter as ProtoFilter},
+    limits::MAX_VALUE_LEN,
     proto::PreferZstdHttpClient,
     PrefixedStoreClient, StoreClient,
 };
@@ -127,13 +128,13 @@ fn mmb_operation_log_client(
 
 fn op_cfg() -> <BatchOperation as commonware_codec::Read>::Cfg {
     (
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
+        ((0..=MAX_VALUE_LEN).into(), ()),
+        ((0..=MAX_VALUE_LEN).into(), ()),
     )
 }
 
 fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+    ((0..=MAX_VALUE_LEN).into(), ())
 }
 
 struct SourceBatch {
@@ -176,8 +177,8 @@ async fn build_source_batch() -> SourceBatch {
                 "current_ordered_variable_mmr_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );
@@ -258,8 +259,8 @@ async fn build_mmb_source_batch() -> MmbSourceBatch {
                 "current_ordered_variable_mmb_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );
@@ -334,8 +335,8 @@ async fn build_mmb_growing_source_batch() -> MmbGrowingSourceBatch {
                 "current_ordered_variable_mmb_growing_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );

@@ -34,9 +34,11 @@ use exoware_qmdb::{
             SubscribeRequest as ProtoSubscribeRequest,
         },
     },
-    QmdbError, MAX_OPERATION_SIZE,
+    QmdbError,
 };
-use exoware_sdk::{proto::PreferZstdHttpClient, PrefixedStoreClient, StoreClient};
+use exoware_sdk::{
+    limits::MAX_VALUE_LEN, proto::PreferZstdHttpClient, PrefixedStoreClient, StoreClient,
+};
 use std::{num::NonZeroU64, time::Duration};
 
 const N: usize = 32;
@@ -190,13 +192,13 @@ fn ordered_range_rpc_client(base: &str) -> OrderedKeyRangeServiceClient<PreferZs
 
 fn op_cfg() -> <BatchOperation as commonware_codec::Read>::Cfg {
     (
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
+        ((0..=MAX_VALUE_LEN).into(), ()),
+        ((0..=MAX_VALUE_LEN).into(), ()),
     )
 }
 
 fn fixed_key_op_cfg() -> <FixedKeyOperation as commonware_codec::Read>::Cfg {
-    ((), ((0..=MAX_OPERATION_SIZE).into(), ()))
+    ((), ((0..=MAX_VALUE_LEN).into(), ()))
 }
 
 struct AnySourceBatch {
@@ -229,8 +231,8 @@ async fn build_any_source_batch() -> AnySourceBatch {
                 "any_unordered_variable_mmr_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );
@@ -309,8 +311,8 @@ async fn build_mmb_any_source_batch() -> MmbAnySourceBatch {
                 "any_unordered_variable_mmb_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );
@@ -902,7 +904,7 @@ async fn aligned_commit_boundary<F: commonware_storage::merkle::Graftable + Part
             let cfg = common::current_variable_config(
                 case_name,
                 cache,
-                ((), ((0..=MAX_OPERATION_SIZE).into(), ())),
+                ((), ((0..=MAX_VALUE_LEN).into(), ())),
                 NZU64!(8),
             );
             let mut db = Db::<F>::init(context.child(case_name), cfg, None)
@@ -962,7 +964,7 @@ async fn aligned_commit_boundary<F: commonware_storage::merkle::Graftable + Part
 
     let store = common::local_store_client().await;
     let prefixed = store.unprefixed();
-    let op_cfg = ((), ((0..=MAX_OPERATION_SIZE).into(), ()));
+    let op_cfg = ((), ((0..=MAX_VALUE_LEN).into(), ()));
     let (server, url) =
         common::spawn_connect_service(exoware_qmdb::service::server::unordered_stack::<
             F,
@@ -1053,7 +1055,7 @@ async fn current_boundary_nodes<F: commonware_storage::merkle::Graftable + Parti
             let cfg = common::current_variable_config(
                 case_name,
                 cache,
-                ((), ((0..=MAX_OPERATION_SIZE).into(), ())),
+                ((), ((0..=MAX_VALUE_LEN).into(), ())),
                 NZU64!(8),
             );
             let mut db = Db::<F>::init(context.child(case_name), cfg, None)
@@ -1160,7 +1162,7 @@ async fn current_boundary_nodes<F: commonware_storage::merkle::Graftable + Parti
 
     let store = common::local_store_client().await;
     let prefixed = store.unprefixed();
-    let op_cfg = ((), ((0..=MAX_OPERATION_SIZE).into(), ()));
+    let op_cfg = ((), ((0..=MAX_VALUE_LEN).into(), ()));
     let (server, url) =
         common::spawn_connect_service(exoware_qmdb::service::server::unordered_stack::<
             F,
