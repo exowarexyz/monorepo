@@ -480,16 +480,15 @@ impl PrefixedStoreClient {
     // --- writes --------------------------------------------------------------
 
     pub(crate) async fn put(&self, kvs: &[(&Key, &[u8])]) -> Result<u64, ClientError> {
-        let keys = kvs
-            .iter()
-            .map(|(key, _)| self.encode_store_key(key))
-            .collect::<Result<Vec<_>, _>>()?;
-        let prefixed: Vec<(&Key, &[u8])> = keys
-            .iter()
-            .zip(kvs.iter())
-            .map(|(key, (_, value))| (key, *value))
-            .collect();
-        self.client.put_physical(&prefixed).await
+        let mut entries = Vec::with_capacity(kvs.len());
+        for (key, value) in kvs {
+            entries.push(exoware_proto::common::Entry {
+                key: self.encode_store_key(key)?,
+                value: Bytes::copy_from_slice(value),
+                ..Default::default()
+            });
+        }
+        self.client.send_put(entries).await
     }
 
     // --- reads ---------------------------------------------------------------
@@ -1290,7 +1289,7 @@ impl RangeStream {
                 frame
             };
 
-            let detail = frame.detail.as_option().cloned();
+            let detail = frame.detail.into_option();
             let n = frame.results.len();
 
             // Hide default/empty wire frames from the SDK's semantic chunk stream.
@@ -1646,7 +1645,7 @@ impl GetManyStream {
                 frame
             };
 
-            let detail = frame.detail.as_option().cloned();
+            let detail = frame.detail.into_option();
             let n = frame.results.len();
 
             // Hide default/empty wire frames from the SDK's semantic chunk stream.
@@ -2529,32 +2528,6 @@ impl StoreClient {
         }
     }
 
-    /// Submit a KV batch via Connect `Put`.
-    ///
-    /// On success returns the **store sequence number** from the response. Use it for immediate
-    /// `get_with_min_sequence_number` / range calls or as the initial floor for
-    /// [`PrefixedStoreClient::create_session_with_min_sequence_number`].
-    /// If the request succeeds, the server accepts the full batch (count is `kvs.len()`).
-    pub(crate) async fn put_physical(&self, kvs: &[(&Key, &[u8])]) -> Result<u64, ClientError> {
-        let mut proto_kvs = Vec::with_capacity(kvs.len());
-        for (key, value) in kvs {
-            if !is_valid_key_size(key.len()) {
-                return Err(ClientError::WireFormat(format!(
-                    "key length {} is outside valid store key range ({}..={})",
-                    key.len(),
-                    keys::MIN_KEY_LEN,
-                    MAX_KEY_LEN
-                )));
-            }
-            proto_kvs.push(exoware_proto::common::Entry {
-                key: (*key).clone(),
-                value: Bytes::copy_from_slice(value),
-                ..Default::default()
-            });
-        }
-        self.send_put(proto_kvs).await
-    }
-
     async fn put_prepared_physical(&self, kvs: &[(Key, Bytes)]) -> Result<u64, ClientError> {
         let mut proto_kvs = Vec::with_capacity(kvs.len());
         for (key, value) in kvs {
@@ -2670,18 +2643,22 @@ impl StoreClient {
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
         let max_attempts = self.retry_config.max_attempts;
+        let mut request = ProtoGetManyRequest {
+            keys: proto_keys,
+            min_sequence_number,
+            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
         let mut attempt = 1usize;
         loop {
             let result = self
                 .with_streaming_timeout(async {
-                    let response = client
-                        .get_many(ProtoGetManyRequest {
-                            keys: proto_keys.clone(),
-                            min_sequence_number,
-                            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
-                            ..Default::default()
-                        })
-                        .await?;
+                    let request = if attempt == max_attempts {
+                        std::mem::take(&mut request)
+                    } else {
+                        request.clone()
+                    };
+                    let response = client.get_many(request).await?;
                     let mut stream = GetManyStream::from_connect_stream(
                         response,
                         observed_sequence.clone(),
@@ -5527,7 +5504,7 @@ mod tests {
             .collect::<Vec<_>>();
         let encoded = ProtoPutRequest {
             kvs: vec![exoware_proto::common::Entry {
-                key: key.clone(),
+                key: Bytes::from_static(b"ns/key"),
                 value: Bytes::copy_from_slice(&value),
                 ..Default::default()
             }],
@@ -5559,7 +5536,12 @@ mod tests {
                 ConnectRequestCompression::Zstd { level: -1 } => fast.clone(),
                 ConnectRequestCompression::Zstd { .. } => default.clone(),
             };
-            client.put_physical(&[(&key, &value)]).await.unwrap_err();
+            client
+                .prefixed(StoreKeyPrefix::new("ns/").unwrap())
+                .ingest()
+                .put(&key, &value)
+                .await
+                .unwrap_err();
             let requests = transport.requests();
             assert_eq!(requests.len(), 1);
             let headers = &requests[0].1;
@@ -5607,7 +5589,12 @@ mod tests {
                 );
             }
 
-            client.put_physical(&[]).await.unwrap_err();
+            client
+                .unprefixed()
+                .ingest()
+                .put_many(&[])
+                .await
+                .unwrap_err();
             assert!(!transport.requests()[1].1.contains_key(CONTENT_ENCODING));
             assert!(transport.bodies.lock().unwrap()[1].is_empty());
         }
@@ -5638,7 +5625,12 @@ mod tests {
                 .client_transport(transport.clone())
                 .build()
                 .unwrap();
-            client.put_physical(&[(&key, &value)]).await.unwrap_err();
+            client
+                .unprefixed()
+                .ingest()
+                .put(&key, &value)
+                .await
+                .unwrap_err();
 
             let requests = transport.requests();
             assert_eq!(requests.len(), 1);
@@ -5673,7 +5665,15 @@ mod tests {
         let key = Bytes::from_static(b"key");
         let value = vec![b'a'; 1024];
 
-        assert_eq!(client.put_physical(&[(&key, &value)]).await.unwrap(), 42);
+        assert_eq!(
+            client
+                .unprefixed()
+                .ingest()
+                .put(&key, &value)
+                .await
+                .unwrap(),
+            42
+        );
     }
 
     #[tokio::test]
@@ -5737,7 +5737,12 @@ mod tests {
             };
             let client = builder.build().unwrap();
 
-            client.put_physical(&[]).await.unwrap_err();
+            client
+                .unprefixed()
+                .ingest()
+                .put_many(&[])
+                .await
+                .unwrap_err();
 
             let requests = transport.requests();
             assert_eq!(requests.len(), 1);
@@ -5813,6 +5818,33 @@ mod tests {
         let body = transport.bodies.lock().unwrap()[0].clone();
         let request = proto_query::GetManyRequest::decode_from_slice(&body[5..]).unwrap();
         assert_eq!(request.batch_size, u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn get_many_preserves_keys_on_the_last_attempt() {
+        let transport = RecordingTransport::default();
+        let client = StoreClient::builder()
+            .url("http://query.internal")
+            .retry_config(
+                RetryConfig::standard()
+                    .with_max_attempts(2)
+                    .with_initial_backoff(Duration::ZERO),
+            )
+            .client_transport(transport.clone())
+            .build()
+            .unwrap()
+            .unprefixed();
+
+        let a = Key::from_static(b"a");
+        let b = Key::from_static(b"b");
+        assert!(client.query().get_many(&[&b, &a, &b], 1).await.is_err());
+
+        let bodies = transport.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies.iter() {
+            let request = proto_query::GetManyRequest::decode_from_slice(&body[5..]).unwrap();
+            assert_eq!(request.keys, [&b, &a, &b]);
+        }
     }
 
     #[tokio::test]

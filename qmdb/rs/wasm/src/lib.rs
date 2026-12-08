@@ -1575,7 +1575,7 @@ pub fn verify_current_operation_range_proof(
 
 #[wasm_bindgen]
 pub fn encode_vec_key(key: &[u8]) -> Vec<u8> {
-    key.encode().to_vec()
+    Vec::from(key.encode())
 }
 
 #[wasm_bindgen]

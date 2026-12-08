@@ -195,12 +195,13 @@ where
                 "failed to decode authenticated operation at {location}: {error}"
             ))
         })?;
-        if operation.encode().as_ref() != encoded {
+        let canonical = operation.encode();
+        if canonical.as_ref() != encoded {
             return Err(QmdbError::CorruptData(format!(
                 "authenticated operation at {location} is not canonically encoded"
             )));
         }
-        Ok((operation, encoded.clone()))
+        Ok((operation, Vec::from(canonical)))
     };
     let operations = authenticated
         .encoded_operations
@@ -416,7 +417,7 @@ where
         })?;
     let encoded_operations = operations
         .iter()
-        .map(|operation| operation.encode().to_vec())
+        .map(|operation| Vec::from(operation.encode()))
         .collect::<Vec<_>>();
     let inactive_peaks = F::inactive_peaks(end, floor);
     let authenticated = AuthenticatedOperationRange {
@@ -453,27 +454,28 @@ where
     rows.reserve(2 + publication.chunks.len() + publication.grafted_nodes.len());
     rows.push((
         encode_current_meta_key(latest_location),
-        CurrentBoundaryMetadata {
-            root: publication.root,
-            pruned_chunks: publication.pruned_chunks,
-        }
-        .encode()
-        .to_vec(),
+        Vec::from(
+            CurrentBoundaryMetadata {
+                root: publication.root,
+                pruned_chunks: publication.pruned_chunks,
+            }
+            .encode(),
+        ),
     ));
     rows.push((
         encode_ops_root_witness_key(latest_location),
-        publication.ops_root_witness.encode().to_vec(),
+        Vec::from(publication.ops_root_witness.encode()),
     ));
     for &(chunk_index, chunk) in &publication.chunks {
         rows.push((
             encode_chunk_key(chunk_index, latest_location),
-            chunk.encode().to_vec(),
+            Vec::from(chunk.encode()),
         ));
     }
     for &(ops_position, digest) in &publication.grafted_nodes {
         rows.push((
             encode_grafted_node_key(grafted_position::<F, N>(ops_position)?, latest_location),
-            digest.encode().to_vec(),
+            Vec::from(digest.encode()),
         ));
     }
     Ok(prepared)
@@ -616,7 +618,7 @@ where
         extension
             .new_nodes
             .into_iter()
-            .map(|(position, digest)| (encode_node_key(position), digest.encode().to_vec())),
+            .map(|(position, digest)| (encode_node_key(position), Vec::from(digest.encode()))),
     );
     rows.push((encode_presence_key(latest_location), Vec::new()));
     Ok(PreparedAuthenticatedRange {
