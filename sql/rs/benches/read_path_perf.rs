@@ -655,7 +655,8 @@ fn in_list_intersection(c: &mut Criterion, fixture: &Fixture) {
                         .unwrap()
                 };
 
-                // Check the rows once here. Criterion calls the closure below once per sample.
+                // Check the rows once here. Criterion calls the closure below for each warm-up
+                // step and each sample.
                 let mut amounts = Vec::new();
                 for batch in query() {
                     let column = batch
