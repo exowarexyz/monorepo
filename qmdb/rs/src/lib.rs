@@ -67,9 +67,6 @@ use commonware_cryptography::Digest;
 use commonware_storage::merkle::{Family, Location};
 pub use error::{ProofKind, QmdbError};
 
-/// Maximum encoded operation size for QMDB key and value payloads (u16 length on the wire).
-pub const MAX_OPERATION_SIZE: usize = u16::MAX as usize;
-
 /// Maximum number of entries in one key range proof request.
 pub(crate) const MAX_RANGE_LIMIT: u32 = 1000;
 

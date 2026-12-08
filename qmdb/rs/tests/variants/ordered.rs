@@ -35,9 +35,12 @@ use exoware_qmdb::{
             GetRangeRequest, GetRequest, SubscribeRequest,
         },
     },
-    MAX_OPERATION_SIZE,
 };
-use exoware_sdk::{proto::PreferZstdHttpClient, StoreWriteBatch};
+use exoware_sdk::{
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    proto::PreferZstdHttpClient,
+    StoreWriteBatch,
+};
 use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 
 const N: usize = 32;
@@ -54,8 +57,12 @@ const KEY_BYTES: [&[u8]; 7] = [
     b"\xff\xff\xff",
 ];
 
-fn byte_cfg() -> <Vec<u8> as Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+fn key_byte_cfg() -> <Vec<u8> as Read>::Cfg {
+    ((0..=MAX_KEY_LEN).into(), ())
+}
+
+fn value_byte_cfg() -> <Vec<u8> as Read>::Cfg {
+    ((0..=MAX_VALUE_LEN).into(), ())
 }
 
 fn fixed_key(index: usize) -> FixedBytes<32> {
@@ -78,10 +85,10 @@ mod variable_variable_keys_variable_values {
         vec![index; usize::from(index) + 1]
     }
     pub fn key_cfg() -> <Key as Read>::Cfg {
-        byte_cfg()
+        key_byte_cfg()
     }
     pub fn value_cfg() -> <Value as Read>::Cfg {
-        byte_cfg()
+        value_byte_cfg()
     }
     pub fn op_cfg<F: Graftable>() -> <Operation<F, Key, Encoding> as Read>::Cfg {
         (key_cfg(), value_cfg())
@@ -104,7 +111,7 @@ mod variable_fixed_keys_variable_values {
     }
     pub const fn key_cfg() -> <Key as Read>::Cfg {}
     pub fn value_cfg() -> <Value as Read>::Cfg {
-        byte_cfg()
+        value_byte_cfg()
     }
     pub fn op_cfg<F: Graftable>() -> <Operation<F, Key, Encoding> as Read>::Cfg {
         (key_cfg(), value_cfg())
@@ -143,7 +150,7 @@ mod variable_variable_keys_fixed_values {
         FixedBytes::new([index; 32])
     }
     pub fn key_cfg() -> <Key as Read>::Cfg {
-        byte_cfg()
+        key_byte_cfg()
     }
     pub const fn value_cfg() -> <Value as Read>::Cfg {}
     pub fn op_cfg<F: Graftable>() -> <Operation<F, Key, Encoding> as Read>::Cfg {

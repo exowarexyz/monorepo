@@ -4,7 +4,7 @@ use crate::{
             encode_node_key, encode_operation_key, encode_ops_root_witness_key,
             merkle_size_for_tip, op_count_for_tip,
         },
-        core::load_operation_bytes_range,
+        core::{load_operation_bytes_range, OPERATION_FRAME_ROWS},
         read_cache::{ReadCache, RootContext},
         storage::get_many_rows,
     },
@@ -30,6 +30,7 @@ use exoware_sdk::{keys::Key, ReadSession};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
+    num::NonZeroUsize,
     sync::Arc,
 };
 
@@ -343,11 +344,18 @@ pub(crate) async fn fetch_rows<F: Family, D: Digest>(
             .iter()
             .map(|(&position, bytes)| (position, Some(bytes.clone()))),
     );
+    let has_rows = !keys.is_empty();
     for &position in &reservation.owned {
         keys.insert(encode_node_key(position));
     }
     let refs = keys.iter().collect::<Vec<_>>();
-    let mut rows = get_many_rows(session, &refs).await?;
+    let mut rows = match NonZeroUsize::new(refs.len()) {
+        None => HashMap::new(),
+        Some(all) => {
+            let batch_size = if has_rows { OPERATION_FRAME_ROWS } else { all };
+            session.get_many(&refs, batch_size).await?.collect().await?
+        }
+    };
     let mut positive = Vec::new();
     for &position in &reservation.owned {
         let bytes = rows.remove(&encode_node_key(position));

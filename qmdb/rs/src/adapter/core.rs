@@ -23,8 +23,9 @@ use commonware_storage::merkle::{
     hasher::Hasher as MerkleHasher, mem::Mem, Family, Location, Position,
 };
 use exoware_sdk::{
-    keys::Key, limits::MAX_RANGE_MANY_RANGES, ClientError, PrefixedStoreClient, RangeManyRange,
-    RangeMode, ReadSession,
+    keys::Key,
+    limits::{MAX_RANGE_MANY_RANGES, MAX_RESPONSE_MESSAGE_BYTES, MAX_VALUE_LEN},
+    ClientError, PrefixedStoreClient, RangeManyRange, RangeMode, ReadSession,
 };
 use std::{collections::BTreeSet, num::NonZeroUsize, sync::Mutex};
 
@@ -205,13 +206,15 @@ pub(crate) async fn load_latest_update_rows<F: Family, Q: AsRef<[u8]>>(
     Ok(load_last_rows(session, bounds).await?)
 }
 
-/// Most operations one `GetMany` request fetches. At the maximum encoded operation size that
-/// is about 64 MiB, which bounds the raw operation bytes held at once.
+/// Most operations one `GetMany` request fetches, bounding how many rows are loaded at once.
 const OPERATIONS_PER_REQUEST: usize = 1024;
-/// Most rows one frame of either response holds. The Rust SDK's deadline covers the wait for the
-/// first frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait
-/// short. A `GetMany` frame of operations is about 16 MiB at the maximum operation size.
+/// Most rows one `RangeMany` frame holds. The Rust SDK's deadline covers the wait for the first
+/// frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait short.
 const FRAME_ROWS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+/// Most operation rows one Store response frame holds, sizing each frame to about half of
+/// [`MAX_RESPONSE_MESSAGE_BYTES`] at [`MAX_VALUE_LEN`] per operation.
+pub(crate) const OPERATION_FRAME_ROWS: NonZeroUsize =
+    NonZeroUsize::new(MAX_RESPONSE_MESSAGE_BYTES / 2 / MAX_VALUE_LEN).unwrap();
 
 /// The last row of each `(start, end)` key range, in the order of `bounds`, or `None` where a
 /// range holds no row. Versioned rows end their key with a location, so the last row of a
@@ -323,7 +326,7 @@ where
             .map(|hit| &hit.operation_key)
             .collect::<Vec<_>>();
         let operations = session
-            .get_many(&operation_keys, FRAME_ROWS)
+            .get_many(&operation_keys, OPERATION_FRAME_ROWS)
             .await?
             .collect()
             .await?;
@@ -477,12 +480,11 @@ pub(crate) async fn load_operation_bytes_range<F: Family>(
     }
     let start = encode_operation_key(start_location);
     let end = encode_operation_key(end_location_exclusive - 1);
+    let count = (*end_location_exclusive - *start_location) as usize;
     let rows = session
-        .range(
-            &start,
-            &end,
-            (*end_location_exclusive - *start_location) as usize,
-        )
+        .range_stream(&start, &end, count, OPERATION_FRAME_ROWS)
+        .await?
+        .collect()
         .await?;
     if rows.len() != (*end_location_exclusive - *start_location) as usize {
         return Err(QmdbError::CorruptData(format!(
