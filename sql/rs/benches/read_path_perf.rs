@@ -647,28 +647,28 @@ fn in_list_intersection(c: &mut Criterion, fixture: &Fixture) {
                     literals(left),
                     literals(right)
                 );
-                let expected = expected.map(|i| i * 10).collect::<Vec<_>>();
-                group.bench_function(id, |b| {
-                    let query = || {
-                        let plan = fixture.plan(&sql);
-                        fixture
-                            .runtime
-                            .block_on(collect(plan, fixture.ctx.datafusion().task_ctx()))
-                            .unwrap()
-                    };
-                    let mut amounts = Vec::new();
-                    for batch in query() {
-                        let column = batch
-                            .column(0)
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .unwrap();
-                        amounts.extend_from_slice(column.values());
-                    }
-                    amounts.sort_unstable();
-                    assert_eq!(amounts, expected);
-                    b.iter(query);
-                });
+                let query = || {
+                    let plan = fixture.plan(&sql);
+                    fixture
+                        .runtime
+                        .block_on(collect(plan, fixture.ctx.datafusion().task_ctx()))
+                        .unwrap()
+                };
+
+                // Check the rows once here. Criterion calls the closure below once per sample.
+                let mut amounts = Vec::new();
+                for batch in query() {
+                    let column = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    amounts.extend_from_slice(column.values());
+                }
+                amounts.sort_unstable();
+                assert_eq!(amounts, expected.map(|i| i * 10).collect::<Vec<_>>());
+
+                group.bench_function(id, |b| b.iter(query));
             };
 
         for size in [16, 128, 512, 1024, 4096] {
