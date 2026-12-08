@@ -67,7 +67,11 @@ use commonware_cryptography::Digest;
 use commonware_storage::merkle::{Family, Location};
 pub use error::{ProofKind, QmdbError};
 
-/// Maximum encoded operation size for QMDB key and value payloads (u16 length on the wire).
+/// Largest encoded operation, key or value this adapter accepts, in bytes.
+///
+/// The adapter chooses this bound. The QMDB encoding has no such limit, since it writes
+/// lengths as varints and leaves the bound to the decoder config. It is also far below the
+/// store's per-value limit.
 pub const MAX_OPERATION_SIZE: usize = u16::MAX as usize;
 
 /// Historical value resolved for one logical key.

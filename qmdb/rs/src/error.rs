@@ -138,7 +138,7 @@ pub enum QmdbError {
     InvalidRequestedLocations(String),
     #[error("requested tip exceeds the operation location domain")]
     TipOverflow,
-    #[error("encoded value exceeds store value limit ({len} > {max})")]
+    #[error("encoded operation exceeds QMDB operation size limit ({len} > {max})")]
     EncodedValueTooLarge { len: usize, max: usize },
     #[error(
         "sortable key encoding for raw key length {raw_len} expands to {encoded_len} bytes, exceeding max {max}"
