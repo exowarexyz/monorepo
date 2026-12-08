@@ -486,15 +486,17 @@ impl BatchPredicateStream {
     }
 }
 
-fn subscription_stream(sub: StreamSubscription) -> SubscriptionStream {
-    Box::pin(stream::unfold(Some(sub), |sub| async move {
+fn subscription_stream(
+    sub: StreamSubscription,
+) -> impl Stream<Item = Result<StoreBatch, ConnectError>> + Send {
+    stream::unfold(Some(sub), |sub| async move {
         let mut sub = sub?;
         match sub.next().await {
             Ok(Some(frame)) => Some((Ok(frame), Some(sub))),
             Ok(None) => None,
             Err(err) => Some((Err(client_error_to_connect(&err)), None)),
         }
-    }))
+    })
 }
 
 impl Stream for BatchPredicateStream {
