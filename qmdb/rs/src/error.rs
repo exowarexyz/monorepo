@@ -37,6 +37,10 @@ pub(crate) fn error_key<K: AsRef<[u8]> + ?Sized>(key: &K) -> Vec<u8> {
     key.as_ref().to_vec()
 }
 
+pub(crate) const fn response_too_large(bytes: usize, max: usize) -> QmdbError {
+    QmdbError::ResponseTooLarge { bytes, max }
+}
+
 /// Which proof shape failed verification. Carried on
 /// [`QmdbError::ProofVerification`] so callers and tests can discriminate
 /// without string matching on the error message.
@@ -140,6 +144,8 @@ pub enum QmdbError {
     TipOverflow,
     #[error("encoded value exceeds store value limit ({len} > {max})")]
     EncodedValueTooLarge { len: usize, max: usize },
+    #[error("qmdb response exceeds byte limit ({bytes} > {max})")]
+    ResponseTooLarge { bytes: usize, max: usize },
     #[error(
         "sortable key encoding for raw key length {raw_len} expands to {encoded_len} bytes, exceeding max {max}"
     )]
