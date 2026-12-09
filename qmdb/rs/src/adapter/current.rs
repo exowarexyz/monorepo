@@ -230,6 +230,47 @@ async fn load_chunk_rows<F: Family, const N: usize>(
         .collect()
 }
 
+/// Maximum bitmap chunks fetched concurrently with an operation range under a byte cap.
+pub(crate) const EAGER_RANGE_CHUNKS: usize = 16;
+
+/// Number of bitmap chunks covering `[start, end)`.
+pub(crate) fn chunk_count_for_range<F: Family, const N: usize>(
+    start: Location<F>,
+    end: Location<F>,
+) -> usize {
+    if start >= end {
+        return 0;
+    }
+    let first = chunk_index_for_location::<F, N>(start);
+    let last = chunk_index_for_location::<F, N>(end - 1);
+    usize::try_from(last - first)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1)
+}
+
+/// Reserve framed bitmap chunk bytes and reject ranges whose minimum possible size exceeds
+/// `max_response_bytes`, returning `(chunk_count, remaining_operation_budget)`.
+pub(crate) fn range_operation_budget<F: Family, const N: usize>(
+    start: Location<F>,
+    end: Location<F>,
+    max_response_bytes: Option<usize>,
+) -> Result<(usize, Option<usize>), QmdbError> {
+    let chunks = chunk_count_for_range::<F, N>(start, end);
+    let Some(max_bytes) = max_response_bytes else {
+        return Ok((chunks, None));
+    };
+    let op_count = usize::try_from((*end).saturating_sub(*start)).unwrap_or(usize::MAX);
+    let chunk_bytes = chunks.saturating_mul(core::repeated_bytes_wire_len(N));
+    let min_bytes = op_count
+        .saturating_mul(core::repeated_bytes_wire_len(0))
+        .saturating_add(chunk_bytes);
+    if min_bytes > max_bytes {
+        return Err(crate::error::response_too_large(min_bytes, max_bytes));
+    }
+    core::check_range_operation_count(op_count)?;
+    Ok((chunks, Some(max_bytes - chunk_bytes)))
+}
+
 /// Bitmap chunks covering `[start, end)`, with bits below the floor cleared.
 /// Chunks of the cached tail are not read again, and the others are read
 /// together.

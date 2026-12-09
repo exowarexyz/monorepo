@@ -1,9 +1,12 @@
-use crate::{error::QmdbError, MAX_OPERATION_SIZE};
+use crate::error::QmdbError;
 use commonware_codec::{Buf, Copying, DecodeExt};
 use commonware_cryptography::Digest;
 use commonware_storage::merkle::{Family, Location, Position};
 use commonware_utils::bitmap::Prunable;
-use exoware_sdk::keys::{Key, KeyMut, Prefix};
+use exoware_sdk::{
+    keys::{Key, KeyMut, Prefix},
+    limits::MAX_VALUE_LEN,
+};
 
 // A family byte encodes *row semantics* (what kind of row this is), not which
 // instance or backend it belongs to. The same semantic row therefore uses the
@@ -99,12 +102,12 @@ pub(crate) fn op_count_for_tip<F: Family>(tip: Location<F>) -> Result<Location<F
 }
 
 pub(crate) const fn ensure_encoded_value_size(len: usize) -> Result<(), QmdbError> {
-    if len <= MAX_OPERATION_SIZE {
+    if len <= MAX_VALUE_LEN {
         Ok(())
     } else {
         Err(QmdbError::EncodedValueTooLarge {
             len,
-            max: MAX_OPERATION_SIZE,
+            max: MAX_VALUE_LEN,
         })
     }
 }
@@ -395,6 +398,17 @@ mod tests {
     use commonware_codec::Encode;
     use commonware_cryptography::Sha256;
     use commonware_storage::merkle::mmr;
+
+    #[test]
+    fn test_encoded_value_size_uses_store_value_limit() {
+        assert!(ensure_encoded_value_size(usize::from(u16::MAX) + 1).is_ok());
+        assert!(ensure_encoded_value_size(MAX_VALUE_LEN).is_ok());
+        assert!(matches!(
+            ensure_encoded_value_size(MAX_VALUE_LEN + 1),
+            Err(QmdbError::EncodedValueTooLarge { len, max })
+                if len == MAX_VALUE_LEN + 1 && max == MAX_VALUE_LEN
+        ));
+    }
 
     #[test]
     fn test_current_boundary_metadata_uses_commonware_codec_layout() {

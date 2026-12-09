@@ -1,14 +1,13 @@
 use super::*;
-use crate::{
-    adapter::{Immutable, Keyless, Ordered, Unordered},
-    MAX_OPERATION_SIZE,
-};
+use crate::adapter::{Immutable, Keyless, Ordered, Unordered};
 use commonware_cryptography::Sha256;
 use commonware_storage::merkle::mmr;
 use commonware_utils::sequence::FixedBytes;
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport};
 use exoware_sdk::{
-    proto::PreferZstdHttpClient, RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    proto::PreferZstdHttpClient,
+    RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -116,6 +115,29 @@ fn assert_pending<T>(poll: std::task::Poll<T>) {
     assert!(poll.is_pending());
 }
 
+#[test]
+fn response_budget_enforces_limit_and_saturates() {
+    let budget = ResponseBudget::new(10);
+    budget.charge(4).unwrap();
+    budget.charge(6).unwrap();
+    let err = budget.charge(1).unwrap_err();
+    assert!(matches!(
+        err,
+        QmdbError::ResponseTooLarge { bytes: 11, max: 10 }
+    ));
+
+    let saturated = ResponseBudget::new(10);
+    saturated.charge(5).unwrap();
+    let err = saturated.charge(usize::MAX).unwrap_err();
+    assert!(matches!(
+        err,
+        QmdbError::ResponseTooLarge {
+            bytes: usize::MAX,
+            max: 10,
+        }
+    ));
+}
+
 #[tokio::test]
 async fn get_many_at_rejects_an_overlong_key_before_fetching_operations() {
     let (_server, url) = exoware_simulator::open_temp().await.unwrap();
@@ -136,8 +158,8 @@ async fn get_many_at_rejects_an_overlong_key_before_fetching_operations() {
     let client: Unordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Unordered::new(
         store,
         (
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_KEY_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         ),
     );
     // Alone, that key fails on its missing operation.
@@ -367,22 +389,22 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
     let ordered: Ordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Ordered::new(
         store.clone(),
         (
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_KEY_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         ),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
+        ((0..=MAX_KEY_LEN).into(), ()),
     );
     let unordered: Unordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Unordered::new(
         store.clone(),
         (
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_KEY_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         ),
     );
     let immutable: Immutable<mmr::Family, Sha256, FixedBytes<32>, Vec<u8>> =
-        Immutable::new(store.clone(), ((), ((0..=MAX_OPERATION_SIZE).into(), ())));
+        Immutable::new(store.clone(), ((), ((0..=MAX_VALUE_LEN).into(), ())));
     let keyless: Keyless<mmr::Family, Sha256, Vec<u8>> =
-        Keyless::new(store.clone(), ((0..=MAX_OPERATION_SIZE).into(), ()));
+        Keyless::new(store.clone(), ((0..=MAX_VALUE_LEN).into(), ()));
 
     macro_rules! warm_resolver {
         ($client:expr) => {{

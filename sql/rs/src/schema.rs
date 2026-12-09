@@ -616,15 +616,17 @@ mod tests {
                 .unwrap()
         };
 
-        // The first page holds five small rows and the second five rows of 27 MiB. Each of the
-        // two added indexes covers the body, so the ten entries of the second page need 270 MiB,
-        // more than the 256 MiB of one write. Nine of them fill its first write, which leaves
-        // the last row's entry in the second index to another.
-        let page = 5;
+        // The first page holds one small row and the second one row of 27 MiB (a single row
+        // always arrives in one Store range frame even under the 16 MiB frame byte target).
+        // Each of the ten added indexes covers the body, so the ten entries of the second page
+        // need 270 MiB, more than the 256 MiB of one write. Nine of them fill its first write,
+        // leaving the tenth index to a second write.
+        let index_names = [
+            "idx0", "idx1", "idx2", "idx3", "idx4", "idx5", "idx6", "idx7", "idx8", "idx9",
+        ];
         let body = "x".repeat(27 * 1024 * 1024);
         let mut writer = schema(&store, &[]).batch_writer();
-        for id in 0..2 * page {
-            let body = if id < page { "x" } else { body.as_str() };
+        for (id, body) in [(0, "x"), (1, body.as_str())] {
             writer
                 .insert(
                     "items",
@@ -634,14 +636,14 @@ mod tests {
         }
         writer.flush().await.expect("the rows must be written");
 
-        // Runs a backfill of both indexes and returns its result with the rows, entries, and
+        // Runs a backfill of all ten indexes and returns its result with the rows, entries, and
         // cursor of each Progress event it published.
         let backfill = |store: &PrefixedStoreClient, start_cursor| {
-            let indexed = schema(store, &["first", "second"]);
+            let indexed = schema(store, &index_names);
             async move {
                 let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
                 let options = IndexBackfillOptions {
-                    row_batch_size: page as usize,
+                    row_batch_size: 1,
                     start_cursor,
                 };
                 let result = indexed
@@ -672,7 +674,7 @@ mod tests {
         let index_values = || async {
             let session = store.create_session();
             let mut indexes = Vec::new();
-            for spec in schema(&store, &["first", "second"]).tables()[0]
+            for spec in schema(&store, &index_names).tables()[0]
                 .1
                 .index_specs
                 .iter()
@@ -708,27 +710,30 @@ mod tests {
             "{error}"
         );
 
-        // The second page stopped with the last row in one index only, and only the first page
-        // was reported.
+        // The second page stopped with the last index missing, and only the first page was
+        // reported.
         let entries = |indexes: Vec<Vec<usize>>| indexes.iter().map(Vec::len).collect::<Vec<_>>();
-        assert_eq!(entries(index_values().await), [10, 9]);
+        assert_eq!(
+            entries(index_values().await),
+            [2, 2, 2, 2, 2, 2, 2, 2, 2, 1]
+        );
         assert_eq!(progress.len(), 1, "{progress:?}");
         let (scanned_rows, index_entries_written, cursor) = progress[0].clone();
-        assert_eq!((scanned_rows, index_entries_written), (5, 10));
+        assert_eq!((scanned_rows, index_entries_written), (1, 10));
         assert!(cursor.is_some());
 
         // A run from the reported cursor reads the second page again and reports it once, after
         // both of its writes.
         let (result, progress) = backfill(&store, cursor).await;
         let report = result.expect("the backfill must split the entries over several writes");
-        assert_eq!((report.scanned_rows, report.index_entries_written), (5, 10));
+        assert_eq!((report.scanned_rows, report.index_entries_written), (1, 10));
         assert_eq!(progress.len(), 1, "{progress:?}");
-        assert_eq!((progress[0].0, progress[0].1), (5, 10));
+        assert_eq!((progress[0].0, progress[0].1), (1, 10));
 
-        // Both indexes hold one entry for every row, five of them with a covered 27 MiB body.
+        // Every index holds one entry for each row, one of them with a covered 27 MiB body.
         for values in index_values().await {
-            assert_eq!(values.len(), 10);
-            assert_eq!(values.iter().filter(|len| **len > body.len()).count(), 5);
+            assert_eq!(values.len(), 2);
+            assert_eq!(values.iter().filter(|len| **len > body.len()).count(), 1);
         }
     }
 

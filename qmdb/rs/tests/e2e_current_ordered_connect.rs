@@ -34,10 +34,12 @@ use exoware_qmdb::{
         KeyLookupServiceClient, KeyLookupServiceServer, OrderedKeyRangeService,
         OrderedKeyRangeServiceClient, OrderedKeyRangeServiceServer,
     },
-    QmdbError, MAX_OPERATION_SIZE,
+    QmdbError,
 };
 use exoware_sdk::{
-    proto::PreferZstdHttpClient, PrefixedStoreClient, RetryConfig, StoreClient, StoreWriteBatch,
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    proto::PreferZstdHttpClient,
+    PrefixedStoreClient, RetryConfig, StoreClient, StoreWriteBatch,
 };
 use exoware_server::{
     Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanManyResult,
@@ -122,14 +124,11 @@ fn key_lookup_client(base: &str) -> ConnectClient {
 }
 
 fn op_cfg() -> <BatchOperation as commonware_codec::Read>::Cfg {
-    (
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-    )
+    (key_cfg(), ((0..=MAX_VALUE_LEN).into(), ()))
 }
 
 fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+    ((0..=MAX_KEY_LEN).into(), ())
 }
 
 /// One tip of the source database. `publications` extend the uploaded log from the previous tip
@@ -177,15 +176,8 @@ async fn build_source_tips(
         cw_tokio::Runner::default().start(|context| async move {
             use commonware_runtime::{buffer::paged::CacheRef, Supervisor as _};
             let page_cache = CacheRef::new(NZU16!(64), NZUsize!(8));
-            let cfg = common::current_variable_config(
-                partition_prefix,
-                page_cache,
-                (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                ),
-                NZU64!(8),
-            );
+            let cfg =
+                common::current_variable_config(partition_prefix, page_cache, op_cfg(), NZU64!(8));
             let mut db: Db = Db::init(context.child(partition_prefix), cfg, None)
                 .await
                 .expect("init");
@@ -346,6 +338,7 @@ impl Sequence for RoutedCurrentQuery {
 
 impl Query for RoutedCurrentQuery {
     type RangeScan = RoutedCursor;
+    type GetManyScan = exoware_server::VecGetManyScan;
 
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         let sequence_number = self.route();
@@ -390,18 +383,18 @@ impl Query for RoutedCurrentQuery {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
         let sequence_number = self.route();
-        Ok(QueryResult {
-            value: keys
-                .into_iter()
-                .map(|key| {
-                    let value = self.rows.get(&key).cloned();
-                    (key, value)
-                })
-                .collect(),
+        let entries = keys
+            .into_iter()
+            .map(|key| {
+                let value = self.rows.get(&key).cloned();
+                (key, value)
+            })
+            .collect();
+        Ok(exoware_server::GetManyScanResult {
+            scan: exoware_server::VecGetManyScan::new(entries, QueryExtra::default()),
             sequence_number,
-            extra: QueryExtra::default(),
         })
     }
 }
@@ -2091,4 +2084,54 @@ async fn test_ordered_connect_client_rejects_get_range_page_shorter_than_limit()
         .await
         .expect_err("a short page must not omit an in-range successor");
     assert!(matches!(err, QmdbError::RangeMismatch(_)), "{err}");
+}
+
+#[tokio::test]
+async fn test_ordered_connect_supports_multi_mib_operations() {
+    // Four 5 MiB operations exceed both ConnectRPC's 4 MiB default limit and
+    // Store's 16 MiB Range frame target so the range read spans multiple frames.
+    let writes = [
+        (b"large-a".to_vec(), vec![0x5Au8; 5 * 1024 * 1024]),
+        (b"large-b".to_vec(), vec![0xA5u8; 5 * 1024 * 1024]),
+        (b"large-c".to_vec(), vec![0x3Cu8; 5 * 1024 * 1024]),
+        (b"large-d".to_vec(), vec![0xC3u8; 5 * 1024 * 1024]),
+    ];
+    let store_client = common::local_store_client().await;
+    let source =
+        build_source_batch_with_writes("current_ordered_variable_mmr_large_op_source", &writes)
+            .await;
+    commit_upload(&store_client, &source).await;
+    let (qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
+    let connect_client = key_lookup_client(&qmdb_url);
+
+    let proof = connect_client
+        .get(
+            source.latest_location,
+            &b"large-a".to_vec(),
+            None,
+            &source.root,
+        )
+        .await
+        .expect("get large value over connect");
+    let expected: Vec<_> = writes
+        .iter()
+        .map(|(key, _)| latest_operation_for_key(&source.operations, key))
+        .collect();
+    assert_eq!(proof.root, source.root);
+    assert_eq!(proof.location, expected[0].0);
+    assert_eq!(proof.operation, expected[0].1);
+
+    let start = expected.iter().map(|(loc, _)| *loc).min().unwrap();
+    let end = expected.iter().map(|(loc, _)| *loc).max().unwrap();
+    let count = u32::try_from(*end - *start + 1).expect("range fits in u32");
+    let range = connect_client
+        .operation_range(source.latest_location, start, count, None, &source.root)
+        .await
+        .expect("operation range spanning multiple Store frames over connect");
+    assert_eq!(
+        range.operations,
+        source.operations[*start as usize..=*end as usize]
+    );
+    assert!(expected.iter().all(|(_, op)| range.operations.contains(op)));
+    qmdb_server.abort();
 }

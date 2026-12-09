@@ -65,16 +65,24 @@ where
         resolved: ResolvedTip<F>,
         start_location: Location<F>,
         max_locations: u32,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<OperationRangeProof<Self::Digest, F>, QmdbError>> + Send {
-        Self::operation_range_proof_at(self, resolved, start_location, max_locations)
+        Self::operation_range_proof_at(
+            self,
+            resolved,
+            start_location,
+            max_locations,
+            max_response_bytes,
+        )
     }
 
     fn operation_multi_proof_at(
         &self,
         resolved: ResolvedTip<F>,
         operations: MultiProofOperations<'_, F>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<OperationMultiProof<Self::Digest, F>, QmdbError>> + Send {
-        Self::operation_multi_proof_at(self, resolved, operations)
+        Self::operation_multi_proof_at(self, resolved, operations, max_response_bytes)
     }
 }
 
@@ -96,15 +104,17 @@ where
         start_location: Location<F>,
         max_locations: u32,
         min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<
         Output = Result<CurrentOperationRangeProof<Self::Digest, Self::Operation, N, F>, QmdbError>,
     > + Send {
-        Self::current_operation_range_proof(
+        Self::current_operation_range_proof_bounded(
             self,
             tip,
             start_location,
             max_locations,
             min_sequence_number,
+            max_response_bytes,
         )
     }
 }
@@ -138,8 +148,9 @@ where
         tip: Location<F>,
         keys: &[K],
         min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<Vec<Self::Lookup>, QmdbError>> + Send {
-        Self::get_hit_proofs(self, tip, keys, min_sequence_number)
+        Self::get_hit_proofs_bounded(self, tip, keys, min_sequence_number, max_response_bytes)
     }
 }
 
