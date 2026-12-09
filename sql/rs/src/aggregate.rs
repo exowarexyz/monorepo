@@ -926,7 +926,7 @@ pub(crate) fn reduced_value_to_scalar(
             )));
         }
         (_, Some(KvReducedValue::FixedSizeBinary(v))) => {
-            ScalarValue::FixedSizeBinary(v.len() as i32, Some(v.to_vec()))
+            ScalarValue::FixedSizeBinary(v.len() as i32, Some(Vec::from(v)))
         }
         (_, None) => return ScalarValue::try_new_null(data_type),
     };
@@ -1393,14 +1393,15 @@ pub(crate) fn try_build_aggregate_pushdown_spec(
         .iter()
         .map(|job| aggregate_diagnostics[job.expr_plans[0].0].clone())
         .collect();
+    let (seed_job, seed_diagnostics) = seed_job.unzip();
     Ok(Some(AggregatePushdownSpec {
         store: table.store.clone(),
         group_count: compiled_group_exprs.len(),
-        seed_job: seed_job.as_ref().map(|(job, _)| job.clone()),
+        seed_job,
         aggregate_jobs,
         diagnostics: AggregatePushdownDiagnostics {
             grouped: !compiled_group_exprs.is_empty(),
-            seed_job: seed_job.map(|(_, diagnostics)| diagnostics),
+            seed_job: seed_diagnostics,
             aggregate_jobs: aggregate_diagnostics,
         },
         schema: Arc::new(schema.as_arrow().clone()),
@@ -5633,7 +5634,7 @@ mod tests {
         buckets: &[i64],
     ) -> (
         ControlledReduceTransport,
-        Vec<Vec<u8>>,
+        Vec<Bytes>,
         futures::channel::mpsc::UnboundedSender<ReduceBody>,
     ) {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
@@ -5676,7 +5677,6 @@ mod tests {
                     false,
                 )
                 .unwrap()
-                .to_vec()
             })
             .collect();
         (transport, starts, sender)

@@ -42,10 +42,8 @@ pub mod proto;
 mod request;
 use request::{validate_key_range, OperationLocations, OperationWindow};
 
-const MAX_OPERATION_SIZE: usize = u16::MAX as usize;
-
 fn decode_vec_key_wire(encoded_key: &[u8]) -> Result<Vec<u8>, String> {
-    Vec::<u8>::decode_range(Copying(encoded_key), 0..=MAX_OPERATION_SIZE)
+    Vec::<u8>::decode_range(Copying(encoded_key), 0..=encoded_key.len())
         .map_err(|err| format!("failed to decode QMDB key: {err}"))
 }
 
@@ -57,14 +55,11 @@ struct CurrentProofConfig {
     chunk_size: usize,
 }
 
-fn op_cfg<F>() -> <OrderedOperation<F, Vec<u8>, Vec<u8>> as Read>::Cfg
+fn op_cfg<F>(max_len: usize) -> <OrderedOperation<F, Vec<u8>, Vec<u8>> as Read>::Cfg
 where
     F: Family,
 {
-    (
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-    )
+    (((0..=max_len).into(), ()), ((0..=max_len).into(), ()))
 }
 
 fn js_err(message: impl Into<String>) -> JsValue {
@@ -75,7 +70,7 @@ fn js_err(message: impl Into<String>) -> JsValue {
 /// makes each `bytes` field a slice of that buffer instead of a copy.
 ///
 /// `Message::decode` applies buffa's default 32 MiB budget for decoded list
-/// elements, the same one the native client decodes responses under.
+/// elements while permitting large byte payloads.
 fn decode_proto<M: Message>(bytes: Vec<u8>, label: &str) -> Result<M, JsValue> {
     M::decode(&mut Bytes::from(bytes)).map_err(|err| js_err(format!("decode {label}: {err}")))
 }
@@ -226,7 +221,7 @@ where
                 Location::new(operation.location),
                 OrderedOperation::<F, Vec<u8>, Vec<u8>>::decode_cfg(
                     Copying(operation.encoded_operation.as_ref()),
-                    &op_cfg::<F>(),
+                    &op_cfg::<F>(operation.encoded_operation.len()),
                 )
                 .map_err(|err| {
                     format!(
@@ -284,7 +279,7 @@ where
             );
             let operation = OrderedOperation::<F, Vec<u8>, Vec<u8>>::decode_cfg(
                 Copying(bytes.as_ref()),
-                &op_cfg::<F>(),
+                &op_cfg::<F>(bytes.len()),
             )
             .map_err(|err| {
                 format!(
@@ -425,7 +420,7 @@ where
             );
             let operation = OrderedOperation::<F, Vec<u8>, Vec<u8>>::decode_cfg(
                 Copying(bytes.as_ref()),
-                &op_cfg::<F>(),
+                &op_cfg::<F>(bytes.len()),
             )
             .map_err(|err| {
                 format!(
@@ -464,7 +459,7 @@ where
     // Only an update operation can prove that a key has a value.
     let operation = OrderedOperation::<F, Vec<u8>, Vec<u8>>::decode_cfg(
         Copying(proto.encoded_operation.as_ref()),
-        &op_cfg::<F>(),
+        &op_cfg::<F>(proto.encoded_operation.len()),
     )
     .map_err(|err| format!("failed to decode current key-value operation: {err}"))?;
     let OrderedOperation::Update(update) = operation else {
@@ -530,8 +525,8 @@ where
         Copying(proto.proof.as_ref()),
         &(
             (config.chunk_size, max_digests),
-            op_cfg::<F>(),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            op_cfg::<F>(proto.proof.len()),
+            ((0..=proto.proof.len()).into(), ()),
         ),
     )
     .map_err(|err| format!("failed to decode current key-exclusion proof: {err}"))?;
@@ -698,15 +693,6 @@ fn checked_fixed_size(parts: &[usize], label: &str) -> Result<usize, String> {
     Ok(total)
 }
 
-fn ensure_supported_operation_size(size: usize, label: &str) -> Result<(), String> {
-    if size > MAX_OPERATION_SIZE {
-        return Err(format!(
-            "{label} fixed operation size {size} exceeds maximum {MAX_OPERATION_SIZE}"
-        ));
-    }
-    Ok(())
-}
-
 fn ensure_zero_padding(padding: &[u8], label: &str) -> Result<(), String> {
     if let Some(index) = padding.iter().position(|byte| *byte != 0) {
         return Err(format!("{label} padding byte {index} is non-zero"));
@@ -715,9 +701,7 @@ fn ensure_zero_padding(padding: &[u8], label: &str) -> Result<(), String> {
 }
 
 fn fixed_keyless_operation_size(value_size: usize) -> Result<usize, String> {
-    let total = checked_fixed_size(&[1, 1, value_size, u64::SIZE], "keyless")?;
-    ensure_supported_operation_size(total, "keyless")?;
-    Ok(total)
+    checked_fixed_size(&[1, 1, value_size, u64::SIZE], "keyless")
 }
 
 fn fixed_keyless_append_value<'a>(
@@ -758,7 +742,6 @@ fn fixed_unordered_operation_sizes(
     let update = checked_fixed_size(&[1, key_size, value_size], "unordered update")?;
     let commit = checked_fixed_size(&[1, 1, value_size, u64::SIZE], "unordered commit")?;
     let total = delete.max(update).max(commit);
-    ensure_supported_operation_size(total, "unordered")?;
     Ok(FixedUnorderedOperationSizes { update, total })
 }
 
@@ -1575,7 +1558,7 @@ pub fn verify_current_operation_range_proof(
 
 #[wasm_bindgen]
 pub fn encode_vec_key(key: &[u8]) -> Vec<u8> {
-    key.encode().to_vec()
+    Vec::from(key.encode())
 }
 
 #[wasm_bindgen]
@@ -3280,5 +3263,24 @@ mod tests {
                 .unwrap_err();
 
         assert_eq!(err, "operation-log root did not match expected root");
+    }
+
+    #[test]
+    fn test_verifies_operations_larger_than_u16_max() {
+        let large_op = OrderedOperation::<mmr::Family, Vec<u8>, Vec<u8>>::Update(Update {
+            key: b"large".to_vec(),
+            value: vec![0xAB; 5 * 1024 * 1024],
+            next_key: b"large".to_vec(),
+        });
+        let encoded = vec![large_op.encode().to_vec()];
+        let (proto, root, _, window) =
+            raw_operation_range_fixture_at::<mmr::Family, Sha256>(&encoded, 0, 1);
+        let wire = proto.encode_to_vec();
+        let decoded = OperationRangeProof::decode(&mut Bytes::from(wire)).unwrap();
+        let (verified_root, verified_ops) =
+            verify_operation_range_from_proto::<mmr::Family, Sha256>(&decoded, &root, window)
+                .unwrap();
+        assert_eq!(verified_root, root);
+        assert_eq!(verified_ops, vec![(Location::new(0), large_op)]);
     }
 }

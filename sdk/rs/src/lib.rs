@@ -480,16 +480,15 @@ impl PrefixedStoreClient {
     // --- writes --------------------------------------------------------------
 
     pub(crate) async fn put(&self, kvs: &[(&Key, &[u8])]) -> Result<u64, ClientError> {
-        let keys = kvs
-            .iter()
-            .map(|(key, _)| self.encode_store_key(key))
-            .collect::<Result<Vec<_>, _>>()?;
-        let prefixed: Vec<(&Key, &[u8])> = keys
-            .iter()
-            .zip(kvs.iter())
-            .map(|(key, (_, value))| (key, *value))
-            .collect();
-        self.client.put_physical(&prefixed).await
+        let mut entries = Vec::with_capacity(kvs.len());
+        for (key, value) in kvs {
+            entries.push(exoware_proto::common::Entry {
+                key: self.encode_store_key(key)?,
+                value: Bytes::copy_from_slice(value),
+                ..Default::default()
+            });
+        }
+        self.client.send_put(entries).await
     }
 
     // --- reads ---------------------------------------------------------------
@@ -549,11 +548,11 @@ impl PrefixedStoreClient {
         min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
     ) -> Result<GetManyStream, ClientError> {
-        let mut proto_keys: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+        let mut proto_keys: Vec<Key> = Vec::with_capacity(keys.len());
         for key in keys {
             // `encode_store_key` already rejects keys over `MAX_KEY_LEN`, and
             // `MIN_KEY_LEN` is 0, so the encoded key is a valid size.
-            proto_keys.push(self.encode_store_key(key)?.to_vec());
+            proto_keys.push(self.encode_store_key(key)?);
         }
         let mut stream = self
             .client
@@ -889,7 +888,7 @@ impl PrefixedStoreClient {
         };
         let mut out = Vec::with_capacity(owned.entries.len());
         for entry in owned.entries {
-            let key = match self.prefix.decode_key(&Bytes::from(entry.key)) {
+            let key = match self.prefix.decode_key(&entry.key) {
                 Ok(key) => key,
                 // Keys outside this prefix belong to other namespaces.
                 Err(StoreKeyPrefixError::PrefixMismatch) => continue,
@@ -1290,7 +1289,7 @@ impl RangeStream {
                 frame
             };
 
-            let detail = frame.detail.as_option().cloned();
+            let detail = frame.detail.into_option();
             let n = frame.results.len();
 
             // Hide default/empty wire frames from the SDK's semantic chunk stream.
@@ -1300,10 +1299,9 @@ impl RangeStream {
 
             let mut out = Vec::with_capacity(n);
             for entry in frame.results {
-                let key = Bytes::from(entry.key);
                 let key = match &self.key_prefix {
-                    Some(prefix) => prefix.decode_key(&key)?,
-                    None => key,
+                    Some(prefix) => prefix.decode_key(&entry.key)?,
+                    None => entry.key,
                 };
                 out.push((key, entry.value));
             }
@@ -1647,7 +1645,7 @@ impl GetManyStream {
                 frame
             };
 
-            let detail = frame.detail.as_option().cloned();
+            let detail = frame.detail.into_option();
             let n = frame.results.len();
 
             // Hide default/empty wire frames from the SDK's semantic chunk stream.
@@ -1657,10 +1655,9 @@ impl GetManyStream {
 
             let mut out = Vec::with_capacity(n);
             for entry in frame.results {
-                let key = Bytes::from(entry.key);
                 let key = match &self.key_prefix {
-                    Some(prefix) => prefix.decode_key(&key)?,
-                    None => key,
+                    Some(prefix) => prefix.decode_key(&entry.key)?,
+                    None => entry.key,
                 };
                 out.push((key, entry.value));
             }
@@ -1914,7 +1911,7 @@ impl RangeManyProgress {
         } = &self.spec;
         let mut rows: Vec<(Key, Bytes)> = Vec::with_capacity(entries.len());
         for entry in entries {
-            let key = key_prefix.decode_key(&Bytes::from(entry.key))?;
+            let key = key_prefix.decode_key(&entry.key)?;
             let previous = rows.last().map(|(key, _)| key).or(self.last.as_ref());
             let in_order = previous.is_none_or(|previous| match mode {
                 RangeMode::Forward => key > *previous,
@@ -1999,10 +1996,9 @@ impl StreamSubscription {
                     let owned = view.to_owned_message();
                     let mut entries = Vec::with_capacity(owned.entries.len());
                     for entry in owned.entries {
-                        let key = Bytes::from(entry.key);
                         let key = match &self.key_prefix {
-                            Some(prefix) => prefix.decode_key(&key)?,
-                            None => key,
+                            Some(prefix) => prefix.decode_key(&entry.key)?,
+                            None => entry.key,
                         };
                         entries.push(StoreBatchEntry {
                             key,
@@ -2532,32 +2528,6 @@ impl StoreClient {
         }
     }
 
-    /// Submit a KV batch via Connect `Put`.
-    ///
-    /// On success returns the **store sequence number** from the response. Use it for immediate
-    /// `get_with_min_sequence_number` / range calls or as the initial floor for
-    /// [`PrefixedStoreClient::create_session_with_min_sequence_number`].
-    /// If the request succeeds, the server accepts the full batch (count is `kvs.len()`).
-    pub(crate) async fn put_physical(&self, kvs: &[(&Key, &[u8])]) -> Result<u64, ClientError> {
-        let mut proto_kvs = Vec::with_capacity(kvs.len());
-        for (key, value) in kvs {
-            if !is_valid_key_size(key.len()) {
-                return Err(ClientError::WireFormat(format!(
-                    "key length {} is outside valid store key range ({}..={})",
-                    key.len(),
-                    keys::MIN_KEY_LEN,
-                    MAX_KEY_LEN
-                )));
-            }
-            proto_kvs.push(exoware_proto::common::Entry {
-                key: key.to_vec(),
-                value: Bytes::copy_from_slice(value),
-                ..Default::default()
-            });
-        }
-        self.send_put(proto_kvs).await
-    }
-
     async fn put_prepared_physical(&self, kvs: &[(Key, Bytes)]) -> Result<u64, ClientError> {
         let mut proto_kvs = Vec::with_capacity(kvs.len());
         for (key, value) in kvs {
@@ -2570,7 +2540,7 @@ impl StoreClient {
                 )));
             }
             proto_kvs.push(exoware_proto::common::Entry {
-                key: key.to_vec(),
+                key: key.clone(),
                 value: value.clone(),
                 ..Default::default()
             });
@@ -2602,7 +2572,7 @@ impl StoreClient {
                 );
                 let client = IngestServiceClient::new(self.connect_http.clone(), config);
 
-                // The final attempt cannot retry, so transfer its keys instead of cloning them.
+                // The final attempt cannot retry, so move the request instead of cloning it.
                 let attempt_request = if attempt == self.retry_config.max_attempts {
                     std::mem::take(&mut request)
                 } else {
@@ -2665,7 +2635,7 @@ impl StoreClient {
     /// prefix to the returned stream for decoding.
     pub(crate) async fn get_many_internal(
         &self,
-        proto_keys: Vec<Vec<u8>>,
+        proto_keys: Vec<Key>,
         batch_size: usize,
         min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
@@ -2673,18 +2643,22 @@ impl StoreClient {
         let config = self.streaming_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
         let max_attempts = self.retry_config.max_attempts;
+        let mut request = ProtoGetManyRequest {
+            keys: proto_keys,
+            min_sequence_number,
+            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
         let mut attempt = 1usize;
         loop {
             let result = self
                 .with_streaming_timeout(async {
-                    let response = client
-                        .get_many(ProtoGetManyRequest {
-                            keys: proto_keys.clone(),
-                            min_sequence_number,
-                            batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
-                            ..Default::default()
-                        })
-                        .await?;
+                    let request = if attempt == max_attempts {
+                        std::mem::take(&mut request)
+                    } else {
+                        request.clone()
+                    };
+                    let response = client.get_many(request).await?;
                     let mut stream = GetManyStream::from_connect_stream(
                         response,
                         observed_sequence.clone(),
@@ -2882,7 +2856,7 @@ impl StoreClient {
             .send_with_retry(|| async {
                 client
                     .get(ProtoGetRequest {
-                        key: key.clone().into(),
+                        key: key.clone(),
                         min_sequence_number,
                         ..Default::default()
                     })
@@ -2943,8 +2917,8 @@ impl StoreClient {
                 .with_streaming_timeout(async {
                     let response = client
                         .range(ProtoRangeRequest {
-                            start: start.clone().into(),
-                            end: end.clone().into(),
+                            start: start.clone(),
+                            end: end.clone(),
                             limit: (limit != usize::MAX)
                                 .then(|| u32::try_from(limit).unwrap_or(u32::MAX)),
                             batch_size: u32::try_from(batch_size).unwrap_or(u32::MAX),
@@ -3001,8 +2975,8 @@ impl StoreClient {
                 self.with_streaming_timeout(async {
                     let mut stream = client
                         .reduce(ProtoWireReduceRequest {
-                            start: start.clone().into(),
-                            end: end.clone().into(),
+                            start: start.clone(),
+                            end: end.clone(),
                             params: Some(proto_params.clone()).into(),
                             min_sequence_number,
                             ..Default::default()
@@ -4343,8 +4317,8 @@ mod tests {
         assert_eq!(requests[0].min_sequence_number, None);
         assert_eq!(requests[1].min_sequence_number, None);
         assert_eq!(requests[2].min_sequence_number, Some(47));
-        assert_eq!(requests[2].start.as_slice(), b"tenant/a");
-        assert_eq!(requests[2].end.as_slice(), b"tenant/z");
+        assert_eq!(requests[2].start.as_ref(), b"tenant/a");
+        assert_eq!(requests[2].end.as_ref(), b"tenant/z");
     }
 
     #[tokio::test]
@@ -5120,7 +5094,7 @@ mod tests {
             entries: keys
                 .iter()
                 .map(|key| exoware_proto::common::Entry {
-                    key: key.to_vec(),
+                    key: Bytes::copy_from_slice(key),
                     value: Bytes::from_static(b"v"),
                     ..Default::default()
                 })
@@ -5530,7 +5504,7 @@ mod tests {
             .collect::<Vec<_>>();
         let encoded = ProtoPutRequest {
             kvs: vec![exoware_proto::common::Entry {
-                key: key.to_vec(),
+                key: Bytes::from_static(b"ns/key"),
                 value: Bytes::copy_from_slice(&value),
                 ..Default::default()
             }],
@@ -5562,7 +5536,12 @@ mod tests {
                 ConnectRequestCompression::Zstd { level: -1 } => fast.clone(),
                 ConnectRequestCompression::Zstd { .. } => default.clone(),
             };
-            client.put_physical(&[(&key, &value)]).await.unwrap_err();
+            client
+                .prefixed(StoreKeyPrefix::new("ns/").unwrap())
+                .ingest()
+                .put(&key, &value)
+                .await
+                .unwrap_err();
             let requests = transport.requests();
             assert_eq!(requests.len(), 1);
             let headers = &requests[0].1;
@@ -5610,7 +5589,12 @@ mod tests {
                 );
             }
 
-            client.put_physical(&[]).await.unwrap_err();
+            client
+                .unprefixed()
+                .ingest()
+                .put_many(&[])
+                .await
+                .unwrap_err();
             assert!(!transport.requests()[1].1.contains_key(CONTENT_ENCODING));
             assert!(transport.bodies.lock().unwrap()[1].is_empty());
         }
@@ -5624,7 +5608,7 @@ mod tests {
             let value = vec![b'a'; value_len];
             let encoded = ProtoPutRequest {
                 kvs: vec![exoware_proto::common::Entry {
-                    key: key.to_vec(),
+                    key: key.clone(),
                     value: Bytes::copy_from_slice(&value),
                     ..Default::default()
                 }],
@@ -5641,7 +5625,12 @@ mod tests {
                 .client_transport(transport.clone())
                 .build()
                 .unwrap();
-            client.put_physical(&[(&key, &value)]).await.unwrap_err();
+            client
+                .unprefixed()
+                .ingest()
+                .put(&key, &value)
+                .await
+                .unwrap_err();
 
             let requests = transport.requests();
             assert_eq!(requests.len(), 1);
@@ -5676,7 +5665,15 @@ mod tests {
         let key = Bytes::from_static(b"key");
         let value = vec![b'a'; 1024];
 
-        assert_eq!(client.put_physical(&[(&key, &value)]).await.unwrap(), 42);
+        assert_eq!(
+            client
+                .unprefixed()
+                .ingest()
+                .put(&key, &value)
+                .await
+                .unwrap(),
+            42
+        );
     }
 
     #[tokio::test]
@@ -5740,7 +5737,12 @@ mod tests {
             };
             let client = builder.build().unwrap();
 
-            client.put_physical(&[]).await.unwrap_err();
+            client
+                .unprefixed()
+                .ingest()
+                .put_many(&[])
+                .await
+                .unwrap_err();
 
             let requests = transport.requests();
             assert_eq!(requests.len(), 1);
@@ -5816,6 +5818,33 @@ mod tests {
         let body = transport.bodies.lock().unwrap()[0].clone();
         let request = proto_query::GetManyRequest::decode_from_slice(&body[5..]).unwrap();
         assert_eq!(request.batch_size, u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn get_many_preserves_keys_on_the_last_attempt() {
+        let transport = RecordingTransport::default();
+        let client = StoreClient::builder()
+            .url("http://query.internal")
+            .retry_config(
+                RetryConfig::standard()
+                    .with_max_attempts(2)
+                    .with_initial_backoff(Duration::ZERO),
+            )
+            .client_transport(transport.clone())
+            .build()
+            .unwrap()
+            .unprefixed();
+
+        let a = Key::from_static(b"a");
+        let b = Key::from_static(b"b");
+        assert!(client.query().get_many(&[&b, &a, &b], 1).await.is_err());
+
+        let bodies = transport.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies.iter() {
+            let request = proto_query::GetManyRequest::decode_from_slice(&body[5..]).unwrap();
+            assert_eq!(request.keys, [&b, &a, &b]);
+        }
     }
 
     #[tokio::test]
@@ -7120,7 +7149,7 @@ mod tests {
                 .entries()
                 .iter()
                 .map(|(key, value)| exoware_proto::common::Entry {
-                    key: key.to_vec(),
+                    key: key.clone(),
                     value: value.clone(),
                     ..Default::default()
                 })

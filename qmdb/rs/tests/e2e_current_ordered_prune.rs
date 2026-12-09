@@ -16,7 +16,8 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{NZUsize, NZU16, NZU64};
-use exoware_qmdb::{adapter::upload::Publication, MAX_OPERATION_SIZE};
+use exoware_qmdb::adapter::upload::Publication;
+use exoware_sdk::limits::{MAX_KEY_LEN, MAX_VALUE_LEN};
 
 const N: usize = 32;
 type Digest = commonware_cryptography::sha256::Digest;
@@ -70,8 +71,8 @@ async fn test_mirror_ordered_prune_past_chunk_zero() {
                     "current_ordered_variable_mmr_pruned_source",
                     page_cache,
                     (
-                        ((0..=MAX_OPERATION_SIZE).into(), ()),
-                        ((0..=MAX_OPERATION_SIZE).into(), ()),
+                        ((0..=MAX_KEY_LEN).into(), ()),
+                        ((0..=MAX_VALUE_LEN).into(), ()),
                     ),
                     NZU64!(8),
                 );
@@ -162,10 +163,10 @@ async fn test_mirror_ordered_prune_past_chunk_zero() {
         exoware_qmdb::adapter::Ordered::new(
             store_client.unprefixed(),
             (
-                ((0..=MAX_OPERATION_SIZE).into(), ()),
-                ((0..=MAX_OPERATION_SIZE).into(), ()),
+                ((0..=MAX_KEY_LEN).into(), ()),
+                ((0..=MAX_VALUE_LEN).into(), ()),
             ),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_KEY_LEN).into(), ()),
         );
 
     // The initial publication serves current reads at location 0 before any batch.
