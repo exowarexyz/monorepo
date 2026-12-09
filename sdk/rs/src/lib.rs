@@ -549,6 +549,13 @@ impl PrefixedStoreClient {
         min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
     ) -> Result<GetManyStream, ClientError> {
+        if !(1..=limits::MAX_GET_MANY_KEYS).contains(&keys.len()) {
+            return Err(ClientError::WireFormat(format!(
+                "get_many needs between 1 and {} keys, got {}",
+                limits::MAX_GET_MANY_KEYS,
+                keys.len()
+            )));
+        }
         let mut proto_keys: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
         for key in keys {
             // `encode_store_key` already rejects keys over `MAX_KEY_LEN`, and
@@ -5545,6 +5552,23 @@ mod tests {
         assert_eq!(b.decode_store_key(&entries[1].0).unwrap(), key);
         assert!(a.decode_store_key(&entries[1].0).is_err());
         assert!(b.decode_store_key(&entries[0].0).is_err());
+    }
+
+    #[tokio::test]
+    async fn get_many_rejects_invalid_key_count_before_sending() {
+        let client = PrefixedStoreClient::empty(StoreClient::new("http://127.0.0.1:1"));
+        let key = Key::from_static(b"k");
+        let empty = client.query().get_many(&[], 1).await;
+        assert!(matches!(
+            empty,
+            Err(ClientError::WireFormat(message)) if message.contains("between 1 and 65536")
+        ));
+        let too_many_keys = vec![&key; limits::MAX_GET_MANY_KEYS + 1];
+        let too_many = client.query().get_many(&too_many_keys, 1).await;
+        assert!(matches!(
+            too_many,
+            Err(ClientError::WireFormat(message)) if message.contains("between 1 and 65536")
+        ));
     }
 
     #[test]

@@ -166,6 +166,8 @@ struct RocksRangeScanState {
     forward: bool,
     emitted: usize,
     done: bool,
+    /// Row pulled from `iterator` that did not fit in the previous byte-bounded batch.
+    pending: Option<(Bytes, Bytes)>,
 }
 
 impl RocksRangeScanState {
@@ -192,47 +194,66 @@ impl RocksRangeScanState {
             forward,
             emitted: 0,
             done: limit == 0,
+            pending: None,
         }
     }
 
-    /// Reads one page from the existing RocksDB iterator and stops at the range or item limit.
+    /// Reads one page from the existing RocksDB iterator with no byte target.
     fn next_batch(&mut self, max_items: usize) -> Result<Vec<(Bytes, Bytes)>, String> {
+        self.next_batch_bounded(max_items, usize::MAX)
+    }
+
+    /// Reads one page from the existing RocksDB iterator and stops at the range, item, or byte
+    /// target. Always accepts the first row so an oversized row still makes progress.
+    fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        target_bytes: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>, String> {
         if max_items == 0 || self.done {
             return Ok(Vec::new());
         }
 
         let mut batch = Vec::new();
-        while batch.len() < max_items && !self.done {
-            let Some(item) = self.iterator.next() else {
-                self.done = true;
-                break;
-            };
-            let (key, value) = match item {
-                Ok(row) => row,
-                Err(e) => {
+        let mut bytes = 0usize;
+        while batch.len() < max_items && (batch.is_empty() || bytes < target_bytes) && !self.done {
+            let (key, value) = if let Some(row) = self.pending.take() {
+                row
+            } else {
+                let Some(item) = self.iterator.next() else {
                     self.done = true;
-                    return Err(e.to_string());
-                }
-            };
-            let key_ref = key.as_ref();
-            if self.forward {
-                if !self.end.is_empty() && key_ref > self.end.as_ref() {
+                    break;
+                };
+                let (key, value) = match item {
+                    Ok(row) => row,
+                    Err(e) => {
+                        self.done = true;
+                        return Err(e.to_string());
+                    }
+                };
+                if self.forward {
+                    if !self.end.is_empty() && key.as_ref() > self.end.as_ref() {
+                        self.done = true;
+                        break;
+                    }
+                } else if key.as_ref() < self.start.as_ref() {
                     self.done = true;
                     break;
                 }
-            } else if key_ref < self.start.as_ref() {
-                self.done = true;
+                (Bytes::from(Vec::from(key)), Bytes::from(Vec::from(value)))
+            };
+
+            let row_bytes = key.len().saturating_add(value.len());
+            if !batch.is_empty() && bytes.saturating_add(row_bytes) > target_bytes {
+                self.pending = Some((key, value));
                 break;
             }
-
+            bytes = bytes.saturating_add(row_bytes);
             self.emitted += 1;
             if self.emitted >= self.limit {
                 self.done = true;
             }
-            batch.push((
-                Bytes::copy_from_slice(key_ref),
-                Bytes::copy_from_slice(value.as_ref()),
-            ));
+            batch.push((key, value));
         }
         Ok(batch)
     }
@@ -261,11 +282,19 @@ impl RocksRangeScanCursor {
 
 impl RangeScan for RocksRangeScanCursor {
     async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+        self.next_batch_bounded(max_items, usize::MAX).await
+    }
+
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: usize,
+        target_bytes: usize,
+    ) -> Result<RangeScanBatch, String> {
         let Some(mut state) = self.state.take() else {
             return Ok(RangeScanBatch::default());
         };
         let (state, result) = tokio::task::spawn_blocking(move || {
-            let result = state.next_batch(max_items);
+            let result = state.next_batch_bounded(max_items, target_bytes);
             (state, result)
         })
         .await

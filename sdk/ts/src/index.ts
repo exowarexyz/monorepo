@@ -22,6 +22,7 @@ export {
     MAX_REQUEST_MESSAGE_BYTES,
     MAX_VALUE_LEN,
     MAX_KEY_LEN,
+    MAX_GET_MANY_KEYS,
     type PutLimits,
     type PutBatchOptions,
 } from './limits.js';

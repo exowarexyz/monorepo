@@ -69,7 +69,11 @@ pub const MAX_CONNECTRPC_BODY_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_MESSAGE_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES: usize = 192 * 1024 * 1024;
 const RANGE_STREAM_MAX_FRAME_ROWS: usize = 4096;
-const REDUCE_FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
+// Soft cap on the encoded size of one Range, GetMany or Reduce frame. A frame
+// stops growing once the next item would pass it, so only a single item larger
+// than the target makes a bigger frame. Rows alone can't bound a frame because
+// values can be up to `MAX_VALUE_LEN` each.
+const FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 // Per-subscription bound on concurrent subscribe log reads. Each slot can pin
 // a fully materialized batch (in flight, or completed but held for in-order
 // delivery), so server-wide memory and engine read pressure scale with this
@@ -132,50 +136,177 @@ where
     S: RangeScan + 'static,
 {
     let RangeScanResult {
-        scan: entries,
+        scan,
         sequence_number,
     } = result;
 
     Box::pin(stream_util::unfold(
-        Some((entries, false)),
+        Some(RangeFrameState {
+            scan,
+            rows: Vec::new().into_iter(),
+            detail: Detail::default(),
+            emitted: false,
+        }),
         move |state| async move {
-            let (mut entries, emitted_frame) = state?;
-            let batch = match entries.next_batch(batch_size).await {
-                Ok(batch) => batch,
-                Err(e) => return Some((Err(ConnectError::internal(e)), None)),
+            let mut state = state?;
+            if state.rows.len() == 0 {
+                let batch = match state
+                    .scan
+                    .next_batch_bounded(batch_size, FRAME_TARGET_BYTES)
+                    .await
+                {
+                    Ok(batch) => batch,
+                    Err(e) => return Some((Err(ConnectError::internal(e)), None)),
+                };
+                let detail = query_detail(sequence_number, batch.extra);
+                if batch.rows.is_empty() {
+                    if state.emitted && detail.extra.is_empty() {
+                        return None;
+                    }
+                    return Some((
+                        Ok(RangeFrame {
+                            detail: Some(detail).into(),
+                            ..Default::default()
+                        }),
+                        None,
+                    ));
+                }
+                state.rows = batch.rows.into_iter();
+                state.detail = detail;
+            }
+
+            // A batch too big for one frame is split across several. Each one
+            // carries the batch's detail, since the backend has already read
+            // every row in it.
+            let detail_bytes = state.detail.encoded_len() as usize + 16;
+            let mut results = Vec::new();
+            let mut frame_bytes = detail_bytes;
+            while let Some((key, value)) = state.rows.as_slice().first() {
+                let entry_bytes = frame_entry_bytes(key, value);
+                if !results.is_empty()
+                    && frame_bytes.saturating_add(entry_bytes) > FRAME_TARGET_BYTES
+                {
+                    break;
+                }
+                frame_bytes = frame_bytes.saturating_add(entry_bytes);
+                let (key, value) = state.rows.next().unwrap();
+                results.push(Entry {
+                    key: key.into(),
+                    value,
+                    ..Default::default()
+                });
+            }
+            let detail = if state.rows.len() == 0 {
+                std::mem::take(&mut state.detail)
+            } else {
+                state.detail.clone()
             };
-            let detail = query_detail(sequence_number, batch.extra);
-            if batch.rows.is_empty() {
-                if emitted_frame && detail.extra.is_empty() {
+            state.emitted = true;
+            Some((
+                Ok(RangeFrame {
+                    results,
+                    detail: Some(detail).into(),
+                    ..Default::default()
+                }),
+                Some(state),
+            ))
+        },
+    ))
+}
+
+struct RangeFrameState<S> {
+    scan: S,
+    /// Rows of the current backend batch not yet sent.
+    rows: std::vec::IntoIter<(Bytes, Bytes)>,
+    /// Detail for the current backend batch.
+    detail: Detail,
+    emitted: bool,
+}
+
+struct GetManyFrameState {
+    values: Vec<(Bytes, Option<Bytes>)>,
+    order: std::vec::IntoIter<usize>,
+    detail: Detail,
+    detail_bytes: usize,
+    batch_size: usize,
+    emitted: bool,
+}
+
+/// Streams deduplicated GetMany values in request order, splitting frames by row count and bytes.
+fn get_many_stream(
+    values: Vec<(Bytes, Option<Bytes>)>,
+    order: Vec<usize>,
+    detail: Detail,
+    detail_bytes: usize,
+    batch_size: usize,
+) -> impl Stream<Item = Result<GetManyFrame, ConnectError>> + Send {
+    stream_util::unfold(
+        Some(GetManyFrameState {
+            values,
+            order: order.into_iter(),
+            detail,
+            detail_bytes,
+            batch_size,
+            emitted: false,
+        }),
+        |state| async move {
+            let mut state = state?;
+            if state.order.len() == 0 {
+                if state.emitted {
                     return None;
                 }
                 return Some((
-                    Ok(RangeFrame {
-                        detail: Some(detail).into(),
+                    Ok(GetManyFrame {
+                        detail: Some(state.detail).into(),
                         ..Default::default()
                     }),
                     None,
                 ));
             }
 
-            let mut chunk = Vec::with_capacity(batch.rows.len());
-            for (key, value) in batch.rows {
-                chunk.push(Entry {
-                    key: key.into(),
-                    value,
+            let mut results = Vec::new();
+            let mut frame_bytes = state.detail_bytes;
+            while let Some(&idx) = state.order.as_slice().first() {
+                let (key, value) = &state.values[idx];
+                let entry_bytes = frame_entry_bytes(key, value.as_deref().unwrap_or_default());
+                if results.len() >= state.batch_size
+                    || (!results.is_empty()
+                        && frame_bytes.saturating_add(entry_bytes) > FRAME_TARGET_BYTES)
+                {
+                    break;
+                }
+                state.order.next();
+                frame_bytes = frame_bytes.saturating_add(entry_bytes);
+                results.push(GetManyEntry {
+                    key: key.to_vec(),
+                    value: value.clone(),
                     ..Default::default()
                 });
             }
+
+            let done = state.order.len() == 0;
+            let detail = if done {
+                std::mem::take(&mut state.detail)
+            } else {
+                state.detail.clone()
+            };
+            state.emitted = true;
             Some((
-                Ok(RangeFrame {
-                    results: chunk,
+                Ok(GetManyFrame {
+                    results,
                     detail: Some(detail).into(),
                     ..Default::default()
                 }),
-                Some((entries, true)),
+                (!done).then_some(state),
             ))
         },
-    ))
+    )
+}
+
+/// Upper bound on what one key/value pair adds to an encoded frame: its bytes,
+/// plus field tags and length prefixes, which take well under 16 bytes.
+const fn frame_entry_bytes(key: &[u8], value: &[u8]) -> usize {
+    key.len() + value.len() + 16
 }
 
 /// All-in-one single-process composition for a backend that serves every store capability.
@@ -559,47 +690,48 @@ where
             self.state.query.current_sequence(),
         )?;
 
+        // Deduplicate keys before reading from the backend so repeated large-value keys
+        // are loaded once and fanned out with shared Bytes handles in request order.
         let wire = request.bytes();
-        let keys: Vec<Key> = request.keys.iter().map(|key| wire.slice_ref(key)).collect();
+        let mut unique_keys: Vec<Key> = Vec::with_capacity(request.keys.len());
+        let mut order = Vec::with_capacity(request.keys.len());
+        {
+            let mut seen = HashMap::<&[u8], usize>::with_capacity(request.keys.len());
+            for key in request.keys.iter() {
+                let idx = *seen.entry(key).or_insert_with(|| {
+                    let idx = unique_keys.len();
+                    unique_keys.push(wire.slice_ref(key));
+                    idx
+                });
+                order.push(idx);
+            }
+        }
+        let unique_len = unique_keys.len();
         let result = self
             .state
             .query
-            .get_many(keys)
+            .get_many(unique_keys)
             .await
             .map_err(ConnectError::internal)?;
         ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
-        let detail = query_detail(result.sequence_number, result.extra);
-        let batch_size = (request.batch_size as usize).min(RANGE_STREAM_MAX_FRAME_ROWS);
-        let mut frames = Vec::new();
-        let mut chunk = Vec::new();
-        for (key, value) in result.value {
-            chunk.push(GetManyEntry {
-                key: key.to_vec(),
-                value,
-                ..Default::default()
-            });
-            if chunk.len() >= batch_size {
-                frames.push(Ok(GetManyFrame {
-                    results: std::mem::take(&mut chunk),
-                    detail: Some(detail.clone()).into(),
-                    ..Default::default()
-                }));
-            }
-        }
-        if !chunk.is_empty() {
-            frames.push(Ok(GetManyFrame {
-                results: chunk,
-                detail: Some(detail).into(),
-                ..Default::default()
-            }));
-        } else if frames.is_empty() {
-            frames.push(Ok(GetManyFrame {
-                detail: Some(detail).into(),
-                ..Default::default()
-            }));
+        if result.value.len() != unique_len {
+            return Err(ConnectError::internal(format!(
+                "get_many backend returned {} entries for {} keys",
+                result.value.len(),
+                unique_len
+            )));
         }
 
-        Ok(connectrpc::Response::stream(stream_util::iter(frames)))
+        let detail = query_detail(result.sequence_number, result.extra);
+        let detail_bytes = detail.encoded_len() as usize + 16;
+        let batch_size = (request.batch_size as usize).min(RANGE_STREAM_MAX_FRAME_ROWS);
+        Ok(connectrpc::Response::stream(get_many_stream(
+            result.value,
+            order,
+            detail,
+            detail_bytes,
+            batch_size,
+        )))
     }
 
     async fn range(
@@ -731,7 +863,7 @@ fn reduce_frames(
                 }
                 let group_bytes = group.encoded_len() as usize + 16;
                 if !response.groups.is_empty()
-                    && frame_bytes.saturating_add(group_bytes) > REDUCE_FRAME_TARGET_BYTES
+                    && frame_bytes.saturating_add(group_bytes) > FRAME_TARGET_BYTES
                 {
                     break;
                 }
@@ -1427,6 +1559,8 @@ mod tests {
         range_eof_extra: QueryExtra,
         range_next_count: usize,
         range_batch_limit: Option<usize>,
+        get_many_value: Option<Bytes>,
+        last_get_many_keys: Vec<Bytes>,
         query_extra: QueryExtra,
         prune_policy_counts: Vec<usize>,
         put_error: Option<IngestError>,
@@ -1547,6 +1681,14 @@ mod tests {
             self.state.lock().expect("lock").range_next_count
         }
 
+        fn set_get_many_value(&self, value: Bytes) {
+            self.state.lock().expect("lock").get_many_value = Some(value);
+        }
+
+        fn last_get_many_keys(&self) -> Vec<Bytes> {
+            self.state.lock().expect("lock").last_get_many_keys.clone()
+        }
+
         fn set_query_extra(&self, extra: QueryExtra) {
             self.state.lock().expect("lock").query_extra = extra;
         }
@@ -1614,9 +1756,13 @@ mod tests {
         ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
             let mut state = self.state.lock().map_err(|e| e.to_string())?;
             state.query_calls[1] += 1;
+            state.last_get_many_keys = keys.clone();
             let sequence_number = state.query_sequence.unwrap_or(state.current_sequence);
             Ok(QueryResult {
-                value: keys.into_iter().map(|key| (key, None)).collect(),
+                value: keys
+                    .into_iter()
+                    .map(|key| (key, state.get_many_value.clone()))
+                    .collect(),
                 sequence_number,
                 extra: state.query_extra.clone(),
             })
@@ -3335,7 +3481,7 @@ mod tests {
         while let Some(frame) = frames.next().await {
             let frame = frame.unwrap();
             assert!(frame.groups.len() <= REDUCE_BATCH_ROWS);
-            assert!(frame.encoded_len() as usize <= REDUCE_FRAME_TARGET_BYTES);
+            assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
             assert_eq!(frame.detail.as_option().unwrap().sequence_number, 9);
             assert_eq!(
                 frame.detail.as_option().unwrap().extra["final_rows"].as_number(),
@@ -3379,7 +3525,7 @@ mod tests {
         let mut frame_count = 0;
         while let Some(frame) = frames.next().await {
             let frame = frame.unwrap();
-            assert!(frame.encoded_len() as usize <= REDUCE_FRAME_TARGET_BYTES);
+            assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
             count += frame.groups.len();
             frame_count += 1;
         }
@@ -3401,7 +3547,7 @@ mod tests {
             .unwrap();
         let mut frames = Box::pin(reduce_frames(execution));
         let frame = frames.next().await.unwrap().unwrap();
-        assert!(frame.encoded_len() as usize > REDUCE_FRAME_TARGET_BYTES);
+        assert!(frame.encoded_len() as usize > FRAME_TARGET_BYTES);
         assert!((frame.encoded_len() as usize) < MAX_CONNECTRPC_BODY_BYTES);
         let response =
             to_domain_reduce_response(connectrpc::StreamMessage::from_message(&frame).view())
@@ -3520,6 +3666,198 @@ mod tests {
 
         assert_eq!(frame_sizes, vec![2, 1]);
         assert_eq!(detail_frames, 2);
+    }
+
+    #[tokio::test]
+    async fn get_many_splits_frames_by_bytes() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(11);
+        engine.set_get_many_value(Bytes::from(vec![0u8; 7 * 1024 * 1024]));
+        let connect = QueryConnect::new(AppState::new(engine));
+        let bytes = exoware_proto::query::GetManyRequest {
+            keys: vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()],
+            batch_size: 10,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::GetManyRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode get_many request");
+
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let mut stream = QueryApi::get_many(&connect, Context::default(), request)
+            .await
+            .expect("get_many")
+            .body;
+        let mut frame_sizes = Vec::new();
+        let mut keys = Vec::new();
+        while let Some(frame) = stream.next().await {
+            let frame = frame.expect("get_many frame");
+            assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
+            let detail = frame.detail.as_option().expect("query detail");
+            assert_eq!(detail.sequence_number, 11);
+            frame_sizes.push(frame.results.len());
+            keys.extend(frame.results.into_iter().map(|entry| entry.key));
+        }
+
+        // Two 7 MiB values fit under the 16 MiB target and a third would not.
+        assert_eq!(frame_sizes, vec![2, 1]);
+        assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn get_many_deduplicates_keys_before_backend_read() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(11);
+        engine.set_get_many_value(Bytes::from(vec![0u8; 7 * 1024 * 1024]));
+        let connect = QueryConnect::new(AppState::new(engine.clone()));
+        let bytes = exoware_proto::query::GetManyRequest {
+            keys: vec![b"a".to_vec(), b"b".to_vec(), b"a".to_vec(), b"a".to_vec()],
+            batch_size: 10,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::GetManyRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode get_many request");
+
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let mut stream = QueryApi::get_many(&connect, Context::default(), request)
+            .await
+            .expect("get_many")
+            .body;
+        let mut frame_sizes = Vec::new();
+        let mut keys = Vec::new();
+        let mut value_ptrs = Vec::new();
+        while let Some(frame) = stream.next().await {
+            let frame = frame.expect("get_many frame");
+            assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
+            frame_sizes.push(frame.results.len());
+            for entry in frame.results {
+                keys.push(entry.key);
+                value_ptrs.push(entry.value.expect("value").as_ptr());
+            }
+        }
+
+        // Backend only receives unique keys once while responses preserve request order
+        // and share the underlying Bytes allocation across duplicate entries.
+        assert_eq!(
+            engine.last_get_many_keys(),
+            vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]
+        );
+        assert_eq!(frame_sizes, vec![2, 2]);
+        assert_eq!(
+            keys,
+            vec![b"a".to_vec(), b"b".to_vec(), b"a".to_vec(), b"a".to_vec()]
+        );
+        assert_eq!(value_ptrs[0], value_ptrs[2]);
+        assert_eq!(value_ptrs[0], value_ptrs[3]);
+    }
+
+    #[tokio::test]
+    async fn range_stream_passes_frame_target_bytes_to_next_batch_bounded() {
+        struct RecordingScan {
+            targets: Arc<Mutex<Vec<usize>>>,
+            emitted: bool,
+        }
+
+        impl RangeScan for RecordingScan {
+            async fn next_batch(&mut self, _max_items: usize) -> Result<RangeScanBatch, String> {
+                panic!("range_stream must call next_batch_bounded");
+            }
+
+            async fn next_batch_bounded(
+                &mut self,
+                _max_items: usize,
+                target_bytes: usize,
+            ) -> Result<RangeScanBatch, String> {
+                self.targets.lock().expect("lock").push(target_bytes);
+                if self.emitted {
+                    return Ok(RangeScanBatch::default());
+                }
+                self.emitted = true;
+                Ok(RangeScanBatch {
+                    rows: vec![(Bytes::from_static(b"a"), Bytes::from_static(b"1"))],
+                    extra: QueryExtra::default(),
+                })
+            }
+        }
+
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let mut stream = range_stream(
+            RangeScanResult {
+                scan: RecordingScan {
+                    targets: Arc::clone(&targets),
+                    emitted: false,
+                },
+                sequence_number: 5,
+            },
+            16,
+        );
+        let frame = stream.next().await.expect("frame").expect("ok");
+        assert_eq!(frame.results.len(), 1);
+        assert!(stream.next().await.is_none());
+        assert_eq!(
+            *targets.lock().expect("lock"),
+            vec![FRAME_TARGET_BYTES, FRAME_TARGET_BYTES]
+        );
+    }
+
+    #[tokio::test]
+    async fn range_splits_frames_by_bytes() {
+        const MIB: usize = 1024 * 1024;
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(9);
+        let sizes = [7 * MIB, 7 * MIB, 7 * MIB, 20 * MIB, 1024];
+        engine.set_range_rows(
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &len)| (Bytes::from(format!("key-{i}")), Bytes::from(vec![0u8; len])))
+                .collect(),
+        );
+        let connect = QueryConnect::new(AppState::new(engine));
+        let bytes = exoware_proto::query::RangeRequest {
+            start: b"a".to_vec(),
+            end: b"z".to_vec(),
+            batch_size: 4096,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::RangeRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode range request");
+
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let mut stream = QueryApi::range(&connect, Context::default(), request)
+            .await
+            .expect("range")
+            .body;
+        let mut frame_sizes = Vec::new();
+        let mut value_lens = Vec::new();
+        while let Some(frame) = stream.next().await {
+            let frame = frame.expect("range frame");
+            let detail = frame.detail.as_option().expect("query detail");
+            assert_eq!(detail.sequence_number, 9);
+            // Only a frame holding the single 20 MiB row may pass the target.
+            if frame
+                .results
+                .iter()
+                .all(|entry| entry.value.len() < 20 * MIB)
+            {
+                assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
+            }
+            frame_sizes.push(frame.results.len());
+            value_lens.extend(frame.results.iter().map(|entry| entry.value.len()));
+        }
+
+        // The backend returns all five rows in one batch. Two 7 MiB rows fill a
+        // frame, the 20 MiB row goes alone, and the small row follows it.
+        assert_eq!(frame_sizes, vec![2, 1, 1, 1]);
+        assert_eq!(value_lens, sizes);
     }
 
     #[tokio::test]
