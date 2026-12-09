@@ -52,9 +52,10 @@ pub struct RangeScanBatch {
 /// Implementations own any state needed to produce batches, allowing query
 /// handlers to pull rows lazily without borrowing the engine.
 pub trait RangeScan: Send {
-    /// Pull up to `max_items` rows. Returning an empty `rows` batch marks EOF.
-    /// EOF may carry non-empty `extra` with final query metadata.
-    /// `extra` is emitted with the response frame built from the same batch.
+    /// Pull up to `max_items` rows with no byte target. Returning an empty
+    /// `rows` batch marks EOF. EOF may carry non-empty `extra` with final
+    /// query metadata. `Reduce` attaches the latest scan metadata when it
+    /// emits aggregate results.
     fn next_batch(
         &mut self,
         max_items: usize,
@@ -64,9 +65,10 @@ pub trait RangeScan: Send {
     /// `target_bytes`, which can be `usize::MAX`. The first row is always
     /// returned, however large, because an empty `rows` batch marks EOF.
     ///
-    /// Defaults to [`Self::next_batch`] so existing implementations keep
-    /// compiling. Backends serving large values should override this to bound
-    /// per-pull memory.
+    /// `Range` relies on the target to bound its memory and repeats a batch's
+    /// `extra` on every frame split from it. Defaults to [`Self::next_batch`]
+    /// so existing implementations keep compiling. Backends serving large
+    /// values should override this to bound per-pull memory.
     fn next_batch_bounded(
         &mut self,
         max_items: usize,

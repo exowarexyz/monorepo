@@ -15,6 +15,7 @@ import type { Selector } from './gen/ts/common/v1/kv_pb.js';
 import { ErrorInfoSchema } from './gen/ts/google/rpc/error_details_pb.js';
 import { PutRequestSchema } from './gen/ts/log/v1/ingest_pb.js';
 import {
+    MAX_GET_MANY_KEYS,
     MAX_KEY_LEN,
     normalizePutOptions,
     putEncodedLen,
@@ -547,6 +548,9 @@ async function performGetMany(
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
 ): Promise<GetManyResultItem[]> {
+    if (keys.length === 0 || keys.length > MAX_GET_MANY_KEYS) {
+        throw new RangeError(`getMany needs between 1 and ${MAX_GET_MANY_KEYS} keys, got ${keys.length}`);
+    }
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const req = create(GetManyRequestSchema, {
         keys: keys.map((key) => encodeStoreKey(prefix, key)),
