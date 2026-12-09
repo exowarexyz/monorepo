@@ -1,6 +1,7 @@
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { Code, ConnectError } from '@connectrpc/connect';
 import { StoreClient } from '../src/client';
+import { MAX_GET_MANY_KEYS } from '../src/limits';
 import { SelectorSchema } from '../src/gen/ts/common/v1/kv_pb';
 import {
     GetResponseSchema as StreamGetResponseSchema,
@@ -921,4 +922,19 @@ test('subscribe preserves prior observations when the stream ends with an error'
     await expect(stream.next()).rejects.toMatchObject({ status: 500 });
     expect(cleanedUp).toBe(true);
     expect(session.evaluatedSequence()).toBe(6n);
+});
+
+test('getMany rejects empty or oversized key lists before sending', async () => {
+    let calls = 0;
+    const client = mockClient({
+        getMany: () => {
+            calls += 1;
+            return (async function* () {})();
+        },
+    });
+    const store = new PrefixedStoreClient(client);
+
+    await expect(store.getMany([])).rejects.toThrow(RangeError);
+    await expect(store.getMany(Array.from({ length: MAX_GET_MANY_KEYS + 1 }, () => key))).rejects.toThrow(RangeError);
+    expect(calls).toBe(0);
 });

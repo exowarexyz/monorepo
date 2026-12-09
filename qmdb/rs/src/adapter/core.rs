@@ -8,7 +8,7 @@ use crate::{
         merkle_size_for_tip, op_count_for_tip, update_key_payload_len, WATERMARK_PREFIX,
     },
     decode_digest,
-    error::{error_key, QmdbError},
+    error::{error_key, response_too_large, QmdbError},
     ResolvedTip, VersionedValue,
 };
 use bytes::Bytes;
@@ -21,10 +21,16 @@ use commonware_storage::merkle::{
 };
 use exoware_sdk::{
     keys::Key,
-    limits::{MAX_RANGE_MANY_RANGES, MAX_RESPONSE_MESSAGE_BYTES, MAX_VALUE_LEN},
+    limits::{MAX_RANGE_MANY_RANGES, MAX_RESPONSE_ELEMENT_MEMORY_BYTES},
     ClientError, PrefixedStoreClient, RangeManyRange, RangeMode, ReadSession,
 };
-use std::{collections::BTreeSet, sync::Mutex};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+};
 
 pub(crate) async fn read_latest_watermark_with_sequence<F: Family>(
     session: &ReadSession,
@@ -205,12 +211,67 @@ pub(crate) async fn load_latest_update_rows<F: Family, Q: AsRef<[u8]>>(
 
 /// Most operations one `GetMany` request fetches, bounding how many rows are loaded at once.
 const OPERATIONS_PER_REQUEST: usize = 1024;
-/// Most rows one `RangeMany` frame holds. The Rust SDK's deadline covers the wait for the first
-/// frame. A `RangeMany` frame is sent once it is full, so a small one keeps that wait short.
+/// Most rows one Store `Range`, `RangeMany`, or `GetMany` frame holds. The Rust SDK's deadline
+/// covers the wait for the first frame, and Store splits frames early at its byte target when
+/// operations are large.
 const FRAME_ROWS: usize = 256;
-/// Most operation rows one Store response frame holds, sizing each frame to about half of
-/// [`MAX_RESPONSE_MESSAGE_BYTES`] at [`MAX_VALUE_LEN`] per operation.
-pub(crate) const OPERATION_FRAME_ROWS: usize = MAX_RESPONSE_MESSAGE_BYTES / 2 / MAX_VALUE_LEN;
+
+/// Reject a bounded unary range whose operation count exceeds the client's repeated-element
+/// decode budget (`MAX_RESPONSE_ELEMENT_MEMORY_BYTES`).
+pub(crate) const fn check_range_operation_count(op_count: usize) -> Result<(), QmdbError> {
+    let element_bytes = op_count.saturating_mul(std::mem::size_of::<&[u8]>());
+    if element_bytes > MAX_RESPONSE_ELEMENT_MEMORY_BYTES {
+        return Err(response_too_large(
+            element_bytes,
+            MAX_RESPONSE_ELEMENT_MEMORY_BYTES,
+        ));
+    }
+    Ok(())
+}
+
+/// Exact protobuf wire length of one `repeated bytes` field (fields 1..=15).
+pub(crate) const fn repeated_bytes_wire_len(len: usize) -> usize {
+    1usize
+        .saturating_add(buffa::encoding::varint_len(len as u64))
+        .saturating_add(len)
+}
+
+/// Shared byte counter that aborts a multi-operation read before it buffers an
+/// oversized unary response.
+pub(crate) struct ResponseBudget {
+    used: AtomicUsize,
+    max: usize,
+}
+
+impl ResponseBudget {
+    pub(crate) const fn new(max: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Account for `bytes` of payload, returning an error as soon as the running
+    /// total exceeds the budget.
+    pub(crate) fn charge(&self, bytes: usize) -> Result<(), QmdbError> {
+        let mut current = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(bytes);
+            if next > self.max {
+                return Err(response_too_large(next, self.max));
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
 
 /// The last row of each `(start, end)` key range, in the order of `bounds`, or `None` where a
 /// range holds no row. Versioned rows end their key with a location, so the last row of a
@@ -322,7 +383,7 @@ where
             .map(|hit| &hit.operation_key)
             .collect::<Vec<_>>();
         let operations = session
-            .get_many(&operation_keys, OPERATION_FRAME_ROWS)
+            .get_many(&operation_keys, FRAME_ROWS)
             .await?
             .collect()
             .await?;
@@ -478,6 +539,7 @@ pub(crate) async fn load_operation_bytes_range<F: Family>(
     session: &ReadSession,
     start_location: Location<F>,
     end_location_exclusive: Location<F>,
+    max_bytes: Option<usize>,
 ) -> Result<Vec<Bytes>, QmdbError> {
     if start_location >= end_location_exclusive {
         return Ok(Vec::new());
@@ -485,28 +547,31 @@ pub(crate) async fn load_operation_bytes_range<F: Family>(
     let start = encode_operation_key(start_location);
     let end = encode_operation_key(end_location_exclusive - 1);
     let count = (*end_location_exclusive - *start_location) as usize;
-    let rows = session
-        .range_stream(&start, &end, count, OPERATION_FRAME_ROWS)
-        .await?
-        .collect()
+    let budget = max_bytes.map(ResponseBudget::new);
+    let mut stream = session
+        .range_stream(&start, &end, count, FRAME_ROWS)
         .await?;
-    if rows.len() != (*end_location_exclusive - *start_location) as usize {
-        return Err(QmdbError::CorruptData(format!(
-            "expected {} operation rows in location range [{start_location}, {end_location_exclusive}), found {}",
-            *end_location_exclusive - *start_location,
-            rows.len()
-        )));
-    }
-    let mut encoded = Vec::with_capacity(rows.len());
-    for (offset, (key, value)) in rows.into_iter().enumerate() {
-        let expected_location = start_location + offset as u64;
-        let location = decode_operation_location_key(&key)?;
-        if location != expected_location {
-            return Err(QmdbError::CorruptData(format!(
-                "operation row order mismatch: expected {expected_location}, got {location}"
-            )));
+    let mut encoded = Vec::with_capacity(count.min(FRAME_ROWS));
+    while let Some(chunk) = stream.next_chunk().await? {
+        for (key, value) in chunk.rows {
+            let expected_location = start_location + encoded.len() as u64;
+            let location = decode_operation_location_key(&key)?;
+            if location != expected_location {
+                return Err(QmdbError::CorruptData(format!(
+                    "operation row order mismatch: expected {expected_location}, got {location}"
+                )));
+            }
+            if let Some(budget) = &budget {
+                budget.charge(repeated_bytes_wire_len(value.len()))?;
+            }
+            encoded.push(value);
         }
-        encoded.push(value);
+    }
+    if encoded.len() != count {
+        return Err(QmdbError::CorruptData(format!(
+            "expected {count} operation rows in location range [{start_location}, {end_location_exclusive}), found {}",
+            encoded.len()
+        )));
     }
     Ok(encoded)
 }

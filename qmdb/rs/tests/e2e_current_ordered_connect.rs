@@ -338,6 +338,7 @@ impl Sequence for RoutedCurrentQuery {
 
 impl Query for RoutedCurrentQuery {
     type RangeScan = RoutedCursor;
+    type GetManyScan = exoware_server::VecGetManyScan;
 
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         let sequence_number = self.route();
@@ -382,18 +383,18 @@ impl Query for RoutedCurrentQuery {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
         let sequence_number = self.route();
-        Ok(QueryResult {
-            value: keys
-                .into_iter()
-                .map(|key| {
-                    let value = self.rows.get(&key).cloned();
-                    (key, value)
-                })
-                .collect(),
+        let entries = keys
+            .into_iter()
+            .map(|key| {
+                let value = self.rows.get(&key).cloned();
+                (key, value)
+            })
+            .collect();
+        Ok(exoware_server::GetManyScanResult {
+            scan: exoware_server::VecGetManyScan::new(entries, QueryExtra::default()),
             sequence_number,
-            extra: QueryExtra::default(),
         })
     }
 }
@@ -2087,18 +2088,18 @@ async fn test_ordered_connect_client_rejects_get_range_page_shorter_than_limit()
 
 #[tokio::test]
 async fn test_ordered_connect_supports_multi_mib_operations() {
-    // Exceeds ConnectRPC's 4 MiB default response message limit.
-    let large_a = vec![0x5Au8; 5 * 1024 * 1024];
-    let large_b = vec![0xA5u8; 5 * 1024 * 1024];
+    // Four 5 MiB operations exceed both ConnectRPC's 4 MiB default limit and
+    // Store's 16 MiB Range frame target so the range read spans multiple frames.
+    let writes = [
+        (b"large-a".to_vec(), vec![0x5Au8; 5 * 1024 * 1024]),
+        (b"large-b".to_vec(), vec![0xA5u8; 5 * 1024 * 1024]),
+        (b"large-c".to_vec(), vec![0x3Cu8; 5 * 1024 * 1024]),
+        (b"large-d".to_vec(), vec![0xC3u8; 5 * 1024 * 1024]),
+    ];
     let store_client = common::local_store_client().await;
-    let source = build_source_batch_with_writes(
-        "current_ordered_variable_mmr_large_op_source",
-        &[
-            (b"large-a".to_vec(), large_a),
-            (b"large-b".to_vec(), large_b),
-        ],
-    )
-    .await;
+    let source =
+        build_source_batch_with_writes("current_ordered_variable_mmr_large_op_source", &writes)
+            .await;
     commit_upload(&store_client, &source).await;
     let (qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = key_lookup_client(&qmdb_url);
@@ -2112,18 +2113,25 @@ async fn test_ordered_connect_supports_multi_mib_operations() {
         )
         .await
         .expect("get large value over connect");
-    let expected_a = latest_operation_for_key(&source.operations, b"large-a");
-    let expected_b = latest_operation_for_key(&source.operations, b"large-b");
+    let expected: Vec<_> = writes
+        .iter()
+        .map(|(key, _)| latest_operation_for_key(&source.operations, key))
+        .collect();
     assert_eq!(proof.root, source.root);
-    assert_eq!(proof.location, expected_a.0);
-    assert_eq!(proof.operation, expected_a.1);
+    assert_eq!(proof.location, expected[0].0);
+    assert_eq!(proof.operation, expected[0].1);
 
-    // Request 2 contiguous operations so the Store range stream path runs.
-    assert_eq!(expected_b.0, expected_a.0 + 1);
+    let start = expected.iter().map(|(loc, _)| *loc).min().unwrap();
+    let end = expected.iter().map(|(loc, _)| *loc).max().unwrap();
+    let count = u32::try_from(*end - *start + 1).expect("range fits in u32");
     let range = connect_client
-        .operation_range(source.latest_location, expected_a.0, 2, None, &source.root)
+        .operation_range(source.latest_location, start, count, None, &source.root)
         .await
-        .expect("operation range for large values over connect");
-    assert_eq!(range.operations, vec![expected_a.1, expected_b.1]);
+        .expect("operation range spanning multiple Store frames over connect");
+    assert_eq!(
+        range.operations,
+        source.operations[*start as usize..=*end as usize]
+    );
+    assert!(expected.iter().all(|(_, op)| range.operations.contains(op)));
     qmdb_server.abort();
 }

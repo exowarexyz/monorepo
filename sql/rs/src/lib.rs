@@ -350,6 +350,7 @@ mod tests {
 
     impl Query for MockState {
         type RangeScan = MockRangeScan;
+        type GetManyScan = exoware_server::VecGetManyScan;
 
         async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
             let values = self.kv.lock().unwrap();
@@ -364,19 +365,19 @@ mod tests {
         async fn get_many(
             &self,
             keys: Vec<Bytes>,
-        ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+        ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
             let values = self.kv.lock().unwrap();
             let sequence_number = self.current_sequence();
-            Ok(QueryResult {
-                value: keys
-                    .into_iter()
-                    .map(|key| {
-                        let value = values.get(&key).cloned();
-                        (key, value)
-                    })
-                    .collect(),
+            let entries = keys
+                .into_iter()
+                .map(|key| {
+                    let value = values.get(&key).cloned();
+                    (key, value)
+                })
+                .collect();
+            Ok(exoware_server::GetManyScanResult {
+                scan: exoware_server::VecGetManyScan::new(entries, QueryExtra::new()),
                 sequence_number,
-                extra: QueryExtra::new(),
             })
         }
 
