@@ -2356,6 +2356,97 @@ mod tests {
         }
     }
 
+    /// Two IN lists on one column keep only their shared values.
+    #[test]
+    fn in_lists_on_one_column_intersect() {
+        let config = KvTableConfig::new(
+            0,
+            vec![
+                TableColumnConfig::new("id", DataType::Int64, false),
+                TableColumnConfig::new("label", DataType::Utf8, true),
+                TableColumnConfig::new("score", DataType::Int64, true),
+                TableColumnConfig::new("version", DataType::UInt64, true),
+                TableColumnConfig::new("hash", DataType::FixedSizeBinary(2), true),
+            ],
+            vec!["id".to_string()],
+            vec![],
+        )
+        .unwrap();
+        let model = TableModel::from_config(&config).unwrap();
+        let idx = |name: &str| *model.columns_by_name.get(name).unwrap();
+        let list = |name: &str, values: Vec<ScalarValue>| {
+            in_list(
+                col(name),
+                values.into_iter().map(|v| Expr::Literal(v, None)).collect(),
+                false,
+            )
+        };
+        let s = |v: &str| ScalarValue::Utf8(Some(v.to_string()));
+        let i = |v: i64| ScalarValue::Int64(Some(v));
+        let u = |v: u64| ScalarValue::UInt64(Some(v));
+        let b = |v: [u8; 2]| ScalarValue::FixedSizeBinary(2, Some(v.to_vec()));
+
+        // The lists are unsorted and repeat values. The result is stored sorted and distinct.
+        let cases = [
+            (
+                "label",
+                list("label", vec![s("d"), s("b"), s("a"), s("b")]),
+                list("label", vec![s("c"), s("b"), s("d"), s("d")]),
+                PredicateConstraint::StringIn(vec!["b".into(), "d".into()]),
+            ),
+            (
+                "score",
+                list("score", vec![i(9), i(-1), i(3), i(3)]),
+                list("score", vec![i(3), i(7), i(-1), i(-1)]),
+                PredicateConstraint::IntIn(vec![-1, 3]),
+            ),
+            (
+                "version",
+                list("version", vec![u(u64::MAX), u(2), u(5), u(2)]),
+                list("version", vec![u(5), u(1), u(u64::MAX), u(5)]),
+                PredicateConstraint::UInt64In(vec![5, u64::MAX]),
+            ),
+            (
+                "hash",
+                list("hash", vec![b([9, 9]), b([0, 1]), b([1, 0]), b([0, 1])]),
+                list("hash", vec![b([1, 0]), b([2, 2]), b([0, 1]), b([1, 0])]),
+                PredicateConstraint::FixedSizeBinaryIn(vec![vec![0, 1], vec![1, 0]]),
+            ),
+        ];
+        for (column, left, right, expected) in &cases {
+            for filters in [[left.clone(), right.clone()], [right.clone(), left.clone()]] {
+                let pred = QueryPredicate::from_filters(&filters, &model);
+                assert!(!pred.contradiction);
+                // `PredicateConstraint` has no `PartialEq`, so compare the debug output.
+                assert_eq!(
+                    format!("{:?}", pred.constraints.get(&idx(column))),
+                    format!("{:?}", Some(expected))
+                );
+            }
+        }
+
+        // One shared value becomes a single-value constraint. No shared value matches no rows.
+        let pred = QueryPredicate::from_filters(
+            &[
+                list("label", vec![s("a"), s("b")]),
+                list("label", vec![s("b"), s("c")]),
+            ],
+            &model,
+        );
+        assert!(matches!(
+            pred.constraints.get(&idx("label")),
+            Some(PredicateConstraint::StringEq(v)) if v == "b"
+        ));
+        let pred = QueryPredicate::from_filters(
+            &[
+                list("score", vec![i(1), i(2)]),
+                list("score", vec![i(3), i(4)]),
+            ],
+            &model,
+        );
+        assert!(pred.contradiction);
+    }
+
     #[test]
     fn empty_and_null_in_lists_are_exact() {
         let config = KvTableConfig::new(

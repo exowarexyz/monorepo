@@ -717,10 +717,9 @@ impl QueryPredicate {
                         }
                         return;
                     }
-                    Some(PredicateConstraint::StringIn(existing)) => existing
-                        .iter()
-                        .filter(|v| values.contains(v))
-                        .cloned()
+                    Some(PredicateConstraint::StringIn(existing)) => values
+                        .into_iter()
+                        .filter(|v| existing.binary_search(v).is_ok())
                         .collect(),
                     Some(PredicateConstraint::IsNotNull) | None => values,
                     _ => {
@@ -742,10 +741,9 @@ impl QueryPredicate {
                         .into_iter()
                         .filter(|v| in_bounds(*v, *min, *max))
                         .collect(),
-                    Some(PredicateConstraint::IntIn(existing)) => existing
-                        .iter()
-                        .filter(|v| values.contains(v))
-                        .copied()
+                    Some(PredicateConstraint::IntIn(existing)) => values
+                        .into_iter()
+                        .filter(|v| existing.binary_search(v).is_ok())
                         .collect(),
                     Some(PredicateConstraint::IsNotNull) | None => values,
                     _ => {
@@ -770,10 +768,9 @@ impl QueryPredicate {
                         .into_iter()
                         .filter(|v| in_bounds(*v, *min, *max))
                         .collect(),
-                    Some(PredicateConstraint::UInt64In(existing)) => existing
-                        .iter()
-                        .filter(|v| values.contains(v))
-                        .copied()
+                    Some(PredicateConstraint::UInt64In(existing)) => values
+                        .into_iter()
+                        .filter(|v| existing.binary_search(v).is_ok())
                         .collect(),
                     Some(PredicateConstraint::IsNotNull) | None => values,
                     _ => {
@@ -805,10 +802,9 @@ impl QueryPredicate {
                         }
                         return;
                     }
-                    Some(PredicateConstraint::FixedSizeBinaryIn(existing)) => existing
-                        .iter()
-                        .filter(|v| values.contains(v))
-                        .cloned()
+                    Some(PredicateConstraint::FixedSizeBinaryIn(existing)) => values
+                        .into_iter()
+                        .filter(|v| existing.binary_search(v).is_ok())
                         .collect(),
                     Some(PredicateConstraint::IsNotNull) | None => values,
                     _ => {
