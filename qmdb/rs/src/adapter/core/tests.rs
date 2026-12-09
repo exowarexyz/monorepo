@@ -115,6 +115,29 @@ fn assert_pending<T>(poll: std::task::Poll<T>) {
     assert!(poll.is_pending());
 }
 
+#[test]
+fn response_budget_enforces_limit_and_saturates() {
+    let budget = ResponseBudget::new(10);
+    budget.charge(4).unwrap();
+    budget.charge(6).unwrap();
+    let err = budget.charge(1).unwrap_err();
+    assert!(matches!(
+        err,
+        QmdbError::ResponseTooLarge { bytes: 11, max: 10 }
+    ));
+
+    let saturated = ResponseBudget::new(10);
+    saturated.charge(5).unwrap();
+    let err = saturated.charge(usize::MAX).unwrap_err();
+    assert!(matches!(
+        err,
+        QmdbError::ResponseTooLarge {
+            bytes: usize::MAX,
+            max: 10,
+        }
+    ));
+}
+
 #[tokio::test]
 async fn get_many_at_rejects_an_overlong_key_before_fetching_operations() {
     let (_server, url) = exoware_simulator::open_temp().await.unwrap();
