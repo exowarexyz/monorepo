@@ -61,7 +61,7 @@ runs:
       if: inputs.rust == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        save-if: ${{ github.ref == 'refs/heads/main' && inputs.save-cache == 'true' }}
+        save-if: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'pull_request') && inputs.save-cache == 'true' }}
         key: ${{ steps.cache-key.outputs.key }}
         shared-key: ${{ steps.cache-key.outputs.shared }}
         cache-on-failure: false
