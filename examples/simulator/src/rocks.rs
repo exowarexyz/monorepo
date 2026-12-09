@@ -8133,7 +8133,13 @@ mod tests {
             )
             .await
             .expect("seed big");
-        let mut big_state = RocksGetManyState::new(Arc::new(OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers)), big_keys.clone());
+        let mut big_state = RocksGetManyState::new(
+            Arc::new(OwnedRocksSnapshot::capture(
+                store.db.clone(),
+                &store.frontiers,
+            )),
+            big_keys.clone(),
+        );
         let first = big_state
             .next_batch_bounded(100, 16)
             .expect("first big pull");
@@ -8156,7 +8162,13 @@ mod tests {
             )
             .await
             .expect("seed med");
-        let mut med_state = RocksGetManyState::new(Arc::new(OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers)), med_keys.clone());
+        let mut med_state = RocksGetManyState::new(
+            Arc::new(OwnedRocksSnapshot::capture(
+                store.db.clone(),
+                &store.frontiers,
+            )),
+            med_keys.clone(),
+        );
         let p1 = med_state.next_batch_bounded(100, 16).expect("med pull 1");
         assert_eq!(p1.len(), 1);
         assert_eq!(p1[0].0, med_keys[0]);
@@ -8185,7 +8197,13 @@ mod tests {
             )
             .await
             .expect("seed small");
-        let mut small_state = RocksGetManyState::new(Arc::new(OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers)), small_keys.clone());
+        let mut small_state = RocksGetManyState::new(
+            Arc::new(OwnedRocksSnapshot::capture(
+                store.db.clone(),
+                &store.frontiers,
+            )),
+            small_keys.clone(),
+        );
         let all = small_state
             .next_batch_bounded(100, usize::MAX)
             .expect("small pull");
