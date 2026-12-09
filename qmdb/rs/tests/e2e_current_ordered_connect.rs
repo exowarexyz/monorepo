@@ -2118,8 +2118,9 @@ async fn test_ordered_connect_supports_multi_mib_operations() {
     assert_eq!(proof.location, expected_a.0);
     assert_eq!(proof.operation, expected_a.1);
 
-    // Inserting large-b rewrites large-a with large-b as its next key, so large-b sits just before
-    // large-a. Request both so the Store range stream path runs.
+    // The commit raises the inactivity floor, which re-appends the oldest active operation
+    // (large-a) after the batch's writes. So large-a's latest operation sits just after large-b's.
+    // Request both so the Store range stream path runs.
     assert_eq!(expected_a.0, expected_b.0 + 1);
     let range = connect_client
         .operation_range(source.latest_location, expected_b.0, 2, None, &source.root)
