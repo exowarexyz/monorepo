@@ -2,7 +2,8 @@ name: Publish
 
 on:
   push:
-    branches: [ "main", "v*" ]
+    # main and the release branches, which are named for a year and a month, like v2026.11.
+    branches: [ "main", "v[0-9]+.[0-9]+" ]
 
 permissions:
   contents: read
@@ -11,6 +12,10 @@ permissions:
 jobs:
   All:
     runs-on: ubuntu-latest
+    # The registries' credentials belong to the publish environment, which only main and the
+    # release branches listed in its settings may use. A copy of this workflow on any other branch
+    # gets none of them.
+    environment: publish
     env:
       BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
     steps:
