@@ -480,7 +480,7 @@ async fn put_deadline_covers_backoff_without_another_attempt() {
     assert_eq!(transport.attempts(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn put_deadline_covers_attempts_and_sends_remaining_timeout() {
     let transport = PutTransport::new([Reply::Error(admission_error_ms(10)), Reply::Pending]);
     transport.replies.lock().unwrap()[0].0 = Duration::from_millis(10);
@@ -496,8 +496,7 @@ async fn put_deadline_covers_attempts_and_sends_remaining_timeout() {
         client.send_put(batch()).await.unwrap_err().rpc_code(),
         Some(ErrorCode::DeadlineExceeded)
     );
-    assert!(started.elapsed() >= Duration::from_millis(99));
-    assert!(started.elapsed() < Duration::from_millis(200));
+    assert_eq!(started.elapsed(), Duration::from_millis(100));
     assert_eq!(transport.dropped_pending.load(Ordering::SeqCst), 1);
     let requests = transport.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
@@ -509,7 +508,7 @@ async fn put_deadline_covers_attempts_and_sends_remaining_timeout() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!((95..=100).contains(&first_timeout));
+    assert_eq!(first_timeout, 100);
     let second_timeout: u64 = requests[1]
         .headers
         .get("connect-timeout-ms")
@@ -518,11 +517,11 @@ async fn put_deadline_covers_attempts_and_sends_remaining_timeout() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(second_timeout < first_timeout);
+    assert_eq!(second_timeout, 80);
     let remaining = Duration::from_millis(100)
         .saturating_sub(requests[1].at.duration_since(started))
         .as_millis() as u64;
-    assert!(second_timeout.abs_diff(remaining) <= 1);
+    assert_eq!(second_timeout, remaining);
 }
 
 #[tokio::test(start_paused = true)]
