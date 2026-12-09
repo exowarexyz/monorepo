@@ -8826,6 +8826,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zorder_covering_scan_rechecks_mixed_width_fields_and_rejects_invalid_booleans() {
+        let state = MockState {
+            kv: Default::default(),
+            range_calls: Default::default(),
+            range_reduce_calls: Default::default(),
+            sequence_number: Default::default(),
+        };
+        let (url, shutdown) = spawn_mock_server(state.clone()).await;
+        let schema = KvSchema::new(StoreClient::new(&url).unprefixed())
+            .table(
+                "points",
+                vec![
+                    TableColumnConfig::new("x", DataType::Int64, false),
+                    TableColumnConfig::new("flag", DataType::Boolean, false),
+                    TableColumnConfig::new("id", DataType::Int64, false),
+                ],
+                vec!["id".into()],
+                vec![IndexSpec::z_order("xf", vec!["x".into(), "flag".into()]).unwrap()],
+            )
+            .unwrap();
+        let row = |x, flag, id| {
+            vec![
+                CellValue::Int64(x),
+                CellValue::Boolean(flag),
+                CellValue::Int64(id),
+            ]
+        };
+        let mut writer = schema.batch_writer();
+        for (x, flag, id) in [
+            (-3, true, 10),
+            (-2, true, 11),
+            (-1, true, 12),
+            (0, false, 13),
+            (1, true, 14),
+            (2, false, 15),
+            (3, true, 16),
+        ] {
+            writer.insert("points", row(x, flag, id)).unwrap();
+        }
+        writer.flush().await.unwrap();
+        {
+            let table = &schema.tables()[0].1;
+            let spec = &table.index_specs[0];
+            let valid = encode_secondary_index_key(
+                table.model.table_prefix,
+                spec,
+                &table.model,
+                &KvRow {
+                    values: row(-1, true, 12),
+                },
+            )
+            .unwrap();
+            let mut entries = state.kv.lock().unwrap();
+            // Leave only index entries so a fallback to primary rows cannot satisfy the query.
+            entries.retain(|key, _| spec.prefix.matches(key));
+            let value = entries.remove(&valid).unwrap();
+            let mut invalid = valid.to_vec();
+            // In (x, flag), bit 6 of the flag is bit 13 of the packed tuple.
+            // Change its byte from 0x01 to 0x03 while retaining its covering payload.
+            invalid[spec.prefix.len() + 1] |= 0x04;
+            entries.insert(invalid.into(), value);
+        }
+
+        let ctx = SqlContext::new(schema.store().clone());
+        ctx.register_schema(schema).unwrap();
+        for (flag, expected) in [(true, [11, 14]), (false, [13, 15])] {
+            let sql = format!(
+                "SELECT id FROM points WHERE x BETWEEN -2 AND 2 AND flag = {flag} ORDER BY id"
+            );
+            let plan = physical_plan_text(&explain_plan_rows(&ctx, &sql).await);
+            assert!(plan.contains("mode=secondary_index(xf, z_order)"), "{plan}");
+            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(collect_i64_column(&batches, 0), expected);
+        }
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
     async fn aggregate_pushdown_uses_range_reduce_for_supported_global_aggregates() {
         let state = MockState {
             kv: Arc::new(Mutex::new(BTreeMap::new())),

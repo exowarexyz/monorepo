@@ -5,6 +5,7 @@ use datafusion::{
 };
 use exoware_sdk::{
     keys::{Key, Prefix},
+    kv_codec::interleave_ordered_key_fields,
     PrefixedStoreClient,
 };
 use std::{
@@ -458,6 +459,9 @@ pub(crate) struct ResolvedIndexSpec {
     /// Sum of reserved key widths in bytes, excluding the family byte and primary key.
     /// This is the encoded length when all key columns have fixed-width kinds.
     pub(crate) key_columns_width: usize,
+    /// Bits that must be zero for every Boolean in a packed Z-order key to be 0 or 1.
+    /// Empty for indexes without Z-order Boolean fields.
+    pub(crate) zorder_bool_mask: Vec<u8>,
 }
 
 /// Shared schema and key layout for encoding, planning, and reading a table.
@@ -648,6 +652,34 @@ impl TableModel {
                 ));
             }
 
+            let zorder_bool_mask = if spec.layout == IndexLayout::ZOrder
+                && key_columns
+                    .iter()
+                    .any(|&idx| self.column(idx).kind == ColumnKind::Boolean)
+            {
+                // Pack 11111110 for each Boolean using the same layout as the key.
+                let fields = key_columns
+                    .iter()
+                    .map(|&idx| {
+                        let kind = self.column(idx).kind;
+                        if kind == ColumnKind::Boolean {
+                            vec![0xfe]
+                        } else {
+                            vec![0; kind.key_width()]
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let mut mask = interleave_ordered_key_fields(&fields);
+                mask.truncate(
+                    mask.iter()
+                        .rposition(|&byte| byte != 0)
+                        .map_or(0, |i| i + 1),
+                );
+                mask
+            } else {
+                Vec::new()
+            };
+
             out.push(ResolvedIndexSpec {
                 id,
                 prefix,
@@ -656,6 +688,7 @@ impl TableModel {
                 key_columns,
                 value_column_mask,
                 key_columns_width,
+                zorder_bool_mask,
             });
         }
 
