@@ -16,7 +16,8 @@ use axum::{
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use datafusion::{
-    arrow::{array::Int64Array, datatypes::DataType},
+    arrow::{array::Int64Array, datatypes::DataType, record_batch::RecordBatch},
+    common::ScalarValue,
     physical_plan::{collect, displayable, execution_plan::reset_plan_states, ExecutionPlan},
 };
 use exoware_sdk::{transport::set_tcp_nodelay, StoreClient};
@@ -35,17 +36,25 @@ use std::{
     ops::Bound::{Included, Unbounded},
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
 };
 use tokio::runtime::Runtime;
 
+static COUNT_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
 static ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
 static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
 
 struct CountingAllocator;
+
+fn count_allocation(size: usize) {
+    if COUNT_ALLOCATIONS.load(Ordering::Relaxed) {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+    }
+}
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
@@ -54,14 +63,12 @@ static GLOBAL_ALLOCATOR: CountingAllocator = CountingAllocator;
 // `GlobalAlloc` contract. The bookkeeping only updates atomics and never allocates.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        count_allocation(layout.size());
         // SAFETY: The caller's guarantees for `layout` pass straight through.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        count_allocation(layout.size());
         // SAFETY: The caller's guarantees for `layout` pass straight through.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -70,8 +77,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+        count_allocation(new_size);
         // SAFETY: The caller's guarantees for `ptr`, `layout` and `new_size` pass straight through.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -93,7 +99,7 @@ struct Traffic {
 }
 
 impl Traffic {
-    fn reset(&self) {
+    fn start_profile(&self) {
         for counter in [
             &self.get,
             &self.get_many,
@@ -111,8 +117,10 @@ impl Traffic {
         }
         ALLOC_CALLS.store(0, Ordering::Relaxed);
         ALLOC_BYTES.store(0, Ordering::Relaxed);
+        COUNT_ALLOCATIONS.store(true, Ordering::Relaxed);
     }
     fn profile(&self, name: &str, phase: &str) {
+        COUNT_ALLOCATIONS.store(false, Ordering::Relaxed);
         println!(
             "READ_PATH_PROFILE {}",
             serde_json::json!({
@@ -181,7 +189,7 @@ async fn measure_traffic(
         Some("GetMany") => {
             traffic.get_many.fetch_add(1, Ordering::Relaxed);
         }
-        Some("Range") => {
+        Some("Range" | "RangeMany") => {
             traffic.range.fetch_add(1, Ordering::Relaxed);
         }
         Some("Reduce" | "ReduceMany") => {
@@ -548,7 +556,10 @@ impl Fixture {
                     .insert("zorder_points", row(i % 128, CellValue::Int64(i / 128)))
                     .unwrap();
                 writer
-                    .insert("zorder_flags", row(i, CellValue::Boolean(i % 7 != 0)))
+                    .insert(
+                        "zorder_flags",
+                        row(i - ZORDER_ROWS / 2, CellValue::Boolean(i % 7 != 0)),
+                    )
                     .unwrap();
             }
             for name in ["orders", "covered_orders", "text_orders"] {
@@ -630,16 +641,15 @@ impl Fixture {
                 .unwrap()
         })
     }
-    fn execute(&self, plan: Arc<dyn ExecutionPlan>) -> usize {
+    fn collect(&self, plan: Arc<dyn ExecutionPlan>) -> Vec<RecordBatch> {
         let plan = reset_plan_states(plan).unwrap();
-        self.runtime.block_on(async {
-            collect(plan, self.ctx.datafusion().task_ctx())
-                .await
-                .unwrap()
-                .iter()
-                .map(|batch| batch.num_rows())
-                .sum()
-        })
+        self.runtime
+            .block_on(collect(plan, self.ctx.datafusion().task_ctx()))
+            .unwrap()
+    }
+
+    fn execute(&self, plan: Arc<dyn ExecutionPlan>) -> usize {
+        self.collect(plan).iter().map(RecordBatch::num_rows).sum()
     }
 
     fn query_rpc(&self, sql: &str) {
@@ -728,6 +738,43 @@ fn in_list_intersection(c: &mut Criterion, fixture: &Fixture) {
     }
 }
 
+// Compare complete, unordered results once, outside the timing and allocation profiles.
+fn check_zorder_results(name: &str, batches: &[RecordBatch]) {
+    let point_ids =
+        (0..ZORDER_ROWS).filter(|i| (16..112).contains(&(i % 128)) && (8..56).contains(&(i / 128)));
+    let mut expected: Vec<Vec<i64>> = match name {
+        "zorder_range_aggregate" => vec![vec![
+            point_ids.clone().count() as i64,
+            point_ids.sum::<i64>() * 10,
+        ]],
+        "zorder_covering_ids" => point_ids.map(|i| vec![i]).collect(),
+        "zorder_covering_xy_id" => point_ids.map(|i| vec![i % 128, i / 128, i]).collect(),
+        "zorder_covering_bool" => (1024..7168)
+            .filter(|i| i % 7 != 0)
+            .map(|i| vec![i])
+            .collect(),
+        _ => unreachable!("unknown Z-order benchmark {name}"),
+    };
+    let mut actual = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let values = batch
+                .columns()
+                .iter()
+                .map(|col| match ScalarValue::try_from_array(col, row).unwrap() {
+                    ScalarValue::Int64(Some(v)) => v,
+                    ScalarValue::UInt64(Some(v)) => i64::try_from(v).unwrap(),
+                    other => panic!("{name}: unexpected value {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            actual.push(values);
+        }
+    }
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(actual, expected, "{name}");
+}
+
 fn read_path_perf(c: &mut Criterion) {
     let fixture = Fixture::new();
     in_list_intersection(c, &fixture);
@@ -765,11 +812,11 @@ fn read_path_perf(c: &mut Criterion) {
         ("aggregate_seeded_jobs", "SELECT status, SUM(CASE WHEN id < 3000 THEN amount_cents * 2 END), SUM(CASE WHEN id >= 3000 THEN amount_cents * 2 END) FROM orders GROUP BY status".to_string(), 2),
         ("aggregate_points_257", format!("SELECT SUM(amount_cents) FROM orders WHERE id IN ({points})"), 1),
         // Range predicates on Z-order index fields. `zorder_points` has x = i % 128 and
-        // y = i / 128, and `zorder_flags` has x = i and flag = i % 7 != 0.
+        // y = i / 128, and `zorder_flags` straddles zero in x and has flag = i % 7 != 0.
         ("zorder_range_aggregate", "SELECT COUNT(*), SUM(value) FROM zorder_points WHERE x >= 16 AND x < 112 AND y >= 8 AND y < 56".to_string(), 1),
         ("zorder_covering_ids", "SELECT id FROM zorder_points WHERE x >= 16 AND x < 112 AND y >= 8 AND y < 56".to_string(), 4608),
         ("zorder_covering_xy_id", "SELECT x, y, id FROM zorder_points WHERE x >= 16 AND x < 112 AND y >= 8 AND y < 56".to_string(), 4608),
-        ("zorder_covering_bool", "SELECT id FROM zorder_flags WHERE x >= 1024 AND x < 7168 AND flag = true".to_string(), 5267),
+        ("zorder_covering_bool", "SELECT id FROM zorder_flags WHERE x >= -3072 AND x < 3072 AND flag = true".to_string(), 5267),
         ("aggregate_sparse", format!("SELECT id, {} FROM orders GROUP BY id", (0..8).map(|i| format!("SUM(amount_cents) FILTER (WHERE amount_cents >= {})", i * 1000)).collect::<Vec<_>>().join(", ")), 6000),
     ];
     // Profiles include client and in-process server allocations on one runtime thread
@@ -778,17 +825,40 @@ fn read_path_perf(c: &mut Criterion) {
         if name.starts_with("zorder_") {
             let text = displayable(plan.as_ref()).indent(true).to_string();
             assert!(
-                text.contains("z_order"),
+                text.contains("secondary_index(z_idx, z_order)"),
                 "{name} skips the Z-order index:\n{text}"
             );
+            check_zorder_results(name, &fixture.collect(plan));
+        } else {
+            assert_eq!(fixture.execute(plan), *expected_rows, "{name}");
         }
-        assert_eq!(fixture.execute(plan), *expected_rows, "{name}");
-        fixture.traffic.reset();
+        fixture.traffic.start_profile();
         let plan = fixture.plan(sql);
         fixture.traffic.profile(name, "planning");
-        fixture.traffic.reset();
+        fixture.traffic.start_profile();
         assert_eq!(fixture.execute(plan.clone()), *expected_rows, "{name}");
         fixture.traffic.profile(name, "execution");
+        if name.starts_with("zorder_") {
+            let traffic = &fixture.traffic;
+            let aggregate = *name == "zorder_range_aggregate";
+            assert_eq!(
+                traffic.reduce.load(Ordering::Relaxed),
+                u64::from(aggregate),
+                "{name}"
+            );
+            assert_eq!(
+                traffic.range.load(Ordering::Relaxed),
+                u64::from(!aggregate),
+                "{name}"
+            );
+            assert_eq!(traffic.lookup_keys.load(Ordering::Relaxed), 0, "{name}");
+            if *name == "zorder_covering_bool" {
+                assert!(
+                    traffic.backend_rows.load(Ordering::Relaxed) > *expected_rows as u64,
+                    "{name} must recheck false positives"
+                );
+            }
+        }
         c.bench_with_input(
             BenchmarkId::new("exoware_sql_planning", name),
             sql,
@@ -849,7 +919,7 @@ fn read_path_perf(c: &mut Criterion) {
     ] {
         assert_eq!(fixture.execute(fixture.plan(sql)), expected_rows, "{name}");
         fixture.query_rpc(sql);
-        fixture.traffic.reset();
+        fixture.traffic.start_profile();
         fixture.query_rpc(sql);
         fixture.traffic.profile(name, "sql_rpc");
         c.bench_with_input(BenchmarkId::new("exoware_sql_rpc", name), &sql, |b, sql| {

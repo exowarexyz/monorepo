@@ -427,52 +427,53 @@ pub fn interleave_ordered_key_fields(fields: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// Visit the bits of the interleaved key in storage order, calling
-/// `visit(field, field_bit, key_bit)` for the first `bit_planes` planes. A field
-/// stops contributing once all its bits have been consumed.
-fn visit_zorder_bits(
-    field_widths: &[u8],
-    bit_planes: usize,
-    mut visit: impl FnMut(usize, usize, usize),
-) {
-    let mut key_bit = 0;
-    for field_bit in 0..bit_planes {
-        for (field, &width) in field_widths.iter().enumerate() {
-            if field_bit < usize::from(width) * 8 {
-                visit(field, field_bit, key_bit);
-                key_bit += 1;
-            }
-        }
+fn zorder_bit_len(field_widths: &[u8]) -> Option<usize> {
+    field_widths
+        .iter()
+        .try_fold(0usize, |len, &width| len.checked_add(usize::from(width)))?
+        .checked_mul(8)
+}
+
+// Widths are whole bytes. For the eight bit planes of a given byte, the same
+// fields contribute in the same order, so successive bits have a fixed stride.
+fn active_field_count(widths: &[u8], byte: usize) -> usize {
+    widths
+        .iter()
+        .filter(|&&width| usize::from(width) > byte)
+        .count()
+}
+
+fn read_zorder_byte(key: &[u8], first_bit: usize, stride: usize) -> u8 {
+    let mut value = 0;
+    for bit in 0..8 {
+        value = (value << 1) | u8::from(read_bit_be(key, first_bit + bit * stride));
     }
+    value
 }
 
 pub fn deinterleave_ordered_key_fields(
     interleaved: &[u8],
     field_widths: &[u8],
 ) -> Option<Vec<Vec<u8>>> {
-    let total_bits = field_widths
-        .iter()
-        .map(|width| usize::from(*width) * 8)
-        .sum::<usize>();
-    if interleaved.len() * 8 != total_bits {
+    if zorder_bit_len(field_widths)? / 8 != interleaved.len() {
         return None;
     }
-    let max_bits = field_widths
-        .iter()
-        .map(|width| usize::from(*width) * 8)
-        .max()
-        .unwrap_or(0);
     let mut out = field_widths
         .iter()
-        .map(|width| vec![0u8; usize::from(*width)])
+        .map(|&width| vec![0; usize::from(width)])
         .collect::<Vec<_>>();
-    visit_zorder_bits(field_widths, max_bits, |field, field_bit, key_bit| {
-        write_bit_be(
-            &mut out[field],
-            field_bit,
-            read_bit_be(interleaved, key_bit),
-        );
-    });
+    let mut plane_start = 0;
+    for byte in 0..usize::from(field_widths.iter().copied().max().unwrap_or(0)) {
+        let stride = active_field_count(field_widths, byte);
+        for (rank, output) in out
+            .iter_mut()
+            .filter_map(|field| field.get_mut(byte))
+            .enumerate()
+        {
+            *output = read_zorder_byte(interleaved, plane_start + rank, stride);
+        }
+        plane_start += 8 * stride;
+    }
     Some(out)
 }
 
@@ -494,26 +495,23 @@ pub fn extract_zorder_key_field(
     field_widths: &[u8],
     kind: KvFieldKind,
 ) -> Option<KvReducedValue> {
-    let total_bits = field_widths
-        .iter()
-        .map(|width| usize::from(*width) * 8)
-        .sum::<usize>();
-    if bit_offset.checked_add(total_bits)? > key.len() * 8 {
+    let width = usize::from(*field_widths.get(field_position)?);
+    let end_bit = bit_offset.checked_add(zorder_bit_len(field_widths)?)?;
+    if end_bit.div_ceil(8) > key.len() {
         return None;
     }
-    let width = usize::from(*field_widths.get(field_position)?);
-    let mut bytes = vec![0; width];
-    // The field's last bit is in plane `width * 8 - 1`, so later planes are skipped.
-    visit_zorder_bits(field_widths, width * 8, |field, field_bit, key_bit| {
-        if field == field_position {
-            write_bit_be(
-                &mut bytes,
-                field_bit,
-                read_bit_be(key, bit_offset + key_bit),
-            );
-        }
-    });
-    decode_ordered_key_field_bytes(&bytes, kind)
+
+    let mut scratch = [0; u8::MAX as usize];
+    let bytes = &mut scratch[..width];
+    let (preceding, remaining) = field_widths.split_at(field_position);
+    let mut plane_start = bit_offset;
+    for (byte, output) in bytes.iter_mut().enumerate() {
+        let rank = active_field_count(preceding, byte);
+        let stride = rank + active_field_count(remaining, byte);
+        *output = read_zorder_byte(key, plane_start + rank, stride);
+        plane_start += 8 * stride;
+    }
+    decode_ordered_key_field_bytes(bytes, kind)
 }
 
 pub fn extract_stored_field(
@@ -959,14 +957,29 @@ mod tests {
                     "offset={offset} position={position}"
                 );
             }
-            // A key one bit too short for the whole tuple is rejected.
+            // Field 2 is complete long before the tuple's final bit.
             let short_offset = key.len() * 8 - total_bits + 1;
-            let kind = KvFieldKind::FixedSizeBinary(widths[0]);
+            let kind = KvFieldKind::FixedSizeBinary(widths[2]);
             assert_eq!(
-                extract_zorder_key_field(&key, short_offset, 0, &widths, kind),
+                extract_zorder_key_field(&key, short_offset, 2, &widths, kind),
+                None
+            );
+            assert_eq!(
+                extract_zorder_key_field(&key, usize::MAX, 2, &widths, kind),
                 None
             );
         }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn zorder_rejects_tuple_bit_length_overflow() {
+        let widths = vec![128; (usize::MAX / (128 * 8)) + 1];
+        assert_eq!(deinterleave_ordered_key_fields(&[], &widths), None);
+        assert_eq!(
+            extract_zorder_key_field(&Key::new(), 0, 0, &widths, KvFieldKind::Boolean),
+            None
+        );
     }
 
     #[test]
