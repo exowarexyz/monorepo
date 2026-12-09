@@ -19,8 +19,9 @@ pub use connect::{
     MAX_CONNECTRPC_MESSAGE_BYTES,
 };
 pub use engine::{
-    FilteredBatch, Ingest, IngestError, Log, LogBatch, Prune, Query, QueryExtra, QueryResult,
-    RangeScan, RangeScanBatch, RangeScanResult, Retention, Sequence, StoreEngine,
+    FilteredBatch, GetManyScan, GetManyScanBatch, GetManyScanResult, Ingest, IngestError, Log,
+    LogBatch, Prune, Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch, RangeScanResult,
+    Retention, Sequence, StoreEngine, VecGetManyScan,
 };
 /// Types used by filtered-batch and matcher APIs, re-exported so backends can
 /// use the server API without a version-matched direct SDK dependency.
