@@ -242,8 +242,6 @@ pub fn validate_get_many_request(
             [],
         ));
     }
-    // Unlike the other checks here, this one has no `buf.validate` annotation
-    // yet. `query.proto` only declares `min_items: 1` for `keys`.
     if request.keys.len() > MAX_GET_MANY_KEYS {
         return Err(field_error(
             "store.query",

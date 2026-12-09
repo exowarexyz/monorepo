@@ -82,18 +82,18 @@ pub trait RangeScan: Send {
     /// batch always marks EOF. EOF may carry non-empty `extra` with final query
     /// metadata.
     ///
-    /// RangeMany and ReduceMany rely on the target to bound their memory, so a
-    /// backend that cannot see row sizes before reading should still return
-    /// small batches.
+    /// `Range`, `RangeMany`, and `ReduceMany` rely on the target to bound
+    /// their memory, so a backend that cannot see row sizes before reading
+    /// should still return small batches. `Range` repeats a batch's `extra`
+    /// on every frame split from it.
     fn next_batch_bounded(
         &mut self,
         max_items: usize,
         target_bytes: usize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
 
-    /// Pull up to `max_items` rows with no byte target. `Range` forwards each
-    /// batch's `extra` with its frame. `Reduce` attaches the latest scan
-    /// metadata when it emits aggregate results.
+    /// Pull up to `max_items` rows with no byte target. `Reduce` attaches the
+    /// latest scan metadata when it emits aggregate results.
     fn next_batch(
         &mut self,
         max_items: usize,
