@@ -54,9 +54,6 @@ runs:
         if [ -n "$SHARED_CACHE_KEY" ]; then
           echo "shared=$(normalize "${key}-${SHARED_CACHE_KEY}")" >> "$GITHUB_OUTPUT"
         fi
-    # Needs v2.9.2 or later. Cargo 1.100 names build folders `<pkg>/<hash>` instead of
-    # `<pkg>-<hash>`, and older versions of the action misread those names and delete the
-    # build data of most dependencies before saving, so every run rebuilds them.
     - name: Setup rust cache
       if: inputs.rust == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
