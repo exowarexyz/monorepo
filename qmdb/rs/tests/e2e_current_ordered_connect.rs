@@ -2065,18 +2065,18 @@ async fn test_ordered_connect_client_rejects_get_range_page_shorter_than_limit()
 
 #[tokio::test]
 async fn test_ordered_connect_supports_multi_mib_operations() {
-    // Exceeds ConnectRPC's 4 MiB default response message limit.
-    let large_a = vec![0x5Au8; 5 * 1024 * 1024];
-    let large_b = vec![0xA5u8; 5 * 1024 * 1024];
+    // Four 5 MiB operations exceed both ConnectRPC's 4 MiB default limit and
+    // Store's 16 MiB Range frame target so the range read spans multiple frames.
+    let writes = [
+        (b"large-a".to_vec(), vec![0x5Au8; 5 * 1024 * 1024]),
+        (b"large-b".to_vec(), vec![0xA5u8; 5 * 1024 * 1024]),
+        (b"large-c".to_vec(), vec![0x3Cu8; 5 * 1024 * 1024]),
+        (b"large-d".to_vec(), vec![0xC3u8; 5 * 1024 * 1024]),
+    ];
     let store_client = common::local_store_client().await;
-    let source = build_source_batch_with_writes(
-        "current_ordered_variable_mmr_large_op_source",
-        &[
-            (b"large-a".to_vec(), large_a),
-            (b"large-b".to_vec(), large_b),
-        ],
-    )
-    .await;
+    let source =
+        build_source_batch_with_writes("current_ordered_variable_mmr_large_op_source", &writes)
+            .await;
     commit_upload(&store_client, &source).await;
     let (qmdb_server, qmdb_url) =
         spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
@@ -2091,19 +2091,25 @@ async fn test_ordered_connect_supports_multi_mib_operations() {
         )
         .await
         .expect("get large value over connect");
-    let expected_a = latest_operation_for_key(&source.operations, b"large-a");
-    let expected_b = latest_operation_for_key(&source.operations, b"large-b");
+    let expected: Vec<_> = writes
+        .iter()
+        .map(|(key, _)| latest_operation_for_key(&source.operations, key))
+        .collect();
     assert_eq!(proof.root, source.root);
-    assert_eq!(proof.location, expected_a.0);
-    assert_eq!(proof.operation, expected_a.1);
+    assert_eq!(proof.location, expected[0].0);
+    assert_eq!(proof.operation, expected[0].1);
 
-    // Inserting large-b updates predecessor large-a's next_key, so large-b sits
-    // immediately before large-a. Request both so the Store range stream path runs.
-    assert_eq!(expected_a.0, expected_b.0 + 1);
+    let start = expected.iter().map(|(loc, _)| *loc).min().unwrap();
+    let end = expected.iter().map(|(loc, _)| *loc).max().unwrap();
+    let count = u32::try_from(*end - *start + 1).expect("range fits in u32");
     let range = connect_client
-        .operation_range(source.latest_location, expected_b.0, 2, None, &source.root)
+        .operation_range(source.latest_location, start, count, None, &source.root)
         .await
-        .expect("operation range for large values over connect");
-    assert_eq!(range.operations, vec![expected_b.1, expected_a.1]);
+        .expect("operation range spanning multiple Store frames over connect");
+    assert_eq!(
+        range.operations,
+        source.operations[*start as usize..=*end as usize]
+    );
+    assert!(expected.iter().all(|(_, op)| range.operations.contains(op)));
     qmdb_server.abort();
 }

@@ -310,9 +310,9 @@ pub(crate) async fn load_operation_bytes_at<F: Family>(
     Ok(bytes.to_vec())
 }
 
-/// Most operation rows one Store response frame holds, sizing each frame to about half of
+/// Most operation rows one Store `Range` batch pulls, sizing each backend batch to about half of
 /// [`MAX_RESPONSE_MESSAGE_BYTES`] at [`MAX_VALUE_LEN`] per operation.
-pub(crate) const OPERATION_FRAME_ROWS: usize = MAX_RESPONSE_MESSAGE_BYTES / 2 / MAX_VALUE_LEN;
+const OPERATION_FRAME_ROWS: usize = MAX_RESPONSE_MESSAGE_BYTES / 2 / MAX_VALUE_LEN;
 
 /// Reject a bounded unary range whose operation count exceeds the client's repeated-element
 /// decode budget (`MAX_RESPONSE_ELEMENT_MEMORY_BYTES`).

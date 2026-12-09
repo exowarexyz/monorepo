@@ -4,7 +4,7 @@ use crate::{
             encode_node_key, encode_operation_key, encode_ops_root_witness_key,
             merkle_size_for_watermark, op_count_for_watermark,
         },
-        core::{load_operation_bytes_range, ResponseBudget, OPERATION_FRAME_ROWS},
+        core::{load_operation_bytes_range, ResponseBudget},
         read_cache::{ReadCache, RootContext},
     },
     decode_digest,
@@ -386,7 +386,6 @@ async fn fetch_rows_bounded<F: Family, D: Digest>(
             .iter()
             .map(|(&position, bytes)| (position, Some(bytes.clone()))),
     );
-    let has_rows = !keys.is_empty();
     for &position in &reservation.owned {
         keys.insert(encode_node_key(position));
     }
@@ -395,11 +394,7 @@ async fn fetch_rows_bounded<F: Family, D: Digest>(
         let refs = keys.iter().collect::<Vec<_>>();
         let budget = max_row_bytes.map(ResponseBudget::new);
         for chunk_refs in refs.chunks(MAX_GET_MANY_KEYS) {
-            let batch_size = if has_rows {
-                OPERATION_FRAME_ROWS as u32
-            } else {
-                u32::try_from(chunk_refs.len()).unwrap_or(u32::MAX)
-            };
+            let batch_size = u32::try_from(chunk_refs.len()).unwrap_or(u32::MAX);
             if let Some(budget) = &budget {
                 let mut stream = session.get_many(chunk_refs, batch_size).await?;
                 while let Some(chunk) = stream.next_chunk().await? {
