@@ -293,15 +293,14 @@ mod tests {
             type Operation = TestOp;
             type Lookup = RawKeyLookupProof<Sha256Digest, Vec<u8>, Vec<u8>, 8, mmr::Family>;
 
-            fn key_value_proof(
+            async fn key_value_proof(
                 &self,
                 _watermark: Location<mmr::Family>,
                 _key: &Vec<u8>,
                 _min_sequence_number: Option<u64>,
-            ) -> impl Future<
-                Output = Result<RawKeyValueProof<Sha256Digest, TestOp, 8, mmr::Family>, QmdbError>,
-            > + Send {
-                async { Ok(oversized_key_value_proof()) }
+            ) -> Result<RawKeyValueProof<Sha256Digest, TestOp, 8, mmr::Family>, QmdbError>
+            {
+                Ok(oversized_key_value_proof())
             }
 
             fn key_lookup_proofs(
@@ -411,18 +410,15 @@ mod tests {
                 Ok(inspect(None, None))
             }
 
-            fn resolve_watermark(
+            async fn resolve_watermark(
                 &self,
                 watermark: Location<mmr::Family>,
                 _min_sequence_number: Option<u64>,
-            ) -> impl Future<Output = Result<PublishedWatermark<mmr::Family>, QmdbError>> + Send
-            {
-                async move {
-                    Ok(PublishedWatermark {
-                        location: watermark,
-                        sequence_number: 1,
-                    })
-                }
+            ) -> Result<PublishedWatermark<mmr::Family>, QmdbError> {
+                Ok(PublishedWatermark {
+                    location: watermark,
+                    sequence_number: 1,
+                })
             }
 
             fn observe_published(&self, _location: Location<mmr::Family>, _sequence: u64) {}
@@ -486,8 +482,7 @@ mod tests {
         // Get: single-key lookup enforces the cap at encode time.
         {
             let reader = StubReader::new(Mode::OversizedProof);
-            let server =
-                KeyLookupServer::<_, 8>::new(reader, key_cfg.clone()).with_max_response_bytes(CAP);
+            let server = KeyLookupServer::<_, 8>::new(reader, key_cfg).with_max_response_bytes(CAP);
             let owned = OwnedView::<GetRequestView<'static>>::decode(
                 GetRequest {
                     tip: 0,
@@ -508,10 +503,10 @@ mod tests {
         // All multi-item unary RPCs enforce the cap both in the reader budget and at encode time.
         for mode in [Mode::RejectInReader, Mode::OversizedProof] {
             let reader = StubReader::new(mode);
-            let lookup = KeyLookupServer::<_, 8>::new(reader.clone(), key_cfg.clone())
-                .with_max_response_bytes(CAP);
-            let range = KeyRangeServer::<_, 8>::new(reader.clone(), key_cfg.clone())
-                .with_max_response_bytes(CAP);
+            let lookup =
+                KeyLookupServer::<_, 8>::new(reader.clone(), key_cfg).with_max_response_bytes(CAP);
+            let range =
+                KeyRangeServer::<_, 8>::new(reader.clone(), key_cfg).with_max_response_bytes(CAP);
             let current =
                 CurrentOperationServer::<_, 8>::new(reader.clone()).with_max_response_bytes(CAP);
             let op_log =
