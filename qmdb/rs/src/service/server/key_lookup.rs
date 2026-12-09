@@ -73,6 +73,12 @@ impl<R: KeyLookupReader<N>, const N: usize> KeyLookupServer<R, N> {
             max_response_bytes: MAX_CONNECTRPC_BODY_BYTES,
         }
     }
+
+    #[cfg(test)]
+    pub(super) const fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
 }
 
 pub(super) fn decode_key<K: Read>(bytes: &[u8], cfg: &K::Cfg) -> Result<K, ConnectError> {

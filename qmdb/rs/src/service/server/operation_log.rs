@@ -97,6 +97,12 @@ impl<R: OperationLogReader> OperationLogServer<R> {
             max_response_bytes: MAX_CONNECTRPC_BODY_BYTES,
         }
     }
+
+    #[cfg(test)]
+    pub(super) const fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]

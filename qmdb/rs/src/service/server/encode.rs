@@ -30,9 +30,9 @@ fn write_tag(buf: &mut impl BufMut, field: u32, wire: buffa::encoding::WireType)
 
 fn ensure_response_size(bytes: usize, max_bytes: usize) -> Result<(), ConnectError> {
     if bytes > max_bytes {
-        return Err(ConnectError::resource_exhausted(format!(
-            "qmdb response exceeds byte limit ({bytes} > {max_bytes})"
-        )));
+        return Err(crate::error::response_too_large_connect_error(
+            bytes, max_bytes,
+        ));
     }
     Ok(())
 }
@@ -579,7 +579,19 @@ mod tests {
             .expect("serialize range");
         assert!(get_operation_range_response(&range, encoded_range.len()).is_ok());
         let err = get_operation_range_response(&range, encoded_range.len() - 1).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ResourceExhausted);
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        let decoded = exoware_sdk::proto::decode_connect_error(&err).unwrap();
+        let info = decoded.error_info.unwrap();
+        assert_eq!(info.domain, crate::error::RESPONSE_TOO_LARGE_ERROR_DOMAIN);
+        assert_eq!(info.reason, crate::error::RESPONSE_TOO_LARGE_ERROR_REASON);
+        assert_eq!(
+            info.metadata.get("bytes").map(String::as_str),
+            Some(encoded_range.len().to_string().as_str())
+        );
+        assert_eq!(
+            info.metadata.get("max_bytes").map(String::as_str),
+            Some((encoded_range.len() - 1).to_string().as_str())
+        );
 
         let multi = RawBatchMultiProof::<Sha256Digest, mmr::Family> {
             watermark: Location::new(0),
@@ -598,6 +610,10 @@ mod tests {
             .expect("serialize multi");
         assert!(get_operations_response(&multi, encoded_multi.len()).is_ok());
         let err = get_operations_response(&multi, encoded_multi.len() - 1).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ResourceExhausted);
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        let decoded = exoware_sdk::proto::decode_connect_error(&err).unwrap();
+        let info = decoded.error_info.unwrap();
+        assert_eq!(info.domain, crate::error::RESPONSE_TOO_LARGE_ERROR_DOMAIN);
+        assert_eq!(info.reason, crate::error::RESPONSE_TOO_LARGE_ERROR_REASON);
     }
 }
