@@ -25,7 +25,7 @@ use commonware_storage::{
     },
     qmdb::current::proof::OpsRootWitness,
 };
-use exoware_sdk::{keys::Key, ReadSession};
+use exoware_sdk::{keys::Key, limits::MAX_GET_MANY_KEYS, ReadSession};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
@@ -389,26 +389,34 @@ async fn fetch_rows_bounded<F: Family, D: Digest>(
     let keys = keys.into_iter().collect::<Vec<_>>();
     if !keys.is_empty() {
         let refs = keys.iter().collect::<Vec<_>>();
-        let batch_size = if has_rows {
-            OPERATION_FRAME_ROWS
-        } else {
-            keys.len()
-        };
-        if let Some(max_bytes) = max_row_bytes {
-            let budget = ResponseBudget::new(max_bytes);
-            let mut stream = session.get_many(&refs, batch_size).await?;
-            while let Some(chunk) = stream.next_chunk().await? {
-                for (key, value) in chunk.entries {
-                    if let Some(value) = value {
-                        if budgeted_keys.is_none_or(|keys| keys.contains(&key)) {
-                            budget.charge(value.len())?;
+        let budget = max_row_bytes.map(ResponseBudget::new);
+        for chunk_refs in refs.chunks(MAX_GET_MANY_KEYS) {
+            let batch_size = if has_rows {
+                OPERATION_FRAME_ROWS
+            } else {
+                chunk_refs.len()
+            };
+            if let Some(budget) = &budget {
+                let mut stream = session.get_many(chunk_refs, batch_size).await?;
+                while let Some(chunk) = stream.next_chunk().await? {
+                    for (key, value) in chunk.entries {
+                        if let Some(value) = value {
+                            if budgeted_keys.is_none_or(|keys| keys.contains(&key)) {
+                                budget.charge(value.len())?;
+                            }
+                            rows.insert(key, value);
                         }
-                        rows.insert(key, value);
                     }
                 }
+            } else {
+                rows.extend(
+                    session
+                        .get_many(chunk_refs, batch_size)
+                        .await?
+                        .collect()
+                        .await?,
+                );
             }
-        } else {
-            rows.extend(session.get_many(&refs, batch_size).await?.collect().await?);
         }
     }
     let mut positive = Vec::new();
@@ -440,7 +448,16 @@ async fn fetch_rows_bounded<F: Family, D: Digest>(
             .map(|&position| encode_node_key(position))
             .collect::<Vec<_>>();
         let refs = keys.iter().collect::<Vec<_>>();
-        let mut fetched = session.get_many(&refs, keys.len()).await?.collect().await?;
+        let mut fetched = HashMap::with_capacity(keys.len());
+        for chunk_refs in refs.chunks(MAX_GET_MANY_KEYS) {
+            fetched.extend(
+                session
+                    .get_many(chunk_refs, chunk_refs.len())
+                    .await?
+                    .collect()
+                    .await?,
+            );
+        }
         for (position, key) in remaining.into_iter().zip(keys) {
             nodes.insert(position, fetched.remove(&key));
         }
