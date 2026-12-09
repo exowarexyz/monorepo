@@ -56,16 +56,24 @@ where
         resolved: ResolvedTip<F>,
         start_location: Location<F>,
         max_locations: NonZeroU32,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<OperationRangeProof<Self::Digest, F>, QmdbError>> + Send {
-        Self::operation_range_proof_at(self, resolved, start_location, max_locations)
+        Self::operation_range_proof_at(
+            self,
+            resolved,
+            start_location,
+            max_locations,
+            max_response_bytes,
+        )
     }
 
     fn operation_multi_proof_at(
         &self,
         resolved: ResolvedTip<F>,
         operations: MultiProofOperations<'_, F>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<OperationMultiProof<Self::Digest, F>, QmdbError>> + Send {
-        Self::operation_multi_proof_at(self, resolved, operations)
+        Self::operation_multi_proof_at(self, resolved, operations, max_response_bytes)
     }
 }
 

@@ -321,6 +321,7 @@ impl RangeScan for Cursor {
 
 impl Query for Backend {
     type RangeScan = Cursor;
+    type GetManyScan = exoware_server::VecGetManyScan;
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         self.traffic.lookup_keys.fetch_add(1, Ordering::Relaxed);
         let kv = self.kv.lock().unwrap();
@@ -338,7 +339,7 @@ impl Query for Backend {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
         self.traffic
             .lookup_keys
             .fetch_add(keys.len() as u64, Ordering::Relaxed);
@@ -354,10 +355,9 @@ impl Query for Backend {
                 (key, value)
             })
             .collect();
-        Ok(QueryResult {
-            value: rows,
+        Ok(exoware_server::GetManyScanResult {
+            scan: exoware_server::VecGetManyScan::new(rows, QueryExtra::new()),
             sequence_number,
-            extra: QueryExtra::new(),
         })
     }
     async fn range_scan_many(

@@ -11,8 +11,8 @@ use crate::{
     reduce_many::{reduce_many_frames, Reduction},
     stream::{StreamHub, StreamNotifier},
     validate::{self, IngestLimits},
-    FilteredBatch, Ingest, IngestError, Log, LogBatch, Prune, Query, QueryExtra, RangeScan,
-    RangeScanResult, Retention, ScanRange, StoreEngine,
+    FilteredBatch, GetManyScan, GetManyScanResult, Ingest, IngestError, Log, LogBatch, Prune,
+    Query, QueryExtra, RangeScan, RangeScanResult, Retention, ScanRange, StoreEngine,
 };
 use buffa::Message;
 use bytes::Bytes;
@@ -74,7 +74,9 @@ pub const MAX_CONNECTRPC_BODY_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_MESSAGE_BYTES: usize = MAX_REQUEST_MESSAGE_BYTES;
 pub const MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES: usize = 192 * 1024 * 1024;
 const RANGE_STREAM_MAX_FRAME_ROWS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
-/// Bytes a Reduce, RangeMany or ReduceMany frame aims to stay under.
+/// Soft cap on the encoded size of one Range, GetMany, Reduce, RangeMany or ReduceMany frame.
+/// A frame stops growing once the next item would pass it, so only a single item larger than
+/// the target makes a bigger frame.
 const FRAME_TARGET_BYTES: usize = 16 * 1024 * 1024;
 /// Default for [`QueryState::with_range_many_concurrency`]. It is a judgment, not a measured
 /// optimum: enough that a request of a few thousand one-row ranges takes tens of pulls in a row
@@ -149,47 +151,247 @@ where
     S: RangeScan + 'static,
 {
     let RangeScanResult {
-        scan: entries,
+        scan,
         sequence_number,
     } = result;
 
-    stream_util::unfold(Some((entries, false)), move |state| async move {
-        let (mut entries, emitted_frame) = state?;
-        let batch = match entries.next_batch(batch_size).await {
-            Ok(batch) => batch,
-            Err(e) => return Some((Err(ConnectError::internal(e)), None)),
-        };
-        let detail = query_detail(sequence_number, batch.extra);
-        if batch.rows.is_empty() {
-            if emitted_frame && detail.extra.is_empty() {
-                return None;
+    stream_util::unfold(
+        Some(RangeFrameState {
+            scan,
+            rows: Vec::new().into_iter(),
+            detail: Detail::default(),
+            emitted: false,
+        }),
+        move |state| async move {
+            let mut state = state?;
+            if state.rows.len() == 0 {
+                let batch = match state
+                    .scan
+                    .next_batch_bounded(batch_size, FRAME_TARGET_BYTES)
+                    .await
+                {
+                    Ok(batch) => batch,
+                    Err(e) => return Some((Err(ConnectError::internal(e)), None)),
+                };
+                let detail = query_detail(sequence_number, batch.extra);
+                if batch.rows.is_empty() {
+                    if state.emitted && detail.extra.is_empty() {
+                        return None;
+                    }
+                    return Some((
+                        Ok(RangeFrame {
+                            detail: Some(detail).into(),
+                            ..Default::default()
+                        }),
+                        None,
+                    ));
+                }
+                state.rows = batch.rows.into_iter();
+                state.detail = detail;
             }
-            return Some((
+
+            // A batch too big for one frame is split across several. Each one
+            // carries the batch's detail, since the backend has already read
+            // every row in it.
+            let detail_bytes = state.detail.encoded_len() as usize + 16;
+            let mut results = Vec::new();
+            let mut frame_bytes = detail_bytes;
+            while let Some((key, value)) = state.rows.as_slice().first() {
+                let entry_bytes = frame_entry_bytes(key, value);
+                if !results.is_empty()
+                    && frame_bytes.saturating_add(entry_bytes) > FRAME_TARGET_BYTES
+                {
+                    break;
+                }
+                frame_bytes = frame_bytes.saturating_add(entry_bytes);
+                let (key, value) = state.rows.next().unwrap();
+                results.push(Entry {
+                    key,
+                    value,
+                    ..Default::default()
+                });
+            }
+            let detail = if state.rows.len() == 0 {
+                std::mem::take(&mut state.detail)
+            } else {
+                state.detail.clone()
+            };
+            state.emitted = true;
+            Some((
                 Ok(RangeFrame {
+                    results,
                     detail: Some(detail).into(),
                     ..Default::default()
                 }),
-                None,
-            ));
-        }
+                Some(state),
+            ))
+        },
+    )
+}
 
-        let mut chunk = Vec::with_capacity(batch.rows.len());
-        for (key, value) in batch.rows {
-            chunk.push(Entry {
-                key,
-                value,
-                ..Default::default()
-            });
-        }
-        Some((
-            Ok(RangeFrame {
-                results: chunk,
-                detail: Some(detail).into(),
-                ..Default::default()
-            }),
-            Some((entries, true)),
-        ))
-    })
+struct RangeFrameState<S> {
+    scan: S,
+    /// Rows of the current backend batch not yet sent.
+    rows: std::vec::IntoIter<(Bytes, Bytes)>,
+    /// Detail for the current backend batch.
+    detail: Detail,
+    emitted: bool,
+}
+
+struct GetManyFrameState<S> {
+    scan: S,
+    /// Entries from the current backend batch not yet moved into `current`.
+    entries: std::vec::IntoIter<(Bytes, Option<Bytes>)>,
+    /// Front entry being emitted, paired with how many copies remain for deduplicated duplicates.
+    current: Option<(Bytes, Option<Bytes>, usize)>,
+    /// Repeat counts keyed by requested key when the request had duplicate keys.
+    repeat_counts: Option<HashMap<Bytes, usize>>,
+    /// Unique entries still expected from the backend before EOF.
+    remaining_unique: usize,
+    /// Detail for the current backend batch.
+    detail: Detail,
+    emitted: bool,
+}
+
+/// Streams deduplicated GetMany entries lazily from a backend cursor, splitting frames by row
+/// count and encoded byte target.
+fn get_many_stream<S: GetManyScan + 'static>(
+    result: GetManyScanResult<S>,
+    expected_unique: usize,
+    repeat_counts: Option<HashMap<Bytes, usize>>,
+    batch_size: NonZeroUsize,
+) -> impl Stream<Item = Result<GetManyFrame, ConnectError>> + Send {
+    let GetManyScanResult {
+        scan,
+        sequence_number,
+    } = result;
+
+    stream_util::unfold(
+        Some(GetManyFrameState {
+            scan,
+            entries: Vec::new().into_iter(),
+            current: None,
+            repeat_counts,
+            remaining_unique: expected_unique,
+            detail: Detail::default(),
+            emitted: false,
+        }),
+        move |state| async move {
+            let mut state = state?;
+            if state.current.is_none() && state.entries.len() == 0 {
+                let batch = match state
+                    .scan
+                    .next_batch_bounded(batch_size, FRAME_TARGET_BYTES)
+                    .await
+                {
+                    Ok(batch) => batch,
+                    Err(e) => return Some((Err(ConnectError::internal(e)), None)),
+                };
+                let detail = query_detail(sequence_number, batch.extra);
+                if batch.entries.is_empty() {
+                    if state.remaining_unique != 0 {
+                        return Some((
+                            Err(ConnectError::internal(format!(
+                                "get_many backend returned fewer entries than requested ({} missing)",
+                                state.remaining_unique
+                            ))),
+                            None,
+                        ));
+                    }
+                    if state.emitted && detail.extra.is_empty() {
+                        return None;
+                    }
+                    return Some((
+                        Ok(GetManyFrame {
+                            detail: Some(detail).into(),
+                            ..Default::default()
+                        }),
+                        None,
+                    ));
+                }
+                state.entries = batch.entries.into_iter();
+                state.detail = detail;
+            }
+
+            let detail_bytes = state.detail.encoded_len() as usize + 16;
+            let mut results = Vec::new();
+            let mut frame_bytes = detail_bytes;
+            while results.len() < batch_size.get() {
+                if state.current.is_none() {
+                    let Some((key, value)) = state.entries.next() else {
+                        break;
+                    };
+                    if state.remaining_unique == 0 {
+                        return Some((
+                            Err(ConnectError::internal(
+                                "get_many backend returned more entries than requested",
+                            )),
+                            None,
+                        ));
+                    }
+                    state.remaining_unique -= 1;
+                    let count = match &mut state.repeat_counts {
+                        Some(counts) => match counts.remove(&key) {
+                            Some(count) => count,
+                            None => {
+                                return Some((
+                                    Err(ConnectError::internal(
+                                        "get_many backend returned unexpected or duplicate key",
+                                    )),
+                                    None,
+                                ));
+                            }
+                        },
+                        None => 1,
+                    };
+                    state.current = Some((key, value, count));
+                }
+
+                let (key, value, remaining) = state.current.as_mut().unwrap();
+                let entry_bytes = frame_entry_bytes(key, value.as_deref().unwrap_or_default());
+                if !results.is_empty()
+                    && frame_bytes.saturating_add(entry_bytes) > FRAME_TARGET_BYTES
+                {
+                    break;
+                }
+                frame_bytes = frame_bytes.saturating_add(entry_bytes);
+                *remaining -= 1;
+                let (entry_key, entry_value) = if *remaining == 0 {
+                    let (k, v, _) = state.current.take().unwrap();
+                    (k, v)
+                } else {
+                    (key.clone(), value.clone())
+                };
+                results.push(GetManyEntry {
+                    key: entry_key,
+                    value: entry_value,
+                    ..Default::default()
+                });
+            }
+
+            let batch_drained = state.current.is_none() && state.entries.len() == 0;
+            let detail = if batch_drained {
+                std::mem::take(&mut state.detail)
+            } else {
+                state.detail.clone()
+            };
+            state.emitted = true;
+            Some((
+                Ok(GetManyFrame {
+                    results,
+                    detail: Some(detail).into(),
+                    ..Default::default()
+                }),
+                Some(state),
+            ))
+        },
+    )
+}
+
+/// Upper bound on what one key/value pair adds to an encoded frame: its bytes,
+/// plus field tags and length prefixes, which take well under 16 bytes.
+const fn frame_entry_bytes(key: &[u8], value: &[u8]) -> usize {
+    key.len() + value.len() + 16
 }
 
 /// All-in-one single-process composition for a backend that serves every store capability.
@@ -581,46 +783,47 @@ where
             self.state.query.current_sequence(),
         )?;
 
+        // Deduplicate keys before opening the backend cursor so repeated large-value keys
+        // are read once and fanned out with shared Bytes handles without buffering prior keys.
         let wire = request.bytes();
-        let keys: Vec<Key> = request.keys.iter().map(|key| wire.slice_ref(key)).collect();
+        let mut unique_keys: Vec<Key> = Vec::with_capacity(request.keys.len());
+        let mut counts = Vec::with_capacity(request.keys.len());
+        let mut has_duplicates = false;
+        {
+            let mut seen = HashMap::<&[u8], usize>::with_capacity(request.keys.len());
+            for key in request.keys.iter() {
+                if let Some(&idx) = seen.get(key) {
+                    counts[idx] += 1;
+                    has_duplicates = true;
+                } else {
+                    let idx = unique_keys.len();
+                    seen.insert(key, idx);
+                    unique_keys.push(wire.slice_ref(key));
+                    counts.push(1);
+                }
+            }
+        }
+        let unique_len = unique_keys.len();
+        let repeat_counts = has_duplicates.then(|| {
+            unique_keys
+                .iter()
+                .cloned()
+                .zip(counts)
+                .collect::<HashMap<Bytes, usize>>()
+        });
         let result = self
             .state
             .query
-            .get_many(keys)
+            .get_many(unique_keys)
             .await
             .map_err(ConnectError::internal)?;
         ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
-        let detail = query_detail(result.sequence_number, result.extra);
-        let mut frames = Vec::new();
-        let mut chunk = Vec::new();
-        for (key, value) in result.value {
-            chunk.push(GetManyEntry {
-                key,
-                value,
-                ..Default::default()
-            });
-            if chunk.len() >= batch_size.get() {
-                frames.push(Ok(GetManyFrame {
-                    results: std::mem::take(&mut chunk),
-                    detail: Some(detail.clone()).into(),
-                    ..Default::default()
-                }));
-            }
-        }
-        if !chunk.is_empty() {
-            frames.push(Ok(GetManyFrame {
-                results: chunk,
-                detail: Some(detail).into(),
-                ..Default::default()
-            }));
-        } else if frames.is_empty() {
-            frames.push(Ok(GetManyFrame {
-                detail: Some(detail).into(),
-                ..Default::default()
-            }));
-        }
-
-        Ok(connectrpc::Response::stream(stream_util::iter(frames)))
+        Ok(connectrpc::Response::stream(get_many_stream(
+            result,
+            unique_len,
+            repeat_counts,
+            batch_size,
+        )))
     }
 
     async fn range(
@@ -1554,6 +1757,10 @@ mod tests {
         range_batch_limit: Option<usize>,
         /// Makes `range_scan_many` open one cursor fewer than asked.
         range_many_drops_a_scan: bool,
+        get_many_value: Option<Bytes>,
+        last_get_many_keys: Vec<Bytes>,
+        get_many_reverse: bool,
+        get_many_next_count: usize,
         query_extra: QueryExtra,
         prune_policy_counts: Vec<usize>,
         put_error: Option<IngestError>,
@@ -1564,6 +1771,22 @@ mod tests {
     #[derive(Default)]
     struct FakeEngine {
         state: Arc<Mutex<FakeEngineState>>,
+    }
+
+    struct TrackingGetManyScan {
+        inner: crate::VecGetManyScan,
+        state: Arc<Mutex<FakeEngineState>>,
+    }
+
+    impl GetManyScan for TrackingGetManyScan {
+        async fn next_batch_bounded(
+            &mut self,
+            max_items: NonZeroUsize,
+            target_bytes: usize,
+        ) -> Result<crate::GetManyScanBatch, String> {
+            self.state.lock().expect("lock").get_many_next_count += 1;
+            self.inner.next_batch_bounded(max_items, target_bytes).await
+        }
     }
 
     struct IteratorRangeScan {
@@ -1678,6 +1901,22 @@ mod tests {
             self.state.lock().expect("lock").range_next_count
         }
 
+        fn set_get_many_value(&self, value: Bytes) {
+            self.state.lock().expect("lock").get_many_value = Some(value);
+        }
+
+        fn last_get_many_keys(&self) -> Vec<Bytes> {
+            self.state.lock().expect("lock").last_get_many_keys.clone()
+        }
+
+        fn set_get_many_reverse(&self, reverse: bool) {
+            self.state.lock().expect("lock").get_many_reverse = reverse;
+        }
+
+        fn get_many_next_count(&self) -> usize {
+            self.state.lock().expect("lock").get_many_next_count
+        }
+
         fn set_query_extra(&self, extra: QueryExtra) {
             self.state.lock().expect("lock").query_extra = extra;
         }
@@ -1741,6 +1980,7 @@ mod tests {
 
     impl Query for FakeEngine {
         type RangeScan = IteratorRangeScan;
+        type GetManyScan = TrackingGetManyScan;
 
         async fn get(&self, _key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
             let mut state = self.state.lock().map_err(|e| e.to_string())?;
@@ -1755,15 +1995,27 @@ mod tests {
 
         async fn get_many(
             &self,
-            keys: Vec<Bytes>,
-        ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+            mut keys: Vec<Bytes>,
+        ) -> Result<GetManyScanResult<Self::GetManyScan>, String> {
             let mut state = self.state.lock().map_err(|e| e.to_string())?;
             state.query_calls[1] += 1;
+            state.last_get_many_keys = keys.clone();
+            if state.get_many_reverse {
+                keys.reverse();
+            }
             let sequence_number = state.query_sequence.unwrap_or(state.current_sequence);
-            Ok(QueryResult {
-                value: keys.into_iter().map(|key| (key, None)).collect(),
+            let entries = keys
+                .into_iter()
+                .map(|key| (key, state.get_many_value.clone()))
+                .collect();
+            let extra = state.query_extra.clone();
+            drop(state);
+            Ok(GetManyScanResult {
+                scan: TrackingGetManyScan {
+                    inner: crate::VecGetManyScan::new(entries, extra),
+                    state: Arc::clone(&self.state),
+                },
                 sequence_number,
-                extra: state.query_extra.clone(),
             })
         }
 
@@ -2232,6 +2484,7 @@ mod tests {
 
     impl Query for QueryOnlyEngine {
         type RangeScan = IteratorRangeScan;
+        type GetManyScan = crate::VecGetManyScan;
 
         async fn get(&self, _key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
             Ok(QueryResult {
@@ -2270,11 +2523,11 @@ mod tests {
         async fn get_many(
             &self,
             keys: Vec<Bytes>,
-        ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
-            Ok(QueryResult {
-                value: keys.into_iter().map(|key| (key, None)).collect(),
+        ) -> Result<GetManyScanResult<Self::GetManyScan>, String> {
+            let entries = keys.into_iter().map(|key| (key, None)).collect();
+            Ok(GetManyScanResult {
+                scan: crate::VecGetManyScan::new(entries, QueryExtra::default()),
                 sequence_number: self.sequence_number,
-                extra: QueryExtra::default(),
             })
         }
     }
@@ -4045,6 +4298,244 @@ mod tests {
 
         assert_eq!(frame_sizes, vec![2, 1]);
         assert_eq!(detail_frames, 2);
+    }
+
+    #[tokio::test]
+    async fn get_many_splits_frames_by_bytes() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(11);
+        engine.set_get_many_value(Bytes::from(vec![0u8; 7 * 1024 * 1024]));
+        let connect = QueryConnect::new(AppState::new(engine));
+        let bytes = exoware_proto::query::GetManyRequest {
+            keys: vec![
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"c"),
+            ],
+            batch_size: 10,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::GetManyRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode get_many request");
+
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let mut stream = QueryApi::get_many(&connect, Context::default(), request)
+            .await
+            .expect("get_many")
+            .body;
+        let mut frame_sizes = Vec::new();
+        let mut keys = Vec::new();
+        while let Some(frame) = stream.next().await {
+            let frame = frame.expect("get_many frame");
+            assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
+            let detail = frame.detail.as_option().expect("query detail");
+            assert_eq!(detail.sequence_number, 11);
+            frame_sizes.push(frame.results.len());
+            keys.extend(frame.results.into_iter().map(|entry| entry.key));
+        }
+
+        // Two 7 MiB values fit under the 16 MiB target and a third would not.
+        assert_eq!(frame_sizes, vec![2, 1]);
+        assert_eq!(
+            keys,
+            vec![
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"c"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_many_deduplicates_keys_before_backend_read() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(11);
+        engine.set_get_many_value(Bytes::from(vec![0u8; 7 * 1024 * 1024]));
+        let connect = QueryConnect::new(AppState::new(engine.clone()));
+        let bytes = exoware_proto::query::GetManyRequest {
+            keys: vec![
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"a"),
+            ],
+            batch_size: 10,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::GetManyRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode get_many request");
+
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let mut stream = QueryApi::get_many(&connect, Context::default(), request)
+            .await
+            .expect("get_many")
+            .body;
+        let mut frame_sizes = Vec::new();
+        let mut keys = Vec::new();
+        let mut value_ptrs = Vec::new();
+        while let Some(frame) = stream.next().await {
+            let frame = frame.expect("get_many frame");
+            assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
+            frame_sizes.push(frame.results.len());
+            for entry in frame.results {
+                keys.push(entry.key);
+                value_ptrs.push(entry.value.expect("value").as_ptr());
+            }
+        }
+
+        // Backend only receives unique keys once while duplicates are fanned out lazily
+        // with shared Bytes handles without retaining prior keys in memory.
+        assert_eq!(
+            engine.last_get_many_keys(),
+            vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]
+        );
+        assert_eq!(frame_sizes, vec![2, 2]);
+        assert_eq!(
+            keys,
+            vec![
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"b"),
+            ]
+        );
+        assert_eq!(value_ptrs[0], value_ptrs[1]);
+        assert_eq!(value_ptrs[0], value_ptrs[2]);
+    }
+
+    #[tokio::test]
+    async fn get_many_handles_out_of_order_backend_with_duplicates() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(11);
+        engine.set_get_many_reverse(true);
+        let connect = QueryConnect::new(AppState::new(engine));
+        let bytes = exoware_proto::query::GetManyRequest {
+            keys: vec![
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"a"),
+            ],
+            batch_size: 10,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::GetManyRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode get_many request");
+
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let mut stream = QueryApi::get_many(&connect, Context::default(), request)
+            .await
+            .expect("get_many")
+            .body;
+        let mut keys = Vec::new();
+        while let Some(frame) = stream.next().await {
+            let frame = frame.expect("get_many frame");
+            keys.extend(frame.results.into_iter().map(|entry| entry.key));
+        }
+
+        assert_eq!(
+            keys,
+            vec![
+                Bytes::from_static(b"b"),
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"a"),
+                Bytes::from_static(b"a"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_many_pulls_batches_lazily_and_stops_on_drop() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(11);
+        let connect = QueryConnect::new(AppState::new(engine.clone()));
+        let bytes = exoware_proto::query::GetManyRequest {
+            keys: (0..10u8).map(|i| Bytes::from(vec![i])).collect(),
+            batch_size: 2,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::GetManyRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode get_many request");
+
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let mut stream = QueryApi::get_many(&connect, Context::default(), request)
+            .await
+            .expect("get_many")
+            .body;
+        assert_eq!(engine.get_many_next_count(), 0);
+
+        let first = stream.next().await.expect("first frame").expect("ok");
+        assert_eq!(first.results.len(), 2);
+        assert_eq!(engine.get_many_next_count(), 1);
+        drop(stream);
+        assert_eq!(engine.get_many_next_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn range_splits_frames_by_bytes() {
+        const MIB: usize = 1024 * 1024;
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(9);
+        let sizes = [7 * MIB, 7 * MIB, 7 * MIB, 20 * MIB, 1024];
+        engine.set_range_rows(
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &len)| (Bytes::from(format!("key-{i}")), Bytes::from(vec![0u8; len])))
+                .collect(),
+        );
+        let connect = QueryConnect::new(AppState::new(engine));
+        let bytes = exoware_proto::query::RangeRequest {
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"z"),
+            batch_size: 4096,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let request = buffa::view::OwnedView::<
+            exoware_proto::store::query::v1::RangeRequestView<'static>,
+        >::decode(bytes.into())
+        .expect("decode range request");
+
+        let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+        let mut stream = QueryApi::range(&connect, Context::default(), request)
+            .await
+            .expect("range")
+            .body;
+        let mut frame_sizes = Vec::new();
+        let mut value_lens = Vec::new();
+        while let Some(frame) = stream.next().await {
+            let frame = frame.expect("range frame");
+            let detail = frame.detail.as_option().expect("query detail");
+            assert_eq!(detail.sequence_number, 9);
+            // Only a frame holding the single 20 MiB row may pass the target.
+            if frame
+                .results
+                .iter()
+                .all(|entry| entry.value.len() < 20 * MIB)
+            {
+                assert!(frame.encoded_len() as usize <= FRAME_TARGET_BYTES);
+            }
+            frame_sizes.push(frame.results.len());
+            value_lens.extend(frame.results.iter().map(|entry| entry.value.len()));
+        }
+
+        // The backend returns all five rows in one batch. Two 7 MiB rows fill a
+        // frame, the 20 MiB row goes alone, and the small row follows it.
+        assert_eq!(frame_sizes, vec![2, 1, 1, 1]);
+        assert_eq!(value_lens, sizes);
     }
 
     #[tokio::test]

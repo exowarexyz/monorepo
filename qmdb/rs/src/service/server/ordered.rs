@@ -68,16 +68,24 @@ where
         resolved: ResolvedTip<F>,
         start_location: Location<F>,
         max_locations: NonZeroU32,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<OperationRangeProof<Self::Digest, F>, QmdbError>> + Send {
-        Self::operation_range_proof_at(self, resolved, start_location, max_locations)
+        Self::operation_range_proof_at(
+            self,
+            resolved,
+            start_location,
+            max_locations,
+            max_response_bytes,
+        )
     }
 
     fn operation_multi_proof_at(
         &self,
         resolved: ResolvedTip<F>,
         operations: MultiProofOperations<'_, F>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<OperationMultiProof<Self::Digest, F>, QmdbError>> + Send {
-        Self::operation_multi_proof_at(self, resolved, operations)
+        Self::operation_multi_proof_at(self, resolved, operations, max_response_bytes)
     }
 }
 
@@ -99,15 +107,17 @@ where
         start_location: Location<F>,
         max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<
         Output = Result<CurrentOperationRangeProof<Self::Digest, Self::Operation, N, F>, QmdbError>,
     > + Send {
-        Self::current_operation_range_proof(
+        Self::current_operation_range_proof_bounded(
             self,
             tip,
             start_location,
             max_locations,
             min_sequence_number,
+            max_response_bytes,
         )
     }
 }
@@ -142,8 +152,9 @@ where
         tip: Location<F>,
         keys: &[K],
         min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<Vec<Self::Lookup>, QmdbError>> + Send {
-        Self::get_many_proofs(self, tip, keys, min_sequence_number)
+        Self::get_many_proofs_bounded(self, tip, keys, min_sequence_number, max_response_bytes)
     }
 }
 
@@ -168,9 +179,18 @@ where
         end_key: Option<K>,
         limit: NonZeroU32,
         min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<KeyRangeProof<H::Digest, K, E::Value, N, F, E>, QmdbError>> + Send
     {
-        Self::get_range_proof(self, tip, start_key, end_key, limit, min_sequence_number)
+        Self::get_range_proof_bounded(
+            self,
+            tip,
+            start_key,
+            end_key,
+            limit,
+            min_sequence_number,
+            max_response_bytes,
+        )
     }
 }
 

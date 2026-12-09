@@ -4,7 +4,7 @@ use crate::{
             encode_node_key, encode_operation_key, encode_ops_root_witness_key,
             merkle_size_for_tip, op_count_for_tip,
         },
-        core::{load_operation_bytes_range, OPERATION_FRAME_ROWS},
+        core::{load_operation_bytes_range, ResponseBudget},
         read_cache::{ReadCache, RootContext},
         storage::get_many_rows,
     },
@@ -26,7 +26,7 @@ use commonware_storage::{
     },
     qmdb::current::proof::OpsRootWitness,
 };
-use exoware_sdk::{keys::Key, ReadSession};
+use exoware_sdk::{keys::Key, limits::MAX_GET_MANY_KEYS, ReadSession};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
@@ -34,6 +34,7 @@ use std::{
     sync::Arc,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_operation_range_proof<F, H, Fut>(
     session: &ReadSession,
     cache: &Arc<ReadCache<F, H::Digest>>,
@@ -41,6 +42,7 @@ pub(crate) async fn load_operation_range_proof<F, H, Fut>(
     start: Location<F>,
     end: Location<F>,
     with_witness: bool,
+    max_operation_bytes: Option<usize>,
     resolve_inactive_peaks: impl FnOnce(Bytes) -> Fut,
 ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError>
 where
@@ -48,6 +50,14 @@ where
     H: Hasher,
     Fut: Future<Output = Result<usize, QmdbError>>,
 {
+    if let Some(max_bytes) = max_operation_bytes {
+        let op_count = usize::try_from((*end).saturating_sub(*start)).unwrap_or(usize::MAX);
+        let min_bytes = op_count.saturating_mul(crate::adapter::core::repeated_bytes_wire_len(0));
+        if min_bytes > max_bytes {
+            return Err(crate::error::response_too_large(min_bytes, max_bytes));
+        }
+        crate::adapter::core::check_range_operation_count(op_count)?;
+    }
     let size = merkle_size_for_tip(tip)?;
     let plan = RangePlan::new(op_count_for_tip(tip)?, start..end).map_err(merkle_error)?;
 
@@ -62,6 +72,9 @@ where
     if *end - *start == 1 {
         keys.insert(encode_operation_key(start));
     }
+    let single_row_budget = (*end - *start == 1)
+        .then_some(max_operation_bytes)
+        .flatten();
     let metadata = load_published_reads::<F, H, _>(
         session,
         cache,
@@ -69,6 +82,7 @@ where
         &positions,
         keys,
         with_witness,
+        single_row_budget,
         resolve_inactive_peaks,
     );
 
@@ -76,7 +90,7 @@ where
     // after inactivity metadata and root peaks, regardless of completion order.
     let (mut reads, operations) = futures::try_join!(metadata, async {
         let operations = if *end - *start > 1 {
-            load_operation_bytes_range(session, start, end).await
+            load_operation_bytes_range(session, start, end, max_operation_bytes).await
         } else {
             Ok(Vec::new())
         };
@@ -151,12 +165,14 @@ fn decode_nodes<F: Family, D: Digest>(
 /// Build a multi-proof with one batched read of any operation rows still to
 /// read and every planned node, reusing cached root context, witness, and nodes
 /// like range reads.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_operations_multi_proof<F, H, Fut>(
     session: &ReadSession,
     cache: &Arc<ReadCache<F, H::Digest>>,
     tip: Location<F>,
     operations: MultiProofOperations<'_, F>,
     with_witness: bool,
+    max_operation_bytes: Option<usize>,
     resolve_inactive_peaks: impl FnOnce(Bytes) -> Fut,
 ) -> Result<OperationMultiProof<H::Digest, F>, QmdbError>
 where
@@ -188,6 +204,7 @@ where
         &positions,
         keys,
         with_witness,
+        max_operation_bytes,
         resolve_inactive_peaks,
     )
     .await?;
@@ -232,6 +249,7 @@ struct PublishedReads<F: Graftable, D: Digest> {
 
 /// Read `keys` and the planned `positions` in one batched request, adding the
 /// tip operation and witness rows only when the cache lacks them.
+#[allow(clippy::too_many_arguments)]
 async fn load_published_reads<F, H, Fut>(
     session: &ReadSession,
     cache: &Arc<ReadCache<F, H::Digest>>,
@@ -239,6 +257,7 @@ async fn load_published_reads<F, H, Fut>(
     positions: &[Position<F>],
     mut keys: BTreeSet<Key>,
     with_witness: bool,
+    max_operation_bytes: Option<usize>,
     resolve_inactive_peaks: impl FnOnce(Bytes) -> Fut,
 ) -> Result<PublishedReads<F, H::Digest>, QmdbError>
 where
@@ -248,13 +267,22 @@ where
 {
     let context = cache.cached_context(tip);
     let witness = with_witness.then(|| cache.witness(tip)).flatten();
+    let budgeted_keys = max_operation_bytes.map(|_| keys.clone());
     if context.is_none() {
         keys.insert(encode_operation_key(tip));
     }
     if with_witness && witness.is_none() {
         keys.insert(encode_ops_root_witness_key(tip));
     }
-    let (rows, nodes) = fetch_rows(session, cache, positions, keys).await?;
+    let (rows, nodes) = fetch_rows_bounded(
+        session,
+        cache,
+        positions,
+        keys,
+        budgeted_keys.as_ref(),
+        max_operation_bytes,
+    )
+    .await?;
 
     // Fetch each request's rows before coalescing metadata work so a cold tip
     // does not add another network phase for followers.
@@ -334,7 +362,18 @@ pub(crate) async fn fetch_rows<F: Family, D: Digest>(
     session: &ReadSession,
     cache: &Arc<ReadCache<F, D>>,
     positions: &[Position<F>],
+    keys: BTreeSet<Key>,
+) -> Result<(HashMap<Key, Bytes>, BTreeMap<Position<F>, Option<Bytes>>), QmdbError> {
+    fetch_rows_bounded(session, cache, positions, keys, None, None).await
+}
+
+async fn fetch_rows_bounded<F: Family, D: Digest>(
+    session: &ReadSession,
+    cache: &Arc<ReadCache<F, D>>,
+    positions: &[Position<F>],
     mut keys: BTreeSet<Key>,
+    budgeted_keys: Option<&BTreeSet<Key>>,
+    max_row_bytes: Option<usize>,
 ) -> Result<(HashMap<Key, Bytes>, BTreeMap<Position<F>, Option<Bytes>>), QmdbError> {
     let mut nodes = BTreeMap::new();
     let reservation = cache.reserve(positions);
@@ -344,18 +383,36 @@ pub(crate) async fn fetch_rows<F: Family, D: Digest>(
             .iter()
             .map(|(&position, bytes)| (position, Some(bytes.clone()))),
     );
-    let has_rows = !keys.is_empty();
     for &position in &reservation.owned {
         keys.insert(encode_node_key(position));
     }
     let refs = keys.iter().collect::<Vec<_>>();
-    let mut rows = match NonZeroUsize::new(refs.len()) {
-        None => HashMap::new(),
-        Some(all) => {
-            let batch_size = if has_rows { OPERATION_FRAME_ROWS } else { all };
-            session.get_many(&refs, batch_size).await?.collect().await?
+    let mut rows = HashMap::new();
+    let budget = max_row_bytes.map(ResponseBudget::new);
+    for chunk_refs in refs.chunks(MAX_GET_MANY_KEYS) {
+        let batch_size = NonZeroUsize::new(chunk_refs.len()).expect("chunks are never empty");
+        if let Some(budget) = &budget {
+            let mut stream = session.get_many(chunk_refs, batch_size).await?;
+            while let Some(chunk) = stream.next_chunk().await? {
+                for (key, value) in chunk.entries {
+                    if let Some(value) = value {
+                        if budgeted_keys.is_none_or(|keys| keys.contains(&key)) {
+                            budget.charge(value.len())?;
+                        }
+                        rows.insert(key, value);
+                    }
+                }
+            }
+        } else {
+            rows.extend(
+                session
+                    .get_many(chunk_refs, batch_size)
+                    .await?
+                    .collect()
+                    .await?,
+            );
         }
-    };
+    }
     let mut positive = Vec::new();
     for &position in &reservation.owned {
         let bytes = rows.remove(&encode_node_key(position));

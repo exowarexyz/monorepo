@@ -176,7 +176,7 @@ where
         min_sequence_number: Option<u64>,
     ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
-        self.operation_range_proof_at(resolved, start_location, max_locations)
+        self.operation_range_proof_at(resolved, start_location, max_locations, None)
             .await
     }
 
@@ -185,6 +185,7 @@ where
         resolved: ResolvedTip<F>,
         start_location: Location<F>,
         max_locations: NonZeroU32,
+        max_response_bytes: Option<usize>,
     ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = resolved.tip;
@@ -196,6 +197,7 @@ where
             start_location,
             end,
             false,
+            max_response_bytes,
             |bytes| async move {
                 let operation = core::decode_operation_at::<F, keyless::Operation<F, E>>(
                     bytes.as_ref(),
@@ -227,7 +229,7 @@ where
         // `min_sequence_number` bounds the watermark lookup. Proof reads use
         // the observed watermark sequence as their minimum.
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
-        self.operation_multi_proof_at(resolved, MultiProofOperations::Read(locations))
+        self.operation_multi_proof_at(resolved, MultiProofOperations::Read(locations), None)
             .await
     }
 
@@ -237,6 +239,7 @@ where
         &self,
         resolved: ResolvedTip<F>,
         operations: MultiProofOperations<'_, F>,
+        max_response_bytes: Option<usize>,
     ) -> Result<OperationMultiProof<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = resolved.tip;
@@ -246,6 +249,7 @@ where
             tip,
             operations,
             false,
+            max_response_bytes,
             |bytes| async move {
                 let operation = core::decode_operation_at::<F, keyless::Operation<F, E>>(
                     bytes.as_ref(),

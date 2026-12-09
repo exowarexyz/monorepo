@@ -549,6 +549,13 @@ impl PrefixedStoreClient {
         min_sequence_number: Option<u64>,
         observed_sequence: Option<Arc<ObservedSequence>>,
     ) -> Result<GetManyStream, ClientError> {
+        if !(1..=limits::MAX_GET_MANY_KEYS).contains(&keys.len()) {
+            return Err(ClientError::WireFormat(format!(
+                "get_many needs between 1 and {} keys, got {}",
+                limits::MAX_GET_MANY_KEYS,
+                keys.len()
+            )));
+        }
         let mut proto_keys: Vec<Key> = Vec::with_capacity(keys.len());
         for key in keys {
             // `encode_store_key` already rejects keys over `MAX_KEY_LEN`, and
@@ -5773,6 +5780,34 @@ mod tests {
         let stream_encoding = connectrpc::Protocol::Connect.accept_encoding_header();
         assert_eq!(headers.get(stream_encoding).unwrap(), "zstd, gzip");
         assert_eq!(headers.get_all(stream_encoding).iter().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_many_rejects_invalid_key_count_before_sending() {
+        let transport = RecordingTransport::default();
+        let client = StoreClient::builder()
+            .url("http://query.internal")
+            .retry_config(RetryConfig::disabled())
+            .client_transport(transport.clone())
+            .build()
+            .unwrap()
+            .unprefixed();
+        let key = Key::from_static(b"k");
+        let empty = client.query().get_many(&[], NonZeroUsize::MIN).await;
+        assert!(matches!(
+            empty,
+            Err(ClientError::WireFormat(message)) if message.contains("between 1 and 65536")
+        ));
+        let too_many_keys = vec![&key; limits::MAX_GET_MANY_KEYS + 1];
+        let too_many = client
+            .query()
+            .get_many(&too_many_keys, NonZeroUsize::MIN)
+            .await;
+        assert!(matches!(
+            too_many,
+            Err(ClientError::WireFormat(message)) if message.contains("between 1 and 65536")
+        ));
+        assert!(transport.requests().is_empty());
     }
 
     /// `get_many` sends `u32::MAX` for a batch size above it.

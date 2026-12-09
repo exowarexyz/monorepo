@@ -82,23 +82,111 @@ pub trait RangeScan: Send {
     /// batch always marks EOF. EOF may carry non-empty `extra` with final query
     /// metadata.
     ///
-    /// RangeMany and ReduceMany rely on the target to bound their memory, so a
-    /// backend that cannot see row sizes before reading should still return
-    /// small batches.
+    /// `Range`, `RangeMany`, and `ReduceMany` rely on the target to bound
+    /// their memory, so a backend that cannot see row sizes before reading
+    /// should still return small batches. `Range` repeats a batch's `extra`
+    /// on every frame split from it.
     fn next_batch_bounded(
         &mut self,
         max_items: NonZeroUsize,
         target_bytes: usize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
 
-    /// Pull up to `max_items` rows with no byte target. `Range` forwards each
-    /// batch's `extra` with its frame. `Reduce` attaches the latest scan
-    /// metadata when it emits aggregate results.
+    /// Pull up to `max_items` rows with no byte target. `Reduce` attaches the
+    /// latest scan metadata when it emits aggregate results.
     fn next_batch(
         &mut self,
         max_items: NonZeroUsize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send {
         self.next_batch_bounded(max_items, usize::MAX)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GetManyScanBatch {
+    /// Entries read by this cursor pull.
+    pub entries: Vec<(Bytes, Option<Bytes>)>,
+    /// Backend-specific query metadata after reading these entries.
+    pub extra: QueryExtra,
+}
+
+/// A batch-get cursor and its evaluation sequence.
+#[derive(Debug)]
+pub struct GetManyScanResult<S> {
+    pub scan: S,
+    /// Store sequence at which this lookup is evaluated. It must remain fixed
+    /// for the cursor's lifetime.
+    pub sequence_number: u64,
+}
+
+/// Owned pull-based cursor for `store.query.v1.GetMany`.
+///
+/// Implementations own any state needed to produce batches, allowing query
+/// handlers to pull entries lazily without borrowing the engine.
+pub trait GetManyScan: Send {
+    /// Pull up to `max_items` entries whose keys and values total at most
+    /// `target_bytes`, which can be `usize::MAX`. The first entry is always
+    /// returned, however large, because an empty `entries` batch marks EOF.
+    /// EOF may carry non-empty `extra` with final query metadata.
+    fn next_batch_bounded(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> impl Future<Output = Result<GetManyScanBatch, String>> + Send;
+
+    /// Pull up to `max_items` entries with no byte target.
+    fn next_batch(
+        &mut self,
+        max_items: NonZeroUsize,
+    ) -> impl Future<Output = Result<GetManyScanBatch, String>> + Send {
+        self.next_batch_bounded(max_items, usize::MAX)
+    }
+}
+
+/// Pull-based [`GetManyScan`] backed by an in-memory vector of entries.
+#[derive(Clone, Debug, Default)]
+pub struct VecGetManyScan {
+    entries: std::vec::IntoIter<(Bytes, Option<Bytes>)>,
+    extra: Option<QueryExtra>,
+}
+
+impl VecGetManyScan {
+    /// Creates a cursor that yields `entries` and attaches `extra` to its batches.
+    pub fn new(entries: Vec<(Bytes, Option<Bytes>)>, extra: QueryExtra) -> Self {
+        Self {
+            entries: entries.into_iter(),
+            extra: Some(extra),
+        }
+    }
+}
+
+impl GetManyScan for VecGetManyScan {
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> Result<GetManyScanBatch, String> {
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        while entries.len() < max_items.get() && (entries.is_empty() || bytes < target_bytes) {
+            let Some((key, value)) = self.entries.as_slice().first() else {
+                break;
+            };
+            let entry_bytes = key
+                .len()
+                .saturating_add(value.as_deref().map_or(0, <[u8]>::len));
+            if !entries.is_empty() && bytes.saturating_add(entry_bytes) > target_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(entry_bytes);
+            entries.push(self.entries.next().unwrap());
+        }
+        let extra = if self.entries.len() == 0 {
+            self.extra.take().unwrap_or_default()
+        } else {
+            self.extra.clone().unwrap_or_default()
+        };
+        Ok(GetManyScanBatch { entries, extra })
     }
 }
 
@@ -149,6 +237,7 @@ pub trait Ingest: Send + Sync + 'static {
 /// its reported sequence number and none after it.
 pub trait Query: Sequence {
     type RangeScan: RangeScan + 'static;
+    type GetManyScan: GetManyScan + 'static;
 
     /// Fetch the value for a single key plus backend-specific query metadata.
     /// Returns `None` when the key does not exist.
@@ -184,12 +273,12 @@ pub trait Query: Sequence {
         ranges: Vec<ScanRange>,
     ) -> impl Future<Output = Result<RangeScanManyResult<Self::RangeScan>, String>> + Send;
 
-    /// Batch-get plus backend-specific query metadata. Returns `(key, Option<value>)`
-    /// for each input key, preserving order.
+    /// Cursor over the requested keys, evaluated at one sequence number.
+    /// Yields `(key, Option<value>)` for each input key.
     fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> impl Future<Output = Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String>> + Send;
+    ) -> impl Future<Output = Result<GetManyScanResult<Self::GetManyScan>, String>> + Send;
 }
 
 /// Prune mutation capability.

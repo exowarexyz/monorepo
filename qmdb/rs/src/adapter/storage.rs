@@ -14,7 +14,7 @@ use commonware_storage::{
     },
     qmdb::current::{grafting, proof::required_chunks},
 };
-use exoware_sdk::{keys::Key, ClientError, ReadSession};
+use exoware_sdk::{keys::Key, limits::MAX_GET_MANY_KEYS, ClientError, ReadSession};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     marker::PhantomData,
@@ -22,15 +22,18 @@ use std::{
     sync::Arc,
 };
 
-/// Collects the present rows for `keys`. An empty slice needs no Store request.
+/// Collects the present rows for `keys`, at most [`MAX_GET_MANY_KEYS`] per Store request. An empty
+/// slice needs no request.
 pub(crate) async fn get_many_rows(
     session: &ReadSession,
     keys: &[&Key],
 ) -> Result<HashMap<Key, Bytes>, ClientError> {
-    let Some(batch_size) = NonZeroUsize::new(keys.len()) else {
-        return Ok(HashMap::new());
-    };
-    session.get_many(keys, batch_size).await?.collect().await
+    let mut rows = HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(MAX_GET_MANY_KEYS) {
+        let batch_size = NonZeroUsize::new(chunk.len()).expect("chunks are never empty");
+        rows.extend(session.get_many(chunk, batch_size).await?.collect().await?);
+    }
+    Ok(rows)
 }
 
 pub(crate) struct KvMerkleStorage<'a, F: Family, D> {

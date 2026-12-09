@@ -189,6 +189,7 @@ fn scan_rows(
 
 impl Query for MemStore {
     type RangeScan = MemScan;
+    type GetManyScan = exoware_server::VecGetManyScan;
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         Ok(QueryResult {
             value: self.kv.lock().unwrap().get(&key).cloned(),
@@ -199,19 +200,18 @@ impl Query for MemStore {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
         let kv = self.kv.lock().unwrap();
-        let value = keys
+        let entries = keys
             .into_iter()
             .map(|key| {
                 let value = kv.get(&key).cloned();
                 (key, value)
             })
             .collect();
-        Ok(QueryResult {
-            value,
+        Ok(exoware_server::GetManyScanResult {
+            scan: exoware_server::VecGetManyScan::new(entries, QueryExtra::new()),
             sequence_number: self.current_sequence(),
-            extra: QueryExtra::new(),
         })
     }
     async fn range_scan(

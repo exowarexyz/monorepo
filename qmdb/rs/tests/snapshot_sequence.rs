@@ -200,6 +200,7 @@ impl Sequence for LoadBalancedQuery {
 
 impl Query for LoadBalancedQuery {
     type RangeScan = MapCursor;
+    type GetManyScan = exoware_server::VecGetManyScan;
 
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         let snapshot = self.route();
@@ -251,18 +252,18 @@ impl Query for LoadBalancedQuery {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
         let snapshot = self.route();
-        Ok(QueryResult {
-            value: keys
-                .into_iter()
-                .map(|key| {
-                    let value = snapshot.rows.get(&key).cloned();
-                    (key, value)
-                })
-                .collect(),
+        let entries = keys
+            .into_iter()
+            .map(|key| {
+                let value = snapshot.rows.get(&key).cloned();
+                (key, value)
+            })
+            .collect();
+        Ok(exoware_server::GetManyScanResult {
+            scan: exoware_server::VecGetManyScan::new(entries, QueryExtra::default()),
             sequence_number: snapshot.sequence,
-            extra: QueryExtra::default(),
         })
     }
 }

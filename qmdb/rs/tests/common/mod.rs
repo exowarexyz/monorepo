@@ -458,6 +458,7 @@ impl exoware_server::Sequence for CountingQuery {
 
 impl exoware_server::Query for CountingQuery {
     type RangeScan = CountingScan;
+    type GetManyScan = <exoware_simulator::RocksStore as exoware_server::Query>::GetManyScan;
 
     async fn get(
         &self,
@@ -471,8 +472,7 @@ impl exoware_server::Query for CountingQuery {
     async fn get_many(
         &self,
         keys: Vec<bytes::Bytes>,
-    ) -> Result<exoware_server::QueryResult<Vec<(bytes::Bytes, Option<bytes::Bytes>)>>, String>
-    {
+    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
         self.calls.lock().unwrap().get_many += 1;
         self.apply_delay().await;
         if let Some(barrier) = self.overlap_barrier(true, None) {

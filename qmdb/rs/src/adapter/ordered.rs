@@ -327,7 +327,7 @@ where
         min_sequence_number: Option<u64>,
     ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
-        self.operation_range_proof_at(resolved, start_location, max_locations)
+        self.operation_range_proof_at(resolved, start_location, max_locations, None)
             .await
     }
 
@@ -336,6 +336,7 @@ where
         resolved: ResolvedTip<F>,
         start_location: Location<F>,
         max_locations: NonZeroU32,
+        max_response_bytes: Option<usize>,
     ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = resolved.tip;
@@ -348,6 +349,7 @@ where
             start_location,
             end,
             true,
+            max_response_bytes,
             |bytes| async move {
                 let operation = Self::decode_operation(&self.op_cfg, tip, bytes.as_ref())?;
                 let floor =
@@ -376,7 +378,7 @@ where
         OperationLocations::with_max_leaves(tip.as_u64(), &requested, F::MAX_LEAVES.as_u64())?;
 
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
-        self.operation_multi_proof_at(resolved, MultiProofOperations::Read(locations))
+        self.operation_multi_proof_at(resolved, MultiProofOperations::Read(locations), None)
             .await
     }
 
@@ -386,6 +388,7 @@ where
         &self,
         resolved: ResolvedTip<F>,
         operations: MultiProofOperations<'_, F>,
+        max_response_bytes: Option<usize>,
     ) -> Result<OperationMultiProof<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = resolved.tip;
@@ -396,6 +399,7 @@ where
             tip,
             operations,
             true,
+            max_response_bytes,
             |bytes| async move {
                 let operation = Self::decode_operation(&self.op_cfg, tip, bytes.as_ref())?;
                 let floor =
@@ -416,21 +420,61 @@ where
         min_sequence_number: Option<u64>,
     ) -> Result<CurrentOperationRangeProof<H::Digest, ordered::Operation<F, K, E>, N, F>, QmdbError>
     {
+        self.current_operation_range_proof_bounded(
+            tip,
+            start_location,
+            max_locations,
+            min_sequence_number,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn current_operation_range_proof_bounded(
+        &self,
+        tip: Location<F>,
+        start_location: Location<F>,
+        max_locations: NonZeroU32,
+        min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
+    ) -> Result<CurrentOperationRangeProof<H::Digest, ordered::Operation<F, K, E>, N, F>, QmdbError>
+    {
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
         let end = crate::proof::resolve_range_bounds(resolved.tip, start_location, max_locations)?;
+        let (chunk_count, op_budget) =
+            current::range_operation_budget::<F, N>(start_location, end, max_response_bytes)?;
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
-        let (reads, operations, chunks) = futures::try_join!(
-            current::load_range_reads::<F, H, N>(
-                &session,
-                &self.read_cache,
-                &tip,
-                start_location,
-                end
-            ),
-            Self::load_operation_range(&session, &self.op_cfg, start_location, end),
-            current::load_chunks::<F, H::Digest, N>(&session, &tip, start_location, end),
-        )?;
+        let (reads, operations, chunks) = if op_budget.is_some()
+            && chunk_count > current::EAGER_RANGE_CHUNKS
+        {
+            let operations =
+                Self::load_operation_range(&session, &self.op_cfg, start_location, end, op_budget)
+                    .await?;
+            let (reads, chunks) = futures::try_join!(
+                current::load_range_reads::<F, H, N>(
+                    &session,
+                    &self.read_cache,
+                    &tip,
+                    start_location,
+                    end
+                ),
+                current::load_chunks::<F, H::Digest, N>(&session, &tip, start_location, end),
+            )?;
+            (reads, operations, chunks)
+        } else {
+            futures::try_join!(
+                current::load_range_reads::<F, H, N>(
+                    &session,
+                    &self.read_cache,
+                    &tip,
+                    start_location,
+                    end
+                ),
+                Self::load_operation_range(&session, &self.op_cfg, start_location, end, op_budget,),
+                current::load_chunks::<F, H::Digest, N>(&session, &tip, start_location, end),
+            )?
+        };
         let proof = current::range_proof::<F, H, N>(&tip, reads)?;
         let proof = CurrentOperationRangeProof {
             tip: resolved.tip,
@@ -505,10 +549,11 @@ where
         tip: &CurrentTip<F, H::Digest>,
         key: Q,
         row: Option<(Key, Bytes)>,
+        budget: Option<&core::ResponseBudget>,
     ) -> Result<KeyValueProof<H::Digest, ordered::Operation<F, K, E>, N, F>, QmdbError> {
         let location = current::active_location(tip, key.as_ref(), row)?;
         let reads = self.proof_reads(session, tip, location).await?;
-        Self::active_key_proof(&self.op_cfg, tip, reads, key, location)
+        Self::active_key_proof(&self.op_cfg, tip, reads, key, location, budget)
     }
 
     /// Current proof for `key`, active at the tip with its latest update at `location`.
@@ -518,6 +563,7 @@ where
         reads: ProofReads<F, N>,
         key: Q,
         location: Location<F>,
+        budget: Option<&core::ResponseBudget>,
     ) -> Result<KeyValueProof<H::Digest, ordered::Operation<F, K, E>, N, F>, QmdbError> {
         let tip = current_tip.tip;
         let operation = Self::decode_operation(op_cfg, location, &reads.operation)?;
@@ -531,6 +577,9 @@ where
             return Err(QmdbError::CorruptData(format!(
                 "latest active ordered key row at {location} points to a different key"
             )));
+        }
+        if let Some(budget) = budget {
+            budget.charge(reads.operation.len())?;
         }
         let proof = current::operation_proof::<F, H, N>(current_tip, reads)?;
         let proof = KeyValueProof {
@@ -555,7 +604,7 @@ where
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
         let row = core::load_latest_update_row(&session, tip.tip, key.as_ref()).await?;
-        self.key_value_proof(&session, &tip, key, row).await
+        self.key_value_proof(&session, &tip, key, row, None).await
     }
 
     /// Verified current-state proof for a single key.
@@ -899,10 +948,11 @@ where
         session: &ReadSession,
         tip: &CurrentTip<F, H::Digest>,
         key: &K,
+        budget: Option<&core::ResponseBudget>,
     ) -> Result<KeyExclusionProof<H::Digest, K, V, N, F, E>, QmdbError> {
         let target = Self::exclusion_target(session, tip, key).await?;
         let reads = self.proof_reads(session, tip, target.location()).await?;
-        Self::exclusion_proof(&self.op_cfg, tip, reads, key, target)
+        Self::exclusion_proof(&self.op_cfg, tip, reads, key, target, budget)
     }
 
     /// Exclusion proof of `key` against `target`, from `reads` covering it.
@@ -912,6 +962,7 @@ where
         reads: ProofReads<F, N>,
         key: &K,
         target: ExclusionTarget<F>,
+        budget: Option<&core::ResponseBudget>,
     ) -> Result<KeyExclusionProof<H::Digest, K, V, N, F, E>, QmdbError> {
         let tip = current_tip.tip;
         let proof = if let ExclusionTarget::Covering {
@@ -924,6 +975,9 @@ where
                 return Err(QmdbError::CorruptData(format!(
                     "no ordered active-key span contains requested key {key:?}"
                 )));
+            }
+            if let Some(budget) = budget {
+                budget.charge(reads.operation.len())?;
             }
             let op_proof = current::operation_proof::<F, H, N>(current_tip, reads)?;
             ExclusionProof::KeyValue(op_proof, update)
@@ -938,6 +992,11 @@ where
                 return Err(QmdbError::CorruptData(format!(
                     "empty ordered exclusion proof expected floor {tip}, got {floor}"
                 )));
+            }
+            if let Some(budget) = budget {
+                if value.is_some() {
+                    budget.charge(reads.operation.len())?;
+                }
             }
             let op_proof = current::operation_proof::<F, H, N>(current_tip, reads)?;
             ExclusionProof::Commit(op_proof, value)
@@ -964,21 +1023,33 @@ where
         keys: &[K],
         min_sequence_number: Option<u64>,
     ) -> Result<Vec<KeyLookupProof<H::Digest, K, V, N, F, E>>, QmdbError> {
+        self.get_many_proofs_bounded(tip, keys, min_sequence_number, None)
+            .await
+    }
+
+    pub(crate) async fn get_many_proofs_bounded(
+        &self,
+        tip: Location<F>,
+        keys: &[K],
+        min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
+    ) -> Result<Vec<KeyLookupProof<H::Digest, K, V, N, F, E>>, QmdbError> {
         core::validate_get_many_keys(keys)?;
 
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = self.current_tip(&session, resolved.tip).await?;
         let rows = core::load_latest_update_rows(&session, tip.tip, keys).await?;
+        let budget = max_response_bytes.map(core::ResponseBudget::new);
 
         // Keys are independent at a fixed session and tip, so prove them together.
         let located = keys.iter().zip(rows);
         core::try_join_bounded(located, async |(key, row)| {
-            let proof = self.key_value_proof(&session, &tip, key.as_ref(), row);
+            let proof = self.key_value_proof(&session, &tip, key.as_ref(), row, budget.as_ref());
             match proof.await {
                 Ok(proof) => Ok(KeyLookupProof::Hit(proof)),
                 Err(QmdbError::KeyNotFound { .. } | QmdbError::KeyNotActive { .. }) => self
-                    .key_exclusion_proof(&session, &tip, key)
+                    .key_exclusion_proof(&session, &tip, key, budget.as_ref())
                     .await
                     .map(KeyLookupProof::Miss),
                 Err(err) => Err(err),
@@ -995,6 +1066,19 @@ where
         end_key: Option<K>,
         limit: NonZeroU32,
         min_sequence_number: Option<u64>,
+    ) -> Result<KeyRangeProof<H::Digest, K, V, N, F, E>, QmdbError> {
+        self.get_range_proof_bounded(tip, start_key, end_key, limit, min_sequence_number, None)
+            .await
+    }
+
+    pub(crate) async fn get_range_proof_bounded(
+        &self,
+        tip: Location<F>,
+        start_key: K,
+        end_key: Option<K>,
+        limit: NonZeroU32,
+        min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> Result<KeyRangeProof<H::Digest, K, V, N, F, E>, QmdbError> {
         if limit.get() > MAX_RANGE_LIMIT {
             return Err(QmdbError::RangeLimitTooLarge {
@@ -1048,11 +1132,20 @@ where
         )
         .await?;
 
+        let budget = max_response_bytes.map(core::ResponseBudget::new);
+
         // The walk found each entry's location, so entries skip the key lookup. The entry
         // proofs and the start proof need only the session and tip, so they run together.
         let entries = core::try_join_bounded(&active, async |(key, location)| {
             let reads = self.proof_reads(&session, &tip, *location).await?;
-            Self::active_key_proof(&self.op_cfg, &tip, reads, key.as_slice(), *location)
+            Self::active_key_proof(
+                &self.op_cfg,
+                &tip,
+                reads,
+                key.as_slice(),
+                *location,
+                budget.as_ref(),
+            )
         });
         let start_proof = async {
             // A start key the walk found needs no exclusion proof. Its entry's proof checks that
@@ -1063,7 +1156,7 @@ where
             {
                 return Ok(None);
             }
-            self.key_exclusion_proof(&session, &tip, &start_key)
+            self.key_exclusion_proof(&session, &tip, &start_key, budget.as_ref())
                 .await
                 .map(Some)
         };
@@ -1139,8 +1232,9 @@ where
         op_cfg: &<ordered::Operation<F, K, E> as commonware_codec::Read>::Cfg,
         start_location: Location<F>,
         end_location_exclusive: Location<F>,
+        max_bytes: Option<usize>,
     ) -> Result<Vec<ordered::Operation<F, K, E>>, QmdbError> {
-        core::load_operation_bytes_range(session, start_location, end_location_exclusive)
+        core::load_operation_bytes_range(session, start_location, end_location_exclusive, max_bytes)
             .await?
             .into_iter()
             .enumerate()

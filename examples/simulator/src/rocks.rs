@@ -221,9 +221,9 @@ use exoware_sdk::{
 };
 use exoware_server::{
     ingest::{BudgetConfig, ByteLease, DecodeBuffers, IngestBudget, RequestLease},
-    Ingest, IngestError, Log, LogBatch, Prune, PutError, PutInput, Query, QueryExtra, QueryResult,
-    RangeScan, RangeScanBatch, RangeScanManyResult, RangeScanResult, Retention, ScanRange,
-    Sequence, StreamNotifier,
+    GetManyScan, GetManyScanBatch, GetManyScanResult, Ingest, IngestError, Log, LogBatch, Prune,
+    PutError, PutInput, Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch,
+    RangeScanManyResult, RangeScanResult, Retention, ScanRange, Sequence, StreamNotifier,
 };
 use parking_lot::Mutex;
 use regex::bytes::{Captures, Regex};
@@ -406,6 +406,7 @@ impl OwnedRocksSnapshot {
 
     /// Reads `keys` from the state family as of the snapshot. The values are in the order of
     /// `keys`.
+    #[cfg(test)]
     fn multi_get(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>, String> {
         let mut options = ReadOptions::default();
         options.set_snapshot(&self.snapshot);
@@ -638,6 +639,160 @@ impl RangeScan for RocksRangeScanCursor {
         self.state = state;
         result.map(|rows| RangeScanBatch {
             rows,
+            extra: QueryExtra::default(),
+        })
+    }
+}
+
+/// Maximum keys passed to one RocksDB `batched_multi_get_cf_opt` call per cursor pull.
+const MULTI_GET_CHUNK_KEYS: usize = 8;
+
+struct RocksGetManyState {
+    snapshot: Arc<OwnedRocksSnapshot>,
+    keys: Vec<Bytes>,
+    pos: usize,
+    /// Single overflow entry already fetched from RocksDB that did not fit in the previous
+    /// batch's byte budget. Drained first on the next pull so large values are not read twice.
+    pending: Option<(Bytes, Option<Bytes>)>,
+    /// Current per-call `multi_get` cap. Starts at 1 so the first pull probes one key before
+    /// growing toward `MULTI_GET_CHUNK_KEYS`.
+    chunk_cap: usize,
+    /// Largest entry observed so far, used to shrink chunks so large values are read one by one.
+    max_entry_bytes: usize,
+}
+
+impl RocksGetManyState {
+    const fn new(snapshot: Arc<OwnedRocksSnapshot>, keys: Vec<Bytes>) -> Self {
+        Self {
+            snapshot,
+            keys,
+            pos: 0,
+            pending: None,
+            chunk_cap: 1,
+            max_entry_bytes: 0,
+        }
+    }
+
+    const fn is_done(&self) -> bool {
+        self.pending.is_none() && self.pos >= self.keys.len()
+    }
+
+    /// Reads one batch of entries from the pinned snapshot in request order, stopping at
+    /// `max_items` or `target_bytes`. Always returns the first entry so an oversized value makes
+    /// progress. Each accepted value is copied once from RocksDB's pinned slice.
+    fn next_batch_bounded(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> Result<Vec<(Bytes, Option<Bytes>)>, String> {
+        if self.is_done() {
+            return Ok(Vec::new());
+        }
+
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        if let Some((key, value)) = self.pending.take() {
+            let entry_bytes = key
+                .len()
+                .saturating_add(value.as_deref().map_or(0, <[u8]>::len));
+            bytes = entry_bytes;
+            batch.push((key, value));
+        }
+
+        if batch.len() >= max_items.get()
+            || (!batch.is_empty() && bytes >= target_bytes)
+            || self.pos >= self.keys.len()
+        {
+            return Ok(batch);
+        }
+
+        let mut options = ReadOptions::default();
+        options.set_snapshot(&self.snapshot.snapshot);
+        let state_cf = self
+            .snapshot
+            .db
+            .cf_handle(STATE_CF)
+            .expect("state CF must exist (created on open)");
+
+        while batch.len() < max_items.get()
+            && (batch.is_empty() || bytes < target_bytes)
+            && self.pos < self.keys.len()
+        {
+            let remaining_items = (max_items.get() - batch.len()).min(self.keys.len() - self.pos);
+            let remaining_budget = target_bytes.saturating_sub(bytes);
+            let by_size = remaining_budget
+                .checked_div(self.max_entry_bytes)
+                .map_or(self.chunk_cap, |n| n.max(1));
+            let chunk_len = remaining_items.min(self.chunk_cap).min(by_size);
+            let chunk_keys = &self.keys[self.pos..self.pos + chunk_len];
+
+            let results = self
+                .snapshot
+                .db
+                .batched_multi_get_cf_opt(state_cf, chunk_keys, false, &options);
+            let mut consumed = 0usize;
+            let mut hit_target = false;
+            for (key, value) in chunk_keys.iter().zip(results) {
+                let value = value.map_err(|e| e.to_string())?;
+                let value_len = value.as_deref().map_or(0, <[u8]>::len);
+                let entry_bytes = key.len().saturating_add(value_len);
+                self.max_entry_bytes = self.max_entry_bytes.max(entry_bytes);
+                let copied = value.map(|v| Bytes::copy_from_slice(&v));
+                if !batch.is_empty() && bytes.saturating_add(entry_bytes) > target_bytes {
+                    self.pending = Some((key.clone(), copied));
+                    consumed += 1;
+                    hit_target = true;
+                    break;
+                }
+                bytes = bytes.saturating_add(entry_bytes);
+                batch.push((key.clone(), copied));
+                consumed += 1;
+            }
+            self.pos += consumed;
+            if hit_target {
+                break;
+            }
+            if bytes < target_bytes {
+                self.chunk_cap = (self.chunk_cap * 2).min(MULTI_GET_CHUNK_KEYS);
+            }
+        }
+        Ok(batch)
+    }
+}
+
+pub struct RocksGetManyCursor {
+    /// `None` once the lookup has no keys left to return.
+    state: Option<RocksGetManyState>,
+}
+
+impl RocksGetManyCursor {
+    fn new(snapshot: Arc<OwnedRocksSnapshot>, keys: Vec<Bytes>) -> Self {
+        Self {
+            state: (!keys.is_empty()).then(|| RocksGetManyState::new(snapshot, keys)),
+        }
+    }
+}
+
+impl GetManyScan for RocksGetManyCursor {
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> Result<GetManyScanBatch, String> {
+        let Some(mut scan) = self.state.take() else {
+            return Ok(GetManyScanBatch::default());
+        };
+        let (state, result) = tokio::task::spawn_blocking(move || {
+            let result = scan.next_batch_bounded(max_items, target_bytes);
+            // Drop finished or failed state here so the snapshot releases immediately and EOF
+            // needs no blocking-pool hop.
+            ((result.is_ok() && !scan.is_done()).then_some(scan), result)
+        })
+        .await
+        .map_err(|e| format!("get_many scan task failed: {e}"))?;
+        self.state = state;
+        result.map(|entries| GetManyScanBatch {
+            entries,
             extra: QueryExtra::default(),
         })
     }
@@ -2810,6 +2965,7 @@ impl Ingest for RocksStore {
 
 impl Query for RocksStore {
     type RangeScan = RocksRangeScanCursor;
+    type GetManyScan = RocksGetManyCursor;
 
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         let snapshot = OwnedRocksSnapshot::capture(self.db.clone(), &self.frontiers);
@@ -2879,13 +3035,15 @@ impl Query for RocksStore {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
-        let snapshot = OwnedRocksSnapshot::capture(self.db.clone(), &self.frontiers);
-        let values = snapshot.multi_get(&keys)?;
-        Ok(QueryResult {
-            value: keys.into_iter().zip(values).collect(),
-            sequence_number: snapshot.sequence_number,
-            extra: QueryExtra::default(),
+    ) -> Result<GetManyScanResult<Self::GetManyScan>, String> {
+        let snapshot = Arc::new(OwnedRocksSnapshot::capture(
+            self.db.clone(),
+            &self.frontiers,
+        ));
+        let sequence_number = snapshot.sequence_number;
+        Ok(GetManyScanResult {
+            scan: RocksGetManyCursor::new(snapshot, keys),
+            sequence_number,
         })
     }
 }
@@ -8037,11 +8195,23 @@ mod tests {
         let keys: Vec<Bytes> = [&b"c"[..], b"missing", b"a", b"e", b"c", b"b", b"d"]
             .map(Bytes::from_static)
             .to_vec();
-        let read = store
+        let mut read = store
             .get_many(keys.clone())
             .await
             .expect("the multi-key read must succeed");
         assert_eq!(read.sequence_number, 5);
+        let mut entries = Vec::new();
+        loop {
+            let batch = read
+                .scan
+                .next_batch(NonZeroUsize::MAX)
+                .await
+                .expect("the multi-key page must succeed");
+            if batch.entries.is_empty() {
+                break;
+            }
+            entries.extend(batch.entries);
+        }
         let expected: Vec<(Bytes, Option<Bytes>)> = keys
             .into_iter()
             .map(|key| {
@@ -8049,6 +8219,108 @@ mod tests {
                 (key, value)
             })
             .collect();
-        assert_eq!(read.value, expected);
+        assert_eq!(entries, expected);
+    }
+
+    #[tokio::test]
+    async fn get_many_state_probes_one_key_and_avoids_rereads() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+
+        // Oversized values (key 2B + value 30B = 32B > target 16B): pull 1 reads only 1 key.
+        let big_keys: Vec<Bytes> = (0..3u8).map(|i| Bytes::from(format!("b{i}"))).collect();
+        store
+            .put_batch(
+                big_keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.clone(), Bytes::from(vec![i as u8; 30])))
+                    .collect(),
+            )
+            .await
+            .expect("seed big");
+        let mut big_state = RocksGetManyState::new(
+            Arc::new(OwnedRocksSnapshot::capture(
+                store.db.clone(),
+                &store.frontiers,
+            )),
+            big_keys.clone(),
+        );
+        let first = big_state
+            .next_batch_bounded(NonZeroUsize::new(100).unwrap(), 16)
+            .expect("first big pull");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, big_keys[0]);
+        assert_eq!(big_state.pos, 1);
+        assert!(big_state.pending.is_none());
+        assert_eq!(big_state.chunk_cap, 1);
+
+        // Uniform 9B entries (key 2B + value 7B) with target 16B: overflow is stashed in pending
+        // so each key is fetched once and pos advances monotonically.
+        let med_keys: Vec<Bytes> = (0..3u8).map(|i| Bytes::from(format!("m{i}"))).collect();
+        store
+            .put_batch(
+                med_keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.clone(), Bytes::from(vec![0x10 + i as u8; 7])))
+                    .collect(),
+            )
+            .await
+            .expect("seed med");
+        let mut med_state = RocksGetManyState::new(
+            Arc::new(OwnedRocksSnapshot::capture(
+                store.db.clone(),
+                &store.frontiers,
+            )),
+            med_keys.clone(),
+        );
+        let p1 = med_state
+            .next_batch_bounded(NonZeroUsize::new(100).unwrap(), 16)
+            .expect("med pull 1");
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].0, med_keys[0]);
+        assert_eq!(med_state.pos, 2);
+        assert!(med_state.pending.is_some());
+
+        let p2 = med_state
+            .next_batch_bounded(NonZeroUsize::new(100).unwrap(), 16)
+            .expect("med pull 2");
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].0, med_keys[1]);
+        assert_eq!(med_state.pos, 3);
+        assert!(med_state.pending.is_some());
+
+        let p3 = med_state
+            .next_batch_bounded(NonZeroUsize::new(100).unwrap(), 16)
+            .expect("med pull 3");
+        assert_eq!(p3.len(), 1);
+        assert_eq!(p3[0].0, med_keys[2]);
+        assert!(med_state.is_done());
+
+        // Small entries ramp chunk_cap up to MULTI_GET_CHUNK_KEYS and return every entry in order.
+        let small_keys: Vec<Bytes> = (0..20u8).map(|i| Bytes::from(format!("s{i:02}"))).collect();
+        store
+            .put_batch(
+                small_keys
+                    .iter()
+                    .map(|k| (k.clone(), Bytes::from_static(b"v")))
+                    .collect(),
+            )
+            .await
+            .expect("seed small");
+        let mut small_state = RocksGetManyState::new(
+            Arc::new(OwnedRocksSnapshot::capture(
+                store.db.clone(),
+                &store.frontiers,
+            )),
+            small_keys.clone(),
+        );
+        let all = small_state
+            .next_batch_bounded(NonZeroUsize::new(100).unwrap(), usize::MAX)
+            .expect("small pull");
+        assert_eq!(all.len(), small_keys.len());
+        assert_eq!(small_state.chunk_cap, MULTI_GET_CHUNK_KEYS);
+        assert!(small_state.is_done());
     }
 }

@@ -1806,6 +1806,7 @@ mod tests {
 
     impl Query for Rows {
         type RangeScan = Cursor;
+        type GetManyScan = exoware_server::VecGetManyScan;
 
         async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
             let sequence_number = self.current_sequence();
@@ -1823,7 +1824,7 @@ mod tests {
         async fn get_many(
             &self,
             keys: Vec<Bytes>,
-        ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+        ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
             let sequence_number = self.current_sequence();
             self.requests
                 .lock()
@@ -1845,10 +1846,9 @@ mod tests {
                     .sum(),
                 Ordering::SeqCst,
             );
-            Ok(QueryResult {
-                value: rows,
+            Ok(exoware_server::GetManyScanResult {
+                scan: exoware_server::VecGetManyScan::new(rows, QueryExtra::new()),
                 sequence_number,
-                extra: QueryExtra::new(),
             })
         }
 

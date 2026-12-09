@@ -199,7 +199,7 @@ where
         min_sequence_number: Option<u64>,
     ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
-        self.operation_range_proof_at(resolved, start_location, max_locations)
+        self.operation_range_proof_at(resolved, start_location, max_locations, None)
             .await
     }
 
@@ -208,6 +208,7 @@ where
         resolved: ResolvedTip<F>,
         start_location: Location<F>,
         max_locations: NonZeroU32,
+        max_response_bytes: Option<usize>,
     ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = resolved.tip;
@@ -219,6 +220,7 @@ where
             start_location,
             end,
             false,
+            max_response_bytes,
             |bytes| async move {
                 let operation = core::decode_operation_at::<F, immutable::Operation<F, K, E>>(
                     bytes.as_ref(),
@@ -248,7 +250,7 @@ where
         OperationLocations::with_max_leaves(tip.as_u64(), &requested, F::MAX_LEAVES.as_u64())?;
 
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
-        self.operation_multi_proof_at(resolved, MultiProofOperations::Read(locations))
+        self.operation_multi_proof_at(resolved, MultiProofOperations::Read(locations), None)
             .await
     }
 
@@ -258,6 +260,7 @@ where
         &self,
         resolved: ResolvedTip<F>,
         operations: MultiProofOperations<'_, F>,
+        max_response_bytes: Option<usize>,
     ) -> Result<OperationMultiProof<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
         let tip = resolved.tip;
@@ -267,6 +270,7 @@ where
             tip,
             operations,
             false,
+            max_response_bytes,
             |bytes| async move {
                 let operation = core::decode_operation_at::<F, immutable::Operation<F, K, E>>(
                     bytes.as_ref(),
