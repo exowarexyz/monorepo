@@ -37,6 +37,34 @@ pub(crate) fn error_key<K: AsRef<[u8]> + ?Sized>(key: &K) -> Vec<u8> {
     key.as_ref().to_vec()
 }
 
+pub(crate) const RESPONSE_TOO_LARGE_ERROR_DOMAIN: &str = "qmdb";
+pub(crate) const RESPONSE_TOO_LARGE_ERROR_REASON: &str = "RESPONSE_TOO_LARGE";
+
+pub(crate) fn response_too_large_connect_error(bytes: usize, max_bytes: usize) -> ConnectError {
+    use exoware_sdk::proto::{google::rpc::ErrorInfo, with_error_info_detail};
+
+    with_error_info_detail(
+        ConnectError::invalid_argument(format!(
+            "qmdb response exceeds byte limit ({bytes} > {max_bytes})"
+        )),
+        ErrorInfo {
+            reason: RESPONSE_TOO_LARGE_ERROR_REASON.to_string(),
+            domain: RESPONSE_TOO_LARGE_ERROR_DOMAIN.to_string(),
+            metadata: [
+                ("bytes".to_string(), bytes.to_string()),
+                ("max_bytes".to_string(), max_bytes.to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn response_too_large(bytes: usize, max: usize) -> QmdbError {
+    ClientError::Rpc(Box::new(response_too_large_connect_error(bytes, max))).into()
+}
+
 /// Which proof shape failed verification. Carried on
 /// [`QmdbError::ProofVerification`] so callers and tests can discriminate
 /// without string matching on the error message.

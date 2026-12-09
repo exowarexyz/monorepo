@@ -1,7 +1,7 @@
 //! `qmdb.v1.OperationLogService`: historical operation ranges, multi-location
 //! operation proofs, and proof-carrying subscriptions.
 
-use super::{encode, qmdb_error_to_connect};
+use super::{encode, qmdb_error_to_connect, MAX_CONNECTRPC_BODY_BYTES};
 use crate::{
     adapter::subscription as sub,
     proof::{MultiProofOperations, OperationRangeCheckpoint, RawBatchMultiProof},
@@ -61,12 +61,14 @@ pub(crate) trait OperationLogReader: Send + Sync + 'static {
         watermark: PublishedWatermark<Self::Family>,
         start_location: Location<Self::Family>,
         max_locations: u32,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<OperationRangeCheckpoint<Self::Digest, Self::Family>, QmdbError>>
            + Send;
     fn multi_proof_at(
         &self,
         watermark: PublishedWatermark<Self::Family>,
         operations: MultiProofOperations<'_, Self::Family>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<RawBatchMultiProof<Self::Digest, Self::Family>, QmdbError>> + Send;
 }
 
@@ -74,6 +76,7 @@ pub(crate) trait OperationLogReader: Send + Sync + 'static {
 pub(crate) struct OperationLogServer<R: OperationLogReader> {
     reader: Arc<R>,
     raw_store: PrefixedStoreClient,
+    max_response_bytes: usize,
 }
 
 impl<R: OperationLogReader> Clone for OperationLogServer<R> {
@@ -81,13 +84,24 @@ impl<R: OperationLogReader> Clone for OperationLogServer<R> {
         Self {
             reader: self.reader.clone(),
             raw_store: self.raw_store.clone(),
+            max_response_bytes: self.max_response_bytes,
         }
     }
 }
 
 impl<R: OperationLogReader> OperationLogServer<R> {
     pub(crate) const fn new(reader: Arc<R>, raw_store: PrefixedStoreClient) -> Self {
-        Self { reader, raw_store }
+        Self {
+            reader,
+            raw_store,
+            max_response_bytes: MAX_CONNECTRPC_BODY_BYTES,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
     }
 }
 
@@ -373,7 +387,11 @@ impl<R: OperationLogReader> Stream for BatchSubscribeStream<R> {
                 let reader = this.reader.clone();
                 let fut = async move {
                     let proof = reader
-                        .multi_proof_at(batch.watermark, MultiProofOperations::Given(batch.matched))
+                        .multi_proof_at(
+                            batch.watermark,
+                            MultiProofOperations::Given(batch.matched),
+                            None,
+                        )
                         .await
                         .map_err(qmdb_error_to_connect)?;
                     Ok(encode::subscribe_response(batch.batch_sequence, &proof))
@@ -419,6 +437,7 @@ impl<R: OperationLogReader> OperationLogService for OperationLogServer<R> {
     ) -> impl Future<Output = connectrpc::ServiceResult<PreEncoded<GetOperationRangeResponse>>> + Send
     {
         let reader = self.reader.clone();
+        let max_response_bytes = self.max_response_bytes;
         async move {
             let watermark = reader
                 .resolve_watermark(Location::new(request.tip), request.min_sequence_number)
@@ -429,10 +448,14 @@ impl<R: OperationLogReader> OperationLogService for OperationLogServer<R> {
                     watermark,
                     Location::new(request.start_location),
                     request.max_locations,
+                    Some(max_response_bytes),
                 )
                 .await
                 .map_err(qmdb_error_to_connect)?;
-            connectrpc::Response::ok(encode::get_operation_range_response(&proof))
+            connectrpc::Response::ok(encode::get_operation_range_response(
+                &proof,
+                max_response_bytes,
+            )?)
         }
     }
 
@@ -443,6 +466,7 @@ impl<R: OperationLogReader> OperationLogService for OperationLogServer<R> {
     ) -> impl Future<Output = connectrpc::ServiceResult<PreEncoded<GetOperationsResponse>>> + Send
     {
         let reader = self.reader.clone();
+        let max_response_bytes = self.max_response_bytes;
         async move {
             let requested = request.locations.iter().copied().collect::<Vec<u64>>();
             validate_operations_request(request.tip, &requested).map_err(qmdb_error_to_connect)?;
@@ -455,10 +479,14 @@ impl<R: OperationLogReader> OperationLogService for OperationLogServer<R> {
                 .map(Location::new)
                 .collect::<Vec<Location<R::Family>>>();
             let proof = reader
-                .multi_proof_at(watermark, MultiProofOperations::Read(&locations))
+                .multi_proof_at(
+                    watermark,
+                    MultiProofOperations::Read(&locations),
+                    Some(max_response_bytes),
+                )
                 .await
                 .map_err(qmdb_error_to_connect)?;
-            connectrpc::Response::ok(encode::get_operations_response(&proof))
+            connectrpc::Response::ok(encode::get_operations_response(&proof, max_response_bytes)?)
         }
     }
 
@@ -777,6 +805,7 @@ mod authenticated_upload_subscription_tests {
             _watermark: PublishedWatermark<F>,
             _start_location: Location<F>,
             _max_locations: u32,
+            _max_response_bytes: Option<usize>,
         ) -> Result<OperationRangeCheckpoint<Digest, F>, QmdbError> {
             unreachable!("ingestion does not build range proofs")
         }
@@ -785,6 +814,7 @@ mod authenticated_upload_subscription_tests {
             &self,
             _watermark: PublishedWatermark<F>,
             _operations: MultiProofOperations<'_, F>,
+            _max_response_bytes: Option<usize>,
         ) -> Result<RawBatchMultiProof<Digest, F>, QmdbError> {
             unreachable!("ingestion does not build proofs")
         }

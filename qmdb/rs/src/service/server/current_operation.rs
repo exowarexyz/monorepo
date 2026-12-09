@@ -1,6 +1,6 @@
 //! `qmdb.v1.CurrentOperationService`: current-state operation ranges.
 
-use super::{encode, qmdb_error_to_connect};
+use super::{encode, qmdb_error_to_connect, MAX_CONNECTRPC_BODY_BYTES};
 use crate::{
     proof::CurrentOperationRangeProofResult,
     service::proto::qmdb::v1::{
@@ -25,6 +25,7 @@ pub(crate) trait CurrentOperationReader<const N: usize>: Send + Sync + 'static {
         start_location: Location<Self::Family>,
         max_locations: u32,
         min_sequence_number: Option<u64>,
+        max_response_bytes: Option<usize>,
     ) -> impl Future<
         Output = Result<
             CurrentOperationRangeProofResult<Self::Digest, Self::Operation, N, Self::Family>,
@@ -36,19 +37,30 @@ pub(crate) trait CurrentOperationReader<const N: usize>: Send + Sync + 'static {
 /// `CurrentOperationService` handler over any [`CurrentOperationReader`].
 pub(crate) struct CurrentOperationServer<R: CurrentOperationReader<N>, const N: usize> {
     reader: Arc<R>,
+    max_response_bytes: usize,
 }
 
 impl<R: CurrentOperationReader<N>, const N: usize> Clone for CurrentOperationServer<R, N> {
     fn clone(&self) -> Self {
         Self {
             reader: self.reader.clone(),
+            max_response_bytes: self.max_response_bytes,
         }
     }
 }
 
 impl<R: CurrentOperationReader<N>, const N: usize> CurrentOperationServer<R, N> {
     pub(crate) const fn new(reader: Arc<R>) -> Self {
-        Self { reader }
+        Self {
+            reader,
+            max_response_bytes: MAX_CONNECTRPC_BODY_BYTES,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
     }
 }
 
@@ -64,6 +76,7 @@ where
     ) -> impl Future<Output = connectrpc::ServiceResult<PreEncoded<GetCurrentOperationRangeResponse>>>
            + Send {
         let reader = self.reader.clone();
+        let max_response_bytes = self.max_response_bytes;
         async move {
             let proof = reader
                 .current_operation_range(
@@ -71,10 +84,14 @@ where
                     Location::new(request.start_location),
                     request.max_locations,
                     request.min_sequence_number,
+                    Some(max_response_bytes),
                 )
                 .await
                 .map_err(qmdb_error_to_connect)?;
-            connectrpc::Response::ok(encode::get_current_operation_range_response(&proof))
+            connectrpc::Response::ok(encode::get_current_operation_range_response(
+                &proof,
+                max_response_bytes,
+            )?)
         }
     }
 }

@@ -195,7 +195,7 @@ where
         min_sequence_number: Option<u64>,
     ) -> Result<OperationRangeCheckpoint<H::Digest, F>, QmdbError> {
         let watermark = self.resolve_watermark(tip, min_sequence_number).await?;
-        self.operation_range_checkpoint_at(watermark, start_location, max_locations)
+        self.operation_range_checkpoint_at(watermark, start_location, max_locations, None)
             .await
     }
 
@@ -204,6 +204,7 @@ where
         watermark: PublishedWatermark<F>,
         start_location: Location<F>,
         max_locations: u32,
+        max_response_bytes: Option<usize>,
     ) -> Result<OperationRangeCheckpoint<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
         let watermark = watermark.location;
@@ -215,6 +216,7 @@ where
             start_location,
             end,
             false,
+            max_response_bytes,
             |bytes| async move {
                 let operation = core::decode_operation_at::<F, immutable::Operation<F, K, E>>(
                     bytes.as_ref(),
@@ -234,6 +236,7 @@ where
         &self,
         watermark: PublishedWatermark<F>,
         operations: MultiProofOperations<'_, F>,
+        max_response_bytes: Option<usize>,
     ) -> Result<RawBatchMultiProof<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(watermark.sequence_number));
         let watermark = watermark.location;
@@ -243,6 +246,7 @@ where
             watermark,
             operations,
             false,
+            max_response_bytes,
             |bytes| async move {
                 let operation = core::decode_operation_at::<F, immutable::Operation<F, K, E>>(
                     bytes.as_ref(),
