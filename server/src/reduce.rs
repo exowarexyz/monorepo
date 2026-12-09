@@ -44,12 +44,13 @@ use exoware_sdk::{
         KvFieldKind, KvFieldRef, KvPredicate, KvReducedValue,
     },
     proto::to_proto_reduced_value,
-    RangeReduceOp, RangeReduceRequest,
+    RangeReduceOp, RangeReduceParams,
 };
 use futures::StreamExt;
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
+    num::NonZeroUsize,
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
 };
@@ -103,8 +104,8 @@ struct ExtractedReductionRow {
 }
 
 #[derive(Debug)]
-struct ReducePlan {
-    request: Arc<RangeReduceRequest>,
+pub(crate) struct ReducePlan {
+    params: Arc<RangeReduceParams>,
     needs_value: bool,
     fields: Vec<KvFieldRef>,
     field_copies: Vec<usize>,
@@ -124,17 +125,17 @@ pub(crate) enum ResultKind {
 }
 
 impl ReducePlan {
-    fn new(request: Arc<RangeReduceRequest>, context: &TaskContext) -> Result<Self, RangeError> {
-        validate_reduce_request(&request)?;
+    fn new(params: Arc<RangeReduceParams>, context: &TaskContext) -> Result<Self, RangeError> {
+        validate_reduce_params(&params)?;
         let mut fields = Vec::new();
         let mut columns = HashMap::new();
-        let group_exprs = request
+        let group_exprs = params
             .group_by
             .iter()
             .map(|expr| lower_expr(expr, &mut fields, &mut columns))
             .collect::<Vec<_>>();
         let count_all_expr = KvExpr::Literal(KvReducedValue::Boolean(true));
-        let arguments = request
+        let arguments = params
             .reducers
             .iter()
             .map(|reducer| {
@@ -148,11 +149,11 @@ impl ReducePlan {
         // Native columns share the input array; only computed expressions
         // need an additional materialization allowance.
         let mut field_copies = vec![0; fields.len()];
-        let literal_bytes = request
+        let literal_bytes = params
             .group_by
             .iter()
             .chain(
-                request
+                params
                     .reducers
                     .iter()
                     .map(|reducer| reducer.expr.as_ref().unwrap_or(&count_all_expr)),
@@ -163,8 +164,8 @@ impl ReducePlan {
         let needs_value = fields
             .iter()
             .any(|field| matches!(field, KvFieldRef::Value { .. }))
-            || request.filter.as_ref().is_some_and(predicate_needs_value)
-            || request
+            || params.filter.as_ref().is_some_and(predicate_needs_value)
+            || params
                 .reducers
                 .iter()
                 .any(|reducer| reducer.filter.as_ref().is_some_and(predicate_needs_value));
@@ -182,7 +183,7 @@ impl ReducePlan {
             })
             .collect::<Vec<_>>();
         let mut filter_predicates = Vec::new();
-        let filters = request
+        let filters = params
             .reducers
             .iter()
             .map(|reducer| {
@@ -250,16 +251,16 @@ impl ReducePlan {
         let groups = PhysicalGroupBy::new_single(
             group_exprs
                 .into_iter()
-                .zip(&request.group_by)
+                .zip(&params.group_by)
                 .enumerate()
                 .map(|(index, (expr, original))| {
                     Ok((compile(expr, Some(original))?, format!("group_{index}")))
                 })
                 .collect::<DfResult<Vec<_>>>()?,
         );
-        let mut result_kinds = Vec::with_capacity(request.reducers.len());
-        let mut aggregates = Vec::with_capacity(request.reducers.len());
-        for (index, (reducer, expr)) in request.reducers.iter().zip(arguments).enumerate() {
+        let mut result_kinds = Vec::with_capacity(params.reducers.len());
+        let mut aggregates = Vec::with_capacity(params.reducers.len());
+        for (index, (reducer, expr)) in params.reducers.iter().zip(arguments).enumerate() {
             result_kinds.push(match reducer.op {
                 RangeReduceOp::CountAll | RangeReduceOp::CountField => ResultKind::Count,
                 _ => ResultKind::Value,
@@ -275,7 +276,7 @@ impl ReducePlan {
             ));
         }
         Ok(Self {
-            request,
+            params,
             needs_value,
             fields,
             field_copies,
@@ -289,6 +290,16 @@ impl ReducePlan {
         })
     }
 
+    /// How many group-by expressions the params have. Zero for a scalar reduction.
+    pub(crate) fn group_count(&self) -> usize {
+        self.params.group_by.len()
+    }
+
+    /// The kind of each reducer's result, for decoding output batches.
+    pub(crate) fn result_kinds(&self) -> &[ResultKind] {
+        &self.result_kinds
+    }
+
     fn physical_plan(&self, source: Arc<dyn ExecutionPlan>) -> DfResult<AggregateExec> {
         AggregateExec::try_new(
             AggregateMode::Single,
@@ -298,26 +309,6 @@ impl ReducePlan {
             source,
             self.schema.clone(),
         )
-    }
-
-    fn execute(
-        &self,
-        source: Arc<dyn ExecutionPlan>,
-        context: Arc<TaskContext>,
-    ) -> DfResult<SendableRecordBatchStream> {
-        let stream = self.physical_plan(source)?.execute(0, context)?;
-        let schema = stream.schema();
-
-        // Native temporal kernels can panic on extreme timestamps. Terminate the
-        // request after a panic so operator state is never polled again.
-        let stream = AssertUnwindSafe(stream).catch_unwind().map(|result| {
-            result.unwrap_or_else(|_| {
-                Err(DataFusionError::Internal(
-                    "native Reduce execution panicked".into(),
-                ))
-            })
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 
     fn extracted_batch(&self, rows: Vec<ExtractedReductionRow>) -> DfResult<RecordBatch> {
@@ -381,6 +372,30 @@ fn match_function(op: RangeReduceOp) -> Arc<AggregateUDF> {
     }
 }
 
+/// How a reduction reads its cursor.
+#[derive(Clone)]
+pub(crate) enum Input {
+    /// A Reduce. Its pages have no byte target, and the `extra` of the last page read is kept
+    /// here for the response frames.
+    Reduce(Arc<Mutex<QueryExtra>>),
+    /// One of this many ReduceMany reductions that can run at once. Each pulls pages against
+    /// its input budget (see [`input_batch_bytes`]). Pages cut by bytes can batch a range's
+    /// rows differently than a Reduce would, which can change the last digits of a float sum.
+    ReduceMany(usize),
+}
+
+/// The byte target of one reduction's input batches, of which `share` reductions can be in
+/// memory at once. Input stays outside the memory pool. A bounded pool gives an eighth of
+/// itself to input, split among the reductions. The target never passes
+/// [`REDUCE_BATCH_BYTES`], so with a large or unbounded pool every reduction gets that much,
+/// as one Reduce does.
+fn input_batch_bytes(limit: MemoryLimit, share: usize) -> usize {
+    match limit {
+        MemoryLimit::Finite(limit) => (limit / 8 / share.max(1)).clamp(1, REDUCE_BATCH_BYTES),
+        _ => REDUCE_BATCH_BYTES,
+    }
+}
+
 pub(crate) struct ReduceExecution {
     pub(crate) batches: SendableRecordBatchStream,
     pub(crate) extra: Arc<Mutex<QueryExtra>>,
@@ -389,14 +404,91 @@ pub(crate) struct ReduceExecution {
     pub(crate) result_kinds: Vec<ResultKind>,
 }
 
+/// Compile reduce params into a plan that can run over any number of cursors.
+pub(crate) fn plan_reduce(
+    params: RangeReduceParams,
+    context: &TaskContext,
+) -> Result<Arc<ReducePlan>, RangeError> {
+    Ok(Arc::new(ReducePlan::new(Arc::new(params), context)?))
+}
+
+/// Reduce one partition of `aggregate`'s input.
+fn run_partition(
+    aggregate: &AggregateExec,
+    partition: usize,
+    context: Arc<TaskContext>,
+) -> DfResult<SendableRecordBatchStream> {
+    let stream = aggregate.execute(partition, context)?;
+    let schema = stream.schema();
+
+    // Native temporal kernels can panic on extreme timestamps. Terminate the
+    // request after a panic so operator state is never polled again.
+    let stream = AssertUnwindSafe(stream).catch_unwind().map(|result| {
+        result.unwrap_or_else(|_| {
+            Err(DataFusionError::Internal(
+                "native Reduce execution panicked".into(),
+            ))
+        })
+    });
+    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+}
+
+/// One plan's reductions over several cursors. The cursors are the partitions of one
+/// physical plan, so the plan is built once, not once per cursor. For a small range,
+/// building it costs about as much as reducing the range.
+pub(crate) struct Reductions {
+    /// What every cursor is reduced with.
+    plan: Arc<ReducePlan>,
+    /// Aggregates one partition at a time. Partition `i` reads the cursor given `i`th.
+    aggregate: AggregateExec,
+}
+
+impl Reductions {
+    /// Reductions of `plan` over each of `scans`, which read their cursors as `input` says.
+    pub(crate) fn new<S: RangeScan + 'static>(
+        plan: Arc<ReducePlan>,
+        scans: Vec<S>,
+        input: &Input,
+    ) -> Result<Self, RangeError> {
+        let partitions = scans
+            .into_iter()
+            .map(|scan| -> Arc<dyn PartitionStream> {
+                Arc::new(ReducePartition {
+                    scan: Mutex::new(Some(scan)),
+                    plan: plan.clone(),
+                    input: input.clone(),
+                })
+            })
+            .collect();
+        let source =
+            StreamingTableExec::try_new(plan.schema.clone(), partitions, None, [], false, None)?;
+        let aggregate = plan.physical_plan(Arc::new(source))?;
+        Ok(Self { plan, aggregate })
+    }
+
+    /// The plan every cursor is reduced with.
+    pub(crate) const fn plan(&self) -> &Arc<ReducePlan> {
+        &self.plan
+    }
+
+    /// Start reducing the cursor given `partition`th. Each one can be reduced once.
+    pub(crate) fn run(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream, RangeError> {
+        Ok(run_partition(&self.aggregate, partition, context)?)
+    }
+}
+
 pub(crate) async fn execute_reduce<Q: Query>(
     query: Arc<Q>,
     start: Key,
     end: Key,
-    request: RangeReduceRequest,
+    params: RangeReduceParams,
     context: Arc<TaskContext>,
 ) -> Result<ReduceExecution, RangeError> {
-    let plan = Arc::new(ReducePlan::new(Arc::new(request), &context)?);
+    let plan = plan_reduce(params, &context)?;
     let RangeScanResult {
         scan,
         sequence_number,
@@ -405,44 +497,34 @@ pub(crate) async fn execute_reduce<Q: Query>(
         .await
         .map_err(RangeError::Backend)?;
     let extra = Arc::new(Mutex::new(QueryExtra::new()));
-    let partition = ReducePartition {
-        scan: Mutex::new(Some(scan)),
-        plan: plan.clone(),
-        extra: extra.clone(),
-    };
-    let source = StreamingTableExec::try_new(
-        plan.schema.clone(),
-        vec![Arc::new(partition)],
-        None,
-        [],
-        false,
-        None,
-    )?;
-    let batches = plan.execute(Arc::new(source), context)?;
+    let batches = Reductions::new(plan.clone(), vec![scan], &Input::Reduce(extra.clone()))?
+        .run(0, context)?;
     Ok(ReduceExecution {
         batches,
         extra,
         sequence_number,
-        group_count: plan.request.group_by.len(),
+        group_count: plan.group_count(),
         result_kinds: plan.result_kinds.clone(),
     })
 }
 
-struct ReducePartition<S: RangeScan> {
+struct ReducePartition<S> {
     scan: Mutex<Option<S>>,
     plan: Arc<ReducePlan>,
-    extra: Arc<Mutex<QueryExtra>>,
+    /// How the reduction reads `scan`.
+    input: Input,
 }
 
-impl<S: RangeScan> fmt::Debug for ReducePartition<S> {
+impl<S> fmt::Debug for ReducePartition<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReducePartition").finish_non_exhaustive()
     }
 }
 
-struct InputState<S: RangeScan> {
+struct InputState<S> {
     plan: Arc<ReducePlan>,
-    extra: Arc<Mutex<QueryExtra>>,
+    /// How the reduction reads `scan`.
+    input: Input,
     scan: S,
     pending: VecDeque<(Key, Bytes)>,
     extracted: Option<ExtractedReductionRow>,
@@ -455,9 +537,13 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
     }
 
     fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let share = match self.input {
+            Input::Reduce(_) => 1,
+            Input::ReduceMany(share) => share,
+        };
         let state = InputState {
             plan: self.plan.clone(),
-            extra: self.extra.clone(),
+            input: self.input.clone(),
             scan: self
                 .scan
                 .lock()
@@ -466,26 +552,37 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
                 .expect("partition executes once"),
             pending: VecDeque::new(),
             extracted: None,
-            batch_bytes: match context.memory_pool().memory_limit() {
-                MemoryLimit::Finite(limit) => (limit / 8).clamp(1, REDUCE_BATCH_BYTES),
-                MemoryLimit::Infinite => REDUCE_BATCH_BYTES,
-                _ => REDUCE_BATCH_BYTES,
-            },
+            batch_bytes: input_batch_bytes(context.memory_pool().memory_limit(), share),
         };
         let stream = futures::stream::try_unfold(state, |mut state| async move {
             if state.pending.is_empty() && state.extracted.is_none() {
-                let batch = state
-                    .scan
-                    .next_batch(REDUCE_BATCH_ROWS)
-                    .await
-                    .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
-                if !batch.extra.is_empty() || !batch.rows.is_empty() {
-                    *state.extra.lock().unwrap() = batch.extra;
+                let batch = match &state.input {
+                    Input::Reduce(_) => {
+                        state
+                            .scan
+                            .next_batch(const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() })
+                            .await
+                    }
+                    Input::ReduceMany(_) => {
+                        state
+                            .scan
+                            .next_batch_bounded(
+                                const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() },
+                                state.batch_bytes,
+                            )
+                            .await
+                    }
+                }
+                .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
+                if let Input::Reduce(extra) = &state.input {
+                    if !batch.extra.is_empty() || !batch.rows.is_empty() {
+                        *extra.lock().unwrap() = batch.extra;
+                    }
                 }
                 if batch.rows.is_empty() {
                     return Ok(None);
                 }
-                state.pending.extend(batch.rows);
+                state.pending = batch.rows.into();
             }
             // Input batches remain transient so their reservation cannot prevent the aggregate from spilling
             let mut rows = Vec::new();
@@ -863,13 +960,13 @@ fn scalar_to_reduced(value: ScalarValue) -> DfResult<Option<KvReducedValue>> {
     }))
 }
 
-fn validate_reduce_request(request: &RangeReduceRequest) -> Result<(), RangeError> {
-    if request.reducers.is_empty() && request.group_by.is_empty() {
+fn validate_reduce_params(params: &RangeReduceParams) -> Result<(), RangeError> {
+    if params.reducers.is_empty() && params.group_by.is_empty() {
         return Err(RangeError::Reduce(
             "range reduction request requires at least one reducer or group-by field".to_string(),
         ));
     }
-    for reducer in &request.reducers {
+    for reducer in &params.reducers {
         match reducer.op {
             RangeReduceOp::CountAll => {
                 if reducer.expr.is_some() {
@@ -898,7 +995,7 @@ fn extract_reduce_row(
     value: &Bytes,
     plan: &ReducePlan,
 ) -> Result<Option<ExtractedReductionRow>, RangeError> {
-    let request = &plan.request;
+    let params = &plan.params;
     let decoded = if plan.needs_value {
         Some(
             decode_stored_row(value.as_ref())
@@ -909,7 +1006,7 @@ fn extract_reduce_row(
     };
     let archived = decoded.as_ref();
 
-    if let Some(filter) = &request.filter {
+    if let Some(filter) = &params.filter {
         if !eval_predicate(key, archived, filter).map_err(RangeError::Reduce)? {
             return Ok(None);
         }
@@ -942,7 +1039,7 @@ mod tests {
             KvExpr, KvFieldKind, KvFieldRef, KvPredicate, KvPredicateCheck, KvPredicateConstraint,
             KvReducedValue, StoredRow, StoredValue,
         },
-        RangeReduceGroup, RangeReduceOp, RangeReduceRequest, RangeReduceResponse, RangeReducerSpec,
+        RangeReduceGroup, RangeReduceOp, RangeReduceParams, RangeReduceResponse, RangeReducerSpec,
     };
     use futures::{StreamExt, TryStreamExt};
 
@@ -1001,8 +1098,8 @@ mod tests {
         })
     }
 
-    fn scalar_request(reducers: Vec<RangeReducerSpec>) -> RangeReduceRequest {
-        RangeReduceRequest {
+    fn scalar_params(reducers: Vec<RangeReducerSpec>) -> RangeReduceParams {
+        RangeReduceParams {
             reducers,
             group_by: Vec::new(),
             filter: None,
@@ -1039,10 +1136,10 @@ mod tests {
 
     fn reduce(
         rows: &[(Key, Bytes)],
-        request: &RangeReduceRequest,
+        params: &RangeReduceParams,
     ) -> Result<RangeReduceResponse, RangeError> {
         futures::executor::block_on(async {
-            let plan = ReducePlan::new(Arc::new(request.clone()), &TaskContext::default())?;
+            let plan = ReducePlan::new(Arc::new(params.clone()), &TaskContext::default())?;
             let batches = rows
                 .chunks(REDUCE_BATCH_ROWS)
                 .map(|rows| plan.batch(rows))
@@ -1059,12 +1156,16 @@ mod tests {
                 false,
                 None,
             )?;
-            let stream = plan.execute(Arc::new(source), Arc::new(TaskContext::default()))?;
+            let stream = run_partition(
+                &plan.physical_plan(Arc::new(source))?,
+                0,
+                Arc::new(TaskContext::default()),
+            )?;
             let schema = stream.schema();
             let batches = stream.try_collect::<Vec<_>>().await?;
             let mut batch = concat_batches(&schema, &batches).map_err(DataFusionError::from)?;
-            if !request.group_by.is_empty() {
-                let columns = batch.columns()[..request.group_by.len()]
+            if !params.group_by.is_empty() {
+                let columns = batch.columns()[..params.group_by.len()]
                     .iter()
                     .map(|values| SortColumn {
                         values: values.clone(),
@@ -1079,8 +1180,8 @@ mod tests {
                 groups: Vec::new(),
             };
             for row in 0..batch.num_rows() {
-                let group = decode_group(&batch, row, request.group_by.len(), &plan.result_kinds)?;
-                if request.group_by.is_empty() {
+                let group = decode_group(&batch, row, params.group_by.len(), &plan.result_kinds)?;
+                if params.group_by.is_empty() {
                     response.results = group.results;
                 } else {
                     response.groups.push(group);
@@ -1091,26 +1192,55 @@ mod tests {
     }
 
     #[test]
+    fn excessive_stored_list_nesting_returns_an_error() {
+        use commonware_codec::Write as _;
+
+        // One stored field nests 100,000 single-element lists around an Int64.
+        let mut bytes = Vec::new();
+        1usize.write(&mut bytes);
+        true.write(&mut bytes);
+        for _ in 0..100_000 {
+            6u8.write(&mut bytes);
+            1usize.write(&mut bytes);
+        }
+        StoredValue::Int64(7).write(&mut bytes);
+        let rows = [(Key::from(b"a".to_vec()), Bytes::from(bytes))];
+        let params = scalar_params(vec![reducer(
+            RangeReduceOp::SumField,
+            Some(int64_value_field(0)),
+        )]);
+        let error = reduce(&rows, &params).expect_err("excessive list nesting");
+        assert!(
+            matches!(error, RangeError::Reduce(message) if message.contains("list nesting exceeds limit"))
+        );
+
+        // The same reducer still sums a well-formed row.
+        let rows = [make_row(b"b", vec![Some(StoredValue::Int64(7))])];
+        let result = reduce(&rows, &params).expect("a well-formed row must reduce");
+        assert_eq!(result.results[0].value, result_i64(7));
+    }
+
+    #[test]
     fn malformed_rows_and_expression_errors_fail_instead_of_skipping_rows() {
         let sum = reducer(RangeReduceOp::SumField, Some(int64_value_field(0)));
-        let request = scalar_request(vec![reducer(RangeReduceOp::CountAll, None), sum]);
+        let params = scalar_params(vec![reducer(RangeReduceOp::CountAll, None), sum]);
         let malformed = [(Key::from(b"a".to_vec()), Bytes::from_static(b"invalid row"))];
-        assert!(reduce(&malformed, &request).is_err());
+        assert!(reduce(&malformed, &params).is_err());
         let rows = [make_row(b"a", vec![Some(StoredValue::Int64(7))])];
         let divide_zero = KvExpr::Div(
             Box::new(int64_value_field(0)),
             Box::new(KvExpr::Literal(KvReducedValue::Int64(0))),
         );
-        let mut request = scalar_request(vec![
+        let mut params = scalar_params(vec![
             reducer(RangeReduceOp::CountAll, None),
             reducer(RangeReduceOp::SumField, Some(divide_zero.clone())),
         ]);
-        assert!(reduce(&rows, &request).is_err());
-        request.reducers.truncate(1);
-        request.group_by = vec![divide_zero];
-        assert!(reduce(&rows, &request).is_err());
-        request.group_by.clear();
-        request.filter = Some(KvPredicate {
+        assert!(reduce(&rows, &params).is_err());
+        params.reducers.truncate(1);
+        params.group_by = vec![divide_zero];
+        assert!(reduce(&rows, &params).is_err());
+        params.group_by.clear();
+        params.filter = Some(KvPredicate {
             checks: vec![KvPredicateCheck {
                 field: KvFieldRef::Value {
                     index: 2,
@@ -1121,7 +1251,7 @@ mod tests {
             }],
             contradiction: false,
         });
-        assert!(reduce(&rows, &request).is_err());
+        assert!(reduce(&rows, &params).is_err());
     }
 
     #[test]
@@ -1130,7 +1260,7 @@ mod tests {
             make_row(b"a", vec![Some(StoredValue::Int64(i64::MAX))]),
             make_row(b"b", vec![Some(StoredValue::Int64(2))]),
         ];
-        let request = scalar_request(vec![
+        let params = scalar_params(vec![
             reducer(RangeReduceOp::CountAll, None),
             reducer(RangeReduceOp::SumField, Some(int64_value_field(0))),
             reducer(
@@ -1141,7 +1271,7 @@ mod tests {
                 )),
             ),
         ]);
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results[0].value, result_u64(2));
         assert_eq!(response.results[1].value, result_i64(i64::MIN + 1));
         assert_eq!(response.results[2].value, result_i64(i64::MIN + 3));
@@ -1303,15 +1433,15 @@ mod tests {
             ),
         ])
         .unwrap();
-        let request = scalar_request(
+        let params = scalar_params(
             cases
                 .iter()
                 .map(|(expr, _)| reducer(RangeReduceOp::MinField, Some(expr.clone())))
                 .collect(),
         );
-        let plan = ReducePlan::new(Arc::new(request.clone()), &TaskContext::default()).unwrap();
+        let plan = ReducePlan::new(Arc::new(params.clone()), &TaskContext::default()).unwrap();
         assert_eq!(plan.fields.len(), 7);
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         let context = SessionContext::new();
         let schema = DFSchema::try_from(input.schema().as_ref().clone()).unwrap();
         for (index, (_, expr)) in cases.into_iter().enumerate() {
@@ -1374,7 +1504,7 @@ mod tests {
         for (expr, expected) in cases {
             let response = reduce(
                 &[(Key::default(), Bytes::from_static(b"invalid row"))],
-                &scalar_request(vec![reducer(RangeReduceOp::MinField, Some(expr))]),
+                &scalar_params(vec![reducer(RangeReduceOp::MinField, Some(expr))]),
             )
             .unwrap();
             assert_eq!(response.results[0].value, expected);
@@ -1398,7 +1528,7 @@ mod tests {
                 );
                 let response = reduce(
                     &rows,
-                    &scalar_request(vec![reducer(RangeReduceOp::SumField, Some(expr))]),
+                    &scalar_params(vec![reducer(RangeReduceOp::SumField, Some(expr))]),
                 )
                 .unwrap();
                 let Some(KvReducedValue::Float64(actual)) = response.results[0].value else {
@@ -1423,7 +1553,7 @@ mod tests {
                 Box::new(int64_value_field(2)),
             )),
         );
-        let request = scalar_request(vec![reducer(RangeReduceOp::SumField, Some(expr))]);
+        let params = scalar_params(vec![reducer(RangeReduceOp::SumField, Some(expr))]);
         for values in [
             vec![None],
             vec![
@@ -1432,7 +1562,7 @@ mod tests {
                 Some(StoredValue::Int64(0)),
             ],
         ] {
-            assert!(reduce(&[make_row(b"a", values)], &request).is_err());
+            assert!(reduce(&[make_row(b"a", values)], &params).is_err());
         }
     }
 
@@ -1443,7 +1573,7 @@ mod tests {
             kind: KvFieldKind::Int64,
         });
         let expr = KvExpr::Add(Box::new(field.clone()), Box::new(field));
-        let request = RangeReduceRequest {
+        let params = RangeReduceParams {
             group_by: vec![expr.clone()],
             reducers: vec![
                 reducer(RangeReduceOp::SumField, Some(expr.clone())),
@@ -1455,13 +1585,13 @@ mod tests {
             ],
             filter: None,
         };
-        let plan = ReducePlan::new(Arc::new(request.clone()), &TaskContext::default()).unwrap();
+        let plan = ReducePlan::new(Arc::new(params.clone()), &TaskContext::default()).unwrap();
         assert_eq!(plan.fields.len(), 1);
         assert!(!plan.needs_value);
         let key = ((3_i64 as u64) ^ (1 << 63)).to_be_bytes().to_vec();
         let response = reduce(
             &[(Key::from(key), Bytes::from_static(b"not a stored row"))],
-            &request,
+            &params,
         )
         .unwrap();
         assert_eq!(response.groups[0].group_values, vec![result_i64(6)]);
@@ -1488,7 +1618,7 @@ mod tests {
             )
             .unwrap();
         let expected = std::panic::catch_unwind(AssertUnwindSafe(|| native.evaluate(&input)));
-        let request = scalar_request(vec![reducer(
+        let params = scalar_params(vec![reducer(
             RangeReduceOp::MinField,
             Some(KvExpr::DateTruncDay(Box::new(KvExpr::Field(
                 KvFieldRef::Value {
@@ -1499,7 +1629,7 @@ mod tests {
             )))),
         )]);
         let context = Arc::new(TaskContext::default());
-        let plan = ReducePlan::new(Arc::new(request), &context).unwrap();
+        let plan = ReducePlan::new(Arc::new(params), &context).unwrap();
         let batch = plan
             .batch(&[make_row(b"a", vec![Some(StoredValue::Int64(i64::MIN))])])
             .unwrap();
@@ -1515,7 +1645,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut stream = plan.execute(Arc::new(source), context).unwrap();
+        let mut stream =
+            run_partition(&plan.physical_plan(Arc::new(source)).unwrap(), 0, context).unwrap();
         let actual = stream.next().await.unwrap();
         match expected {
             Err(_) => assert!(
@@ -1536,7 +1667,7 @@ mod tests {
             }
         }
         assert!(stream.next().await.is_none());
-        let good = scalar_request(vec![reducer(RangeReduceOp::CountAll, None)]);
+        let good = scalar_params(vec![reducer(RangeReduceOp::CountAll, None)]);
         assert_eq!(
             reduce(&[make_row(b"b", vec![])], &good).unwrap().results[0].value,
             result_u64(1)
@@ -1609,7 +1740,7 @@ mod tests {
                 .unwrap()
                 .into_array(input.num_rows())
                 .unwrap();
-            let request = scalar_request(vec![reducer(
+            let params = scalar_params(vec![reducer(
                 RangeReduceOp::MinField,
                 Some(KvExpr::CastFloat64(Box::new(KvExpr::Field(
                     KvFieldRef::Value {
@@ -1623,7 +1754,7 @@ mod tests {
                 let expected =
                     scalar_to_reduced(ScalarValue::try_from_array(&native, index).unwrap())
                         .unwrap();
-                let response = reduce(&[make_row(b"a", vec![value])], &request).unwrap();
+                let response = reduce(&[make_row(b"a", vec![value])], &params).unwrap();
                 assert_eq!(response.results[0].value, expected, "{kind:?} row {index}");
             }
         }
@@ -1661,17 +1792,17 @@ mod tests {
         ] {
             let mut sum = reducer(RangeReduceOp::SumField, Some(expr));
             sum.filter = Some(filter.clone());
-            let mut request = scalar_request(vec![reducer(RangeReduceOp::CountAll, None), sum]);
-            let response = reduce(&rows, &request).unwrap();
+            let mut params = scalar_params(vec![reducer(RangeReduceOp::CountAll, None), sum]);
+            let response = reduce(&rows, &params).unwrap();
             assert_eq!(response.results[0].value, result_u64(4));
             assert_eq!(response.results[1].value, expected);
 
-            request.group_by = vec![KvExpr::Literal(KvReducedValue::Int64(0))];
-            let error = reduce(&rows, &request).unwrap_err();
+            params.group_by = vec![KvExpr::Literal(KvReducedValue::Int64(0))];
+            let error = reduce(&rows, &params).unwrap_err();
             assert!(error.to_string().contains("Divide by zero"), "{error}");
 
-            request.filter = Some(filter.clone());
-            let response = reduce(&rows, &request).unwrap();
+            params.filter = Some(filter.clone());
+            let response = reduce(&rows, &params).unwrap();
             assert_eq!(response.groups[0].results[0].value, result_u64(3));
             assert_eq!(response.groups[0].results[1].value, expected);
         }
@@ -1694,14 +1825,14 @@ mod tests {
             }],
             contradiction: false,
         });
-        let mut request =
-            scalar_request(vec![filtered_count, reducer(RangeReduceOp::CountAll, None)]);
+        let mut params =
+            scalar_params(vec![filtered_count, reducer(RangeReduceOp::CountAll, None)]);
         let rows = [
             make_row(b"a", vec![Some(StoredValue::Int64(1))]),
             make_row(b"b", vec![None]),
             make_row(b"c", vec![Some(StoredValue::Int64(3))]),
         ];
-        let plan = ReducePlan::new(Arc::new(request.clone()), &TaskContext::default()).unwrap();
+        let plan = ReducePlan::new(Arc::new(params.clone()), &TaskContext::default()).unwrap();
         assert!(plan.needs_value);
         assert!(plan.fields.is_empty());
         let batch = plan.batch(&rows).unwrap();
@@ -1715,17 +1846,13 @@ mod tests {
                 .unwrap(),
             &BooleanArray::from(vec![false, false, true])
         );
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results[0].value, result_u64(1));
         assert_eq!(response.results[1].value, result_u64(3));
-        assert!(reduce(
-            &[(Key::default(), Bytes::from_static(b"bad row"))],
-            &request
-        )
-        .is_err());
+        assert!(reduce(&[(Key::default(), Bytes::from_static(b"bad row"))], &params).is_err());
 
-        request.group_by = vec![int64_value_field(0)];
-        let response = reduce(&rows, &request).unwrap();
+        params.group_by = vec![int64_value_field(0)];
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.groups.len(), 3);
         for group in response.groups {
             let accepted = group.group_values[0] == result_i64(3);
@@ -1751,8 +1878,8 @@ mod tests {
             }],
             contradiction: false,
         });
-        let request = scalar_request(vec![filtered, reducer(RangeReduceOp::CountAll, None)]);
-        let plan = ReducePlan::new(Arc::new(request.clone()), &TaskContext::default()).unwrap();
+        let params = scalar_params(vec![filtered, reducer(RangeReduceOp::CountAll, None)]);
+        let plan = ReducePlan::new(Arc::new(params.clone()), &TaskContext::default()).unwrap();
         assert!(!plan.needs_value);
         let rows = [1_i64, 2]
             .into_iter()
@@ -1763,7 +1890,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results[0].value, result_u64(1));
         assert_eq!(response.results[1].value, result_u64(2));
     }
@@ -1775,12 +1902,13 @@ mod tests {
         #[derive(Clone)]
         struct Rows(Vec<(Bytes, Bytes)>);
         impl RangeScan for Rows {
-            async fn next_batch(
+            async fn next_batch_bounded(
                 &mut self,
-                max_items: usize,
+                max_items: NonZeroUsize,
+                _target_bytes: usize,
             ) -> Result<crate::RangeScanBatch, String> {
                 Ok(crate::RangeScanBatch {
-                    rows: self.0.drain(..max_items.min(self.0.len())).collect(),
+                    rows: self.0.drain(..max_items.get().min(self.0.len())).collect(),
                     extra: QueryExtra::new(),
                 })
             }
@@ -1800,17 +1928,18 @@ mod tests {
             ],
         ] {
             let outputs = expressions.len();
-            let request = scalar_request(
+            let params = scalar_params(
                 expressions
                     .into_iter()
                     .map(|expr| reducer(RangeReduceOp::MinField, Some(expr)))
                     .collect(),
             );
             cases.push((
-                request,
+                params,
                 literal_bytes * outputs,
                 REDUCE_BATCH_BYTES,
                 context.clone(),
+                Input::Reduce(Arc::default()),
             ));
         }
         let budget = 8 * 1024;
@@ -1826,22 +1955,36 @@ mod tests {
             (vec![KvExpr::Literal(KvReducedValue::Int64(0))], 1024),
             (Vec::new(), 32),
         ] {
-            let request = RangeReduceRequest {
+            let params = RangeReduceParams {
                 reducers: vec![reducer(RangeReduceOp::CountAll, None); count],
                 group_by,
                 filter: None,
             };
-            cases.push((request, count / 8, budget, context.clone()));
+            // Reductions that run together split the input budget.
+            cases.push((
+                params.clone(),
+                count / 8,
+                budget / 4,
+                context.clone(),
+                Input::ReduceMany(4),
+            ));
+            cases.push((
+                params,
+                count / 8,
+                budget,
+                context.clone(),
+                Input::Reduce(Arc::default()),
+            ));
         }
-        for (request, bytes_per_row, budget, context) in cases {
-            let plan = Arc::new(ReducePlan::new(Arc::new(request), &context).unwrap());
+        for (params, bytes_per_row, budget, context, input) in cases {
+            let plan = Arc::new(ReducePlan::new(Arc::new(params), &context).unwrap());
             let partition = ReducePartition {
                 scan: Mutex::new(Some(Rows(vec![
                     (Bytes::new(), Bytes::new());
                     REDUCE_BATCH_ROWS
                 ]))),
                 plan,
-                extra: Arc::new(Mutex::new(QueryExtra::new())),
+                input,
             };
             let mut stream = partition.execute(context.clone());
             let mut total_rows = 0;
@@ -1860,9 +2003,29 @@ mod tests {
     }
 
     #[test]
+    fn a_small_pool_is_shared_and_a_large_one_gives_each_reduction_the_cap() {
+        let kib = 1024;
+        // An eighth of the pool, split four ways.
+        assert_eq!(input_batch_bytes(MemoryLimit::Finite(64 * kib), 1), 8 * kib);
+        assert_eq!(input_batch_bytes(MemoryLimit::Finite(64 * kib), 4), 2 * kib);
+        // Past the cap the split no longer shows: 16 reductions each get what one would.
+        let large = 16 * 8 * REDUCE_BATCH_BYTES;
+        assert_eq!(
+            input_batch_bytes(MemoryLimit::Finite(large), 16),
+            REDUCE_BATCH_BYTES
+        );
+        assert_eq!(
+            input_batch_bytes(MemoryLimit::Infinite, 16),
+            REDUCE_BATCH_BYTES
+        );
+        // A pool smaller than its shares still makes progress.
+        assert_eq!(input_batch_bytes(MemoryLimit::Finite(4), 16), 1);
+    }
+
+    #[test]
     fn count_all_over_empty_rows() {
-        let request = scalar_request(vec![reducer(RangeReduceOp::CountAll, None)]);
-        let response = reduce(&[], &request).unwrap();
+        let params = scalar_params(vec![reducer(RangeReduceOp::CountAll, None)]);
+        let response = reduce(&[], &params).unwrap();
         assert_eq!(response.results.len(), 1);
         assert_eq!(response.results[0].value, result_u64(0));
     }
@@ -1874,8 +2037,8 @@ mod tests {
             make_row(b"b", vec![]),
             make_row(b"c", vec![]),
         ];
-        let request = scalar_request(vec![reducer(RangeReduceOp::CountAll, None)]);
-        let response = reduce(&rows, &request).unwrap();
+        let params = scalar_params(vec![reducer(RangeReduceOp::CountAll, None)]);
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results[0].value, result_u64(3));
     }
 
@@ -1886,11 +2049,11 @@ mod tests {
             make_row(b"b", vec![None]),
             make_row(b"c", vec![Some(StoredValue::Int64(3))]),
         ];
-        let request = scalar_request(vec![reducer(
+        let params = scalar_params(vec![reducer(
             RangeReduceOp::CountField,
             Some(int64_value_field(0)),
         )]);
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results[0].value, result_u64(2));
     }
 
@@ -1901,11 +2064,11 @@ mod tests {
             make_row(b"b", vec![Some(StoredValue::Int64(20))]),
             make_row(b"c", vec![Some(StoredValue::Int64(-5))]),
         ];
-        let request = scalar_request(vec![reducer(
+        let params = scalar_params(vec![reducer(
             RangeReduceOp::SumField,
             Some(int64_value_field(0)),
         )]);
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results[0].value, result_i64(25));
     }
 
@@ -1915,11 +2078,11 @@ mod tests {
             make_row(b"a", vec![Some(StoredValue::Float64(1.5))]),
             make_row(b"b", vec![Some(StoredValue::Float64(2.5))]),
         ];
-        let request = scalar_request(vec![reducer(
+        let params = scalar_params(vec![reducer(
             RangeReduceOp::SumField,
             Some(float64_value_field(0)),
         )]);
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results[0].value, result_f64(4.0));
     }
 
@@ -1930,11 +2093,11 @@ mod tests {
             make_row(b"b", vec![Some(StoredValue::Int64(10))]),
             make_row(b"c", vec![Some(StoredValue::Int64(20))]),
         ];
-        let request = scalar_request(vec![reducer(
+        let params = scalar_params(vec![reducer(
             RangeReduceOp::MinField,
             Some(int64_value_field(0)),
         )]);
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results[0].value, result_i64(10));
     }
 
@@ -1945,11 +2108,11 @@ mod tests {
             make_row(b"b", vec![Some(StoredValue::Int64(10))]),
             make_row(b"c", vec![Some(StoredValue::Int64(50))]),
         ];
-        let request = scalar_request(vec![reducer(
+        let params = scalar_params(vec![reducer(
             RangeReduceOp::MaxField,
             Some(int64_value_field(0)),
         )]);
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results[0].value, result_i64(50));
     }
 
@@ -1962,12 +2125,12 @@ mod tests {
             make_row(b"d", vec![Some(StoredValue::Utf8("y".into()))]),
             make_row(b"e", vec![Some(StoredValue::Utf8("x".into()))]),
         ];
-        let request = RangeReduceRequest {
+        let params = RangeReduceParams {
             reducers: vec![reducer(RangeReduceOp::CountAll, None)],
             group_by: vec![utf8_value_field(0)],
             filter: None,
         };
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert!(response.results.is_empty());
         assert_eq!(response.groups.len(), 2);
 
@@ -1997,13 +2160,13 @@ mod tests {
     }
 
     #[test]
-    fn validates_empty_request() {
-        let request = RangeReduceRequest {
+    fn validates_empty_params() {
+        let params = RangeReduceParams {
             reducers: Vec::new(),
             group_by: Vec::new(),
             filter: None,
         };
-        let err = reduce(&[], &request).unwrap_err();
+        let err = reduce(&[], &params).unwrap_err();
         assert!(
             err.to_string().contains("at least one reducer"),
             "unexpected error: {err}"
@@ -2012,11 +2175,11 @@ mod tests {
 
     #[test]
     fn count_all_rejects_expression() {
-        let request = scalar_request(vec![reducer(
+        let params = scalar_params(vec![reducer(
             RangeReduceOp::CountAll,
             Some(int64_value_field(0)),
         )]);
-        let err = reduce(&[], &request).unwrap_err();
+        let err = reduce(&[], &params).unwrap_err();
         assert!(
             err.to_string()
                 .contains("count_all reducer must not specify an expression"),
@@ -2032,8 +2195,8 @@ mod tests {
             RangeReduceOp::MaxField,
             RangeReduceOp::CountField,
         ] {
-            let request = scalar_request(vec![reducer(op, None)]);
-            let err = reduce(&[], &request).unwrap_err();
+            let params = scalar_params(vec![reducer(op, None)]);
+            let err = reduce(&[], &params).unwrap_err();
             assert!(
                 err.to_string()
                     .contains("expression reducer requires an expression"),
@@ -2049,7 +2212,7 @@ mod tests {
             make_row(b"b", vec![Some(StoredValue::Int64(20))]),
             make_row(b"c", vec![Some(StoredValue::Int64(30))]),
         ];
-        let request = RangeReduceRequest {
+        let params = RangeReduceParams {
             reducers: vec![reducer(RangeReduceOp::SumField, Some(int64_value_field(0)))],
             group_by: Vec::new(),
             filter: Some(KvPredicate {
@@ -2067,7 +2230,7 @@ mod tests {
                 contradiction: false,
             }),
         };
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results[0].value, result_i64(50));
     }
 
@@ -2078,11 +2241,11 @@ mod tests {
             make_row(b"b", vec![None]),
             make_row(b"c", vec![Some(StoredValue::Int64(30))]),
         ];
-        let request = scalar_request(vec![
+        let params = scalar_params(vec![
             reducer(RangeReduceOp::CountAll, None),
             reducer(RangeReduceOp::SumField, Some(int64_value_field(0))),
         ]);
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results.len(), 2);
         assert_eq!(response.results[0].value, result_u64(3));
         assert_eq!(response.results[1].value, result_i64(40));
@@ -2090,12 +2253,12 @@ mod tests {
 
     #[test]
     fn scalar_reducer_handles_all_field_indexes() {
-        let request = scalar_request(
+        let params = scalar_params(
             (0..=u16::MAX)
                 .map(|index| reducer(RangeReduceOp::CountField, Some(int64_value_field(index))))
                 .collect(),
         );
-        let response = reduce(&[], &request).unwrap();
+        let response = reduce(&[], &params).unwrap();
         assert_eq!(response.results.len(), usize::from(u16::MAX) + 1);
         assert!(response
             .results
@@ -2129,12 +2292,12 @@ mod tests {
                 ],
             ),
         ];
-        let request = RangeReduceRequest {
+        let params = RangeReduceParams {
             reducers: vec![reducer(RangeReduceOp::SumField, Some(int64_value_field(1)))],
             group_by: vec![utf8_value_field(0)],
             filter: None,
         };
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert!(response.results.is_empty());
         assert_eq!(response.groups.len(), 2);
 
@@ -2170,7 +2333,7 @@ mod tests {
             make_row(b"b", vec![Some(StoredValue::Int64(20))]),
             make_row(b"c", vec![Some(StoredValue::Int64(30))]),
         ];
-        let request = RangeReduceRequest {
+        let params = RangeReduceParams {
             reducers: vec![reducer(RangeReduceOp::CountAll, None)],
             group_by: Vec::new(),
             filter: Some(KvPredicate {
@@ -2188,14 +2351,14 @@ mod tests {
                 contradiction: false,
             }),
         };
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.results.len(), 1);
         assert_eq!(response.results[0].value, result_u64(2));
     }
 
     #[test]
     fn mixed_type_min_max_returns_error() {
-        let request = scalar_request(vec![reducer(
+        let params = scalar_params(vec![reducer(
             RangeReduceOp::MinField,
             Some(int64_value_field(0)),
         )]);
@@ -2203,7 +2366,7 @@ mod tests {
             b"a",
             vec![Some(StoredValue::Utf8("hello".into()))],
         )];
-        assert!(reduce(&rows, &request).is_err());
+        assert!(reduce(&rows, &params).is_err());
     }
     #[test]
     fn grouping_preserves_null_nan_payloads_and_signed_zero() {
@@ -2222,12 +2385,12 @@ mod tests {
             .enumerate()
             .map(|(i, value)| make_row(&i.to_be_bytes(), vec![value.map(StoredValue::Float64)]))
             .collect::<Vec<_>>();
-        let request = RangeReduceRequest {
+        let params = RangeReduceParams {
             reducers: vec![reducer(RangeReduceOp::CountAll, None)],
             group_by: vec![float64_value_field(0)],
             filter: None,
         };
-        let response = reduce(&rows, &request).unwrap();
+        let response = reduce(&rows, &params).unwrap();
         assert_eq!(response.groups.len(), 4);
         let groups = response
             .groups
@@ -2339,7 +2502,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let request = RangeReduceRequest {
+                let params = RangeReduceParams {
                     reducers: vec![
                         reducer(RangeReduceOp::MinField, Some(float64_value_field(0))),
                         reducer(RangeReduceOp::MaxField, Some(float64_value_field(0))),
@@ -2352,7 +2515,7 @@ mod tests {
                     },
                     filter: None,
                 };
-                let response = reduce(&rows, &request).unwrap();
+                let response = reduce(&rows, &params).unwrap();
                 let Some(expected) = expected.iter().find(|batch| batch.num_rows() != 0) else {
                     assert!(response.groups.is_empty());
                     continue;
@@ -2406,7 +2569,7 @@ mod tests {
         let decimal128 = field(1, KvFieldKind::Decimal128);
         let decimal256 = field(2, KvFieldKind::Decimal256);
         let float = float64_value_field(3);
-        let request = RangeReduceRequest {
+        let params = RangeReduceParams {
             reducers: vec![
                 reducer(RangeReduceOp::CountAll, None),
                 reducer(RangeReduceOp::SumField, Some(decimal128.clone())),
@@ -2450,7 +2613,7 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        let plan = ReducePlan::new(Arc::new(request), &TaskContext::default()).unwrap();
+        let plan = ReducePlan::new(Arc::new(params), &TaskContext::default()).unwrap();
         let batches = rows
             .chunks(128)
             .map(|rows| plan.batch(rows).unwrap())

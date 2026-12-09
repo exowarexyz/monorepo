@@ -38,14 +38,16 @@ const fn default_workload_generator_version() -> u16 {
 // setting. Parse them with the shared command default; replay still rejects
 // their older generator version before execution.
 const fn default_batch_size() -> usize {
-    crate::ingest::DEFAULT_INGEST_BATCH_SIZE
+    crate::ingest::DEFAULT_INGEST_BATCH_SIZE.get()
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BenchConfig {
-    pub endpoint: String,
+    #[serde(alias = "endpoint")]
+    pub store_url: String,
     pub namespace: u64,
-    pub key_space: u64,
+    #[serde(alias = "key_space")]
+    pub initial_keys: u64,
     pub total_ops: u64,
     pub concurrency: usize,
     pub scenario: Scenario,
@@ -248,11 +250,11 @@ impl Default for LatencyHistogramRecorder {
 impl fmt::Display for BenchReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "benchmark report")?;
-        writeln!(f, "  endpoint: {}", self.config.endpoint)?;
+        writeln!(f, "  store_url: {}", self.config.store_url)?;
         writeln!(f, "  namespace: {}", self.config.namespace)?;
         writeln!(f, "  seed: {}", self.seed)?;
         writeln!(f, "  scenario: {:?}", self.config.scenario)?;
-        writeln!(f, "  key_space: {}", self.config.key_space)?;
+        writeln!(f, "  initial_keys: {}", self.config.initial_keys)?;
         writeln!(f, "  key_len: {}", self.config.key_len)?;
         writeln!(f, "  value_size: {}", self.config.value_size)?;
         writeln!(f, "  batch_size: {}", self.config.batch_size)?;
@@ -451,6 +453,7 @@ fn temporary_output_path(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::workload::{KeyDistribution, WorkloadMix};
+    use std::num::{NonZeroU64, NonZeroUsize};
 
     #[derive(Debug, Deserialize)]
     struct ParsedBenchReportJson {
@@ -471,9 +474,9 @@ mod tests {
 
         BenchReport {
             config: BenchConfig {
-                endpoint: "http://localhost:8080".to_string(),
+                store_url: "http://localhost:8080".to_string(),
                 namespace: 42,
-                key_space: 1_000,
+                initial_keys: 1_000,
                 total_ops: 10_000,
                 concurrency: 4,
                 scenario: Scenario::Balanced,
@@ -483,15 +486,15 @@ mod tests {
                         write_ratio: 0.3,
                         scan_ratio: 0.0,
                     },
-                    scan_length: 25,
+                    scan_length: NonZeroUsize::new(25).unwrap(),
                     key_dist: KeyDistribution::Uniform,
-                    latest_window: 5_000,
+                    latest_window: NonZeroU64::new(5_000).unwrap(),
                     latest_prob: 0.9,
                     zipf_theta: 0.99,
                 },
                 key_len: 48,
                 value_size: crate::value::DEFAULT_VALUE_SIZE,
-                batch_size: crate::ingest::DEFAULT_INGEST_BATCH_SIZE,
+                batch_size: crate::ingest::DEFAULT_INGEST_BATCH_SIZE.get(),
                 keyspace_layout_version: crate::keyspace::KEYSPACE_LAYOUT_VERSION,
                 value_generator_version: crate::value::VALUE_GENERATOR_VERSION,
                 workload_generator_version: crate::workload::WORKLOAD_GENERATOR_VERSION,
@@ -549,6 +552,17 @@ mod tests {
         assert_eq!(parsed.report.latency_histograms.read.unit, "microseconds");
         assert_eq!(parsed.report.latency_histograms.read.count, 2);
         assert_eq!(parsed.report.latency_histograms.write.count, 1);
+    }
+
+    #[test]
+    fn bench_config_reads_earlier_field_names() {
+        let config = sample_report().config;
+        let json = serde_json::to_string(&config)
+            .expect("config should serialize")
+            .replace("\"store_url\"", "\"endpoint\"")
+            .replace("\"initial_keys\"", "\"key_space\"");
+        let parsed: BenchConfig = serde_json::from_str(&json).expect("config should deserialize");
+        assert_eq!(parsed, config);
     }
 
     #[test]
@@ -729,7 +743,7 @@ mod tests {
 
         assert_eq!(
             parsed.config.batch_size,
-            crate::ingest::DEFAULT_INGEST_BATCH_SIZE
+            crate::ingest::DEFAULT_INGEST_BATCH_SIZE.get()
         );
     }
 

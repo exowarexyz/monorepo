@@ -4,6 +4,7 @@ use exoware_sdk::{
     prune_policy::{GroupBy, KeysScope, OrderBy, OrderEncoding, PrunePolicy, RetainPolicy},
     selector::Selector,
 };
+use std::num::NonZeroUsize;
 
 fn base_keys_scope() -> KeysScope {
     KeysScope {
@@ -25,7 +26,7 @@ fn base_keys_scope() -> KeysScope {
 
 /// Build a prune policy that keeps the latest `count` update rows per logical raw
 /// key in the standard qmdb update family.
-pub fn keep_latest_updates(count: usize) -> PrunePolicy {
+pub fn keep_latest_updates(count: NonZeroUsize) -> PrunePolicy {
     PrunePolicy {
         scope: base_keys_scope(),
         retain: RetainPolicy::KeepLatest { count },
@@ -34,7 +35,7 @@ pub fn keep_latest_updates(count: usize) -> PrunePolicy {
 
 /// Build a prune policy that keeps only update rows whose uploaded location is
 /// greater than or equal to `min_location`.
-pub fn keep_positions_gte(min_location: u64) -> PrunePolicy {
+pub fn keep_locations_gte(min_location: u64) -> PrunePolicy {
     PrunePolicy {
         scope: base_keys_scope(),
         retain: RetainPolicy::GreaterThanOrEqual {
@@ -45,7 +46,7 @@ pub fn keep_positions_gte(min_location: u64) -> PrunePolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_latest_updates, keep_positions_gte};
+    use super::{keep_latest_updates, keep_locations_gte};
     use crate::adapter::codec::{
         encode_ordered_key_bytes, encode_update_key, ORDERED_KEY_TERMINATOR_LEN, UPDATE_FAMILY,
         UPDATE_PREFIX,
@@ -56,10 +57,10 @@ mod tests {
         prune_policy::{validate_policy, OrderEncoding, RetainPolicy},
         selector::compile_payload_regex,
     };
-    use std::collections::HashSet;
+    use std::{collections::HashSet, num::NonZeroUsize};
 
     fn compiled_update_regex() -> regex::bytes::Regex {
-        let policy = keep_latest_updates(1);
+        let policy = keep_latest_updates(NonZeroUsize::MIN);
         let scope = &policy.scope;
         validate_policy(&policy).expect("policy should validate");
         compile_payload_regex(&scope.selector.payload_regex).expect("regex")
@@ -67,7 +68,7 @@ mod tests {
 
     #[test]
     fn test_keep_latest_updates_matches_update_key_layout() {
-        let policy = keep_latest_updates(3);
+        let policy = keep_latest_updates(NonZeroUsize::new(3).unwrap());
         let scope = &policy.scope;
         assert_eq!(scope.selector.prefix.as_ref(), &[UPDATE_FAMILY]);
         assert_eq!(
@@ -78,7 +79,12 @@ mod tests {
         let order_by = scope.order_by.as_ref().expect("order_by");
         assert_eq!(&*order_by.capture_group, "version");
         assert_eq!(order_by.encoding, OrderEncoding::U64Be);
-        assert_eq!(policy.retain, RetainPolicy::KeepLatest { count: 3 });
+        assert_eq!(
+            policy.retain,
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::new(3).unwrap()
+            }
+        );
     }
 
     // The prune regex re-states the encode_update_key layout, and enforcement
@@ -165,8 +171,8 @@ mod tests {
     }
 
     #[test]
-    fn test_keep_positions_gte_uses_threshold_retention() {
-        let policy = keep_positions_gte(42);
+    fn test_keep_locations_gte_uses_threshold_retention() {
+        let policy = keep_locations_gte(42);
         let scope = &policy.scope;
         assert_eq!(
             policy.retain,

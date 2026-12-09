@@ -1,9 +1,12 @@
 use crate::keys::{read_bit_be, read_bits_to_bytes, write_bit_be, Key};
-use bytes::{BufMut, Bytes};
+use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
     Buf, Copying, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write,
 };
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
+
+/// Maximum list nesting accepted by the stored-value decoder.
+const MAX_STORED_LIST_DEPTH: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Utf8(pub String);
@@ -187,6 +190,7 @@ pub enum KvReducedValue {
     FixedSizeBinary(Bytes),
 }
 
+/// A value in a stored row. Decoding rejects lists nested more than eight levels deep.
 #[derive(Debug, Clone)]
 pub enum StoredValue {
     Int64(i64),
@@ -250,6 +254,12 @@ impl EncodeSize for StoredValue {
 impl Read for StoredValue {
     type Cfg = ();
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        Self::read_with_depth(buf, 0)
+    }
+}
+
+impl StoredValue {
+    fn read_with_depth(buf: &mut impl Buf, depth: usize) -> Result<Self, CodecError> {
         let range: RangeCfg<usize> = (..).into();
         match u8::read(buf)? {
             0 => Ok(Self::Int64(i64::read(buf)?)),
@@ -262,7 +272,17 @@ impl Read for StoredValue {
                 Ok(Self::Bytes(bytes))
             }
             6 => {
-                let items = Vec::<Self>::read_cfg(buf, &(range, ()))?;
+                if depth == MAX_STORED_LIST_DEPTH {
+                    return Err(CodecError::Invalid(
+                        "StoredValue",
+                        "list nesting exceeds limit",
+                    ));
+                }
+                let len = usize::read_cfg(buf, &range)?;
+                let mut items = Vec::new();
+                for _ in 0..len {
+                    items.push(Self::read_with_depth(buf, depth + 1)?);
+                }
                 Ok(Self::List(items))
             }
             v => Err(CodecError::InvalidEnum(v)),
@@ -293,6 +313,28 @@ impl Read for StoredRow {
         let range: RangeCfg<usize> = (..).into();
         let values = Vec::<Option<StoredValue>>::read_cfg(buf, &(range, ()))?;
         Ok(Self { values })
+    }
+}
+
+impl StoredRow {
+    /// Encodes the row with each slot whose `keep` entry is false written as null. The
+    /// layout is the same as `encode`, so `decode_stored_row` reads it back. Panics if
+    /// `keep` and `values` differ in length.
+    pub fn encode_masked(&self, keep: &[bool]) -> Bytes {
+        assert_eq!(self.values.len(), keep.len());
+        let slots = self
+            .values
+            .iter()
+            .zip(keep)
+            .map(|(value, &keep)| if keep { value } else { &None });
+        let size = self.values.len().encode_size()
+            + slots.clone().map(EncodeSize::encode_size).sum::<usize>();
+        let mut buf = BytesMut::with_capacity(size);
+        self.values.len().write(&mut buf);
+        for slot in slots {
+            slot.write(&mut buf);
+        }
+        buf.freeze()
     }
 }
 
@@ -446,18 +488,18 @@ pub fn extract_zorder_key_field(
     decode_ordered_key_field_bytes(bytes, kind)
 }
 
-fn extract_key_bytes(key: &Key, bit_offset: usize, width: usize) -> Option<Vec<u8>> {
+fn extract_key_bytes(key: &Key, bit_offset: usize, width: usize) -> Option<Cow<'_, [u8]>> {
     let end_bit = bit_offset.checked_add(width.checked_mul(8)?)?;
     if end_bit > key.len() * 8 {
         return None;
     }
     if bit_offset.is_multiple_of(8) {
         let byte_offset = bit_offset / 8;
-        return Some(key.get(byte_offset..byte_offset + width)?.to_vec());
+        return Some(Cow::Borrowed(key.get(byte_offset..byte_offset + width)?));
     }
     let mut out = vec![0u8; width];
     read_bits_to_bytes(key, bit_offset, &mut out, width * 8);
-    Some(out)
+    Some(Cow::Owned(out))
 }
 
 pub fn extract_stored_field(
@@ -717,6 +759,101 @@ mod tests {
     use crate::keys::MAX_KEY_LEN;
     use commonware_codec::Encode;
 
+    fn nested_list_bytes(depth: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for _ in 0..depth {
+            6u8.write(&mut bytes);
+            1usize.write(&mut bytes);
+        }
+        StoredValue::Int64(7).write(&mut bytes);
+        bytes
+    }
+
+    fn mixed_row() -> StoredRow {
+        StoredRow {
+            values: vec![
+                Some(StoredValue::Int64(-7)),
+                None,
+                Some(StoredValue::Utf8("é\0x".into())),
+                Some(StoredValue::Bytes(vec![0x12, 0xfe])),
+                Some(StoredValue::List(vec![
+                    StoredValue::Int64(1),
+                    StoredValue::Utf8("a".into()),
+                ])),
+            ],
+        }
+    }
+
+    #[test]
+    fn encode_masked_keeping_every_slot_matches_encode() {
+        // Pins the masked writer to `StoredRow`'s own, so a layout change can't reach one and
+        // miss the other.
+        let row = mixed_row();
+        assert_eq!(row.encode_masked(&[true; 5]), row.encode());
+    }
+
+    #[test]
+    fn encode_masked_round_trips_with_dropped_slots_null() {
+        let row = mixed_row();
+        let keep = [false, true, true, false, true];
+        let decoded = decode_stored_row(&row.encode_masked(&keep)).unwrap();
+        let expected = StoredRow {
+            values: row
+                .values
+                .iter()
+                .zip(keep)
+                .map(|(value, keep)| value.clone().filter(|_| keep))
+                .collect(),
+        };
+        assert_eq!(decoded.encode(), expected.encode());
+        assert!(decoded.values[0].is_none() && decoded.values[3].is_none());
+    }
+
+    #[test]
+    fn stored_value_round_trips_at_list_depth_limit() {
+        // Lists nested eight levels deep decode.
+        let mut value = StoredValue::Int64(7);
+        for _ in 0..8 {
+            value = StoredValue::List(vec![value]);
+        }
+        let bytes = value.encode();
+        let decoded = StoredValue::read(&mut Copying(&bytes))
+            .expect("a list nested to the depth limit must decode");
+        assert_eq!(decoded.encode(), bytes);
+    }
+
+    #[test]
+    fn stored_value_rejects_excessive_list_nesting() {
+        // Lists nested nine levels deep are one level too many.
+        let bytes = nested_list_bytes(9);
+        let error = StoredValue::read(&mut Copying(&bytes)).expect_err("excessive list nesting");
+        assert!(matches!(
+            error,
+            CodecError::Invalid("StoredValue", "list nesting exceeds limit")
+        ));
+    }
+
+    #[test]
+    fn stored_value_bounds_recursion_on_small_stack() {
+        let bytes = nested_list_bytes(100_000);
+
+        // On a 64 KiB stack, decoding 100,000 levels returns the nesting error and does not
+        // overflow.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let error =
+                    StoredValue::read(&mut Copying(&bytes)).expect_err("excessive list nesting");
+                assert!(matches!(
+                    error,
+                    CodecError::Invalid("StoredValue", "list nesting exceeds limit")
+                ));
+            })
+            .expect("the decoder thread must spawn")
+            .join()
+            .expect("the decoder thread must not panic");
+    }
+
     #[test]
     fn float_bounds_follow_total_order() {
         for value in [
@@ -781,6 +918,20 @@ mod tests {
         let err = extract_stored_field(&decoded, 0, KvFieldKind::Int64, false)
             .expect_err("missing non-nullable field should fail");
         assert!(err.contains("non-nullable"));
+    }
+
+    #[test]
+    fn extract_key_bytes_borrows_aligned_ranges_and_shifts_unaligned_ranges() {
+        let key = Key::from(vec![0x12, 0x34]);
+        assert!(matches!(
+            extract_key_bytes(&key, 8, 1),
+            Some(Cow::Borrowed([0x34]))
+        ));
+        assert_eq!(
+            extract_key_bytes(&key, 4, 1).as_deref(),
+            Some([0x23].as_slice())
+        );
+        assert_eq!(extract_key_bytes(&key, 9, 1), None);
     }
 
     #[test]

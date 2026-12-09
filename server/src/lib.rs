@@ -3,24 +3,32 @@
 //!
 //! Use [`AppState`] with [`connect_stack`] for an all-in-one server, or the narrower
 //! state and service constructors when capabilities are served separately.
+//!
+//! Names with `Ingest` refer to the `log.ingest.v1` service and capability, including its
+//! state, budget, and backend error. Names with `Put` refer to that service's single RPC and
+//! the adapter pipeline that reads its request.
 
 mod connect;
 mod engine;
+mod frame;
 pub mod ingest;
+mod range_many;
 mod reduce;
+mod reduce_many;
 mod stream;
 mod validate;
 
 pub use connect::{
-    connect_limits, connect_stack, consistency_not_ready_error, ingest_error_to_connect,
-    ingest_service, prune_service, query_service, query_stack, retention_service, stream_service,
-    worker_not_ready_error, AppState, IngestState, PruneState, QueryState, RetentionState,
-    StreamState, MAX_CONNECTRPC_BODY_BYTES, MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES,
-    MAX_CONNECTRPC_MESSAGE_BYTES,
+    connect_limits, connect_stack, consistency_not_ready_error, ingest_service, prune_service,
+    query_service, query_stack, retention_service, stream_service, worker_not_ready_error,
+    AppState, IngestState, PruneState, QueryState, RetentionState, StreamState,
+    MAX_CONNECTRPC_BODY_BYTES, MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES, MAX_CONNECTRPC_MESSAGE_BYTES,
 };
 pub use engine::{
-    FilteredBatch, Ingest, IngestError, Log, LogBatch, Prune, Query, QueryExtra, QueryResult,
-    RangeScan, RangeScanBatch, RangeScanResult, Retention, Sequence, StoreEngine,
+    FilteredBatch, GetManyScan, GetManyScanBatch, GetManyScanResult, Ingest, IngestError, Log,
+    LogBatch, Prune, Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch,
+    RangeScanManyResult, RangeScanResult, Retention, ScanRange, Sequence, StoreEngine,
+    VecGetManyScan,
 };
 /// Types used by filtered-batch and matcher APIs, re-exported so backends can
 /// use the server API without a version-matched direct SDK dependency.
@@ -42,5 +50,5 @@ pub use stream::{
 };
 pub use validate::{
     put_too_large_error, validate_get_many_request, validate_put_count, validate_put_entry,
-    IngestLimits,
+    validate_range_many_request, validate_reduce_many_request, IngestLimits,
 };

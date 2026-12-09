@@ -1,9 +1,9 @@
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { Code, ConnectError } from '@connectrpc/connect';
 import type { CallOptions } from '@connectrpc/connect';
-import type { Client } from './client.js';
+import type { StoreClient } from './client.js';
 import { credentialRemedy, withoutHtmlBody, type Credential } from './credential.js';
-import { HttpError } from './error.js';
+import { ExowareError, HttpError } from './error.js';
 import { PruneRequestSchema } from './gen/ts/store/v1/prune_pb.js';
 import type { Policy } from './gen/ts/store/v1/prune_pb.js';
 import {
@@ -15,20 +15,25 @@ import type { Selector } from './gen/ts/common/v1/kv_pb.js';
 import { ErrorInfoSchema } from './gen/ts/google/rpc/error_details_pb.js';
 import { PutRequestSchema } from './gen/ts/log/v1/ingest_pb.js';
 import {
+    MAX_GET_MANY_KEYS,
     MAX_KEY_LEN,
-    normalizePutOptions,
+    MAX_RANGE_MANY_RANGES,
+    MAX_REDUCE_MANY_RANGES,
+    normalizePutLimits,
     putEncodedLen,
     putEntryEncodedLen,
     validatePut,
     validatePutEntry,
-    type PutBatchOptions,
+    type PutLimits,
 } from './limits.js';
 import {
     GetManyRequestSchema,
     GetRequestSchema as QueryGetRequestSchema,
+    RangeManyRequestSchema,
     RangeRequestSchema,
+    ReduceManyRequestSchema,
     ReduceRequestSchema,
-    TraversalMode,
+    TraversalMode as RangeMode,
 } from './gen/ts/store/v1/query_pb.js';
 import type {
     Detail,
@@ -36,6 +41,7 @@ import type {
     KvFieldRef,
     KvPredicate,
     RangeReducerSpec,
+    ReduceManyFrame,
     ReduceParams,
     ReduceResponse,
 } from './gen/ts/store/v1/query_pb.js';
@@ -46,9 +52,10 @@ import {
 
 type DetailObserver = (detail: Detail) => void;
 
-export { TraversalMode };
+// Range traversal direction: the generated `store.query.v1.TraversalMode` enum.
+export { RangeMode };
 
-export type { ReduceParams, ReduceResponse };
+export type { ReduceManyFrame, ReduceParams, ReduceResponse };
 
 export interface GetResult {
     value: Uint8Array;
@@ -59,14 +66,44 @@ export interface GetManyResultItem {
     value: Uint8Array | undefined;
 }
 
-export interface QueryResultItem {
+export interface RangeResultItem {
     key: Uint8Array;
     value: Uint8Array;
 }
 
-export interface QueryResult {
+export interface RangeResult {
     sequenceNumber: bigint;
-    results: QueryResultItem[];
+    results: RangeResultItem[];
+}
+
+/** One range of a `rangeMany` read. */
+export interface RangeManyRange {
+    /** Lower bound, inclusive. Absent means from the first key. */
+    start?: Uint8Array;
+    /** Upper bound, inclusive. Absent or empty means unbounded above. */
+    end?: Uint8Array;
+    /** Most rows to return. Absent means no limit. */
+    limit?: number;
+    /** Order in which rows are returned. Forward when absent. */
+    mode?: RangeMode;
+}
+
+/** One range of a `rangeReduceMany` read. */
+export interface ReduceManyRange {
+    /** Lower bound, inclusive. Absent means from the first key. */
+    start?: Uint8Array;
+    /** Upper bound, inclusive. Absent or empty means unbounded above. */
+    end?: Uint8Array;
+    /** Index of the params to reduce this range with. */
+    paramsIndex: number;
+}
+
+/** The collected rows of a `rangeMany` read. */
+export interface RangeManyResponse {
+    /** Sequence number every range was read at. */
+    sequenceNumber: bigint;
+    /** Each range's rows, indexed like the request. */
+    results: RangeResultItem[][];
 }
 
 export interface StoreBatchEntry {
@@ -202,9 +239,9 @@ function encodeStoreRange(
 export class StoreWriteBatch {
     private readonly kvs: StoreBatchEntry[] = [];
 
-    push(client: StoreClient, key: Uint8Array, value: Uint8Array | Buffer): this {
+    push(store: PrefixedStoreClient, key: Uint8Array, value: Uint8Array | Buffer): this {
         this.kvs.push({
-            key: client.encodeStoreKey(key),
+            key: store.encodeStoreKey(key),
             value: copyBytes(value),
         });
         return this;
@@ -226,24 +263,24 @@ export class StoreWriteBatch {
         return putEncodedLen(this.kvs);
     }
 
-    validate(options: PutBatchOptions = {}): void {
-        validatePut(this.kvs, options);
+    validate(limits: PutLimits): void {
+        validatePut(this.kvs, limits);
     }
 
     /** Each returned batch is a separate atomic Put. Payload buffers remain shared. */
-    split(options: PutBatchOptions = {}): StoreWriteBatch[] {
-        const limits = normalizePutOptions(options);
+    split(limits: PutLimits): StoreWriteBatch[] {
+        const normalized = normalizePutLimits(limits);
         const batches: StoreWriteBatch[] = [];
         let batch = new StoreWriteBatch();
         let entryBytes = 0;
         for (const [index, entry] of this.kvs.entries()) {
-            validatePutEntry(entry, index, limits.maxValueLen);
+            validatePutEntry(entry, index, normalized.maxValueLen);
             const length = putEntryEncodedLen(entry);
-            if (length > limits.maxEncodedBytes) {
-                throw new RangeError(`Put entry ${index} encoded size ${length} exceeds ${limits.maxEncodedBytes}`);
+            if (length > normalized.maxEncodedBytes) {
+                throw new RangeError(`Put entry ${index} encoded size ${length} exceeds ${normalized.maxEncodedBytes}`);
             }
-            if (batch.length === limits.maxEntries
-                || entryBytes + length > limits.maxEncodedBytes) {
+            if (batch.length === normalized.maxEntries
+                || entryBytes + length > normalized.maxEncodedBytes) {
                 batches.push(batch);
                 batch = new StoreWriteBatch();
                 entryBytes = 0;
@@ -255,8 +292,29 @@ export class StoreWriteBatch {
         return batches;
     }
 
-    async commit(client: StoreClient): Promise<bigint> {
-        return client.putPrepared(this);
+    /**
+     * Send every staged entry in one atomic Put through the physical client. Keys were encoded
+     * under their owning store's prefix by {@link StoreWriteBatch.push}.
+     */
+    async commit(client: StoreClient, options?: CallOptions): Promise<bigint> {
+        return performPut(client, this.kvs, options);
+    }
+}
+
+async function performPut(
+    client: StoreClient,
+    entries: readonly StoreBatchEntry[],
+    options?: CallOptions,
+): Promise<bigint> {
+    validatePut(entries, client.putLimits);
+    const req = create(PutRequestSchema, {
+        kvs: entries.map((entry) => create(EntrySchema, entry)),
+    });
+    try {
+        const res = await client.ingest.put(req, options);
+        return res.sequenceNumber;
+    } catch (e) {
+        mapConnectToHttpError(e, client.credential);
     }
 }
 
@@ -386,14 +444,14 @@ function prefixPolicies(policies: Policy[], prefix?: StoreKeyPrefix): Policy[] {
     });
 }
 
-function prefixSubscribeFilters(
-    filters: SubscribeFilters,
+function prefixStreamFilter(
+    filter: StreamFilter,
     prefix?: StoreKeyPrefix,
-): SubscribeFilters {
-    if (!prefix) return filters;
+): StreamFilter {
+    if (!prefix) return filter;
     return {
-        ...filters,
-        selectors: filters.selectors.map((selector) => prefix.prefixSelector(selector)),
+        ...filter,
+        selectors: filter.selectors.map((selector) => prefix.prefixSelector(selector)),
     };
 }
 
@@ -512,7 +570,7 @@ function prefixReduceParams(params: ReduceParams, prefix?: StoreKeyPrefix): Redu
 }
 
 async function performGet(
-    client: Client,
+    client: StoreClient,
     key: Uint8Array,
     minSequenceNumber?: bigint,
     detailObserver?: DetailObserver,
@@ -539,14 +597,18 @@ async function performGet(
 }
 
 async function performGetMany(
-    client: Client,
+    client: StoreClient,
     keys: Uint8Array[],
     batchSize?: number,
     onChunk?: (entries: GetManyResultItem[]) => void,
     minSequenceNumber?: bigint,
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
+    options?: CallOptions,
 ): Promise<GetManyResultItem[]> {
+    if (keys.length === 0 || keys.length > MAX_GET_MANY_KEYS) {
+        throw new RangeError(`getMany needs between 1 and ${MAX_GET_MANY_KEYS} keys, got ${keys.length}`);
+    }
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const req = create(GetManyRequestSchema, {
         keys: keys.map((key) => encodeStoreKey(prefix, key)),
@@ -555,7 +617,7 @@ async function performGetMany(
     });
     const results: GetManyResultItem[] = [];
     try {
-        const stream = client.query.getMany(req);
+        const stream = client.query.getMany(req, options);
         for await (const frame of stream) {
             if (frame.detail) {
                 detailObserver?.(frame.detail);
@@ -578,18 +640,18 @@ async function performGetMany(
     }
 }
 
-async function performQuery(
-    client: Client,
+async function performRange(
+    client: StoreClient,
     start?: Uint8Array,
     end?: Uint8Array,
     limit?: number,
     batchSize: number = 4096,
-    mode: TraversalMode = TraversalMode.FORWARD,
+    mode: RangeMode = RangeMode.FORWARD,
     minSequenceNumber?: bigint,
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
-): Promise<QueryResult> {
+): Promise<RangeResult> {
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const physicalRange = encodeStoreRange(prefix, start, end);
     const req = create(RangeRequestSchema, {
@@ -600,7 +662,7 @@ async function performQuery(
         ...(limit !== undefined ? { limit } : {}),
         ...(effective !== undefined ? { minSequenceNumber: effective } : {}),
     });
-    const results: QueryResultItem[] = [];
+    const results: RangeResultItem[] = [];
     let sequenceNumber = 0n;
     try {
         const stream = client.query.range(req, options);
@@ -619,14 +681,175 @@ async function performQuery(
     }
 }
 
+/** Compares two keys in the Store's byte order. */
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+    const length = Math.min(a.length, b.length);
+    for (let i = 0; i < length; i++) {
+        if (a[i] !== b[i]) {
+            return a[i] - b[i];
+        }
+    }
+    return a.length - b.length;
+}
+
+/** Throws unless `value` is a whole number from `min` to the largest uint32. */
+function requireUint32(name: string, value: number, min: number): void {
+    if (!Number.isInteger(value) || value < min || value > 0xffff_ffff) {
+        throw new RangeError(`${name} must be a whole number from ${min} to 4294967295, got ${value}`);
+    }
+}
+
+/**
+ * Sends one RangeMany request and collects each range's rows. Rejects a response that names a
+ * range outside the request, ends without reporting every range, reports a range empty more than
+ * once or alongside rows, exceeds a range's limit, returns a key outside its range's bounds or out
+ * of its range's order, or has a frame whose sequence number is missing, below the requested
+ * minimum, or different from an earlier frame's. A rejected response is cancelled and
+ * `detailObserver` never sees it.
+ */
+async function performRangeMany(
+    client: StoreClient,
+    ranges: readonly RangeManyRange[],
+    batchSize: number = 4096,
+    minSequenceNumber?: bigint,
+    detailObserver?: DetailObserver,
+    prefix?: StoreKeyPrefix,
+    options?: CallOptions,
+): Promise<RangeManyResponse> {
+    if (ranges.length === 0 || ranges.length > MAX_RANGE_MANY_RANGES) {
+        throw new RangeError(`rangeMany needs between 1 and ${MAX_RANGE_MANY_RANGES} ranges, got ${ranges.length}`);
+    }
+    requireUint32('rangeMany batchSize', batchSize, 1);
+    const effective = normalizeMinSequenceNumber(minSequenceNumber);
+    // The ranges as requested, bounds copied. The request is built from them and responses are
+    // checked against them, so a retry sends and checks the same bounds even if the caller
+    // changes a range or reuses its buffers.
+    const specs: RangeManyRange[] = [];
+    const req = create(RangeManyRequestSchema, {
+        // `Array.from` visits a slot the caller never set, which `map` would skip.
+        ranges: Array.from(ranges, (range, index) => {
+            if (!range) {
+                throw new RangeError(`rangeMany ranges[${index}] is missing`);
+            }
+            // `copyBytes` and not `slice`, which on a Node `Buffer` shares the caller's memory.
+            const spec: RangeManyRange = {
+                ...range,
+                start: range.start && copyBytes(range.start),
+                end: range.end && copyBytes(range.end),
+            };
+            specs.push(spec);
+            if (spec.limit !== undefined) {
+                requireUint32(`rangeMany ranges[${index}].limit`, spec.limit, 0);
+            }
+            const physicalRange = encodeStoreRange(prefix, spec.start, spec.end);
+            // An absent limit or mode stays unset in the request.
+            return { start: physicalRange.start, end: physicalRange.end, limit: spec.limit, mode: spec.mode };
+        }),
+        batchSize,
+        minSequenceNumber: effective,
+    });
+    const results: RangeResultItem[][] = ranges.map(() => []);
+    const reported: boolean[] = ranges.map(() => false);
+    // The first frame's detail. Every later frame must carry the same sequence number.
+    let first: Detail | undefined;
+    // Ends the RPC when a frame is rejected, so the server stops reading for it.
+    const call = linkedAbort(options?.signal);
+    try {
+        for await (const frame of client.query.rangeMany(req, { ...options, signal: call.signal })) {
+            const detail = frame.detail;
+            if (detail === undefined) {
+                throw new ExowareError('rangeMany frame carries no sequence number');
+            }
+            const at = detail.sequenceNumber;
+            if (effective !== undefined && at < effective) {
+                throw new ExowareError(
+                    `rangeMany frame is at sequence number ${at}, below the requested minimum ${effective}`,
+                );
+            }
+            first ??= detail;
+            if (at !== first.sequenceNumber) {
+                throw new ExowareError(
+                    `rangeMany frame is at sequence number ${at}, but an earlier frame was at ${first.sequenceNumber}`,
+                );
+            }
+            for (const { rangeIndex: range, entries } of frame.results) {
+                if (range >= results.length) {
+                    throw new ExowareError(
+                        `rangeMany result names range ${range}, but the request has ${results.length} ranges`,
+                    );
+                }
+                const { start, end, limit, mode } = specs[range];
+                const rows = results[range];
+                if (reported[range] && rows.length === 0) {
+                    throw new ExowareError(`rangeMany reported range ${range} again after reporting it empty`);
+                }
+                if (reported[range] && entries.length === 0) {
+                    throw new ExowareError(`rangeMany reported range ${range} empty after returning its rows`);
+                }
+                reported[range] = true;
+                if (limit !== undefined && entries.length > limit - rows.length) {
+                    throw new ExowareError(`rangeMany returned more than limit ${limit} rows for range ${range}`);
+                }
+                for (const row of entries) {
+                    // Bounds and order are checked on logical keys, after the prefix is removed.
+                    const key = decodeStoreKey(prefix, row.key);
+                    if ((start && compareBytes(key, start) < 0) || (end?.length && compareBytes(key, end) > 0)) {
+                        throw new ExowareError(`rangeMany returned a key outside range ${range}`);
+                    }
+                    const previous = rows[rows.length - 1];
+                    const order = mode === RangeMode.REVERSE ? -1 : 1;
+                    if (previous && order * compareBytes(key, previous.key) <= 0) {
+                        throw new ExowareError(`rangeMany returned a key out of order for range ${range}`);
+                    }
+                    rows.push({ key, value: row.value });
+                }
+            }
+        }
+    } catch (e) {
+        mapConnectToHttpError(e, client.credential);
+    } finally {
+        call.abort();
+    }
+    const missing = reported.indexOf(false);
+    // Every request has a range, so a response with no frames fails here and `first` is set below.
+    if (missing !== -1 || first === undefined) {
+        throw new ExowareError(`rangeMany stream ended without reporting range ${missing}`);
+    }
+    detailObserver?.(first);
+    return { sequenceNumber: first.sequenceNumber, results };
+}
+
+/**
+ * A signal for one call that aborts when the caller's does, and a function that aborts it and
+ * stops listening. Calling that function once the call is over cancels a response still being
+ * sent.
+ */
+function linkedAbort(caller?: AbortSignal): { signal: AbortSignal; abort: () => void } {
+    const controller = new AbortController();
+    const forward = () => controller.abort(caller?.reason);
+    if (caller?.aborted) {
+        forward();
+    } else {
+        caller?.addEventListener('abort', forward, { once: true });
+    }
+    return {
+        signal: controller.signal,
+        abort: () => {
+            caller?.removeEventListener('abort', forward);
+            controller.abort();
+        },
+    };
+}
+
 async function* performReduce(
-    client: Client,
+    client: StoreClient,
     start: Uint8Array,
     end: Uint8Array,
     params: ReduceParams,
     minSequenceNumber?: bigint,
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
+    options?: CallOptions,
 ): AsyncIterable<ReduceResponse> {
     const effective = normalizeMinSequenceNumber(minSequenceNumber);
     const physicalRange = encodeStoreRange(prefix, start, end);
@@ -636,9 +859,11 @@ async function* performReduce(
         params: prefixReduceParams(params, prefix),
         ...(effective !== undefined ? { minSequenceNumber: effective } : {}),
     });
-    const controller = new AbortController();
+
+    // Ends the RPC when the consumer stops iterating or the caller's signal aborts.
+    const call = linkedAbort(options?.signal);
     try {
-        for await (const frame of client.query.reduce(req, { signal: controller.signal })) {
+        for await (const frame of client.query.reduce(req, { ...options, signal: call.signal })) {
             if (frame.detail) {
                 detailObserver?.(frame.detail);
             }
@@ -647,12 +872,145 @@ async function* performReduce(
     } catch (e) {
         mapConnectToHttpError(e, client.credential);
     } finally {
-        controller.abort();
+        call.abort();
+    }
+}
+
+/**
+ * Streams ReduceMany frames, checking that results follow request order and each range's params:
+ * a scalar range reports once with one result per reducer, and a grouped range reports groups only.
+ */
+async function* performReduceMany(
+    client: StoreClient,
+    params: readonly ReduceParams[],
+    ranges: readonly ReduceManyRange[],
+    minSequenceNumber?: bigint,
+    detailObserver?: DetailObserver,
+    prefix?: StoreKeyPrefix,
+    options?: CallOptions,
+): AsyncIterable<ReduceManyFrame> {
+    if (ranges.length === 0 || ranges.length > MAX_REDUCE_MANY_RANGES) {
+        throw new RangeError(
+            `rangeReduceMany needs between 1 and ${MAX_REDUCE_MANY_RANGES} ranges, got ${ranges.length}`,
+        );
+    }
+    // `Array.from` visits a slot the caller never set, which `map` would skip. A skipped range
+    // would be sent with empty bounds and no key prefix.
+    const sent = Array.from(params, (entry, index) => {
+        if (!entry) {
+            throw new RangeError(`rangeReduceMany params[${index}] is missing`);
+        }
+        return prefixReduceParams(entry, prefix);
+    });
+    // What each range must report: how many values, and how many key slots per group, or
+    // undefined for a range without group-by.
+    const shapes = Array.from(ranges, (range, index) => {
+        if (!range) {
+            throw new RangeError(`rangeReduceMany ranges[${index}] is missing`);
+        }
+        const entry = params[range.paramsIndex];
+        if (entry === undefined) {
+            throw new RangeError(
+                `rangeReduceMany range ${index} names params ${range.paramsIndex}, but only ${params.length} were given`,
+            );
+        }
+        return { reducers: entry.reducers.length, keys: entry.groupBy.length || undefined };
+    });
+    const effective = normalizeMinSequenceNumber(minSequenceNumber);
+    const req = create(ReduceManyRequestSchema, {
+        params: sent,
+        ranges: ranges.map((range) => {
+            // Bounds are copied, so a retry sends the same ranges even if the caller reuses a
+            // buffer. `copyBytes` and not `slice`, which on a Node `Buffer` shares memory.
+            const physicalRange = encodeStoreRange(
+                prefix,
+                range.start && copyBytes(range.start),
+                range.end && copyBytes(range.end),
+            );
+            return { start: physicalRange.start, end: physicalRange.end, paramsIndex: range.paramsIndex };
+        }),
+        minSequenceNumber: effective,
+    });
+
+    // Ends the RPC when the consumer stops iterating or a frame is rejected, and when the
+    // caller's signal aborts.
+    const call = linkedAbort(options?.signal);
+    let last = -1;
+    // Whether the last range to report reported no groups, which it may do only once.
+    let lastEmpty = false;
+    // The sequence number of the first frame. Every later frame must carry the same one.
+    let sequence: bigint | undefined;
+    try {
+        for await (const frame of client.query.reduceMany(req, { ...options, signal: call.signal })) {
+            const detail = frame.detail;
+            if (detail === undefined) {
+                throw new ExowareError('rangeReduceMany frame carries no sequence number');
+            }
+            const frameSequence = detail.sequenceNumber;
+            if (effective !== undefined && frameSequence < effective) {
+                throw new ExowareError(
+                    `rangeReduceMany frame is at sequence number ${frameSequence}, below the requested minimum ${effective}`,
+                );
+            }
+            sequence ??= frameSequence;
+            if (frameSequence !== sequence) {
+                throw new ExowareError(
+                    `rangeReduceMany frame is at sequence number ${frameSequence}, but an earlier frame was at ${sequence}`,
+                );
+            }
+            // `shapes` is the request as sent. The caller may have changed `ranges` since.
+            for (const result of frame.results) {
+                const range = result.rangeIndex;
+                if (range >= shapes.length) {
+                    throw new ExowareError(
+                        `rangeReduceMany result names range ${range}, but the request has ${shapes.length} ranges`,
+                    );
+                }
+                const repeat = range === last;
+                if (!repeat && range !== last + 1) {
+                    throw new ExowareError(
+                        `rangeReduceMany result for range ${range} arrived out of order, expected ${last + 1}`,
+                    );
+                }
+                const { reducers, keys } = shapes[range];
+                if (keys === undefined) {
+                    if (repeat) throw new ExowareError(`rangeReduceMany scalar range ${range} reported more than once`);
+                    if (result.results.length !== reducers || result.groups.length !== 0) {
+                        throw new ExowareError(`rangeReduceMany scalar range ${range} returned an invalid result shape`);
+                    }
+                } else if (result.results.length !== 0) {
+                    throw new ExowareError(`rangeReduceMany grouped range ${range} returned scalar results`);
+                } else if (repeat && (lastEmpty || result.groups.length === 0)) {
+                    throw new ExowareError(`rangeReduceMany grouped range ${range} reported no groups beside another result`);
+                } else if (
+                    result.groups.some(
+                        (group) =>
+                            group.groupValuesPresent.length !== keys ||
+                            group.results.length !== reducers ||
+                            group.groupValues.length !== group.groupValuesPresent.filter(Boolean).length,
+                    )
+                ) {
+                    throw new ExowareError(`rangeReduceMany grouped range ${range} returned a group of an invalid shape`);
+                }
+                last = range;
+                lastEmpty = result.groups.length === 0;
+            }
+            // Check a frame before its sequence moves a session's floor.
+            detailObserver?.(detail);
+            yield frame;
+        }
+    } catch (e) {
+        mapConnectToHttpError(e, client.credential);
+    } finally {
+        call.abort();
+    }
+    if (last !== shapes.length - 1) {
+        throw new ExowareError(`rangeReduceMany stream ended after ${last + 1} of ${shapes.length} ranges`);
     }
 }
 
 async function performGetBatch(
-    client: Client,
+    client: StoreClient,
     sequenceNumber: bigint,
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
@@ -672,19 +1030,20 @@ async function performGetBatch(
     }
 }
 
-export interface SubscribeFilters {
+/** Selects the log batches a subscription delivers. */
+export interface StreamFilter {
     selectors: MessageInitShape<typeof SelectorSchema>[];
     valueFilters?: MessageInitShape<typeof FilterSchema>[];
     sinceSequenceNumber?: bigint;
 }
 
 async function* performSubscribe(
-    client: Client,
-    filters: SubscribeFilters,
+    client: StoreClient,
+    filter: StreamFilter,
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
 ): AsyncIterable<StoreBatch> {
-    const prefixed = prefixSubscribeFilters(filters, prefix);
+    const prefixed = prefixStreamFilter(filter, prefix);
     const req = create(SubscribeRequestSchema, {
         selectors: prefixed.selectors,
         valueFilters: prefixed.valueFilters ?? [],
@@ -712,19 +1071,30 @@ interface ReadSessionState {
     sequence: bigint | undefined;
 }
 
-interface StoreClientBinding {
-    client: Client;
+interface PrefixedClientBinding {
+    client: StoreClient;
     keyPrefix?: StoreKeyPrefix;
 }
 
-const storeClientBindings = new WeakMap<StoreClient, StoreClientBinding>();
+const prefixedClientBindings = new WeakMap<PrefixedStoreClient, PrefixedClientBinding>();
 
 /**
  * A read session with a fixed or monotonic minimum Store sequence.
  *
  * Fixed sessions keep their configured floor. Monotonic sessions raise their floor to the highest
- * sequence observed by any clone. An absent floor sends no requirement; zero is an explicit floor.
- * An initial floor is a requirement, not an observation.
+ * sequence observed by any clone. An absent floor sends no requirement, and zero is an explicit
+ * floor. An initial floor is a requirement, not an observation. A write is observed only when its
+ * commit sequence is recorded with `observeWrite`.
+ *
+ * A session created with floor 5 sends these minimum sequences as its reads observe 9, 12, and then
+ * 15:
+ *
+ * ```text
+ *                      read 1   read 2   read 3
+ * monotonic sends         5        9       12
+ * fixed sends             5        5        5
+ * response sequence       9       12       15
+ * ```
  */
 export class ReadSession {
     private policy: ReadPolicy = 'monotonic';
@@ -733,33 +1103,32 @@ export class ReadSession {
         sequence: undefined,
     };
 
-    /** Create a monotonic session from the low-level client. */
-    constructor(
-        private client: Client,
+    private constructor(
+        private client: StoreClient,
         private keyPrefix?: StoreKeyPrefix,
-        initialSequence?: bigint,
+        initialFloor?: bigint,
     ) {
-        this.configuredFloor = normalizeMinSequenceNumber(initialSequence);
+        this.configuredFloor = normalizeMinSequenceNumber(initialFloor);
     }
 
-    /** Create a session whose floor advances to the highest observed read sequence. */
-    static monotonic(client: StoreClient, initialFloor?: bigint): ReadSession {
-        return ReadSession.fromStoreClient(client, initialFloor, 'monotonic');
+    /** Create a session whose floor advances to the highest observed sequence. */
+    static monotonic(store: PrefixedStoreClient, initialFloor?: bigint): ReadSession {
+        return ReadSession.fromStore(store, initialFloor, 'monotonic');
     }
 
-    /** Create a session whose read floor stays fixed as responses are observed. */
-    static fixed(client: StoreClient, floor?: bigint): ReadSession {
-        return ReadSession.fromStoreClient(client, floor, 'fixed');
+    /** Create a session whose read floor stays fixed as sequences are observed. */
+    static fixed(store: PrefixedStoreClient, floor?: bigint): ReadSession {
+        return ReadSession.fromStore(store, floor, 'fixed');
     }
 
-    private static fromStoreClient(
-        storeClient: StoreClient,
+    private static fromStore(
+        store: PrefixedStoreClient,
         configuredFloor: bigint | undefined,
         policy: ReadPolicy,
     ): ReadSession {
-        const binding = storeClientBindings.get(storeClient);
+        const binding = prefixedClientBindings.get(store);
         if (!binding) {
-            throw new TypeError('invalid StoreClient');
+            throw new TypeError('invalid PrefixedStoreClient');
         }
         const session = new ReadSession(binding.client, binding.keyPrefix, configuredFloor);
         session.policy = policy;
@@ -778,6 +1147,19 @@ export class ReadSession {
         return this.state.sequence;
     }
 
+    /**
+     * Record the sequence a write committed at, with the same effect as a read observation.
+     */
+    observeWrite(sequenceNumber: bigint): void {
+        if (typeof sequenceNumber !== 'bigint') {
+            throw new TypeError('write sequence number must be a bigint');
+        }
+        if (sequenceNumber < 0n || sequenceNumber > MAX_U64) {
+            throw new RangeError('write sequence number must fit in u64');
+        }
+        this.observeSequence(sequenceNumber);
+    }
+
     /** Return a handle that shares observations and retains this handle's policy and floor. */
     clone(): ReadSession {
         const session = new ReadSession(this.client, this.keyPrefix, this.configuredFloor);
@@ -789,12 +1171,12 @@ export class ReadSession {
     /**
      * Derive a reader with at least the requested minimum sequence.
      *
-     * The derived handle's floor is at least `sequence`. The parent floor is unchanged, and the
-     * requirement does not count as an observation.
+     * The derived handle's floor is at least `minSequenceNumber`. The parent floor is unchanged,
+     * and the requirement does not count as an observation.
      */
-    withMinSequenceNumber(sequence: bigint): ReadSession {
+    withMinSequenceNumber(minSequenceNumber: bigint): ReadSession {
         const session = this.clone();
-        const requested = normalizeMinSequenceNumber(sequence);
+        const requested = normalizeMinSequenceNumber(minSequenceNumber);
         if (requested === undefined) {
             return session;
         }
@@ -805,11 +1187,11 @@ export class ReadSession {
         return session;
     }
 
-    /** Share this session's observations with another logical client for the same Store. */
-    withClient(client: StoreClient): ReadSession {
-        const binding = storeClientBindings.get(client);
+    /** Share this session's observations with another store handle for the same Store. */
+    withStore(store: PrefixedStoreClient): ReadSession {
+        const binding = prefixedClientBindings.get(store);
         if (!binding) {
-            throw new TypeError('invalid StoreClient');
+            throw new TypeError('invalid PrefixedStoreClient');
         }
         const session = this.clone();
         session.client = binding.client;
@@ -842,6 +1224,7 @@ export class ReadSession {
         keys: Uint8Array[],
         batchSize?: number,
         onChunk?: (entries: GetManyResultItem[]) => void,
+        options?: CallOptions,
     ): Promise<GetManyResultItem[]> {
         return performGetMany(
             this.client,
@@ -851,18 +1234,19 @@ export class ReadSession {
             this.minSequenceNumber(),
             (detail) => this.observe(detail),
             this.keyPrefix,
+            options,
         );
     }
 
-    async query(
+    async range(
         start?: Uint8Array,
         end?: Uint8Array,
         limit?: number,
         batchSize: number = 4096,
-        mode: TraversalMode = TraversalMode.FORWARD,
+        mode: RangeMode = RangeMode.FORWARD,
         options?: CallOptions,
-    ): Promise<QueryResult> {
-        return performQuery(
+    ): Promise<RangeResult> {
+        return performRange(
             this.client,
             start,
             end,
@@ -876,10 +1260,34 @@ export class ReadSession {
         );
     }
 
-    async *reduce(
+    /**
+     * Read several ranges at one sequence number, at or after the session's floor.
+     *
+     * @param ranges 1 to 4,096 ranges. `results` is indexed like this list.
+     * @param batchSize Most rows the server puts in one frame, from 1 to 4294967295. The server
+     * lowers it to 4,096 if it is larger. It does not limit the rows returned.
+     */
+    async rangeMany(
+        ranges: readonly RangeManyRange[],
+        batchSize: number = 4096,
+        options?: CallOptions,
+    ): Promise<RangeManyResponse> {
+        return performRangeMany(
+            this.client,
+            ranges,
+            batchSize,
+            this.minSequenceNumber(),
+            (detail) => this.observe(detail),
+            this.keyPrefix,
+            options,
+        );
+    }
+
+    async *rangeReduce(
         start: Uint8Array,
         end: Uint8Array,
         params: ReduceParams,
+        options?: CallOptions,
     ): AsyncIterable<ReduceResponse> {
         yield* performReduce(
             this.client,
@@ -889,6 +1297,31 @@ export class ReadSession {
             this.minSequenceNumber(),
             (detail) => this.observe(detail),
             this.keyPrefix,
+            options,
+        );
+    }
+
+    /**
+     * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
+     * range names its entry of `params`, and the server rejects a request with an entry no range
+     * names. Results arrive in request order. Opening the stream
+     * and its first frame are retried, later frames are not. The server sends a frame when it is
+     * full or the response ends, so every reduction of a one-frame response has finished by the
+     * time that frame arrives. Only a failure while the stream then closes is left without a retry.
+     */
+    async *rangeReduceMany(
+        params: readonly ReduceParams[],
+        ranges: readonly ReduceManyRange[],
+        options?: CallOptions,
+    ): AsyncIterable<ReduceManyFrame> {
+        yield* performReduceMany(
+            this.client,
+            params,
+            ranges,
+            this.minSequenceNumber(),
+            (detail) => this.observe(detail),
+            this.keyPrefix,
+            options,
         );
     }
 
@@ -903,12 +1336,12 @@ export class ReadSession {
 
     /** Subscribe to log batches, recording each batch's sequence before delivery. */
     async *subscribe(
-        filters: SubscribeFilters,
+        filter: StreamFilter,
         options?: CallOptions,
     ): AsyncIterable<StoreBatch> {
         for await (const batch of performSubscribe(
             this.client,
-            filters,
+            filter,
             this.keyPrefix,
             options,
         )) {
@@ -918,20 +1351,12 @@ export class ReadSession {
     }
 }
 
-export class StoreClient {
+export class PrefixedStoreClient {
     constructor(
-        private readonly client: Client,
+        private readonly client: StoreClient,
         private readonly keyPrefix?: StoreKeyPrefix,
     ) {
-        storeClientBindings.set(this, { client, keyPrefix });
-    }
-
-    withKeyPrefix(prefix: StoreKeyPrefix): StoreClient {
-        return new StoreClient(this.client, prefix);
-    }
-
-    withoutKeyPrefix(): StoreClient {
-        return new StoreClient(this.client);
+        prefixedClientBindings.set(this, { client, keyPrefix });
     }
 
     encodeStoreKey(key: Uint8Array): Uint8Array {
@@ -946,41 +1371,31 @@ export class StoreClient {
         return ReadSession.monotonic(this);
     }
 
-    createSessionWithSequence(sequence: bigint): ReadSession {
-        return ReadSession.monotonic(this, sequence);
+    createSessionWithMinSequenceNumber(minSequenceNumber: bigint): ReadSession {
+        return ReadSession.monotonic(this, minSequenceNumber);
     }
 
     /** Limits used by this client's Put validation and batch splitting. */
-    get putOptions(): Readonly<Required<PutBatchOptions>> {
-        return this.client.putOptions;
+    get putLimits(): Readonly<Required<PutLimits>> {
+        return this.client.putLimits;
     }
 
-    async set(key: Uint8Array, value: Uint8Array | Buffer): Promise<bigint> {
-        return this.setMany([{ key, value }]);
+    async put(key: Uint8Array, value: Uint8Array | Buffer, options?: CallOptions): Promise<bigint> {
+        return this.putMany([{ key, value }], options);
     }
 
-    async setMany(kvs: { key: Uint8Array; value: Uint8Array | Buffer }[]): Promise<bigint> {
-        return this.putEntries(kvs.map((kv) => create(EntrySchema, {
+    async putMany(
+        kvs: { key: Uint8Array; value: Uint8Array | Buffer }[],
+        options?: CallOptions,
+    ): Promise<bigint> {
+        return performPut(this.client, kvs.map((kv) => create(EntrySchema, {
             key: this.encodeStoreKey(kv.key),
             value: toUint8Array(kv.value),
-        })));
+        })), options);
     }
 
-    async putPrepared(batch: StoreWriteBatch): Promise<bigint> {
-        return this.putEntries(batch.entries());
-    }
-
-    private async putEntries(entries: readonly StoreBatchEntry[]): Promise<bigint> {
-        validatePut(entries, this.putOptions);
-        const req = create(PutRequestSchema, {
-            kvs: entries.map((entry) => create(EntrySchema, entry)),
-        });
-        try {
-            const res = await this.client.ingest.put(req);
-            return res.sequenceNumber;
-        } catch (e) {
-            mapConnectToHttpError(e, this.client.credential);
-        }
+    async putPrepared(batch: StoreWriteBatch, options?: CallOptions): Promise<bigint> {
+        return performPut(this.client, batch.entries(), options);
     }
 
     async get(
@@ -996,6 +1411,7 @@ export class StoreClient {
         batchSize?: number,
         onChunk?: (entries: GetManyResultItem[]) => void,
         minSequenceNumber?: bigint,
+        options?: CallOptions,
     ): Promise<GetManyResultItem[]> {
         return performGetMany(
             this.client,
@@ -1005,19 +1421,20 @@ export class StoreClient {
             minSequenceNumber,
             undefined,
             this.keyPrefix,
+            options,
         );
     }
 
-    async query(
+    async range(
         start?: Uint8Array,
         end?: Uint8Array,
         limit?: number,
         batchSize: number = 4096,
-        mode: TraversalMode = TraversalMode.FORWARD,
+        mode: RangeMode = RangeMode.FORWARD,
         minSequenceNumber?: bigint,
         options?: CallOptions,
-    ): Promise<QueryResult> {
-        return performQuery(
+    ): Promise<RangeResult> {
+        return performRange(
             this.client,
             start,
             end,
@@ -1031,20 +1448,54 @@ export class StoreClient {
         );
     }
 
-    async prune(policies: Policy[]): Promise<void> {
+    /**
+     * Read several ranges at one sequence number in one `RangeMany` request.
+     *
+     * @param ranges 1 to 4,096 ranges. `results` is indexed like this list.
+     * @param batchSize Most rows the server puts in one frame, from 1 to 4294967295. The server
+     * lowers it to 4,096 if it is larger. It does not limit the rows returned.
+     * @param minSequenceNumber Read a state at or after this sequence number.
+     */
+    async rangeMany(
+        ranges: readonly RangeManyRange[],
+        batchSize: number = 4096,
+        minSequenceNumber?: bigint,
+        options?: CallOptions,
+    ): Promise<RangeManyResponse> {
+        return performRangeMany(
+            this.client,
+            ranges,
+            batchSize,
+            minSequenceNumber,
+            undefined,
+            this.keyPrefix,
+            options,
+        );
+    }
+
+    /**
+     * Sends `policies` in one Prune request, under this client's key prefix when it has one. The
+     * request replaces every policy the Store holds, including policies sent under other key
+     * prefixes, so send every policy that should hold in one request. A stored policy also
+     * applies to keys written after the request. Pruning is best effort. Keys a policy selects
+     * can stay readable for a while, and keys can still be removed for a while after a request
+     * replaces the policy that selected them.
+     */
+    async prune(policies: Policy[], options?: CallOptions): Promise<void> {
         const req = create(PruneRequestSchema, { policies: prefixPolicies(policies, this.keyPrefix) });
         try {
-            await this.client.prune.prune(req);
+            await this.client.prune.prune(req, options);
         } catch (e) {
             mapConnectToHttpError(e, this.client.credential);
         }
     }
 
-    reduce(
+    rangeReduce(
         start: Uint8Array,
         end: Uint8Array,
         params: ReduceParams,
         minSequenceNumber?: bigint,
+        options?: CallOptions,
     ): AsyncIterable<ReduceResponse> {
         return performReduce(
             this.client,
@@ -1054,6 +1505,32 @@ export class StoreClient {
             minSequenceNumber,
             undefined,
             this.keyPrefix,
+            options,
+        );
+    }
+
+    /**
+     * Run one reduction per range, all at one sequence number, in one `ReduceMany` request. Each
+     * range names its entry of `params`, and the server rejects a request with an entry no range
+     * names. Results arrive in request order. Opening the stream
+     * and its first frame are retried, later frames are not. The server sends a frame when it is
+     * full or the response ends, so every reduction of a one-frame response has finished by the
+     * time that frame arrives. Only a failure while the stream then closes is left without a retry.
+     */
+    rangeReduceMany(
+        params: readonly ReduceParams[],
+        ranges: readonly ReduceManyRange[],
+        minSequenceNumber?: bigint,
+        options?: CallOptions,
+    ): AsyncIterable<ReduceManyFrame> {
+        return performReduceMany(
+            this.client,
+            params,
+            ranges,
+            minSequenceNumber,
+            undefined,
+            this.keyPrefix,
+            options,
         );
     }
 
@@ -1062,9 +1539,9 @@ export class StoreClient {
     }
 
     async *subscribe(
-        filters: SubscribeFilters,
+        filter: StreamFilter,
         options?: CallOptions,
     ): AsyncIterable<StoreBatch> {
-        yield* performSubscribe(this.client, filters, this.keyPrefix, options);
+        yield* performSubscribe(this.client, filter, this.keyPrefix, options);
     }
 }

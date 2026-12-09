@@ -110,7 +110,7 @@ impl connectrpc::client::ClientTransport for LogTransport {
 
 fn entry(key: &'static [u8], value: &'static [u8]) -> exoware_proto::common::kv::v1::Entry {
     exoware_proto::common::kv::v1::Entry {
-        key: key.to_vec(),
+        key: Bytes::from_static(key),
         value: Bytes::from_static(value),
         ..Default::default()
     }
@@ -142,8 +142,7 @@ fn stream_body(
 
 fn client<T>(transport: T) -> PrefixedStoreClient
 where
-    T: connectrpc::client::ClientTransport<Error = ConnectError> + Clone + 'static,
-    T::ResponseBody: http_body::Body<Data = Bytes> + Send + Unpin + 'static,
+    T: connectrpc::client::ClientTransport<Error = ConnectError>,
     <T::ResponseBody as http_body::Body>::Error: std::fmt::Display,
 {
     StoreClient::builder()
@@ -174,7 +173,7 @@ async fn client_get_preserves_batch_sequence_and_filters_namespace() {
 
     let batch = client(transport.clone())
         .stream()
-        .get(0)
+        .get_batch(0)
         .await
         .unwrap()
         .unwrap();

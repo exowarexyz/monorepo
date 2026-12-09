@@ -350,8 +350,8 @@ mod tests {
             ErrorCode::InvalidArgument
         );
 
-        // An empty frame that claims 256 MiB + 1 bytes. kv-mk1's ingest tests expect this exact
-        // error from the registry at the request limit.
+        // An empty frame that claims 256 MiB + 1 bytes. The hosted Store's ingest tests expect
+        // this exact error from the registry at the request limit.
         let pledge = empty_frame_claiming((256 << 20) + 1);
         let error =
             decode_like_connectrpc(&pledge, crate::limits::MAX_REQUEST_MESSAGE_BYTES).unwrap_err();

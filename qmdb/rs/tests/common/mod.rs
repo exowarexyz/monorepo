@@ -7,45 +7,52 @@ use axum::{
     serve::{Listener, ListenerExt},
     Router,
 };
+use commonware_codec::{Decode as _, Encode as _, Read};
 use commonware_cryptography::Digest;
 use commonware_parallel::Sequential;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_storage::{
-    journal::contiguous::variable::Config as VariableJournalConfig,
-    merkle::{full::Config as MerkleConfig, Family, Graftable},
+    journal::{
+        authenticated::{Config as MerkleConfig, ResidentHeight},
+        contiguous::variable::Config as VariableJournalConfig,
+    },
+    merkle::{Family, Graftable},
     qmdb::{
-        any,
-        current::{self, proof::RangeProof},
-        immutable, keyless,
+        any::{
+            self,
+            operation::{Operation as AnyOperation, Update},
+        },
+        current, immutable, keyless,
     },
     translator::TwoCap,
 };
-use commonware_utils::{NZUsize, NZU64};
+use commonware_utils::NZUsize;
 use connectrpc::{
     client::ClientConfig, ConnectError, ConnectRpcService, ErrorCode, RequestContext as Context,
     ServiceRequest,
 };
 use exoware_qmdb::{
+    adapter::upload::{
+        prepare_publication, stage_authenticated_range, stage_watermark, Publication,
+        PublicationCfg, UploadOperation,
+    },
     service::proto::qmdb::v1::{
         GetOperationRangeRequest, GetOperationRangeResponse, GetOperationsRequest,
         GetOperationsResponse, OperationLogService, OperationLogServiceClient,
         OperationLogServiceServer, SubscribeRequest, SubscribeResponse,
     },
-    CurrentBoundaryState, QmdbError,
+    QmdbError,
 };
 use exoware_sdk::{proto::PreferZstdHttpClient, transport::set_tcp_nodelay, StoreClient};
 use std::{convert::Infallible, num::NonZeroU64, time::Duration};
 
 #[allow(dead_code)]
-pub fn merkle_config(prefix: &str, page_cache: CacheRef) -> MerkleConfig<Sequential> {
+pub fn merkle_config(prefix: &str) -> MerkleConfig<Sequential> {
     MerkleConfig {
-        journal_partition: format!("{prefix}-merkle-journal"),
-        metadata_partition: format!("{prefix}-merkle-metadata"),
-        items_per_blob: NZU64!(8),
-        write_buffer: NZUsize!(1024),
+        partition: format!("{prefix}-merkle-metadata"),
+        resident_height: ResidentHeight::default(),
         replay_buffer: NZUsize!(1024),
         strategy: Sequential,
-        page_cache,
     }
 }
 
@@ -75,8 +82,9 @@ pub fn keyless_variable_config<C>(
     items_per_section: NonZeroU64,
 ) -> keyless::variable::Config<C, Sequential> {
     keyless::Config {
-        merkle: merkle_config(prefix, page_cache.clone()),
+        merkle: merkle_config(prefix),
         log: variable_journal_config(prefix, page_cache, codec_config, items_per_section),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -86,19 +94,14 @@ pub fn any_variable_config<C>(
     page_cache: CacheRef,
     codec_config: C,
     items_per_section: NonZeroU64,
-) -> any::VariableConfig<TwoCap, C, Sequential> {
+) -> any::Config<TwoCap, VariableJournalConfig<C>, Sequential> {
     any::Config {
-        merkle_config: merkle_config(prefix, page_cache.clone()),
-        journal_config: variable_journal_config(
-            prefix,
-            page_cache,
-            codec_config,
-            items_per_section,
-        ),
+        merkle: merkle_config(prefix),
+        log: variable_journal_config(prefix, page_cache, codec_config, items_per_section),
         translator: TwoCap,
         init_cache: None,
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -108,20 +111,15 @@ pub fn current_variable_config<C>(
     page_cache: CacheRef,
     codec_config: C,
     items_per_section: NonZeroU64,
-) -> current::VariableConfig<TwoCap, C, Sequential> {
+) -> current::Config<TwoCap, VariableJournalConfig<C>, Sequential> {
     current::Config {
-        merkle_config: merkle_config(prefix, page_cache.clone()),
-        journal_config: variable_journal_config(
-            prefix,
-            page_cache,
-            codec_config,
-            items_per_section,
-        ),
+        merkle: merkle_config(prefix),
+        log: variable_journal_config(prefix, page_cache, codec_config, items_per_section),
         grafted_metadata_partition: format!("{prefix}-grafted-metadata"),
         translator: TwoCap,
         init_cache: None,
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -133,14 +131,16 @@ pub fn immutable_variable_config<C>(
     items_per_section: NonZeroU64,
 ) -> immutable::variable::Config<TwoCap, C, Sequential> {
     immutable::Config {
-        merkle_config: merkle_config(prefix, page_cache.clone()),
+        merkle: merkle_config(prefix),
         log: variable_journal_config(prefix, page_cache, codec_config, items_per_section),
         translator: TwoCap,
         init_buffer: NZUsize!(1 << 21),
+        init_concurrency: NZUsize!(1),
     }
 }
 
 /// Spawns a local simulator and returns a client for it.
+#[allow(dead_code)]
 pub async fn local_store_client() -> StoreClient {
     let (_task, url) = exoware_simulator::open_temp()
         .await
@@ -170,24 +170,6 @@ where
 mod operations;
 pub use operations::prepare_operations;
 
-/// Extract the one operation's bitmap chunk from a native current range proof
-#[allow(dead_code)]
-pub async fn current_proof_chunk<F, D, Op, E, const N: usize>(
-    proof: impl std::future::Future<Output = Result<(RangeProof<F, D>, Vec<Op>, Vec<[u8; N]>), E>>,
-) -> Result<(RangeProof<F, D>, [u8; N]), QmdbError>
-where
-    F: Graftable,
-    D: Digest,
-    E: std::fmt::Display,
-{
-    let (proof, operations, chunks) = proof
-        .await
-        .map_err(|error| QmdbError::CorruptData(error.to_string()))?;
-    assert_eq!(operations.len(), 1, "one source operation");
-    assert_eq!(chunks.len(), 1, "one source bitmap chunk");
-    Ok((proof, chunks[0]))
-}
-
 #[allow(dead_code)]
 pub async fn commit_operations<F, Op>(
     client: &exoware_sdk::PrefixedStoreClient,
@@ -196,37 +178,79 @@ pub async fn commit_operations<F, Op>(
 ) -> Result<(), QmdbError>
 where
     F: Family,
-    Op: exoware_qmdb::adapter::upload::UploadOperation<F>,
+    Op: UploadOperation<F>,
 {
     let (_, prepared) = prepare_operations::<F, Op>(operations, cfg);
     let mut batch = exoware_sdk::StoreWriteBatch::new();
     let latest = prepared.latest_location();
-    exoware_qmdb::adapter::upload::stage_authenticated_range(client, prepared, &mut batch)?;
-    exoware_qmdb::adapter::upload::stage_watermark(client, latest, &mut batch)?;
+    stage_authenticated_range(client, prepared, &mut batch)?;
+    stage_watermark(client, latest, &mut batch)?;
     batch.commit(client.client()).await?;
     Ok(())
 }
 
+/// Stages consecutive current batch publications and the watermark at the last one's final
+/// location, trusting each publication's own root as the expected current root.
 #[allow(dead_code)]
-pub async fn commit_current_operations<F, Op, const N: usize>(
+pub fn stage_publications<F, U, const N: usize>(
     client: &exoware_sdk::PrefixedStoreClient,
-    operations: &[Op],
-    cfg: &Op::Cfg,
-    boundary: &CurrentBoundaryState<commonware_cryptography::sha256::Digest, N, F>,
+    publications: &[Publication<F, commonware_cryptography::sha256::Digest, U, N>],
+    batch: &mut exoware_sdk::StoreWriteBatch,
 ) -> Result<(), QmdbError>
 where
     F: Graftable,
-    Op: exoware_qmdb::adapter::upload::UploadOperation<F>,
+    U: Update,
+    AnyOperation<F, U>: UploadOperation<F>,
 {
-    let (_, prepared) = prepare_operations::<F, Op>(operations, cfg);
-    let prepared =
-        prepared.with_current_boundary::<commonware_cryptography::Sha256, N>(boundary)?;
-    let latest = prepared.latest_location();
+    let mut latest = None;
+    for publication in publications {
+        let prepared = prepare_publication::<F, commonware_cryptography::Sha256, U, _, N>(
+            publication,
+            &publication.root,
+            &Sequential,
+        )?;
+        latest = Some(prepared.latest_location());
+        stage_authenticated_range(client, prepared, batch)?;
+    }
+    let latest = latest.expect("publications must not be empty");
+    stage_watermark(client, latest, batch)
+}
+
+/// Uploads consecutive current batch publications and publishes the last one's final location.
+#[allow(dead_code)]
+pub async fn commit_publications<F, U, const N: usize>(
+    client: &exoware_sdk::PrefixedStoreClient,
+    publications: &[Publication<F, commonware_cryptography::sha256::Digest, U, N>],
+) -> Result<(), QmdbError>
+where
+    F: Graftable,
+    U: Update,
+    AnyOperation<F, U>: UploadOperation<F>,
+{
     let mut batch = exoware_sdk::StoreWriteBatch::new();
-    exoware_qmdb::adapter::upload::stage_authenticated_range(client, prepared, &mut batch)?;
-    exoware_qmdb::adapter::upload::stage_watermark(client, latest, &mut batch)?;
+    stage_publications(client, publications, &mut batch)?;
     batch.commit(client.client()).await?;
     Ok(())
+}
+
+/// Re-decodes `publication` from its encoding, as a writer that deferred its upload would.
+#[allow(dead_code)]
+pub fn round_trip_publication<F, U, const N: usize>(
+    publication: &Publication<F, commonware_cryptography::sha256::Digest, U, N>,
+    operation: <AnyOperation<F, U> as Read>::Cfg,
+) -> Publication<F, commonware_cryptography::sha256::Digest, U, N>
+where
+    F: Graftable,
+    U: Update,
+    AnyOperation<F, U>: UploadOperation<F>,
+{
+    let cfg = PublicationCfg {
+        operation,
+        operations: (..).into(),
+        chunks: (..).into(),
+        grafted_nodes: (..).into(),
+    };
+    Publication::decode_cfg(publication.encode(), &cfg).expect("publication must decode")
 }
 
 #[allow(dead_code)]
@@ -307,6 +331,8 @@ pub struct CountingQuery {
     /// Store requests of each kind.
     pub calls: std::sync::Mutex<StoreCalls>,
     overlap: std::sync::Mutex<Option<OverlapGate>>,
+    /// Wait before answering each query.
+    pub delay: std::sync::Mutex<std::time::Duration>,
 }
 
 /// Store requests served by a [`CountingQuery`], by kind.
@@ -315,9 +341,37 @@ pub struct StoreCalls {
     pub get: usize,
     pub get_many: usize,
     pub range: usize,
+    /// `RangeMany` requests, each counted once whatever its number of ranges.
+    pub range_many: usize,
 }
 
 impl CountingQuery {
+    async fn apply_delay(&self) {
+        let delay = *self.delay.lock().unwrap();
+
+        // A zero sleep still waits for a timer tick.
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Record a scan that starts at `start`. Returns the update-row counter when it scans the
+    /// update index.
+    fn record_scan(&self, start: &[u8]) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+        // A chunk row key is the chunk family byte, the u64 chunk index, then the u64 boundary location
+        if start.first() == Some(&exoware_qmdb::CHUNK_FAMILY) && start.len() == 17 {
+            self.bitmap_chunks
+                .lock()
+                .unwrap()
+                .insert(u64::from_be_bytes(start[1..9].try_into().unwrap()));
+        }
+        (start.first() == Some(&UPDATE_FAMILY)).then(|| {
+            self.update_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.update_rows.clone()
+        })
+    }
+
     /// Reset the update-index counters.
     #[allow(dead_code)]
     pub fn reset_update_reads(&self) {
@@ -380,11 +434,15 @@ pub struct CountingScan {
 }
 
 impl exoware_server::RangeScan for CountingScan {
-    async fn next_batch(
+    async fn next_batch_bounded(
         &mut self,
-        max_items: usize,
+        max_items: std::num::NonZeroUsize,
+        target_bytes: usize,
     ) -> Result<exoware_server::RangeScanBatch, String> {
-        let batch = self.inner.next_batch(max_items).await?;
+        let batch = self
+            .inner
+            .next_batch_bounded(max_items, target_bytes)
+            .await?;
         if let Some(rows) = &self.update_rows {
             rows.fetch_add(batch.rows.len(), std::sync::atomic::Ordering::Relaxed);
         }
@@ -400,21 +458,23 @@ impl exoware_server::Sequence for CountingQuery {
 
 impl exoware_server::Query for CountingQuery {
     type RangeScan = CountingScan;
+    type GetManyScan = <exoware_simulator::RocksStore as exoware_server::Query>::GetManyScan;
 
     async fn get(
         &self,
         key: bytes::Bytes,
     ) -> Result<exoware_server::QueryResult<Option<bytes::Bytes>>, String> {
         self.calls.lock().unwrap().get += 1;
+        self.apply_delay().await;
         exoware_server::Query::get(self.store.as_ref(), key).await
     }
 
     async fn get_many(
         &self,
         keys: Vec<bytes::Bytes>,
-    ) -> Result<exoware_server::QueryResult<Vec<(bytes::Bytes, Option<bytes::Bytes>)>>, String>
-    {
+    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
         self.calls.lock().unwrap().get_many += 1;
+        self.apply_delay().await;
         if let Some(barrier) = self.overlap_barrier(true, None) {
             barrier.wait().await;
         }
@@ -429,21 +489,11 @@ impl exoware_server::Query for CountingQuery {
         forward: bool,
     ) -> Result<exoware_server::RangeScanResult<Self::RangeScan>, String> {
         self.calls.lock().unwrap().range += 1;
+        self.apply_delay().await;
         if let Some(barrier) = self.overlap_barrier(false, start.first().copied()) {
             barrier.wait().await;
         }
-        // A chunk row key is the chunk family byte, the u64 chunk index, then the u64 boundary location
-        if start.first() == Some(&exoware_qmdb::CHUNK_FAMILY) && start.len() == 17 {
-            self.bitmap_chunks
-                .lock()
-                .unwrap()
-                .insert(u64::from_be_bytes(start[1..9].try_into().unwrap()));
-        }
-        let update_rows = (start.first() == Some(&UPDATE_FAMILY)).then(|| {
-            self.update_scans
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.update_rows.clone()
-        });
+        let update_rows = self.record_scan(&start);
         let result =
             exoware_server::Query::range_scan(self.store.as_ref(), start, end, limit, forward)
                 .await?;
@@ -455,6 +505,46 @@ impl exoware_server::Query for CountingQuery {
             sequence_number: result.sequence_number,
         })
     }
+
+    async fn range_scan_many(
+        &self,
+        ranges: Vec<exoware_server::ScanRange>,
+    ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+        self.calls.lock().unwrap().range_many += 1;
+        self.apply_delay().await;
+        let update_rows = ranges
+            .iter()
+            .map(|range| self.record_scan(&range.start))
+            .collect::<Vec<_>>();
+        let result = exoware_server::Query::range_scan_many(self.store.as_ref(), ranges).await?;
+        Ok(exoware_server::RangeScanManyResult {
+            scans: result
+                .scans
+                .into_iter()
+                .zip(update_rows)
+                .map(|(inner, update_rows)| CountingScan { inner, update_rows })
+                .collect(),
+            sequence_number: result.sequence_number,
+        })
+    }
+}
+
+/// The rows `range` selects from `rows`, in its traversal order and up to its limit.
+#[allow(dead_code)]
+pub fn rows_in_range(
+    rows: &std::collections::BTreeMap<bytes::Bytes, bytes::Bytes>,
+    range: &exoware_server::ScanRange,
+) -> Vec<(bytes::Bytes, bytes::Bytes)> {
+    let mut selected = rows
+        .range(range.start.clone()..)
+        .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<Vec<_>>();
+    if !range.forward {
+        selected.reverse();
+    }
+    selected.truncate(range.limit);
+    selected
 }
 
 /// A store whose queries go through a [`CountingQuery`].
@@ -474,6 +564,7 @@ pub async fn counting_store() -> (
         update_rows: Default::default(),
         calls: Default::default(),
         overlap: Default::default(),
+        delay: Default::default(),
     });
     let (store_server, store_url) = spawn_connect_service(exoware_server::connect_stack(
         exoware_server::AppState::new(store),

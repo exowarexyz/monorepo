@@ -113,7 +113,7 @@ impl connectrpc::client::ClientTransport for PutTransport {
 
 fn retry_config(attempts: usize) -> RetryConfig {
     RetryConfig::standard()
-        .with_max_attempts(attempts)
+        .with_max_attempts(NonZeroUsize::new(attempts).unwrap())
         .with_initial_backoff(Duration::ZERO)
         .with_max_backoff(Duration::from_millis(100))
 }
@@ -134,28 +134,31 @@ fn batch() -> Vec<proto::common::Entry> {
     ]
     .into_iter()
     .map(|(key, value)| proto::common::Entry {
-        key: key.to_vec(),
+        key: Bytes::copy_from_slice(key),
         value: Bytes::copy_from_slice(value),
         ..Default::default()
     })
     .collect()
 }
 
+/// An admission rejection whose details are named by `Any` type URLs.
 fn admission_error(delay: ProtoDuration) -> ConnectError {
-    proto::with_retry_info_detail(
-        proto::with_error_info_detail(
-            ConnectError::resource_exhausted("admission exhausted"),
-            proto::google::rpc::ErrorInfo {
+    ConnectError::resource_exhausted("admission exhausted")
+        .with_detail(ErrorDetail::from_message(
+            proto::google::rpc::ErrorInfo::TYPE_URL,
+            &proto::google::rpc::ErrorInfo {
                 domain: INGEST_ERROR_DOMAIN.to_string(),
                 reason: INGEST_ADMISSION_EXHAUSTED_REASON.to_string(),
                 ..Default::default()
             },
-        ),
-        proto::google::rpc::RetryInfo {
-            retry_delay: Some(delay).into(),
-            ..Default::default()
-        },
-    )
+        ))
+        .with_detail(ErrorDetail::from_message(
+            proto::google::rpc::RetryInfo::TYPE_URL,
+            &proto::google::rpc::RetryInfo {
+                retry_delay: Some(delay).into(),
+                ..Default::default()
+            },
+        ))
 }
 
 fn admission_error_ms(milliseconds: i32) -> ConnectError {
@@ -165,6 +168,7 @@ fn admission_error_ms(milliseconds: i32) -> ConnectError {
     })
 }
 
+/// An admission rejection whose details are named as the Connect protocol names them.
 fn bare_admission_error() -> ConnectError {
     ConnectError::resource_exhausted("admission exhausted")
         .with_detail(ErrorDetail::from_message(
@@ -411,8 +415,8 @@ async fn put_requires_complete_well_formed_positive_retry_details() {
 
 #[tokio::test(start_paused = true)]
 async fn put_obeys_attempt_budget_and_disabled_retries() {
-    for retry in [retry_config(3), RetryConfig::disabled(), retry_config(0)] {
-        let attempts = retry.max_attempts;
+    for retry in [retry_config(3), RetryConfig::disabled()] {
+        let attempts = retry.max_attempts.get();
         let transport =
             PutTransport::new((0..attempts).map(|_| Reply::Error(admission_error_ms(1))));
         let error = client(transport.clone(), retry)
@@ -476,7 +480,7 @@ async fn put_deadline_covers_backoff_without_another_attempt() {
     assert_eq!(transport.attempts(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn put_deadline_covers_attempts_and_sends_remaining_timeout() {
     let transport = PutTransport::new([Reply::Error(admission_error_ms(10)), Reply::Pending]);
     transport.replies.lock().unwrap()[0].0 = Duration::from_millis(10);
@@ -492,8 +496,7 @@ async fn put_deadline_covers_attempts_and_sends_remaining_timeout() {
         client.send_put(batch()).await.unwrap_err().rpc_code(),
         Some(ErrorCode::DeadlineExceeded)
     );
-    assert!(started.elapsed() >= Duration::from_millis(99));
-    assert!(started.elapsed() < Duration::from_millis(200));
+    assert_eq!(started.elapsed(), Duration::from_millis(100));
     assert_eq!(transport.dropped_pending.load(Ordering::SeqCst), 1);
     let requests = transport.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
@@ -505,7 +508,7 @@ async fn put_deadline_covers_attempts_and_sends_remaining_timeout() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!((95..=100).contains(&first_timeout));
+    assert_eq!(first_timeout, 100);
     let second_timeout: u64 = requests[1]
         .headers
         .get("connect-timeout-ms")
@@ -514,11 +517,11 @@ async fn put_deadline_covers_attempts_and_sends_remaining_timeout() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(second_timeout < first_timeout);
+    assert_eq!(second_timeout, 80);
     let remaining = Duration::from_millis(100)
         .saturating_sub(requests[1].at.duration_since(started))
         .as_millis() as u64;
-    assert!(second_timeout.abs_diff(remaining) <= 1);
+    assert_eq!(second_timeout, remaining);
 }
 
 #[tokio::test(start_paused = true)]

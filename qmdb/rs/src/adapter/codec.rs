@@ -1,9 +1,12 @@
-use crate::{error::QmdbError, MAX_OPERATION_SIZE};
+use crate::error::QmdbError;
 use commonware_codec::{Buf, Copying, DecodeExt};
 use commonware_cryptography::Digest;
 use commonware_storage::merkle::{Family, Location, Position};
 use commonware_utils::bitmap::Prunable;
-use exoware_sdk::keys::{Key, KeyMut, Prefix};
+use exoware_sdk::{
+    keys::{Key, KeyMut, Prefix},
+    limits::MAX_VALUE_LEN,
+};
 
 // A family byte encodes *row semantics* (what kind of row this is), not which
 // instance or backend it belongs to. The same semantic row therefore uses the
@@ -87,29 +90,24 @@ pub(crate) fn decode_current_boundary_metadata<D: Digest>(
         .map_err(|e| QmdbError::CorruptData(format!("{label} decode error: {e}")))
 }
 
-pub(crate) fn merkle_size_for_watermark<F: Family>(
-    watermark: Location<F>,
-) -> Result<Position<F>, QmdbError> {
-    let leaves = op_count_for_watermark(watermark)?;
+pub(crate) fn merkle_size_for_tip<F: Family>(tip: Location<F>) -> Result<Position<F>, QmdbError> {
+    let leaves = op_count_for_tip(tip)?;
     Position::try_from(leaves)
-        .map_err(|e| QmdbError::CorruptData(format!("invalid merkle size for watermark: {e}")))
+        .map_err(|e| QmdbError::CorruptData(format!("invalid merkle size for tip: {e}")))
 }
 
-pub(crate) fn op_count_for_watermark<F: Family>(
-    watermark: Location<F>,
-) -> Result<Location<F>, QmdbError> {
-    watermark
-        .checked_add(1)
-        .ok_or_else(|| QmdbError::CorruptData("watermark overflow".to_string()))
+pub(crate) fn op_count_for_tip<F: Family>(tip: Location<F>) -> Result<Location<F>, QmdbError> {
+    tip.checked_add(1)
+        .ok_or_else(|| QmdbError::CorruptData("tip overflow".to_string()))
 }
 
 pub(crate) const fn ensure_encoded_value_size(len: usize) -> Result<(), QmdbError> {
-    if len <= MAX_OPERATION_SIZE {
+    if len <= MAX_VALUE_LEN {
         Ok(())
     } else {
         Err(QmdbError::EncodedValueTooLarge {
             len,
-            max: MAX_OPERATION_SIZE,
+            max: MAX_VALUE_LEN,
         })
     }
 }
@@ -203,12 +201,10 @@ pub(crate) fn decode_ordered_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, QmdbErro
     Ok(out)
 }
 
-pub(crate) fn encode_update_key<F: Family>(
-    raw_key: &[u8],
-    location: Location<F>,
-) -> Result<Key, QmdbError> {
-    let encoded = encode_ordered_key_bytes(raw_key);
-    let payload_len = encoded.len() + UPDATE_VERSION_LEN;
+/// Length of `raw_key`'s update-row payload, or an error if it does not fit after the update
+/// prefix.
+pub(crate) fn update_key_payload_len(raw_key: &[u8]) -> Result<usize, QmdbError> {
+    let payload_len = ordered_key_encoded_len(raw_key) + UPDATE_VERSION_LEN;
     let max = UPDATE_PREFIX.max_payload_len();
     if payload_len > max {
         return Err(QmdbError::SortableKeyTooLarge {
@@ -217,6 +213,15 @@ pub(crate) fn encode_update_key<F: Family>(
             max,
         });
     }
+    Ok(payload_len)
+}
+
+pub(crate) fn encode_update_key<F: Family>(
+    raw_key: &[u8],
+    location: Location<F>,
+) -> Result<Key, QmdbError> {
+    let payload_len = update_key_payload_len(raw_key)?;
+    let encoded = encode_ordered_key_bytes(raw_key);
     let mut key = KeyMut::with_capacity(UPDATE_PREFIX.len() + payload_len);
     key.extend_from_slice(UPDATE_PREFIX.as_bytes());
     key.extend_from_slice(&encoded);
@@ -328,22 +333,19 @@ pub(crate) fn encode_ops_root_witness_key<F: Family>(location: Location<F>) -> K
         .expect("ops root witness key length should fit")
 }
 
-pub(crate) fn encode_grafted_node_key<F: Family>(
-    position: Position<F>,
-    watermark: Location<F>,
-) -> Key {
+pub(crate) fn encode_grafted_node_key<F: Family>(position: Position<F>, tip: Location<F>) -> Key {
     let mut payload = [0u8; 16];
     payload[..8].copy_from_slice(&position.as_u64().to_be_bytes());
-    payload[8..].copy_from_slice(&watermark.as_u64().to_be_bytes());
+    payload[8..].copy_from_slice(&tip.as_u64().to_be_bytes());
     GRAFTED_NODE_PREFIX
         .encode(&payload)
         .expect("grafted node key length should fit")
 }
 
-pub(crate) fn encode_chunk_key<F: Family>(chunk_index: u64, watermark: Location<F>) -> Key {
+pub(crate) fn encode_chunk_key<F: Family>(chunk_index: u64, tip: Location<F>) -> Key {
     let mut payload = [0u8; 16];
     payload[..8].copy_from_slice(&chunk_index.to_be_bytes());
-    payload[8..].copy_from_slice(&watermark.as_u64().to_be_bytes());
+    payload[8..].copy_from_slice(&tip.as_u64().to_be_bytes());
     CHUNK_PREFIX
         .encode(&payload)
         .expect("chunk key length should fit")
@@ -351,12 +353,13 @@ pub(crate) fn encode_chunk_key<F: Family>(chunk_index: u64, watermark: Location<
 
 /// Clear every bitmap bit below `floor` within the chunk at `chunk_index`.
 ///
-/// Bits below the inactivity floor are definitionally 0 at any watermark. The
-/// producer does not republish a chunk every time floor advancement flips one
-/// of its bits, so the stored payload may carry stale 1s. Fold those clears
-/// in deterministically at read time. Mirrors the bit layout used by
-/// `commonware_utils::bitmap::BitMap`: byte offset within the chunk is
-/// `(L / 8) % N`, bit mask is `1 << (L % 8)`.
+/// In the source bitmap, every bit below the inactivity floor is 0, because no
+/// operation below the floor is active. Chunk rows are not authenticated when
+/// they are uploaded, so a chunk loaded from the Store can still hold a 1
+/// there.
+///
+/// The layout is that of `commonware_utils::bitmap::BitMap`. Location `L` is
+/// bit `L % 8` of byte `(L / 8) % N` in its chunk.
 pub(crate) fn clear_below_floor<F: Family, const N: usize>(
     chunk: &mut [u8; N],
     chunk_index: u64,
@@ -395,6 +398,17 @@ mod tests {
     use commonware_codec::Encode;
     use commonware_cryptography::Sha256;
     use commonware_storage::merkle::mmr;
+
+    #[test]
+    fn test_encoded_value_size_uses_store_value_limit() {
+        assert!(ensure_encoded_value_size(usize::from(u16::MAX) + 1).is_ok());
+        assert!(ensure_encoded_value_size(MAX_VALUE_LEN).is_ok());
+        assert!(matches!(
+            ensure_encoded_value_size(MAX_VALUE_LEN + 1),
+            Err(QmdbError::EncodedValueTooLarge { len, max })
+                if len == MAX_VALUE_LEN + 1 && max == MAX_VALUE_LEN
+        ));
+    }
 
     #[test]
     fn test_current_boundary_metadata_uses_commonware_codec_layout() {

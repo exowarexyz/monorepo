@@ -68,7 +68,7 @@ use tokio::net::TcpStream;
 use tower::{util::BoxCloneSyncService, ServiceExt};
 use tracing::warn;
 
-const DEFAULT_CONNECTIONS_PER_ORIGIN: usize = 4;
+const DEFAULT_CONNECTIONS_PER_ORIGIN: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -115,7 +115,7 @@ impl BalancedHttp2Config {
 impl Default for BalancedHttp2Config {
     fn default() -> Self {
         Self {
-            connections_per_origin: NonZeroUsize::new(DEFAULT_CONNECTIONS_PER_ORIGIN).unwrap(),
+            connections_per_origin: DEFAULT_CONNECTIONS_PER_ORIGIN,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             tls_config: None,
         }

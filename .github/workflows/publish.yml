@@ -2,7 +2,8 @@ name: Publish
 
 on:
   push:
-    branches: [ "main" ]
+    # main and the release branches, which are named for a year and a month, like v2026.11.
+    branches: [ "main", "v[0-9]+.[0-9]+" ]
 
 permissions:
   contents: read
@@ -11,21 +12,27 @@ permissions:
 jobs:
   All:
     runs-on: ubuntu-latest
+    # The registries' credentials belong to the publish environment, which only main and the
+    # release branches listed in its settings may use. A copy of this workflow on any other branch
+    # gets none of them.
+    environment: publish
     env:
       BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     - name: Check disk space and configure swap
       uses: ./.github/actions/disk
     - name: Run setup
       uses: ./.github/actions/setup
     - name: Install Buf CLI
-      uses: bufbuild/buf-setup-action@v1
+      if: github.ref == 'refs/heads/main'
+      uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
       with:
         version: 1.67.0
         github_token: ${{ github.token }}
     - name: Publish proto
+      if: github.ref == 'refs/heads/main'
       run: buf push
     - name: Publish exoware-sdk
       run: cargo publish --manifest-path sdk/rs/Cargo.toml
@@ -60,7 +67,7 @@ jobs:
     - name: Install wasm32 target
       run: rustup target add wasm32-unknown-unknown
     - name: Install wasm-pack + wasm-bindgen-cli
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
       with:
         tool: wasm-pack@0.13.1,wasm-bindgen-cli@0.2.127
     - name: Publish @exowarexyz/sdk

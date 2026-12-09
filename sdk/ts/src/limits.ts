@@ -2,6 +2,15 @@ export const MAX_PUT_ENTRIES = 2_000_000;
 export const MAX_REQUEST_MESSAGE_BYTES = 256 * 1024 * 1024;
 export const MAX_VALUE_LEN = 32 * 1024 * 1024;
 export const MAX_KEY_LEN = 254;
+/** Maximum number of keys in one `GetMany` request. Larger requests are rejected with `InvalidArgument`. */
+export const MAX_GET_MANY_KEYS = 65_536;
+/**
+ * Most ranges one `RangeMany` request may read. The cap bounds the size of a request and the
+ * cursors a server holds for it.
+ */
+export const MAX_RANGE_MANY_RANGES = 4096;
+/** Most ranges one `ReduceMany` request may reduce. */
+export const MAX_REDUCE_MANY_RANGES = 4096;
 
 export interface PutLimits {
     maxEntries?: number;
@@ -9,11 +18,9 @@ export interface PutLimits {
     maxValueLen?: number;
 }
 
-export type PutBatchOptions = PutLimits;
-
 type PutEntry = { key: Uint8Array; value: Uint8Array };
 
-export function normalizePutOptions(options: PutBatchOptions = {}): Required<PutBatchOptions> {
+export function normalizePutLimits(options: PutLimits = {}): Required<PutLimits> {
     const limits = {
         maxEntries: options.maxEntries ?? MAX_PUT_ENTRIES,
         maxEncodedBytes: options.maxEncodedBytes ?? MAX_REQUEST_MESSAGE_BYTES,
@@ -59,8 +66,8 @@ export function validatePutEntry(entry: PutEntry, index: number, maxValueLen: nu
     }
 }
 
-export function validatePut(entries: readonly PutEntry[], options: PutBatchOptions = {}): void {
-    const limits = normalizePutOptions(options);
+export function validatePut(entries: readonly PutEntry[], options: PutLimits = {}): void {
+    const limits = normalizePutLimits(options);
     if (entries.length === 0 || entries.length > limits.maxEntries) {
         throw new RangeError(`Put requires between 1 and ${limits.maxEntries} entries, got ${entries.length}`);
     }

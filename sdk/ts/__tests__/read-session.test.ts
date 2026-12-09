@@ -1,6 +1,7 @@
-import { create } from '@bufbuild/protobuf';
+import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { Code, ConnectError } from '@connectrpc/connect';
-import { Client } from '../src/client';
+import { StoreClient } from '../src/client';
+import { MAX_GET_MANY_KEYS } from '../src/limits';
 import { SelectorSchema } from '../src/gen/ts/common/v1/kv_pb';
 import {
     GetResponseSchema as StreamGetResponseSchema,
@@ -12,23 +13,34 @@ import {
     GetManyFrameSchema,
     GetResponseSchema,
     RangeFrameSchema,
+    RangeManyFrameSchema,
     ReduceParamsSchema,
     ReduceResponseSchema,
     type GetRequest,
     type GetManyRequest,
+    type RangeManyFrame,
+    type RangeManyRequest,
     type RangeRequest,
     type ReduceRequest,
 } from '../src/gen/ts/store/v1/query_pb';
-import { ReadSession, StoreClient, StoreKeyPrefix } from '../src/store';
+import { ReadSession, PrefixedStoreClient, StoreKeyPrefix } from '../src/store';
 
 function mockClient(
-    query: Partial<Client['query']>,
-    stream: Partial<Client['stream']> = {},
-): Client {
-    return { query, stream, credential: 'absent' } as unknown as Client;
+    query: Partial<StoreClient['query']>,
+    stream: Partial<StoreClient['stream']> = {},
+): StoreClient {
+    return { query, stream, credential: 'absent' } as unknown as StoreClient;
 }
 
 const key = new Uint8Array([3]);
+
+/** A RangeMany frame holding `results`. */
+function rangeManyFrame(
+    results: MessageInitShape<typeof RangeManyFrameSchema>['results'],
+    sequenceNumber: bigint = 11n,
+): RangeManyFrame {
+    return create(RangeManyFrameSchema, { results, detail: { sequenceNumber } });
+}
 
 test('monotonic sessions advance across point and range reads without treating the seed as observed', async () => {
     const getFloors: Array<bigint | undefined> = [];
@@ -44,7 +56,7 @@ test('monotonic sessions advance across point and range reads without treating t
             yield create(RangeFrameSchema, { detail: { sequenceNumber: 8n } });
         },
     });
-    const session = ReadSession.monotonic(new StoreClient(client), 5n);
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client), 5n);
 
     expect(session.minSequenceNumber()).toBe(5n);
     expect(session.evaluatedSequence()).toBeUndefined();
@@ -52,11 +64,169 @@ test('monotonic sessions advance across point and range reads without treating t
     expect(session.evaluatedSequence()).toBe(7n);
     expect(session.minSequenceNumber()).toBe(7n);
 
-    await session.query();
+    await session.range();
     expect(session.evaluatedSequence()).toBe(9n);
     expect(session.minSequenceNumber()).toBe(9n);
     expect(getFloors).toEqual([5n]);
     expect(rangeFloors).toEqual([7n]);
+});
+
+test('rangeMany sends the session floor, records the sequence number and removes the key prefix', async () => {
+    const floors: Array<bigint | undefined> = [];
+    const results = [{ rangeIndex: 1, entries: [{ key: new Uint8Array([1, 9]), value: key }] }, { rangeIndex: 0, entries: [] }];
+    const client = mockClient({
+        rangeMany: async function* (request) {
+            floors.push((request as RangeManyRequest).minSequenceNumber);
+            yield rangeManyFrame(results);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client, new StoreKeyPrefix(new Uint8Array([1]))), 5n);
+
+    const ranges = [{ start: key }, { start: key, limit: 1 }];
+    const result = await session.rangeMany(ranges);
+    expect(floors).toEqual([5n]);
+    expect(session.evaluatedSequence()).toBe(11n);
+    expect(result.results).toEqual([[], [{ key: new Uint8Array([9]), value: key }]]);
+
+    // The next request carries the sequence the session saw.
+    await session.rangeMany(ranges);
+    expect(floors).toEqual([5n, 11n]);
+});
+
+test('rangeMany rejects a range index outside the request and a range that never reports', async () => {
+    let results = [{ rangeIndex: 2, entries: [] }];
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield rangeManyFrame(results);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    const ranges = [{ start: key }, { start: key }];
+    await expect(session.rangeMany(ranges)).rejects.toThrow('names range 2');
+    results = [{ rangeIndex: 0, entries: [] }];
+    await expect(session.rangeMany(ranges)).rejects.toThrow('without reporting range 1');
+});
+
+test('rangeMany rejects frames at different sequence numbers', async () => {
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield rangeManyFrame([{ rangeIndex: 0, entries: [] }]);
+            yield rangeManyFrame([], 12n);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('sequence number 12, but an earlier frame was at 11');
+});
+
+test('rangeMany rejects a frame without the sequence number it needs', async () => {
+    let detail: { sequenceNumber: bigint } | undefined;
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield create(RangeManyFrameSchema, { results: [{ rangeIndex: 0, entries: [] }], detail });
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client), 10n);
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('no sequence number');
+    detail = { sequenceNumber: 4n };
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('below the requested minimum 10');
+    expect(session.evaluatedSequence()).toBeUndefined();
+});
+
+test('rangeMany leaves the session untouched when a later frame is rejected', async () => {
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield rangeManyFrame([{ rangeIndex: 0, entries: [] }]);
+            yield rangeManyFrame([{ rangeIndex: 5, entries: [] }]);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('names range 5');
+    expect(session.evaluatedSequence()).toBeUndefined();
+});
+
+test('rangeMany joins the rows one range sends in several frames', async () => {
+    const row = (byte: number) => ({ key: new Uint8Array([byte]), value: key });
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield rangeManyFrame([{ rangeIndex: 0, entries: [row(1), row(2)] }]);
+            yield rangeManyFrame([{ rangeIndex: 0, entries: [row(3)] }]);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    const result = await session.rangeMany([{ start: row(1).key }]);
+    expect(result.results).toEqual([[row(1), row(2), row(3)]]);
+});
+
+test('rangeMany rejects a response with no frames', async () => {
+    const client = mockClient({ rangeMany: async function* () {} });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('without reporting range 0');
+});
+
+test('rangeMany fails when the stream fails after a frame', async () => {
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield rangeManyFrame([{ rangeIndex: 0, entries: [] }]);
+            throw new ConnectError('cursor failed', Code.Internal);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    await expect(session.rangeMany([{ start: key }])).rejects.toThrow('cursor failed');
+});
+
+test('rangeMany is unaffected when the caller changes the array after the call', async () => {
+    const client = mockClient({
+        rangeMany: async function* () {
+            yield rangeManyFrame([{ rangeIndex: 0, entries: [] }]);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    const ranges = [{ start: key }];
+    const pending = session.rangeMany(ranges);
+    ranges.length = 0;
+    await expect(pending).resolves.toMatchObject({ results: [[]] });
+});
+
+test('rangeMany rejects no ranges and more than 4,096', async () => {
+    const session = ReadSession.monotonic(new PrefixedStoreClient(mockClient({})));
+    await expect(session.rangeMany([])).rejects.toThrow('got 0');
+    await expect(session.rangeMany(new Array(4097))).rejects.toThrow('got 4097');
+});
+
+test('rangeMany rejects a list with an unset slot before sending anything', async () => {
+    const rangeMany = jest.fn();
+    const session = ReadSession.monotonic(new PrefixedStoreClient(mockClient({ rangeMany })));
+    const ranges = new Array<{ start: Uint8Array }>(2);
+    ranges[0] = { start: key };
+    await expect(session.rangeMany(ranges)).rejects.toThrow('ranges[1] is missing');
+    expect(rangeMany).not.toHaveBeenCalled();
+});
+
+test('rangeMany accepts 4,096 ranges and the smallest and largest limits', async () => {
+    let request: RangeManyRequest | undefined;
+    const client = mockClient({
+        rangeMany: async function* (sent) {
+            request = sent as RangeManyRequest;
+            const results = request.ranges.map((_, range) => ({ rangeIndex: range, entries: [] }));
+            yield rangeManyFrame(results);
+        },
+    });
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    const ranges = [{ limit: 0 }, { limit: 2 ** 32 - 1 }, ...new Array(4094).fill({})];
+    const result = await session.rangeMany(ranges);
+    expect(result.results).toHaveLength(4096);
+    // A range with no limit sends none, which the server reads as no limit.
+    expect(request?.ranges.slice(0, 3).map((range) => range.limit)).toEqual([0, 2 ** 32 - 1, undefined]);
+});
+
+test('rangeMany rejects a limit or batch size that is not a whole number in range', async () => {
+    const session = ReadSession.monotonic(new PrefixedStoreClient(mockClient({})));
+    for (const limit of [Infinity, -1, 1.5, NaN, 2 ** 32]) {
+        await expect(session.rangeMany([{ start: key, limit }])).rejects.toThrow('ranges[0].limit');
+    }
+    for (const batchSize of [0, 2.5, 2 ** 32]) {
+        await expect(session.rangeMany([{ start: key }], batchSize)).rejects.toThrow('batchSize');
+    }
 });
 
 test('fixed floors are handle-local while observations are shared across clones and clients', async () => {
@@ -68,8 +238,8 @@ test('fixed floors are handle-local while observations are shared across clones 
             return create(GetResponseSchema, { detail: { sequenceNumber: sequence } });
         },
     });
-    const firstStore = new StoreClient(client, new StoreKeyPrefix(new Uint8Array([1])));
-    const secondStore = new StoreClient(client, new StoreKeyPrefix(new Uint8Array([2])));
+    const firstStore = new PrefixedStoreClient(client, new StoreKeyPrefix(new Uint8Array([1])));
+    const secondStore = new PrefixedStoreClient(client, new StoreKeyPrefix(new Uint8Array([2])));
     const fixed = ReadSession.fixed(firstStore, 4n);
     const clone = fixed.clone();
 
@@ -82,7 +252,7 @@ test('fixed floors are handle-local while observations are shared across clones 
     expect(fixed.minSequenceNumber()).toBe(4n);
 
     sequence = 12n;
-    const rebound = derived.withClient(secondStore);
+    const rebound = derived.withStore(secondStore);
     await rebound.get(key);
     expect(requests[1].minSequenceNumber).toBe(10n);
     expect(requests[1].key).toEqual(new Uint8Array([2, 3]));
@@ -90,7 +260,7 @@ test('fixed floors are handle-local while observations are shared across clones 
     expect(rebound.minSequenceNumber()).toBe(10n);
 });
 
-test('monotonic derivation strengthens only the derived handle and legacy factories remain monotonic', async () => {
+test('monotonic derivation strengthens only the derived handle and createSession sessions are monotonic', async () => {
     const floors: Array<bigint | undefined> = [];
     let sequence = 6n;
     const client = mockClient({
@@ -99,8 +269,8 @@ test('monotonic derivation strengthens only the derived handle and legacy factor
             return create(GetResponseSchema, { detail: { sequenceNumber: sequence }, value: key });
         },
     });
-    const store = new StoreClient(client);
-    const session = store.createSessionWithSequence(2n);
+    const store = new PrefixedStoreClient(client);
+    const session = store.createSessionWithMinSequenceNumber(2n);
 
     expect(session.evaluatedSequence()).toBeUndefined();
     await session.get(key);
@@ -117,17 +287,26 @@ test('monotonic derivation strengthens only the derived handle and legacy factor
     expect(floors).toEqual([2n, 10n]);
 });
 
-test('constructors distinguish an absent floor from an explicit zero floor', () => {
+test('constructors distinguish an absent floor from an explicit zero floor and reject an unbound store', () => {
     const client = mockClient({});
-    const store = new StoreClient(client);
+    const store = new PrefixedStoreClient(client);
+    const unbound = Object.create(PrefixedStoreClient.prototype) as PrefixedStoreClient;
 
-    expect(new ReadSession(client).minSequenceNumber()).toBeUndefined();
+    expect(ReadSession.monotonic(new PrefixedStoreClient(client)).minSequenceNumber()).toBeUndefined();
     expect(ReadSession.monotonic(store).minSequenceNumber()).toBeUndefined();
     expect(ReadSession.monotonic(store, 0n).minSequenceNumber()).toBe(0n);
     expect(ReadSession.fixed(store).minSequenceNumber()).toBeUndefined();
     expect(ReadSession.fixed(store, 0n).clone().minSequenceNumber()).toBe(0n);
     expect(store.createSession().minSequenceNumber()).toBeUndefined();
-    expect(store.createSessionWithSequence(0n).minSequenceNumber()).toBe(0n);
+    expect(store.createSessionWithMinSequenceNumber(0n).minSequenceNumber()).toBe(0n);
+    for (const build of [
+        () => ReadSession.monotonic(unbound),
+        () => ReadSession.fixed(unbound),
+        () => ReadSession.monotonic(store).withStore(unbound),
+    ]) {
+        expect(build).toThrow(TypeError);
+        expect(build).toThrow('invalid PrefixedStoreClient');
+    }
 });
 
 test.each([
@@ -136,7 +315,7 @@ test.each([
     { value: 1 as unknown as bigint, error: TypeError },
 ])('invalid minimum $value is rejected before a request is sent', async ({ value, error }) => {
     const get = jest.fn(async () => create(GetResponseSchema));
-    const store = new StoreClient(mockClient({ get }));
+    const store = new PrefixedStoreClient(mockClient({ get }));
 
     expect(() => ReadSession.fixed(store, value)).toThrow(error);
     expect(() => ReadSession.monotonic(store).withMinSequenceNumber(value)).toThrow(error);
@@ -169,14 +348,14 @@ test('direct read methods preserve omitted and explicit zero floors', async () =
             yield create(ReduceResponseSchema);
         },
     });
-    const store = new StoreClient(client);
+    const store = new PrefixedStoreClient(client);
     const params = create(ReduceParamsSchema);
 
     for (const floor of [undefined, 0n]) {
         await store.get(key, floor);
         await store.getMany([key], undefined, undefined, floor);
-        await store.query(undefined, undefined, undefined, undefined, undefined, floor);
-        for await (const _frame of store.reduce(key, key, params, floor)) {}
+        await store.range(undefined, undefined, undefined, undefined, undefined, floor);
+        for await (const _frame of store.rangeReduce(key, key, params, floor)) {}
     }
 
     expect(floors.get).toEqual([undefined, 0n]);
@@ -199,7 +378,7 @@ describe.each(['monotonic', 'fixed'] as const)('%s sessions observe zero details
                 yield create(ReduceResponseSchema, { detail: { sequenceNumber: 0n } });
             },
         });
-        const store = new StoreClient(client);
+        const store = new PrefixedStoreClient(client);
         const session = policy === 'monotonic'
             ? ReadSession.monotonic(store)
             : ReadSession.fixed(store);
@@ -216,10 +395,10 @@ describe.each(['monotonic', 'fixed'] as const)('%s sessions observe zero details
                 await session.getMany([key]);
                 break;
             case 'query':
-                await session.query();
+                await session.range();
                 break;
             case 'reduce': {
-                const stream = session.reduce(key, key, create(ReduceParamsSchema))[
+                const stream = session.rangeReduce(key, key, create(ReduceParamsSchema))[
                     Symbol.asyncIterator
                 ]();
                 const first = await stream.next();
@@ -252,7 +431,7 @@ test('a present zero detail is observed and prevents reinitialization across clo
                 : create(GetResponseSchema, { detail: { sequenceNumber: 0n } });
         },
     });
-    const session = ReadSession.monotonic(new StoreClient(client));
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
     const clone = session.clone();
 
     await session.get(key);
@@ -276,7 +455,7 @@ test('deriving zero from an absent floor strengthens only the derived handle', a
             return create(GetResponseSchema);
         },
     });
-    const session = ReadSession.monotonic(new StoreClient(client));
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
     const derived = session.withMinSequenceNumber(0n);
 
     expect(session.minSequenceNumber()).toBeUndefined();
@@ -286,6 +465,47 @@ test('deriving zero from an absent floor strengthens only the derived handle', a
     await derived.get(key);
     expect(floors).toEqual([0n]);
     expect(session.minSequenceNumber()).toBeUndefined();
+});
+
+test.each([
+    { policy: 'monotonic', floor: undefined },
+    { policy: 'fixed', floor: 5n },
+] as const)('$policy sessions record writes as observations', async ({ policy, floor }) => {
+    const floors: Array<bigint | undefined> = [];
+    const client = mockClient({
+        get: async (request) => {
+            floors.push((request as GetRequest).minSequenceNumber);
+            return create(GetResponseSchema, { detail: { sequenceNumber: 3n } });
+        },
+    });
+    const store = new PrefixedStoreClient(client);
+    const session = policy === 'monotonic'
+        ? ReadSession.monotonic(store, floor)
+        : ReadSession.fixed(store, floor);
+    const clone = session.clone();
+    const floorAfter = (sequence: bigint) => (policy === 'monotonic' ? sequence : floor);
+
+    // Zero is a real commit sequence.
+    clone.observeWrite(0n);
+    expect(session.evaluatedSequence()).toBe(0n);
+    expect(session.minSequenceNumber()).toBe(floorAfter(0n));
+
+    // The highest write is kept, and only a monotonic session requires it.
+    clone.observeWrite(30n);
+    session.observeWrite(20n);
+    expect(session.evaluatedSequence()).toBe(30n);
+    expect(session.minSequenceNumber()).toBe(floorAfter(30n));
+
+    // The next read sends that floor, and its older response lowers nothing.
+    await session.get(key);
+    expect(floors).toEqual([floorAfter(30n)]);
+    expect(clone.evaluatedSequence()).toBe(30n);
+
+    // A value outside u64 is rejected and records nothing.
+    expect(() => session.observeWrite(-1n)).toThrow(RangeError);
+    expect(() => session.observeWrite(1n << 64n)).toThrow(RangeError);
+    expect(() => session.observeWrite(31 as unknown as bigint)).toThrow(TypeError);
+    expect(session.evaluatedSequence()).toBe(30n);
 });
 
 test('getMany observes empty frames and publishes detail before onChunk', async () => {
@@ -303,7 +523,7 @@ test('getMany observes empty frames and publishes detail before onChunk', async 
             return create(GetResponseSchema, { detail: { sequenceNumber: 8n }, value: key });
         },
     });
-    const session = ReadSession.monotonic(new StoreClient(client));
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
     let dependent: Promise<unknown> | undefined;
 
     await session.getMany([key], undefined, () => {
@@ -337,7 +557,7 @@ test('concurrent unseeded reads start together and observations only advance', a
             return create(GetResponseSchema, { detail: { sequenceNumber: 12n }, value: key });
         },
     });
-    const session = ReadSession.monotonic(new StoreClient(client));
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
     const clone = session.clone();
     const lower = session.get(key);
     const higher = clone.get(key);
@@ -376,7 +596,7 @@ test('canceling one concurrent unseeded read does not cancel or delay another', 
             return create(GetResponseSchema, { detail: { sequenceNumber: 15n }, value: key });
         },
     });
-    const session = ReadSession.monotonic(new StoreClient(client));
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
     const controller = new AbortController();
     const canceled = session.get(key, { signal: controller.signal });
     const successful = session.clone().get(key);
@@ -414,8 +634,8 @@ test('a pending first reduce frame does not block reads or prefetch later frames
             return create(GetResponseSchema, { detail: { sequenceNumber: 10n }, value: key });
         },
     });
-    const session = ReadSession.monotonic(new StoreClient(client));
-    const stream = session.reduce(key, key, create(ReduceParamsSchema))[Symbol.asyncIterator]();
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
+    const stream = session.rangeReduce(key, key, create(ReduceParamsSchema))[Symbol.asyncIterator]();
     const first = stream.next();
 
     await expect(session.clone().get(key)).resolves.toEqual({ value: key });
@@ -456,7 +676,7 @@ test('getBatch observes successful replay without using the query floor as its c
             },
         },
     );
-    const session = ReadSession.monotonic(new StoreClient(client), 10n);
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client), 10n);
     const clone = session.clone();
 
     const batch = await clone.getBatch(3n, options);
@@ -481,7 +701,7 @@ test.each(['monotonic', 'fixed'] as const)(
                 entries: [{ key, value: key }],
             }),
         });
-        const store = new StoreClient(client);
+        const store = new PrefixedStoreClient(client);
         const session = policy === 'monotonic'
             ? ReadSession.monotonic(store, 4n)
             : ReadSession.fixed(store, 4n);
@@ -509,7 +729,7 @@ test.each(['getBatch', 'subscribe'] as const)(
                 });
             })(),
         });
-        const session = ReadSession.monotonic(new StoreClient(client));
+        const session = ReadSession.monotonic(new PrefixedStoreClient(client));
 
         expect(session.evaluatedSequence()).toBeUndefined();
         expect(session.minSequenceNumber()).toBeUndefined();
@@ -539,7 +759,7 @@ test('getBatch does not observe missing batches or terminal errors', async () =>
                 : new ConnectError('failed', Code.Internal);
         },
     });
-    const session = ReadSession.monotonic(new StoreClient(client));
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
 
     await expect(session.getBatch(1n)).resolves.toBeNull();
     expect(session.evaluatedSequence()).toBeUndefined();
@@ -577,7 +797,7 @@ test('log reads do not wait for query initialization', async () => {
             })(),
         },
     );
-    const session = ReadSession.monotonic(new StoreClient(client));
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
     const pendingQuery = session.get(key);
     await started;
 
@@ -623,7 +843,7 @@ test('subscribe observes emitted batches before yielding and ignores omitted fra
             },
         },
     );
-    const store = new StoreClient(client, prefix);
+    const store = new PrefixedStoreClient(client, prefix);
     const session = ReadSession.monotonic(store, 7n);
     const clone = session.clone();
     const stream = session.subscribe({
@@ -665,7 +885,7 @@ test('subscribe forwards cancellation options and cleans up when the consumer st
             })();
         },
     });
-    const session = ReadSession.fixed(new StoreClient(client), 4n);
+    const session = ReadSession.fixed(new PrefixedStoreClient(client), 4n);
     const stream = session.subscribe({ selectors: [create(SelectorSchema)] }, options)[
         Symbol.asyncIterator
     ]();
@@ -693,7 +913,7 @@ test('subscribe preserves prior observations when the stream ends with an error'
             }
         })(),
     });
-    const session = ReadSession.monotonic(new StoreClient(client));
+    const session = ReadSession.monotonic(new PrefixedStoreClient(client));
     const stream = session.subscribe({ selectors: [create(SelectorSchema)] })[
         Symbol.asyncIterator
     ]();
@@ -702,4 +922,19 @@ test('subscribe preserves prior observations when the stream ends with an error'
     await expect(stream.next()).rejects.toMatchObject({ status: 500 });
     expect(cleanedUp).toBe(true);
     expect(session.evaluatedSequence()).toBe(6n);
+});
+
+test('getMany rejects empty or oversized key lists before sending', async () => {
+    let calls = 0;
+    const client = mockClient({
+        getMany: () => {
+            calls += 1;
+            return (async function* () {})();
+        },
+    });
+    const store = new PrefixedStoreClient(client);
+
+    await expect(store.getMany([])).rejects.toThrow(RangeError);
+    await expect(store.getMany(Array.from({ length: MAX_GET_MANY_KEYS + 1 }, () => key))).rejects.toThrow(RangeError);
+    expect(calls).toBe(0);
 });

@@ -1,20 +1,25 @@
-export { Client, createTransport, type ClientOptions, type RetryConfig } from './client.js';
+export { StoreClient, createTransport, type StoreClientOptions, type RetryConfig } from './client.js';
 export { API_KEY_ENV, InvalidApiKeyError, type Credential } from './credential.js';
 export { CookieJar, fetchWithCookieJar } from './cookies.js';
 export {
     ReadSession,
-    StoreClient,
+    PrefixedStoreClient,
     StoreKeyPrefix,
     StoreWriteBatch,
-    TraversalMode,
+    RangeMode,
     type GetResult,
     type GetManyResultItem,
-    type QueryResult,
-    type QueryResultItem,
+    type RangeManyResponse,
+    type RangeResult,
+    type RangeResultItem,
+    type RangeManyRange,
+    type ReduceManyFrame,
+    type ReduceManyRange,
     type ReduceParams,
     type ReduceResponse,
     type StoreBatch,
     type StoreBatchEntry,
+    type StreamFilter,
 } from './store.js';
 export { ExowareError, HttpError } from './error.js';
 export {
@@ -22,8 +27,10 @@ export {
     MAX_REQUEST_MESSAGE_BYTES,
     MAX_VALUE_LEN,
     MAX_KEY_LEN,
+    MAX_GET_MANY_KEYS,
+    MAX_RANGE_MANY_RANGES,
+    MAX_REDUCE_MANY_RANGES,
     type PutLimits,
-    type PutBatchOptions,
 } from './limits.js';
 export {
     RangeReduceOp,
@@ -63,6 +70,7 @@ export type {
     KvReducedValue,
     RangeReduceResult,
     RangeReduceGroup,
+    ReduceManyResult,
     KvPredicate,
     KvPredicateCheck,
     KvPredicateConstraint,

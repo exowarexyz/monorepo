@@ -15,7 +15,7 @@ use exoware_sdk::{
     prune_policy::PrunePolicyDocument,
     retention::RetentionPolicy,
 };
-use std::{collections::HashMap, future::Future};
+use std::{collections::HashMap, future::Future, num::NonZeroUsize};
 
 /// Backend-defined query metadata.
 ///
@@ -39,6 +39,30 @@ pub struct RangeScanResult<S> {
     pub sequence_number: u64,
 }
 
+/// One range of [`Query::range_scan_many`], with the bounds, limit and direction
+/// of [`Query::range_scan`].
+#[derive(Clone, Debug)]
+pub struct ScanRange {
+    /// Lower bound, inclusive.
+    pub start: Bytes,
+    /// Upper bound, inclusive. Empty means unbounded above.
+    pub end: Bytes,
+    /// Most rows the cursor yields. `usize::MAX` means no limit.
+    pub limit: usize,
+    /// Whether rows come in ascending key order.
+    pub forward: bool,
+}
+
+/// Range cursors opened at one sequence number.
+#[derive(Debug)]
+pub struct RangeScanManyResult<S> {
+    /// One cursor per requested range, in request order.
+    pub scans: Vec<S>,
+    /// Store sequence at which every cursor is evaluated. It must remain fixed
+    /// for the cursors' lifetime.
+    pub sequence_number: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RangeScanBatch {
     /// Rows read by this cursor pull.
@@ -52,13 +76,118 @@ pub struct RangeScanBatch {
 /// Implementations own any state needed to produce batches, allowing query
 /// handlers to pull rows lazily without borrowing the engine.
 pub trait RangeScan: Send {
-    /// Pull up to `max_items` rows. Returning an empty `rows` batch marks EOF.
-    /// EOF may carry non-empty `extra` with final query metadata.
-    /// `extra` is emitted with the response frame built from the same batch.
+    /// Pull up to `max_items` rows whose keys and values total at most
+    /// `target_bytes`, which can be `usize::MAX`. The first row is the
+    /// exception. It is always returned, however large, because an empty `rows`
+    /// batch always marks EOF. EOF may carry non-empty `extra` with final query
+    /// metadata.
+    ///
+    /// `Range`, `RangeMany`, and `ReduceMany` rely on the target to bound
+    /// their memory, so a backend that cannot see row sizes before reading
+    /// should still return small batches. `Range` repeats a batch's `extra`
+    /// on every frame split from it.
+    fn next_batch_bounded(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
+
+    /// Pull up to `max_items` rows with no byte target. `Reduce` attaches the
+    /// latest scan metadata when it emits aggregate results.
     fn next_batch(
         &mut self,
-        max_items: usize,
-    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
+        max_items: NonZeroUsize,
+    ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send {
+        self.next_batch_bounded(max_items, usize::MAX)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GetManyScanBatch {
+    /// Entries read by this cursor pull.
+    pub entries: Vec<(Bytes, Option<Bytes>)>,
+    /// Backend-specific query metadata after reading these entries.
+    pub extra: QueryExtra,
+}
+
+/// A batch-get cursor and its evaluation sequence.
+#[derive(Debug)]
+pub struct GetManyScanResult<S> {
+    pub scan: S,
+    /// Store sequence at which this lookup is evaluated. It must remain fixed
+    /// for the cursor's lifetime.
+    pub sequence_number: u64,
+}
+
+/// Owned pull-based cursor for `store.query.v1.GetMany`.
+///
+/// Implementations own any state needed to produce batches, allowing query
+/// handlers to pull entries lazily without borrowing the engine.
+pub trait GetManyScan: Send {
+    /// Pull up to `max_items` entries whose keys and values total at most
+    /// `target_bytes`, which can be `usize::MAX`. The first entry is always
+    /// returned, however large, because an empty `entries` batch marks EOF.
+    /// EOF may carry non-empty `extra` with final query metadata.
+    fn next_batch_bounded(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> impl Future<Output = Result<GetManyScanBatch, String>> + Send;
+
+    /// Pull up to `max_items` entries with no byte target.
+    fn next_batch(
+        &mut self,
+        max_items: NonZeroUsize,
+    ) -> impl Future<Output = Result<GetManyScanBatch, String>> + Send {
+        self.next_batch_bounded(max_items, usize::MAX)
+    }
+}
+
+/// Pull-based [`GetManyScan`] backed by an in-memory vector of entries.
+#[derive(Clone, Debug, Default)]
+pub struct VecGetManyScan {
+    entries: std::vec::IntoIter<(Bytes, Option<Bytes>)>,
+    extra: Option<QueryExtra>,
+}
+
+impl VecGetManyScan {
+    /// Creates a cursor that yields `entries` and attaches `extra` to its batches.
+    pub fn new(entries: Vec<(Bytes, Option<Bytes>)>, extra: QueryExtra) -> Self {
+        Self {
+            entries: entries.into_iter(),
+            extra: Some(extra),
+        }
+    }
+}
+
+impl GetManyScan for VecGetManyScan {
+    async fn next_batch_bounded(
+        &mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> Result<GetManyScanBatch, String> {
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        while entries.len() < max_items.get() && (entries.is_empty() || bytes < target_bytes) {
+            let Some((key, value)) = self.entries.as_slice().first() else {
+                break;
+            };
+            let entry_bytes = key
+                .len()
+                .saturating_add(value.as_deref().map_or(0, <[u8]>::len));
+            if !entries.is_empty() && bytes.saturating_add(entry_bytes) > target_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(entry_bytes);
+            entries.push(self.entries.next().unwrap());
+        }
+        let extra = if self.entries.len() == 0 {
+            self.extra.take().unwrap_or_default()
+        } else {
+            self.extra.clone().unwrap_or_default()
+        };
+        Ok(GetManyScanBatch { entries, extra })
+    }
 }
 
 /// Local sequence frontier visible to this process.
@@ -108,6 +237,7 @@ pub trait Ingest: Send + Sync + 'static {
 /// its reported sequence number and none after it.
 pub trait Query: Sequence {
     type RangeScan: RangeScan + 'static;
+    type GetManyScan: GetManyScan + 'static;
 
     /// Fetch the value for a single key plus backend-specific query metadata.
     /// Returns `None` when the key does not exist.
@@ -127,17 +257,37 @@ pub trait Query: Sequence {
         forward: bool,
     ) -> impl Future<Output = Result<RangeScanResult<Self::RangeScan>, String>> + Send;
 
-    /// Batch-get plus backend-specific query metadata. Returns `(key, Option<value>)`
-    /// for each input key, preserving order.
+    /// One cursor per range, all evaluated at one sequence number. Serves
+    /// `store.query.v1.RangeMany` and `store.query.v1.ReduceMany`. ReduceMany
+    /// asks for forward ranges with no limit and reads them with
+    /// `next_batch_bounded`.
+    ///
+    /// The server holds every cursor but pulls only a few at once, so defer
+    /// expensive per-cursor work to the first pull. ReduceMany reads each
+    /// cursor it has started to its end. The server drops a cursor at EOF.
+    /// If the response fails or the client leaves, it drops the rest, some
+    /// never pulled. RangeMany and ReduceMany frames carry the sequence
+    /// number but no `extra`.
+    fn range_scan_many(
+        &self,
+        ranges: Vec<ScanRange>,
+    ) -> impl Future<Output = Result<RangeScanManyResult<Self::RangeScan>, String>> + Send;
+
+    /// Cursor over the requested keys, evaluated at one sequence number.
+    /// Yields `(key, Option<value>)` for each input key.
     fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> impl Future<Output = Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String>> + Send;
+    ) -> impl Future<Output = Result<GetManyScanResult<Self::GetManyScan>, String>> + Send;
 }
 
 /// Prune mutation capability.
 pub trait Prune: Send + Sync + 'static {
-    /// Apply a validated prune policy document sequentially.
+    /// Store a validated prune policy document in place of the one stored before. A stored
+    /// policy also applies to keys written after this call. `Ok` means the backend has stored
+    /// the document. Pruning is best effort. Keys a policy selects can stay readable for a while,
+    /// and keys can still be removed for a while after a document replaces the policy that
+    /// selected them.
     fn apply_prune_policies(
         &self,
         document: PrunePolicyDocument,
@@ -161,13 +311,13 @@ impl LogBatch {
     }
 
     /// Build a log batch from key-value pairs.
-    pub fn from_entries(sequence_number: u64, kvs: Vec<(Bytes, Bytes)>) -> Self {
+    pub fn from_kvs(sequence_number: u64, kvs: Vec<(Bytes, Bytes)>) -> Self {
         Self::from_response(StreamGetResponse {
             sequence_number,
             entries: kvs
                 .into_iter()
                 .map(|(key, value)| Entry {
-                    key: key.to_vec(),
+                    key,
                     value,
                     ..Default::default()
                 })
@@ -234,20 +384,6 @@ impl FilteredBatch {
         Self { entries }
     }
 
-    /// Build a filtered batch from resolved key-value pairs.
-    pub fn from_kvs(kvs: Vec<(Bytes, Bytes)>) -> Self {
-        Self {
-            entries: kvs
-                .into_iter()
-                .map(|(key, value)| Entry {
-                    key: key.to_vec(),
-                    value,
-                    ..Default::default()
-                })
-                .collect(),
-        }
-    }
-
     /// Consume the batch into its entries.
     pub fn into_entries(self) -> Vec<Entry> {
         self.entries
@@ -256,7 +392,7 @@ impl FilteredBatch {
 
 /// Retained per-sequence batch-log access for stream replay and lookups.
 pub trait Log: Sequence {
-    /// Return the pre-encoded `GetResponse` for the `put_batch` call that was
+    /// Return the pre-encoded `GetResponse` for the `Ingest::put` request that was
     /// assigned `sequence_number`. Return `Ok(None)` when the batch is not
     /// available from this log.
     ///
@@ -309,20 +445,27 @@ pub trait Log: Sequence {
     /// Lowest retained batch sequence number, or `None` when the log is
     /// empty. Surfaced in `BATCH_EVICTED` error details so clients know where
     /// to resume from.
-    fn oldest_retained_batch(&self) -> impl Future<Output = Result<Option<u64>, String>> + Send;
+    fn oldest_retained_sequence(&self) -> impl Future<Output = Result<Option<u64>, String>> + Send;
 }
 
-/// Sequence-log retention capability (`log.stream.v1` SetRetention).
+/// Sequence-log retention capability (`log.retention.v1` SetRetention).
+///
+/// Both methods return the lowest sequence retained under the rule (`None`
+/// when the log is empty / no floor).
 pub trait Retention: Send + Sync + 'static {
-    /// Persist and apply the retention rule; `None` clears it. Returns the oldest retained
-    /// sequence after one synchronous enforcement (`None` when the log is empty / no floor).
+    /// Store `policy` as the retention rule, replacing any existing rule. The batches below the
+    /// rule's floor are evicted. They can stay readable for a while after the call.
     fn set_retention(
         &self,
-        policy: Option<RetentionPolicy>,
+        policy: RetentionPolicy,
     ) -> impl Future<Output = Result<Option<u64>, String>> + Send;
+
+    /// Remove the persisted retention rule so later commits retain every batch. Clearing a rule
+    /// does not bring evicted batches back.
+    fn clear_retention(&self) -> impl Future<Output = Result<Option<u64>, String>> + Send;
 }
 
-/// Compatibility facade for backends that serve every store capability.
+/// Blanket bound for backends that serve every store capability.
 pub trait StoreEngine: Ingest + Query + Prune + Log + Retention {}
 
 impl<T: Ingest + Query + Prune + Log + Retention> StoreEngine for T {}
@@ -335,7 +478,7 @@ mod tests {
 
     #[test]
     fn log_response_preserves_binary_buffer() {
-        let batch = LogBatch::from_entries(1, vec![(Bytes::from_static(b"key"), Bytes::new())]);
+        let batch = LogBatch::from_kvs(1, vec![(Bytes::from_static(b"key"), Bytes::new())]);
         let encoded = batch.encode(CodecFormat::Proto).unwrap();
         assert_eq!(encoded, batch.response_bytes);
         assert_eq!(encoded.as_ptr(), batch.response_bytes.as_ptr());
@@ -362,7 +505,7 @@ mod tests {
                 .flatten()))
         }
 
-        fn oldest_retained_batch(
+        fn oldest_retained_sequence(
             &self,
         ) -> impl Future<Output = Result<Option<u64>, String>> + Send {
             ready(Ok(self.batch.as_ref().map(|_| 1)))
@@ -391,7 +534,7 @@ mod tests {
             Bytes::from_static(b"two"),
         );
         let log = TestLog {
-            batch: Some(LogBatch::from_entries(1, vec![matching, excluded])),
+            batch: Some(LogBatch::from_kvs(1, vec![matching, excluded])),
         };
         let filtered = futures::executor::block_on(log.get_batch_filtered(1, &matchers()))
             .unwrap()
@@ -401,7 +544,7 @@ mod tests {
         assert_eq!(entries[0].value.as_ref(), b"one");
 
         let retained_without_matches = TestLog {
-            batch: Some(LogBatch::from_entries(
+            batch: Some(LogBatch::from_kvs(
                 1,
                 vec![(Bytes::from_static(&[2]), Bytes::from_static(b"value"))],
             )),

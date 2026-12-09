@@ -9,15 +9,15 @@ use commonware_storage::{
     journal::contiguous::fixed::Config as FixedJournalConfig,
     merkle::{mmb, mmr, Family, Graftable, Location},
     qmdb::{
-        any::value::FixedEncoding,
         keyless::{
             fixed::{Db as FixedKeyless, Operation as FixedKeylessOperation},
             variable::{Db as Keyless, Operation as KeylessOperation},
         },
+        value::FixedEncoding,
     },
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
-use exoware_sdk::{PrefixedStoreClient, StoreClient};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
+use exoware_sdk::StoreClient;
 use std::num::NonZeroU64;
 
 type Digest = commonware_cryptography::sha256::Digest;
@@ -46,17 +46,14 @@ type FixedClient<F> = exoware_qmdb::adapter::Keyless<
 >;
 
 fn variable_client<F: Graftable>(store_client: StoreClient) -> VariableClient<F> {
-    VariableClient::new(
-        PrefixedStoreClient::empty(store_client),
-        ((0..=10000).into(), ()),
-    )
+    VariableClient::new(store_client.unprefixed(), ((0..=10000).into(), ()))
 }
 
 fn fixed_client<F: Graftable>(store_client: StoreClient) -> FixedClient<F>
 where
     FixedKeylessOperation<F, Digest>: commonware_codec::Read<Cfg = ()>,
 {
-    FixedClient::new(PrefixedStoreClient::empty(store_client), ())
+    FixedClient::new(store_client.unprefixed(), ())
 }
 
 struct VariableSource<F: Family> {
@@ -112,17 +109,16 @@ where
                     .append(b"fifth-value".to_vec())
                     .append(b"sixth-value".to_vec())
                     .append(b"seventh-value".to_vec());
-                batch
-                    .merkleize(&db, None::<Vec<u8>>, db.inactivity_floor_loc())
-                    .await
-                    .expect("merkleize")
+                batch.merkleize(&db).await.expect("merkleize")
             };
             db = db.apply_batch(finalized).await.expect("apply");
 
             let finalized = {
                 let batch = db.new_batch().append(b"eighth-value".to_vec());
                 batch
-                    .merkleize(&db, None::<Vec<u8>>, db.bounds().end - 1)
+                    .with_inactivity_floor(db.bounds().end - 1)
+                    .with_metadata(b"commit-metadata".to_vec())
+                    .merkleize(&db)
                     .await
                     .expect("merkleize")
             };
@@ -139,7 +135,8 @@ where
             let finalized = {
                 let batch = db.new_batch().append(b"ninth-value".to_vec());
                 batch
-                    .merkleize(&db, None::<Vec<u8>>, db.bounds().end - 1)
+                    .with_inactivity_floor(db.bounds().end - 1)
+                    .merkleize(&db)
                     .await
                     .expect("merkleize")
             };
@@ -188,7 +185,7 @@ where
             use commonware_runtime::{buffer::paged::CacheRef, Supervisor as _};
             let page_cache = CacheRef::new(NZU16!(64), NZUsize!(8));
             let cfg = commonware_storage::qmdb::keyless::Config {
-                merkle: common::merkle_config("keyless_fixed_full_source", page_cache.clone()),
+                merkle: common::merkle_config("keyless_fixed_full_source"),
                 log: FixedJournalConfig {
                     partition: "keyless_fixed_full_source-log".to_string(),
                     items_per_blob: NZU64!(7),
@@ -196,6 +193,7 @@ where
                     write_buffer: NZUsize!(1024),
                     replay_buffer: NZUsize!(1024),
                 },
+                init_concurrency: NZUsize!(1),
             };
             let mut db: FixedDb<F> =
                 FixedDb::init(context.child("keyless_fixed_full_source"), cfg, None)
@@ -206,10 +204,7 @@ where
             let second = commonware_cryptography::Sha256::fill(0x22);
             let finalized = {
                 let batch = db.new_batch().append(first).append(second);
-                batch
-                    .merkleize(&db, None::<Digest>, db.inactivity_floor_loc())
-                    .await
-                    .expect("merkleize")
+                batch.merkleize(&db).await.expect("merkleize")
             };
             db = db.apply_batch(finalized).await.expect("apply fixed");
 
@@ -251,7 +246,7 @@ where
     let store_client = common::local_store_client().await;
     let source = build_variable_source::<F>().await;
 
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_operations::<F, _>(
         &upload_client,
         &source.operations,
@@ -264,7 +259,7 @@ where
         || {
             let qmdb_client = variable_client::<F>(store_client.clone());
             let loc = source.latest_location;
-            async move { qmdb_client.root_at(loc).await }
+            async move { qmdb_client.root_at(loc, None).await }
         },
         "root_at",
     )
@@ -273,17 +268,30 @@ where
 
     let qmdb_client = variable_client::<F>(store_client.clone());
     let got: Vec<u8> = qmdb_client
-        .get_at(source.queried_location, source.latest_location)
+        .get_at(source.latest_location, source.queried_location, None)
         .await
         .expect("get_at")
         .expect("present");
     assert_eq!(got, source.queried_value);
+    assert_eq!(
+        qmdb_client
+            .get_at(source.latest_location, source.latest_location, None)
+            .await
+            .expect("get_at commit"),
+        Some(b"commit-metadata".to_vec())
+    );
+    let above_tip = source.latest_location + 1;
+    assert!(matches!(
+        qmdb_client.get_at(source.latest_location, above_tip, None).await,
+        Err(exoware_qmdb::QmdbError::LocationOutOfBounds { location, count })
+            if location == above_tip.as_u64() && count == above_tip.as_u64()
+    ));
 
     let proof = qmdb_client
         .operation_range(
             source.latest_location,
             Location::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -291,77 +299,80 @@ where
     assert_eq!(proof.root, source.root);
     assert_eq!(proof.operations, source.operations);
 
-    let checkpoint = qmdb_client
-        .operation_range_checkpoint(
+    let range_proof = qmdb_client
+        .operation_range_proof(
             source.latest_location,
             Location::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
-        .expect("checkpoint");
-    assert!(checkpoint.verify::<commonware_cryptography::Sha256>());
-    let mut malformed_checkpoint = checkpoint.clone();
-    malformed_checkpoint
-        .pinned_nodes
-        .push(malformed_checkpoint.ops_root);
+        .expect("range proof");
+    assert!(range_proof.verify::<commonware_cryptography::Sha256>());
+    let mut malformed_proof = range_proof.clone();
+    malformed_proof.pinned_nodes.push(malformed_proof.ops_root);
     assert!(
-        !malformed_checkpoint.verify::<commonware_cryptography::Sha256>(),
-        "zero-start checkpoints must not verify with pinned nodes"
+        !malformed_proof.verify::<commonware_cryptography::Sha256>(),
+        "zero-start proofs must not verify with pinned nodes"
     );
-    assert!(malformed_checkpoint
+    assert!(malformed_proof
         .reconstruct_peaks::<commonware_cryptography::Sha256>()
         .is_err());
-    let peaks = checkpoint
+    let peaks = range_proof
         .reconstruct_peaks::<commonware_cryptography::Sha256>()
         .expect("reconstruct_peaks");
     let hasher = commonware_storage::qmdb::hasher::<commonware_cryptography::Sha256>();
     let reconstructed_root = commonware_storage::merkle::hasher::Hasher::<F>::root(
         &hasher,
-        checkpoint.proof.leaves,
-        checkpoint.proof.inactive_peaks,
+        range_proof.proof.leaves,
+        range_proof.proof.inactive_peaks,
         peaks.iter().map(|(_, _, digest)| digest),
     )
     .expect("reconstruct root");
-    assert_eq!(reconstructed_root, checkpoint.ops_root);
+    assert_eq!(reconstructed_root, range_proof.ops_root);
 
-    let suffix_checkpoint = qmdb_client
-        .operation_range_checkpoint(source.latest_location, source.latest_location, 1, None)
+    let suffix_proof = qmdb_client
+        .operation_range_proof(
+            source.latest_location,
+            source.latest_location,
+            NZU32!(1),
+            None,
+        )
         .await
-        .expect("suffix checkpoint");
-    assert!(suffix_checkpoint.verify::<commonware_cryptography::Sha256>());
-    assert!(!suffix_checkpoint.pinned_nodes.is_empty());
+        .expect("suffix range proof");
+    assert!(suffix_proof.verify::<commonware_cryptography::Sha256>());
+    assert!(!suffix_proof.pinned_nodes.is_empty());
     assert!(
-        suffix_checkpoint.proof.inactive_peaks > 0,
-        "suffix checkpoint must exercise folded inactive peaks"
+        suffix_proof.proof.inactive_peaks > 0,
+        "suffix range proof must exercise folded inactive peaks"
     );
-    let range_digests = suffix_checkpoint
+    let range_digests = suffix_proof
         .proof
         .verify_range_inclusion_and_extract_digests(
             &hasher,
-            &suffix_checkpoint.encoded_operations,
-            suffix_checkpoint.start_location,
-            &suffix_checkpoint.ops_root,
+            suffix_proof.start_location,
+            &suffix_proof.encoded_operations,
+            &suffix_proof.ops_root,
         )
         .expect("verify suffix range");
     assert!(
         peaks
             .iter()
             .any(|(peak, _, _)| !range_digests.iter().any(|(position, _)| position == peak)),
-        "suffix checkpoint must exercise a peak omitted by range extraction"
+        "suffix range proof must exercise a peak omitted by range extraction"
     );
     assert_eq!(
-        suffix_checkpoint
+        suffix_proof
             .reconstruct_peaks::<commonware_cryptography::Sha256>()
             .expect("reconstruct suffix peaks"),
         peaks,
     );
 
-    let mut suffix_without_pins = suffix_checkpoint.clone();
+    let mut suffix_without_pins = suffix_proof.clone();
     suffix_without_pins.pinned_nodes.clear();
-    let mut suffix_with_wrong_pin = suffix_checkpoint.clone();
+    let mut suffix_with_wrong_pin = suffix_proof.clone();
     suffix_with_wrong_pin.pinned_nodes[0] = suffix_with_wrong_pin.ops_root;
-    let mut suffix_with_extra_pin = suffix_checkpoint.clone();
+    let mut suffix_with_extra_pin = suffix_proof.clone();
     suffix_with_extra_pin
         .pinned_nodes
         .push(suffix_with_extra_pin.ops_root);
@@ -376,19 +387,24 @@ where
             .is_err());
     }
 
-    let mut checkpoint_with_wrong_watermark = suffix_checkpoint.clone();
-    checkpoint_with_wrong_watermark.watermark -= 1;
-    assert!(checkpoint_with_wrong_watermark.verify::<commonware_cryptography::Sha256>());
-    assert!(checkpoint_with_wrong_watermark
+    let mut proof_with_wrong_tip = suffix_proof.clone();
+    proof_with_wrong_tip.tip -= 1;
+    assert!(proof_with_wrong_tip.verify::<commonware_cryptography::Sha256>());
+    assert!(proof_with_wrong_tip
         .reconstruct_peaks::<commonware_cryptography::Sha256>()
         .is_err());
 
-    let middle_checkpoint = qmdb_client
-        .operation_range_checkpoint(source.latest_location, source.latest_location - 1, 1, None)
+    let middle_proof = qmdb_client
+        .operation_range_proof(
+            source.latest_location,
+            source.latest_location - 1,
+            NZU32!(1),
+            None,
+        )
         .await
-        .expect("middle checkpoint");
-    assert!(middle_checkpoint.verify::<commonware_cryptography::Sha256>());
-    assert!(middle_checkpoint
+        .expect("middle range proof");
+    assert!(middle_proof.verify::<commonware_cryptography::Sha256>());
+    assert!(middle_proof
         .reconstruct_peaks::<commonware_cryptography::Sha256>()
         .is_err());
 
@@ -413,7 +429,7 @@ where
         || {
             let qmdb_client = variable_client::<F>(store_client.clone());
             let loc = source.continued_latest_location;
-            async move { qmdb_client.root_at(loc).await }
+            async move { qmdb_client.root_at(loc, None).await }
         },
         "continued root_at",
     )
@@ -426,7 +442,7 @@ async fn test_keyless_fixed_round_trip() {
     let store_client = common::local_store_client().await;
     let source = build_fixed_source::<mmr::Family>().await;
 
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_operations::<mmr::Family, _>(&upload_client, &source.operations, &())
         .await
         .expect("commit fixed upload");
@@ -435,7 +451,7 @@ async fn test_keyless_fixed_round_trip() {
         || {
             let qmdb_client = fixed_client::<mmr::Family>(store_client.clone());
             let loc = source.latest_location;
-            async move { qmdb_client.root_at(loc).await }
+            async move { qmdb_client.root_at(loc, None).await }
         },
         "fixed root_at",
     )
@@ -447,7 +463,7 @@ async fn test_keyless_fixed_round_trip() {
 
     let qmdb_client = fixed_client::<mmr::Family>(store_client.clone());
     let got: Digest = qmdb_client
-        .get_at(source.queried_location, source.latest_location)
+        .get_at(source.latest_location, source.queried_location, None)
         .await
         .expect("fixed get_at")
         .expect("present");
@@ -457,7 +473,7 @@ async fn test_keyless_fixed_round_trip() {
         .operation_range(
             source.latest_location,
             Location::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
