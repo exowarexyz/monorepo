@@ -763,7 +763,6 @@ fn check_zorder_results(name: &str, batches: &[RecordBatch]) {
                 .iter()
                 .map(|col| match ScalarValue::try_from_array(col, row).unwrap() {
                     ScalarValue::Int64(Some(v)) => v,
-                    ScalarValue::UInt64(Some(v)) => i64::try_from(v).unwrap(),
                     other => panic!("{name}: unexpected value {other:?}"),
                 })
                 .collect::<Vec<_>>();

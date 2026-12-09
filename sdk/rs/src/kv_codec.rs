@@ -933,6 +933,13 @@ mod tests {
     }
 
     #[test]
+    fn zorder_full_tuple_requires_exact_length() {
+        let widths = [2, 1];
+        assert_eq!(deinterleave_ordered_key_fields(&[0; 2], &widths), None);
+        assert_eq!(deinterleave_ordered_key_fields(&[0; 4], &widths), None);
+    }
+
+    #[test]
     fn zorder_interleave_round_trips_mixed_width_fields() {
         let widths = [4, 2, 1];
         let fields = vec![vec![0x80, 0x01, 0x02, 0x03], vec![0xAA, 0xBB], vec![0xCC]];
