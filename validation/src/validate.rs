@@ -66,7 +66,7 @@ const DEFAULT_RANGE_PAGE_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(10).unwrap()
 const RANGE_SUBSECTION_CONCURRENCY: usize = 4;
 
 // Rows per RangeMany frame. Small, so even CI's 15 lookups span several frames.
-const RANGE_MANY_BATCH_SIZE: usize = 4;
+const RANGE_MANY_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 // Standard validation owns the full write-then-read lifecycle for one run.
 // The overlap ledger modes split that lifecycle across processes so a chaos run
@@ -2888,7 +2888,9 @@ mod tests {
 
     #[tokio::test]
     async fn many_frame_wait_distinguishes_a_stall_from_the_phase_deadline() {
-        let client = build_client(&ClientConfig::new("http://localhost:8080", 1).unwrap()).unwrap();
+        let client =
+            build_client(&ClientConfig::new("http://localhost:8080", NonZeroUsize::MIN).unwrap())
+                .unwrap();
         let mut ctx = ValidationCtx::new(
             &client,
             "test",
