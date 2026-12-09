@@ -43,11 +43,12 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     future::{poll_fn, Future},
+    num::NonZeroUsize,
     sync::Arc,
 };
 
 /// Minimum fetch batch size, in rows, to amortize RPC framing and filter evaluation.
-const MIN_FETCH_BATCH_ROWS: usize = 64;
+const MIN_FETCH_BATCH_ROWS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 /// A physical predicate evaluated over the table columns it references.
 #[derive(Clone)]
@@ -943,11 +944,12 @@ pub(crate) async fn stream_kv_scan(
     if ctx.predicate.contradiction {
         return Ok(());
     }
-    if limit == Some(0) {
+    let Some(flush_threshold) =
+        NonZeroUsize::new(limit.unwrap_or(BATCH_FLUSH_ROWS).min(BATCH_FLUSH_ROWS))
+    else {
         return Ok(());
-    }
+    };
     let target_rows = limit.unwrap_or(usize::MAX);
-    let flush_threshold = limit.unwrap_or(BATCH_FLUSH_ROWS).min(BATCH_FLUSH_ROWS);
     let together = reads_ranges_together(limit, direction);
     let direction = direction.unwrap_or(RangeMode::Forward);
 
@@ -1011,7 +1013,10 @@ async fn get_rows(
     ctx.store_requests.add(1);
     let mut stream = ctx
         .session
-        .get_many(&refs, keys.len())
+        .get_many(
+            &refs,
+            NonZeroUsize::new(keys.len()).expect("get_rows needs a key"),
+        )
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let mut values = HashMap::with_capacity(keys.len());
@@ -1041,7 +1046,7 @@ async fn stream_point_scan(
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
     ctx: &ScanCtx<'_>,
     keys: &[Key],
-    flush_threshold: usize,
+    flush_threshold: NonZeroUsize,
     target_rows: usize,
 ) -> DataFusionResult<()> {
     let mut remaining = target_rows;
@@ -1057,12 +1062,12 @@ async fn stream_point_scan(
     };
     let mut keys = keys;
     while !keys.is_empty() {
-        let (lookup, rest) = keys.split_at(lookup_batch.min(keys.len()));
+        let (lookup, rest) = keys.split_at(lookup_batch.get().min(keys.len()));
         keys = rest;
         let rows = get_rows(ctx, lookup).await?;
 
         ctx.append_rows(&rows, &mut output, &mut remaining)?;
-        if output.row_count() >= flush_threshold
+        if output.row_count() >= flush_threshold.get()
             && !flush_projected_batch(tx, ctx, &mut output).await?
         {
             return Ok(());
@@ -1098,7 +1103,7 @@ pub(crate) async fn stream_index_lookup_scan(
     ctx: &ScanCtx<'_>,
     index_specs: &[ResolvedIndexSpec],
     plan: &IndexPlan,
-    flush_threshold: usize,
+    flush_threshold: NonZeroUsize,
     target_rows: usize,
 ) -> DataFusionResult<()> {
     let spec = &index_specs[plan.spec_idx];
@@ -1186,7 +1191,7 @@ pub(crate) async fn stream_index_lookup_scan(
                     if remaining == 0 {
                         break 'ranges;
                     }
-                    if batch_builder.row_count() >= flush_threshold
+                    if batch_builder.row_count() >= flush_threshold.get()
                         && !flush_projected_batch(tx, ctx, &mut batch_builder).await?
                     {
                         return Ok(());
@@ -1248,7 +1253,7 @@ async fn stream_range_scan(
     ctx: &ScanCtx<'_>,
     ranges: &[KeyRange],
     index: Option<&ResolvedIndexSpec>,
-    flush_threshold: usize,
+    flush_threshold: NonZeroUsize,
     target_rows: usize,
     direction: Option<RangeMode>,
 ) -> DataFusionResult<()> {
@@ -1303,7 +1308,7 @@ async fn stream_range_scan(
             // entry after it.
             let mut held = read.entries.as_slice();
             while remaining > 0 && !held.is_empty() {
-                let step = if exact { remaining } else { batch_size };
+                let step = if exact { remaining } else { batch_size.get() };
                 let (entries, rest) = held.split_at(step.min(held.len()));
                 held = rest;
                 append_range_rows(
@@ -1314,7 +1319,7 @@ async fn stream_range_scan(
                     &mut output,
                     &mut remaining,
                 )?;
-                if output.row_count() >= flush_threshold
+                if output.row_count() >= flush_threshold.get()
                     && !flush_projected_batch(tx, ctx, &mut output).await?
                 {
                     return Ok(());
@@ -1388,7 +1393,9 @@ async fn stream_range_scan(
                 // The request asks for a fetch batch for each of its ranges, up to one output
                 // batch, so each pull asks for at least a fetch batch or a range's read-ahead
                 // share.
-                let request_batch = (batch_size * request.len()).min(BATCH_FLUSH_ROWS);
+                let request_batch =
+                    NonZeroUsize::new((batch_size.get() * request.len()).min(BATCH_FLUSH_ROWS))
+                        .expect("a request holds its first range");
                 ctx.store_requests.add(1);
                 let stream = ctx.session.range_many(&request, request_batch).await;
                 RangeFrames::Many(stream.map_err(external)?)
@@ -1431,7 +1438,7 @@ async fn stream_range_scan(
                         break;
                     }
                 }
-                if output.row_count() >= flush_threshold
+                if output.row_count() >= flush_threshold.get()
                     && !flush_projected_batch(tx, ctx, &mut output).await?
                 {
                     return Ok(());
@@ -1596,7 +1603,7 @@ async fn stream_ranges_together(
     ranges: &[KeyRange],
     index: Option<&ResolvedIndexSpec>,
     key_predicate: Option<&IndexPredicatePlan>,
-    flush_threshold: usize,
+    flush_threshold: NonZeroUsize,
 ) -> DataFusionResult<()> {
     let external = |error| DataFusionError::External(Box::new(error));
     let ranges = ranges
@@ -1629,7 +1636,7 @@ async fn stream_ranges_together(
                 &mut output,
                 &mut remaining,
             )?;
-            if output.row_count() >= flush_threshold
+            if output.row_count() >= flush_threshold.get()
                 && !flush_projected_batch(tx, ctx, &mut output).await?
             {
                 return Ok(());
@@ -1654,7 +1661,7 @@ async fn range_stream_with_direction(
     ctx: &ScanCtx<'_>,
     range: &KeyRange,
     limit: usize,
-    batch_size: usize,
+    batch_size: NonZeroUsize,
     direction: RangeMode,
 ) -> DataFusionResult<RangeStream> {
     ctx.store_requests.add(1);
@@ -1709,6 +1716,7 @@ mod tests {
     use futures::TryStreamExt;
     use std::{
         collections::BTreeMap,
+        num::NonZeroUsize,
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc, Mutex,
@@ -1776,11 +1784,12 @@ mod tests {
     impl RangeScan for Cursor {
         async fn next_batch_bounded(
             &mut self,
-            max_items: usize,
+            max_items: NonZeroUsize,
             _target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
-            self.smallest_pull.fetch_min(max_items, Ordering::SeqCst);
-            let rows: Vec<_> = self.rows.by_ref().take(max_items).collect();
+            self.smallest_pull
+                .fetch_min(max_items.get(), Ordering::SeqCst);
+            let rows: Vec<_> = self.rows.by_ref().take(max_items.get()).collect();
             self.returned_rows.fetch_add(rows.len(), Ordering::SeqCst);
             self.returned_bytes.fetch_add(
                 rows.iter()
@@ -3757,7 +3766,7 @@ mod tests {
                 shape(&requests),
                 [
                     ("Range", usize::MAX),
-                    ("GetMany", super::MIN_FETCH_BATCH_ROWS)
+                    ("GetMany", super::MIN_FETCH_BATCH_ROWS.get())
                 ],
                 "{predicate} must keep an unlimited index read and full lookup batches"
             );
@@ -3803,8 +3812,8 @@ mod tests {
                 ("Range", 1),
                 ("GetMany", 1),
                 ("Range", usize::MAX),
-                ("GetMany", super::MIN_FETCH_BATCH_ROWS),
-                ("GetMany", super::MIN_FETCH_BATCH_ROWS),
+                ("GetMany", super::MIN_FETCH_BATCH_ROWS.get()),
+                ("GetMany", super::MIN_FETCH_BATCH_ROWS.get()),
             ],
             "entries without rows must not each cost a request"
         );
@@ -4810,7 +4819,7 @@ mod tests {
     /// batch held for the second meet the limit, so the scan never evaluates it.
     #[tokio::test]
     async fn limited_scan_does_not_filter_entries_read_ahead_past_its_limit() {
-        let mut a = vec!["z"; 1 + MIN_FETCH_BATCH_ROWS + 1];
+        let mut a = vec!["z"; 1 + MIN_FETCH_BATCH_ROWS.get() + 1];
         a[0] = "x";
         let mut s = vec!["1"; a.len()];
         *s.last_mut().unwrap() = "bad";
@@ -4831,7 +4840,7 @@ mod tests {
     #[tokio::test]
     async fn limited_scan_does_not_filter_a_later_run_of_the_frame_that_met_its_limit() {
         // The request asks for a fetch batch for each of its two ranges, so a pull returns one.
-        let first = MIN_FETCH_BATCH_ROWS + 1;
+        let first = MIN_FETCH_BATCH_ROWS.get() + 1;
         let mut a = vec!["x"; first + 1];
         *a.last_mut().unwrap() = "z";
         let mut s = vec!["1"; a.len()];

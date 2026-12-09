@@ -33,7 +33,7 @@ use commonware_utils::range::NonEmptyRange;
 use connectrpc::client::{ClientConfig, ClientTransport};
 use exoware_sdk::proto::PreferZstdHttpClient;
 use http_body::Body;
-use std::fmt::Display;
+use std::{fmt::Display, num::NonZeroU32};
 
 /// Verifies ordered `KeyLookupService` responses: hits and exclusion-proven
 /// misses.
@@ -334,7 +334,7 @@ where
         tip: Location<F>,
         start_key: K,
         end_key: Option<K>,
-        limit: u32,
+        limit: NonZeroU32,
         min_sequence_number: Option<u64>,
         expected_root: &H::Digest,
     ) -> Result<VerifiedKeyRange<H::Digest, K, V, F, E>, QmdbError> {
@@ -343,7 +343,7 @@ where
                 GetRangeRequest {
                     start_key: start_key.encode(),
                     end_key: end_key.map(|key| key.encode()),
-                    limit,
+                    limit: limit.get(),
                     tip: tip.as_u64(),
                     min_sequence_number,
                     ..Default::default()
@@ -359,7 +359,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
         expected_root: &H::Digest,
     ) -> Result<
@@ -371,7 +371,7 @@ where
                 GetCurrentOperationRangeRequest {
                     tip: tip.as_u64(),
                     start_location: start_location.as_u64(),
-                    max_locations,
+                    max_locations: max_locations.get(),
                     min_sequence_number,
                     ..Default::default()
                 },
@@ -398,7 +398,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
         expected_root: &H::Digest,
     ) -> Result<VerifiedOperationRange<H::Digest, ordered::Operation<F, K, E>, F>, QmdbError> {
@@ -407,7 +407,7 @@ where
                 GetOperationRangeRequest {
                     tip: tip.as_u64(),
                     start_location: start_location.as_u64(),
-                    max_locations,
+                    max_locations: max_locations.get(),
                     min_sequence_number,
                     ..Default::default()
                 },

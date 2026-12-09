@@ -334,7 +334,7 @@ mod tests {
                 _tip: Location<mmr::Family>,
                 _start_key: Vec<u8>,
                 _end_key: Option<Vec<u8>>,
-                _limit: u32,
+                _limit: std::num::NonZeroU32,
                 _min_sequence_number: Option<u64>,
                 max_response_bytes: Option<usize>,
             ) -> impl Future<
@@ -362,7 +362,7 @@ mod tests {
                 &self,
                 _tip: Location<mmr::Family>,
                 _start_location: Location<mmr::Family>,
-                _max_locations: u32,
+                _max_locations: std::num::NonZeroU32,
                 _min_sequence_number: Option<u64>,
                 max_response_bytes: Option<usize>,
             ) -> impl Future<
@@ -433,7 +433,7 @@ mod tests {
                 &self,
                 _resolved: ResolvedTip<mmr::Family>,
                 _start_location: Location<mmr::Family>,
-                _max_locations: u32,
+                _max_locations: std::num::NonZeroU32,
                 max_response_bytes: Option<usize>,
             ) -> impl Future<
                 Output = Result<OperationRangeProof<Sha256Digest, mmr::Family>, QmdbError>,

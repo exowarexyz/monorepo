@@ -18,7 +18,7 @@ use commonware_storage::{
         value::{ValueEncoding, VariableEncoding},
     },
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroU32};
 
 /// Operation range plus the Merkle proof material used to verify
 /// it. This is suitable for local Merkle continuation.
@@ -169,11 +169,8 @@ impl<D: Digest, F: Graftable> OperationMultiProof<D, F> {
 pub(crate) fn resolve_range_bounds<F: Family>(
     tip: Location<F>,
     start_location: Location<F>,
-    max_locations: u32,
+    max_locations: NonZeroU32,
 ) -> Result<Location<F>, crate::QmdbError> {
-    if max_locations == 0 {
-        return Err(crate::QmdbError::InvalidRangeLength);
-    }
     let count = op_count_for_tip(tip)?;
     if start_location >= count {
         return Err(crate::QmdbError::LocationOutOfBounds {
@@ -182,7 +179,7 @@ pub(crate) fn resolve_range_bounds<F: Family>(
         });
     }
     Ok(start_location
-        .saturating_add(max_locations as u64)
+        .saturating_add(u64::from(max_locations.get()))
         .min(count))
 }
 

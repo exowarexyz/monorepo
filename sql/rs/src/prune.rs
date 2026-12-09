@@ -7,6 +7,7 @@ use exoware_sdk::{
     },
     selector::Selector,
 };
+use std::num::NonZeroUsize;
 
 const VERSION_WIDTH_BYTES: usize = 8;
 const ORDERED_UTF8_REGEX: &str = r"(?:\x01[\x00-\x02]|[^\x00\x01\xFF])*\x00";
@@ -37,7 +38,7 @@ impl KvSchema {
     pub fn keep_latest_versions_policy(
         &self,
         table_name: &str,
-        count: usize,
+        count: NonZeroUsize,
     ) -> DataFusionResult<PrunePolicy> {
         let table = self
             .tables()
@@ -98,7 +99,7 @@ mod tests {
         selector::compile_payload_regex,
         StoreClient,
     };
-    use std::collections::HashSet;
+    use std::{collections::HashSet, num::NonZeroUsize};
 
     fn keys_scope(policy: &super::PrunePolicy) -> &super::KeysScope {
         &policy.scope
@@ -145,13 +146,13 @@ mod tests {
             .expect("versioned table")
     }
 
-    fn policy(entity_type: DataType, count: usize) -> DataFusionResult<super::PrunePolicy> {
-        versioned_schema(entity_type).keep_latest_versions_policy("documents", count)
+    fn policy(entity_type: DataType) -> DataFusionResult<super::PrunePolicy> {
+        versioned_schema(entity_type).keep_latest_versions_policy("documents", NonZeroUsize::MIN)
     }
 
     #[test]
     fn keep_latest_versions_builds_expected_policy_for_fixed_width_entity() {
-        let policy = policy(DataType::FixedSizeBinary(32), 1).expect("policy");
+        let policy = policy(DataType::FixedSizeBinary(32)).expect("policy");
         let scope = keys_scope(&policy);
         assert_eq!(
             &scope.selector.prefix[..],
@@ -170,23 +171,19 @@ mod tests {
             scope.order_by.as_ref().expect("order_by").encoding,
             OrderEncoding::U64Be
         );
-        assert_eq!(policy.retain, RetainPolicy::KeepLatest { count: 1 });
-        validate_policy(&policy).expect("policy should validate");
-    }
-
-    #[test]
-    fn keep_latest_versions_rejects_zero_count() {
-        let err = policy(DataType::FixedSizeBinary(32), 0).expect_err("zero count should fail");
-        assert!(
-            matches!(&err, DataFusionError::Plan(msg) if msg.contains("count must be > 0")),
-            "{err}"
+        assert_eq!(
+            policy.retain,
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN
+            }
         );
+        validate_policy(&policy).expect("policy should validate");
     }
 
     #[test]
     fn keep_latest_versions_rejects_unknown_table() {
         let err = versioned_schema(DataType::Utf8)
-            .keep_latest_versions_policy("missing", 1)
+            .keep_latest_versions_policy("missing", NonZeroUsize::MIN)
             .expect_err("unknown table should fail");
         assert!(
             matches!(&err, DataFusionError::Plan(msg) if msg.contains("unknown table 'missing'")),
@@ -214,7 +211,7 @@ mod tests {
             )
             .expect("indexed table");
         let err = schema
-            .keep_latest_versions_policy("documents", 1)
+            .keep_latest_versions_policy("documents", NonZeroUsize::MIN)
             .expect_err("primary-only pruning would leave secondary entries");
         assert!(
             matches!(
@@ -249,7 +246,7 @@ mod tests {
                 .expect("valid table");
             assert!(
                 matches!(
-                    schema.keep_latest_versions_policy("documents", 1),
+                    schema.keep_latest_versions_policy("documents", NonZeroUsize::MIN),
                     Err(DataFusionError::Plan(_))
                 ),
                 "unsupported primary key {primary_key:?}"
@@ -262,7 +259,7 @@ mod tests {
         let schema = versioned_schema(DataType::Utf8);
         assert_eq!(schema.table_count(), 4);
         let policy = schema
-            .keep_latest_versions_policy("documents", 1)
+            .keep_latest_versions_policy("documents", NonZeroUsize::MIN)
             .expect("original table policy");
         assert_eq!(policy.scope.selector.prefix.as_ref(), &[family_byte(3, 0)]);
         let err = schema
@@ -281,7 +278,7 @@ mod tests {
 
     #[test]
     fn keep_latest_versions_utf8_builds_expected_policy() {
-        let policy = policy(DataType::Utf8, 1).expect("policy");
+        let policy = policy(DataType::Utf8).expect("policy");
         let scope = keys_scope(&policy);
         assert_eq!(
             &scope.selector.prefix[..],
@@ -300,7 +297,12 @@ mod tests {
             scope.order_by.as_ref().expect("order_by").encoding,
             OrderEncoding::U64Be
         );
-        assert_eq!(policy.retain, RetainPolicy::KeepLatest { count: 1 });
+        assert_eq!(
+            policy.retain,
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN
+            }
+        );
         validate_policy(&policy).expect("policy should validate");
     }
 
@@ -311,7 +313,7 @@ mod tests {
     // equal to the big-endian version.
     #[test]
     fn keep_latest_versions_utf8_matches_variable_length_entity_payloads() {
-        let policy = policy(DataType::Utf8, 1).expect("policy");
+        let policy = policy(DataType::Utf8).expect("policy");
         let scope = keys_scope(&policy);
         let regex = compile_payload_regex(&scope.selector.payload_regex).expect("regex");
         let model = entity_version_model(DataType::Utf8);
@@ -378,7 +380,7 @@ mod tests {
 
     #[test]
     fn keep_latest_versions_matches_fixed_width_entity_payloads() {
-        let policy = policy(DataType::UInt64, 1).expect("policy");
+        let policy = policy(DataType::UInt64).expect("policy");
         let scope = keys_scope(&policy);
         let regex = compile_payload_regex(&scope.selector.payload_regex).expect("regex");
         let model = entity_version_model(DataType::UInt64);
@@ -412,7 +414,7 @@ mod tests {
 
     #[test]
     fn keep_latest_versions_utf8_regex_rejects_malformed_payloads() {
-        let policy = policy(DataType::Utf8, 1).expect("policy");
+        let policy = policy(DataType::Utf8).expect("policy");
         let scope = keys_scope(&policy);
         let regex = compile_payload_regex(&scope.selector.payload_regex).expect("regex");
 

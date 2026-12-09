@@ -23,7 +23,7 @@ use commonware_storage::{
     },
 };
 use exoware_sdk::{PrefixedStoreClient, ReadSession};
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 pub struct Keyless<F: Family, H: Hasher, V, E: ValueEncoding<Value = V> = VariableEncoding<V>>
 where
@@ -172,7 +172,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
         let resolved = self.resolve_tip(tip, min_sequence_number).await?;
@@ -184,7 +184,7 @@ where
         &self,
         resolved: ResolvedTip<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         max_response_bytes: Option<usize>,
     ) -> Result<OperationRangeProof<H::Digest, F>, QmdbError> {
         let session = ReadSession::fixed(self.store.clone(), Some(resolved.sequence_number));
@@ -267,7 +267,7 @@ where
         &self,
         tip: Location<F>,
         start_location: Location<F>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         min_sequence_number: Option<u64>,
     ) -> Result<VerifiedOperationRange<H::Digest, keyless::Operation<F, E>, F>, QmdbError> {
         let proof = self

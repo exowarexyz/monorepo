@@ -15,7 +15,7 @@ use exoware_sdk::{
     prune_policy::PrunePolicyDocument,
     retention::RetentionPolicy,
 };
-use std::{collections::HashMap, future::Future};
+use std::{collections::HashMap, future::Future, num::NonZeroUsize};
 
 /// Backend-defined query metadata.
 ///
@@ -88,7 +88,7 @@ pub trait RangeScan: Send {
     /// on every frame split from it.
     fn next_batch_bounded(
         &mut self,
-        max_items: usize,
+        max_items: NonZeroUsize,
         target_bytes: usize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send;
 
@@ -96,7 +96,7 @@ pub trait RangeScan: Send {
     /// latest scan metadata when it emits aggregate results.
     fn next_batch(
         &mut self,
-        max_items: usize,
+        max_items: NonZeroUsize,
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send {
         self.next_batch_bounded(max_items, usize::MAX)
     }
@@ -130,14 +130,14 @@ pub trait GetManyScan: Send {
     /// EOF may carry non-empty `extra` with final query metadata.
     fn next_batch_bounded(
         &mut self,
-        max_items: usize,
+        max_items: NonZeroUsize,
         target_bytes: usize,
     ) -> impl Future<Output = Result<GetManyScanBatch, String>> + Send;
 
     /// Pull up to `max_items` entries with no byte target.
     fn next_batch(
         &mut self,
-        max_items: usize,
+        max_items: NonZeroUsize,
     ) -> impl Future<Output = Result<GetManyScanBatch, String>> + Send {
         self.next_batch_bounded(max_items, usize::MAX)
     }
@@ -163,15 +163,12 @@ impl VecGetManyScan {
 impl GetManyScan for VecGetManyScan {
     async fn next_batch_bounded(
         &mut self,
-        max_items: usize,
+        max_items: NonZeroUsize,
         target_bytes: usize,
     ) -> Result<GetManyScanBatch, String> {
-        if max_items == 0 {
-            return Ok(GetManyScanBatch::default());
-        }
         let mut entries = Vec::new();
         let mut bytes = 0usize;
-        while entries.len() < max_items && (entries.is_empty() || bytes < target_bytes) {
+        while entries.len() < max_items.get() && (entries.is_empty() || bytes < target_bytes) {
             let Some((key, value)) = self.entries.as_slice().first() else {
                 break;
             };

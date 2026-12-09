@@ -436,7 +436,7 @@ pub struct CountingScan {
 impl exoware_server::RangeScan for CountingScan {
     async fn next_batch_bounded(
         &mut self,
-        max_items: usize,
+        max_items: std::num::NonZeroUsize,
         target_bytes: usize,
     ) -> Result<exoware_server::RangeScanBatch, String> {
         let batch = self

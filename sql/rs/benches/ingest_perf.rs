@@ -153,11 +153,11 @@ struct MemScan(std::vec::IntoIter<(Bytes, Bytes)>);
 impl RangeScan for MemScan {
     async fn next_batch_bounded(
         &mut self,
-        max_items: usize,
+        max_items: std::num::NonZeroUsize,
         _target_bytes: usize,
     ) -> Result<RangeScanBatch, String> {
         Ok(RangeScanBatch {
-            rows: self.0.by_ref().take(max_items).collect(),
+            rows: self.0.by_ref().take(max_items.get()).collect(),
             extra: QueryExtra::new(),
         })
     }

@@ -482,7 +482,7 @@ mod tests {
     impl RangeScan for Cursor {
         async fn next_batch_bounded(
             &mut self,
-            max_items: usize,
+            max_items: NonZeroUsize,
             target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
             self.probe.pulls.fetch_add(1, Ordering::SeqCst);
@@ -510,7 +510,7 @@ mod tests {
             }
             let rows = self
                 .rows
-                .drain(..max_items.min(self.rows.len()))
+                .drain(..max_items.get().min(self.rows.len()))
                 .collect::<Vec<_>>();
             // Per-cursor metadata that ReduceMany frames must not carry.
             let extra = QueryExtra::from([(

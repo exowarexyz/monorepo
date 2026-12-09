@@ -57,7 +57,7 @@ struct Pulls<S> {
     /// whatever its byte target, so this bounds the rows a response holds in memory.
     concurrency: NonZeroUsize,
     /// The frame's row limit.
-    batch_size: usize,
+    batch_size: NonZeroUsize,
     /// The frame's byte target.
     target_bytes: usize,
 }
@@ -66,7 +66,7 @@ impl<S: RangeScan + 'static> Pulls<S> {
     /// Start one pull. The pulls in flight share the frame's row limit and byte target, and a
     /// pull always asks for at least one row.
     fn launch(&mut self, range: u32, mut scan: S, had_rows: bool, slots: usize) {
-        let rows = (self.batch_size / slots).max(1);
+        let rows = NonZeroUsize::new(self.batch_size.get() / slots).unwrap_or(NonZeroUsize::MIN);
         let bytes = self.target_bytes / slots;
         self.active.push(
             async move {
@@ -123,10 +123,10 @@ impl<S: RangeScan + 'static> Pulls<S> {
 }
 
 /// Frames for the cursors of one `range_scan_many` call, with at most `concurrency` pulls in
-/// flight. `batch_size` must be positive.
+/// flight.
 pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     result: RangeScanManyResult<S>,
-    batch_size: usize,
+    batch_size: NonZeroUsize,
     target_bytes: usize,
     concurrency: NonZeroUsize,
 ) -> impl Stream<Item = Result<RangeManyFrame, ConnectError>> + Send {
@@ -140,7 +140,7 @@ pub(crate) fn range_many_frames<S: RangeScan + 'static>(
     };
     let frame = Frame {
         results: Vec::new(),
-        budget: FrameBudget::new(batch_size, target_bytes),
+        budget: FrameBudget::new(batch_size.get(), target_bytes),
     };
     // The state holds the frame being built, so it keeps filling while every pull is pending.
     // `carry` is what a full frame could not take.
@@ -275,10 +275,9 @@ mod tests {
     impl RangeScan for Script {
         async fn next_batch_bounded(
             &mut self,
-            max_items: usize,
+            _max_items: NonZeroUsize,
             _target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
-            assert!(max_items > 0, "a pull must ask for at least one row");
             let eof = self.batches.is_empty();
             if eof && self.slow_eof {
                 tokio::task::yield_now().await;
@@ -321,6 +320,7 @@ mod tests {
             scans,
             sequence_number: 7,
         };
+        let batch_size = NonZeroUsize::new(batch_size).expect("batch_size must be positive");
         range_many_frames(result, batch_size, target_bytes, PULLS).boxed()
     }
 
@@ -477,10 +477,13 @@ mod tests {
     impl RangeScan for Gated {
         async fn next_batch_bounded(
             &mut self,
-            max_items: usize,
+            max_items: NonZeroUsize,
             target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
-            self.budgets.lock().unwrap().push((max_items, target_bytes));
+            self.budgets
+                .lock()
+                .unwrap()
+                .push((max_items.get(), target_bytes));
             self.release.acquire().await.unwrap().forget();
             if self.rows_left == 0 {
                 return Ok(RangeScanBatch::default());
@@ -562,7 +565,7 @@ mod tests {
     impl RangeScan for Slow {
         async fn next_batch_bounded(
             &mut self,
-            _max_items: usize,
+            _max_items: NonZeroUsize,
             _target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
             if !std::mem::take(&mut self.has_row) {
@@ -584,9 +587,14 @@ mod tests {
             };
             let concurrency = NonZeroUsize::new(concurrency).unwrap();
             let start = tokio::time::Instant::now();
-            let frames: Vec<_> = range_many_frames(result, 4096, 16 << 20, concurrency)
-                .collect()
-                .await;
+            let frames: Vec<_> = range_many_frames(
+                result,
+                NonZeroUsize::new(4096).unwrap(),
+                16 << 20,
+                concurrency,
+            )
+            .collect()
+            .await;
             assert_eq!(start.elapsed(), Duration::from_millis(millis));
             assert_eq!(frames.len(), 1);
         }

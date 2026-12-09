@@ -13,7 +13,7 @@ use commonware_storage::{
     },
     translator::TwoCap,
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use exoware_qmdb::{service::proto::qmdb::v1::GetOperationRangeRequest, QmdbError};
 use exoware_sdk::{RetryConfig, StoreClient, StoreWriteBatch};
 use exoware_server::{
@@ -131,14 +131,14 @@ struct MapCursor {
 impl RangeScan for MapCursor {
     async fn next_batch_bounded(
         &mut self,
-        max_items: usize,
+        max_items: std::num::NonZeroUsize,
         _target_bytes: usize,
     ) -> Result<RangeScanBatch, String> {
         if self.rows.is_empty() && self.fail_at_end {
             return Err("publication scan failed after its row".to_string());
         }
         Ok(RangeScanBatch {
-            rows: (0..max_items)
+            rows: (0..max_items.get())
                 .map_while(|_| self.rows.pop_front())
                 .collect(),
             extra: QueryExtra::default(),
@@ -339,7 +339,7 @@ async fn cached_publication_fences_dependent_reads() {
         expected_root
     );
     let proof = qmdb
-        .operation_range_proof(watermark, Location::new(0), 1, None)
+        .operation_range_proof(watermark, Location::new(0), NZU32!(1), None)
         .await
         .unwrap();
     assert_eq!(proof.ops_root, expected_root);
@@ -356,7 +356,7 @@ async fn cached_publication_fences_dependent_reads() {
     let (previous_root, _) =
         common::prepare_operations::<Family, Operation>(&first_operations, &operation_cfg());
     let proof = qmdb
-        .operation_range_proof(previous_watermark, Location::new(0), 1, None)
+        .operation_range_proof(previous_watermark, Location::new(0), NZU32!(1), None)
         .await
         .unwrap();
     assert_eq!(proof.ops_root, previous_root);

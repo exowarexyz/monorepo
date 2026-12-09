@@ -67,6 +67,9 @@ use commonware_cryptography::Digest;
 use commonware_storage::merkle::{Family, Location};
 pub use error::{ProofKind, QmdbError};
 
+/// Maximum number of entries in one key range proof request.
+pub(crate) const MAX_RANGE_LIMIT: u32 = 1000;
+
 /// Historical value resolved for one logical key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VersionedValue<K, V, F: Family> {

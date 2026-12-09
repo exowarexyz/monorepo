@@ -17,6 +17,7 @@ use exoware_sdk::{
         MAX_RANGE_MANY_RANGES, MAX_REDUCE_MANY_RANGES, MAX_VALUE_LEN, PUT_TOO_LARGE_REASON,
     },
 };
+use std::num::NonZeroUsize;
 
 /// Limits enforced before ingest requests reach the backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,15 +190,15 @@ pub fn validate_get_request(
     validate_key_field("store.query", || "key".to_string(), request.key)
 }
 
-/// Validate a Range request and return its range mode.
+/// Validate a Range request and return its range mode and batch size.
 pub fn validate_range_request(
     request: &exoware_proto::store::query::v1::RangeRequestView<'_>,
-) -> Result<RangeMode, ConnectError> {
+) -> Result<(RangeMode, NonZeroUsize), ConnectError> {
     // buf.validate: bytes.max_len = 254
     validate_key_field("store.query", || "start".to_string(), request.start)?;
     validate_key_field("store.query", || "end".to_string(), request.end)?;
     // buf.validate: uint32.gt = 0
-    if request.batch_size == 0 {
+    let Some(batch_size) = NonZeroUsize::new(request.batch_size as usize) else {
         return Err(field_error(
             "store.query",
             "batch_size",
@@ -206,9 +207,10 @@ pub fn validate_range_request(
             "range batch_size must be positive",
             [],
         ));
-    }
+    };
     // buf.validate: enum.defined_only = true
-    validate_traversal_mode(|| "mode".to_string(), request.mode)
+    let mode = validate_traversal_mode(|| "mode".to_string(), request.mode)?;
+    Ok((mode, batch_size))
 }
 
 /// Parse a traversal mode. The error for an unknown value names `field`.
@@ -228,10 +230,11 @@ fn validate_traversal_mode(
     })
 }
 
-/// Validate GetMany keys and batch size before opening a backend snapshot.
+/// Validate GetMany keys and batch size before opening a backend snapshot, and
+/// return the batch size.
 pub fn validate_get_many_request(
     request: &exoware_proto::store::query::v1::GetManyRequestView<'_>,
-) -> Result<(), ConnectError> {
+) -> Result<NonZeroUsize, ConnectError> {
     if request.keys.is_empty() {
         return Err(field_error(
             "store.query",
@@ -258,23 +261,23 @@ pub fn validate_get_many_request(
     for (index, key) in request.keys.iter().enumerate() {
         validate_key_field("store.query", || format!("keys[{index}]"), key)?;
     }
-    if request.batch_size == 0 {
-        return Err(field_error(
+    NonZeroUsize::new(request.batch_size as usize).ok_or_else(|| {
+        field_error(
             "store.query",
             "batch_size",
             "batch_size must be greater than 0",
             "INVALID_BATCH_SIZE",
             "get_many batch_size must be positive",
             [],
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
-/// Validate RangeMany ranges and batch size before opening a backend snapshot.
+/// Validate RangeMany ranges and batch size before opening a backend snapshot, and return the
+/// batch size.
 pub fn validate_range_many_request(
     request: &exoware_proto::store::query::v1::RangeManyRequestView<'_>,
-) -> Result<(), ConnectError> {
+) -> Result<NonZeroUsize, ConnectError> {
     // buf.validate: repeated.min_items = 1, max_items = 4096
     if request.ranges.is_empty() || request.ranges.len() > MAX_RANGE_MANY_RANGES {
         return Err(field_error(
@@ -289,7 +292,7 @@ pub fn validate_range_many_request(
             [("max_ranges".to_string(), MAX_RANGE_MANY_RANGES.to_string())],
         ));
     }
-    if request.batch_size == 0 {
+    let Some(batch_size) = NonZeroUsize::new(request.batch_size as usize) else {
         return Err(field_error(
             "store.query",
             "batch_size",
@@ -298,7 +301,7 @@ pub fn validate_range_many_request(
             "range_many batch_size must be positive",
             [],
         ));
-    }
+    };
     for (index, range) in request.ranges.iter().enumerate() {
         validate_key_field(
             "store.query",
@@ -308,7 +311,7 @@ pub fn validate_range_many_request(
         validate_key_field("store.query", || format!("ranges[{index}].end"), range.end)?;
         validate_traversal_mode(|| format!("ranges[{index}].mode"), range.mode)?;
     }
-    Ok(())
+    Ok(batch_size)
 }
 
 pub fn validate_reduce_request(
@@ -622,7 +625,7 @@ mod tests {
             exoware_proto::store::query::v1::RangeRequestView::decode_view(&bytes).expect("parse");
         assert_eq!(
             validate_range_request(&view).expect("should be valid"),
-            RangeMode::Forward
+            (RangeMode::Forward, NonZeroUsize::new(100).unwrap())
         );
 
         let bytes = range_request_bytes(100, TraversalMode::TRAVERSAL_MODE_REVERSE);
@@ -630,7 +633,7 @@ mod tests {
             exoware_proto::store::query::v1::RangeRequestView::decode_view(&bytes).expect("parse");
         assert_eq!(
             validate_range_request(&view).expect("should be valid"),
-            RangeMode::Reverse
+            (RangeMode::Reverse, NonZeroUsize::new(100).unwrap())
         );
     }
 
@@ -746,7 +749,10 @@ mod tests {
         let bytes = get_many_request_bytes(&[b"a", b"b"], 10);
         let view = exoware_proto::store::query::v1::GetManyRequestView::decode_view(&bytes)
             .expect("parse");
-        validate_get_many_request(&view).expect("should be valid");
+        assert_eq!(
+            validate_get_many_request(&view).expect("should be valid"),
+            NonZeroUsize::new(10).unwrap()
+        );
     }
 
     // -- range_many --
@@ -765,7 +771,7 @@ mod tests {
         .encode_to_vec();
         let view = exoware_proto::store::query::v1::RangeManyRequestView::decode_view(&bytes)
             .expect("parse");
-        validate_range_many_request(&view)
+        validate_range_many_request(&view).map(drop)
     }
 
     /// The `ErrorInfo` reason carried by a validation error.

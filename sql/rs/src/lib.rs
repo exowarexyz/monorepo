@@ -111,6 +111,7 @@ mod tests {
     use futures::{stream, TryStreamExt};
     use std::{
         collections::{BTreeMap, HashSet},
+        num::{NonZeroU8, NonZeroUsize},
         ops::Bound::{Included, Unbounded},
         sync::{
             atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
@@ -179,7 +180,7 @@ mod tests {
     }
 
     fn matches_secondary_index_key(table_prefix: u8, index_id: u8, key: &Key) -> bool {
-        secondary_index_prefix(table_prefix, index_id)
+        secondary_index_prefix(table_prefix, NonZeroU8::new(index_id).unwrap())
             .expect("secondary prefix")
             .matches(key)
     }
@@ -338,11 +339,11 @@ mod tests {
     impl RangeScan for MockRangeScan {
         async fn next_batch_bounded(
             &mut self,
-            max_items: usize,
+            max_items: NonZeroUsize,
             _target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
             Ok(RangeScanBatch {
-                rows: self.rows.by_ref().take(max_items).collect(),
+                rows: self.rows.by_ref().take(max_items.get()).collect(),
                 extra: QueryExtra::new(),
             })
         }
@@ -6230,7 +6231,7 @@ mod tests {
                 "orders",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
                     start_cursor: None,
                 },
             )
@@ -6369,7 +6370,7 @@ mod tests {
                         "t",
                         &[],
                         IndexBackfillOptions {
-                            row_batch_size: 4,
+                            row_batch_size: NonZeroUsize::new(4).unwrap(),
                             start_cursor: None,
                         },
                     )
@@ -6449,7 +6450,7 @@ mod tests {
                 "points",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
                     start_cursor: None,
                 },
             )
@@ -6647,41 +6648,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backfill_added_indexes_rejects_zero_row_batch_size() {
-        let client = StoreClient::new("http://127.0.0.1:1");
-        let schema = KvSchema::new(client.unprefixed())
-            .table(
-                "orders",
-                vec![
-                    TableColumnConfig::new("id", DataType::Int64, false),
-                    TableColumnConfig::new("status", DataType::Utf8, false),
-                ],
-                vec!["id".to_string()],
-                vec![IndexSpec::new("status_idx", vec!["status".to_string()]).expect("valid")],
-            )
-            .expect("schema");
-        let err = schema
-            .backfill_added_indexes_with_options(
-                "orders",
-                &[],
-                IndexBackfillOptions {
-                    row_batch_size: 0,
-                    start_cursor: None,
-                },
-            )
-            .await
-            .expect_err("row_batch_size=0 should fail");
-        assert!(
-            matches!(
-                &err,
-                DataFusionError::Plan(msg)
-                    if msg.contains("row_batch_size must be > 0")
-            ),
-            "{err}"
-        );
-    }
-
-    #[tokio::test]
     async fn backfill_added_indexes_emits_progress_events() {
         let state = MockState {
             kv: Arc::new(Mutex::new(BTreeMap::new())),
@@ -6738,7 +6704,7 @@ mod tests {
                 "orders",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
                     start_cursor: None,
                 },
                 &progress_tx,
@@ -6762,7 +6728,7 @@ mod tests {
                     saw_started = true;
                     assert_eq!(table_name, "orders");
                     assert_eq!(indexes_backfilled, 1);
-                    assert_eq!(row_batch_size, 2);
+                    assert_eq!(row_batch_size.get(), 2);
                 }
                 IndexBackfillEvent::Progress {
                     scanned_rows,
@@ -6830,7 +6796,7 @@ mod tests {
                 "rows",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 1,
+                    row_batch_size: NonZeroUsize::new(1).unwrap(),
                     start_cursor: None,
                 },
                 &tx,
@@ -6859,7 +6825,7 @@ mod tests {
                 "rows",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 1,
+                    row_batch_size: NonZeroUsize::new(1).unwrap(),
                     start_cursor: Some(cursor),
                 },
             )
@@ -6946,7 +6912,7 @@ mod tests {
                 "orders",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
                     start_cursor: Some(resume_key.clone()),
                 },
             )
@@ -6968,7 +6934,7 @@ mod tests {
             .primary_key_prefix
             .strip(&resume_key)
             .expect("resume payload");
-        let wrong_prefix = secondary_index_prefix(model.table_prefix, 1)
+        let wrong_prefix = secondary_index_prefix(model.table_prefix, NonZeroU8::MIN)
             .expect("secondary prefix")
             .encode(&resume_payload)
             .expect("wrong prefix key");
@@ -6977,7 +6943,7 @@ mod tests {
                 "orders",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
                     start_cursor: Some(wrong_prefix),
                 },
             )
@@ -7289,7 +7255,7 @@ mod tests {
                     "orders",
                     &[],
                     IndexBackfillOptions {
-                        row_batch_size: 2,
+                        row_batch_size: NonZeroUsize::new(2).unwrap(),
                         start_cursor: None,
                     },
                     &progress_tx,
@@ -7313,7 +7279,7 @@ mod tests {
                 "orders",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
                     start_cursor: Some(resume_cursor),
                 },
             )
@@ -7413,7 +7379,7 @@ mod tests {
                     "orders",
                     &[],
                     IndexBackfillOptions {
-                        row_batch_size: 5,
+                        row_batch_size: NonZeroUsize::new(5).unwrap(),
                         start_cursor: None,
                     },
                     &progress_tx,

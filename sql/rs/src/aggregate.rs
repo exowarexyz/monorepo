@@ -2566,14 +2566,14 @@ mod tests {
     impl RangeScan for Cursor {
         async fn next_batch_bounded(
             &mut self,
-            max_items: usize,
+            max_items: std::num::NonZeroUsize,
             _target_bytes: usize,
         ) -> Result<RangeScanBatch, String> {
             if let Some(scanned) = self.uncounted.take() {
                 scanned.fetch_add(self.rows.len(), AtomicOrdering::Relaxed);
             }
             Ok(RangeScanBatch {
-                rows: self.rows.by_ref().take(max_items).collect(),
+                rows: self.rows.by_ref().take(max_items.get()).collect(),
                 extra: QueryExtra::new(),
             })
         }

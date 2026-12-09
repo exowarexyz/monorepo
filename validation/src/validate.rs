@@ -47,18 +47,19 @@ use rand::{rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    num::{NonZeroU64, NonZeroUsize},
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-const QUERY_RANGE_MAX_LIMIT: usize = 10_000;
+const QUERY_RANGE_MAX_LIMIT: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 // One streaming multi-get covers this many pending keys, bounding request
 // size while replacing per-key round trips during visibility polling.
 const VISIBILITY_KEYS_PER_CALL: usize = 1_024;
 
 // Midpoint of the usable band documented on `--range-page-timeout-secs`.
-const DEFAULT_RANGE_PAGE_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_RANGE_PAGE_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(10).unwrap();
 
 // Subsection checks of one range sample run this many at a time. Samples stay
 // sequential, so the validator holds at most this many page reads in flight.
@@ -84,18 +85,18 @@ pub struct Args {
     mode: ValidateMode,
     #[command(flatten)]
     client: ClientArgs,
-    #[arg(long, default_value_t = 100)]
-    keys: u64,
-    #[arg(long, default_value_t = 25)]
-    batch_size: usize,
+    #[arg(long, default_value = "100")]
+    keys: NonZeroU64,
+    #[arg(long, default_value = "25")]
+    batch_size: NonZeroUsize,
     #[arg(long, default_value_t = 25)]
     lookup_samples: usize,
     #[arg(long, default_value_t = 10)]
     missing_samples: usize,
     #[arg(long, default_value_t = 10)]
     range_samples: usize,
-    #[arg(long, default_value_t = 32)]
-    max_range_limit: usize,
+    #[arg(long, default_value = "32")]
+    max_range_limit: NonZeroUsize,
     #[arg(long, default_value_t = 30)]
     max_visibility_wait_secs: u64,
     /// Time one range page may take before it counts as stalled and is retried.
@@ -108,9 +109,9 @@ pub struct Args {
     /// page only while it can still afford the whole bound, so a budget of one
     /// page issues none at all.
     #[arg(long, default_value_t = DEFAULT_RANGE_PAGE_TIMEOUT_SECS)]
-    range_page_timeout_secs: u64,
-    #[arg(long, default_value_t = 250)]
-    poll_interval_ms: u64,
+    range_page_timeout_secs: NonZeroU64,
+    #[arg(long, default_value = "250")]
+    poll_interval_ms: NonZeroU64,
     #[arg(long, default_value_t = 7)]
     seed: u64,
     #[arg(long, default_value_t = DEFAULT_VALUE_SIZE)]
@@ -128,7 +129,7 @@ pub struct Args {
     full_range_verify: bool,
     /// Page size for full-range verification mode.
     #[arg(long, default_value_t = QUERY_RANGE_MAX_LIMIT)]
-    range_page_size: usize,
+    range_page_size: NonZeroUsize,
     /// Path to the overlap-ledger state file used by overlap modes.
     #[arg(long)]
     ledger_path: Option<String>,
@@ -144,15 +145,15 @@ pub struct Args {
 pub struct Config {
     mode: ValidateMode,
     client: ClientConfig,
-    keys: u64,
-    batch_size: usize,
+    keys: NonZeroU64,
+    batch_size: NonZeroUsize,
     lookup_samples: usize,
     missing_samples: usize,
     range_samples: usize,
-    max_range_limit: usize,
+    max_range_limit: NonZeroUsize,
     max_visibility_wait_secs: u64,
-    range_page_timeout_secs: u64,
-    poll_interval_ms: u64,
+    range_page_timeout_secs: NonZeroU64,
+    poll_interval_ms: NonZeroU64,
     seed: u64,
     value_size: usize,
     max_value_size: usize,
@@ -160,7 +161,7 @@ pub struct Config {
     key_len: usize,
     namespace: Option<u64>,
     full_range_verify: bool,
-    range_page_size: usize,
+    range_page_size: NonZeroUsize,
     ledger_path: Option<String>,
     overlap_write_interval_ms: u64,
     overlap_min_writes: u64,
@@ -577,8 +578,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     let timings = PhaseTimings {
         budget: Duration::from_secs(cli.max_visibility_wait_secs),
-        page: Duration::from_secs(cli.range_page_timeout_secs),
-        poll: Duration::from_millis(cli.poll_interval_ms),
+        page: Duration::from_secs(cli.range_page_timeout_secs.get()),
+        poll: Duration::from_millis(cli.poll_interval_ms.get()),
     };
     match cli.mode {
         ValidateMode::Standard => {
@@ -622,7 +623,7 @@ async fn run_standard_validation(
     if cli.full_range_verify {
         let min_sequence_number = run_write_phase(
             client,
-            cli.keys,
+            cli.keys.get(),
             cli.batch_size,
             namespace,
             &cli.ingest_retry,
@@ -644,9 +645,9 @@ async fn run_standard_validation(
             &ctx,
             &keyspace,
             namespace,
-            cli.keys,
+            cli.keys.get(),
             cli.value_size,
-            cli.range_page_size,
+            cli.range_page_size.get(),
         )
         .await?;
         tracing::info!(
@@ -657,7 +658,7 @@ async fn run_standard_validation(
         return Ok(());
     }
 
-    let records = build_records(&keyspace, cli.keys, |index| {
+    let records = build_records(&keyspace, cli.keys.get(), |index| {
         value_for_index(namespace, index, cli.value_size)
     })?;
     // A sorted view over borrowed records; cloning the dataset for ordering
@@ -724,7 +725,7 @@ async fn run_overlap_ledger_write_mode(
         "Starting overlap ledger writer"
     );
     let keyspace = Keyspace::validation_from_u64_namespace(namespace, cli.key_len)?;
-    let mut records = build_records(&keyspace, cli.keys, |index| {
+    let mut records = build_records(&keyspace, cli.keys.get(), |index| {
         overlap_value_for_index(namespace, index)
     })?;
     let mut sequence_number = run_write_phase(
@@ -862,14 +863,14 @@ async fn run_overlap_ledger_verify_mode(
         &ctx(),
         &sorted_records,
         RangeMode::Forward,
-        cli.range_page_size,
+        cli.range_page_size.get(),
     )
     .await?;
     wait_for_exact_range_match(
         &ctx(),
         &sorted_records,
         RangeMode::Reverse,
-        cli.range_page_size,
+        cli.range_page_size.get(),
     )
     .await?;
     wait_for_reduce_count_match(&ctx(), &sorted_records).await?;
@@ -883,25 +884,15 @@ async fn run_overlap_ledger_verify_mode(
 }
 
 fn validate_config(cli: &Config) -> anyhow::Result<()> {
-    ensure!(cli.keys > 0, "--keys must be > 0");
-    ensure!(cli.batch_size > 0, "--batch-size must be > 0");
-    ensure!(
-        cli.range_page_timeout_secs > 0,
-        "--range-page-timeout-secs must be > 0"
-    );
     // A phase that cannot afford one page's full bound refuses to issue any page
     // at all, so reject that pairing here rather than at the first scan.
     ensure!(
-        cli.max_visibility_wait_secs > cli.range_page_timeout_secs,
+        cli.max_visibility_wait_secs > cli.range_page_timeout_secs.get(),
         "--max-visibility-wait-secs ({}) must exceed --range-page-timeout-secs ({})",
         cli.max_visibility_wait_secs,
         cli.range_page_timeout_secs
     );
-    ensure!(cli.poll_interval_ms > 0, "--poll-interval-ms must be > 0");
-    ensure!(cli.max_range_limit > 0, "--max-range-limit must be > 0");
-    cli.ingest_retry.validate()?;
     validate_value_size(cli.value_size, cli.max_value_size)?;
-    ensure!(cli.range_page_size > 0, "--range-page-size must be > 0");
     ensure!(
         cli.range_page_size <= QUERY_RANGE_MAX_LIMIT,
         "--range-page-size must be <= {}",
@@ -1143,7 +1134,7 @@ async fn overlap_shutdown_signal() {
 async fn run_write_phase(
     client: &PrefixedStoreClient,
     total_keys: u64,
-    batch_size: usize,
+    batch_size: NonZeroUsize,
     namespace: u64,
     ingest_retry: &IngestRetryArgs,
     mut materialize: impl FnMut(u64) -> anyhow::Result<Record>,
@@ -1154,7 +1145,7 @@ async fn run_write_phase(
         namespace,
         "Starting write phase"
     );
-    let batch_size = u64::try_from(batch_size).context("batch size does not fit in u64")?;
+    let batch_size = u64::try_from(batch_size.get()).context("batch size does not fit in u64")?;
     let mut chunk_idx = 0u64;
     let mut start_idx = 0u64;
     let mut last_sequence_number = 0u64;
@@ -1201,6 +1192,7 @@ async fn check_batch_visibility(
     let mut by_key: HashMap<&Key, usize> =
         batch.iter().map(|&idx| (&records[idx].key, idx)).collect();
     let keys: Vec<&Key> = batch.iter().map(|&idx| &records[idx].key).collect();
+    let batch_size = NonZeroUsize::new(keys.len()).expect("visibility batches are not empty");
     let permanent = |err: anyhow::Error| {
         PollOutcome::Permanent(err.context(format!(
             "point-read visibility query failed against {}",
@@ -1211,7 +1203,7 @@ async fn check_batch_visibility(
     let mut stream = match ctx
         .client
         .query()
-        .get_many_with_min_sequence_number(&keys, keys.len(), ctx.min_sequence_number)
+        .get_many_with_min_sequence_number(&keys, batch_size, ctx.min_sequence_number)
         .await
     {
         Ok(stream) => stream,
@@ -2040,7 +2032,7 @@ fn sample_missing_indices(count: usize, rng: &mut StdRng) -> Vec<u64> {
 fn build_range_plans(
     total_records: usize,
     range_samples: usize,
-    max_range_limit: usize,
+    max_range_limit: NonZeroUsize,
     rng: &mut StdRng,
 ) -> Vec<RangePlan> {
     if total_records == 0 || range_samples == 0 {
@@ -2053,7 +2045,7 @@ fn build_range_plans(
         let window = end_idx - start_idx + 1;
         // Varying the page size exercises limit truncation and pagination on
         // windows both smaller and larger than one page.
-        let page_cap = window.min(max_range_limit.max(1));
+        let page_cap = window.min(max_range_limit.get());
         let page_size = rng.random_range(1..=page_cap);
         plans.push(RangePlan {
             start_idx,
@@ -2280,7 +2272,8 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve test app");
         });
-        build_client(&ClientConfig::new(url, 1).expect("client config")).expect("client")
+        build_client(&ClientConfig::new(url, NonZeroUsize::MIN).expect("client config"))
+            .expect("client")
     }
 
     #[tokio::test]
@@ -2649,7 +2642,7 @@ mod tests {
     #[test]
     fn range_plans_stay_in_bounds_and_cap_page_size() {
         let mut rng = StdRng::seed_from_u64(1);
-        let plans = build_range_plans(50, 25, 7, &mut rng);
+        let plans = build_range_plans(50, 25, NonZeroUsize::new(7).unwrap(), &mut rng);
         assert_eq!(plans.len(), 25);
         for plan in plans {
             assert!(plan.start_idx <= plan.end_idx);
@@ -2752,7 +2745,7 @@ mod tests {
     fn validate_config_rejects_a_phase_budget_under_one_page_bound() {
         let mut config = sample_config(DEFAULT_VALUE_SIZE);
         config.max_visibility_wait_secs = 5;
-        config.range_page_timeout_secs = 10;
+        config.range_page_timeout_secs = NonZeroU64::new(10).unwrap();
 
         let err = validate_config(&config)
             .expect_err("a phase that cannot afford one page must be rejected up front");
@@ -2767,7 +2760,7 @@ mod tests {
     fn validate_config_rejects_a_budget_equal_to_one_page_bound() {
         let mut config = sample_config(DEFAULT_VALUE_SIZE);
         config.max_visibility_wait_secs = 10;
-        config.range_page_timeout_secs = 10;
+        config.range_page_timeout_secs = NonZeroU64::new(10).unwrap();
 
         // Equal bounds issue no page at all: any time spent reaching the guard
         // leaves the budget just under what one whole page requires.
@@ -2780,22 +2773,23 @@ mod tests {
     fn sample_config(value_size: usize) -> Config {
         Config {
             mode: ValidateMode::Standard,
-            client: ClientConfig::new("http://localhost:8080", 3).unwrap(),
-            keys: 100,
-            batch_size: 25,
+            client: ClientConfig::new("http://localhost:8080", NonZeroUsize::new(3).unwrap())
+                .unwrap(),
+            keys: NonZeroU64::new(100).unwrap(),
+            batch_size: NonZeroUsize::new(25).unwrap(),
             lookup_samples: 25,
             missing_samples: 10,
             range_samples: 10,
-            max_range_limit: 32,
+            max_range_limit: NonZeroUsize::new(32).unwrap(),
             max_visibility_wait_secs: 30,
             range_page_timeout_secs: DEFAULT_RANGE_PAGE_TIMEOUT_SECS,
-            poll_interval_ms: 250,
+            poll_interval_ms: NonZeroU64::new(250).unwrap(),
             seed: 7,
             value_size,
             max_value_size: DEFAULT_MAX_VALUE_SIZE,
             ingest_retry: IngestRetryArgs {
-                attempts: 150,
-                backoff_ms: 200,
+                attempts: NonZeroUsize::new(150).unwrap(),
+                backoff_ms: NonZeroU64::new(200).unwrap(),
             },
             key_len: DEFAULT_KEY_LEN,
             namespace: None,
@@ -2830,7 +2824,7 @@ mod tests {
     #[test]
     fn validate_config_accepts_large_batch_size() {
         let mut config = sample_config(160);
-        config.batch_size = 250_000;
+        config.batch_size = NonZeroUsize::new(250_000).unwrap();
         assert!(validate_config(&config).is_ok());
     }
 

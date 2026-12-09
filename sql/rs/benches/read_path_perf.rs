@@ -295,7 +295,7 @@ fn range_rows(
 impl RangeScan for Cursor {
     async fn next_batch_bounded(
         &mut self,
-        max_items: usize,
+        max_items: std::num::NonZeroUsize,
         _target_bytes: usize,
     ) -> Result<RangeScanBatch, String> {
         if let Some((kv, range)) = self.pending.take() {
@@ -306,7 +306,7 @@ impl RangeScan for Cursor {
         let rows = self
             .rows
             .by_ref()
-            .take(max_items)
+            .take(max_items.get())
             .map(|(key, value)| {
                 self.traffic.returned(&key, &value);
                 (key, value)

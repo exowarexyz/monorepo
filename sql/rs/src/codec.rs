@@ -9,6 +9,7 @@ use exoware_sdk::{
     keys::{Key, Prefix},
     kv_codec::{interleave_ordered_key_fields, StoredRow, StoredValue},
 };
+use std::num::NonZeroU8;
 
 /// Pack table prefix (high nibble) and family discriminator (low nibble)
 /// into the one-byte family prefix. Callers validate both fit in 4 bits.
@@ -30,23 +31,23 @@ pub(crate) fn primary_key_prefix(table_prefix: u8) -> Result<Prefix, String> {
     )))
 }
 
-pub(crate) fn secondary_index_prefix(table_prefix: u8, index_id: u8) -> Result<Prefix, String> {
+pub(crate) fn secondary_index_prefix(
+    table_prefix: u8,
+    index_id: NonZeroU8,
+) -> Result<Prefix, String> {
     if usize::from(table_prefix) >= MAX_TABLES {
         return Err(format!(
             "table prefix {table_prefix} exceeds max {} for key layout",
             MAX_TABLES - 1
         ));
     }
-    if index_id == 0 {
-        return Err("index id 0 collides with the primary key family discriminator".to_string());
-    }
-    if usize::from(index_id) > MAX_INDEX_SPECS {
+    if usize::from(index_id.get()) > MAX_INDEX_SPECS {
         return Err(format!(
             "index id {index_id} exceeds max {} for key layout",
             MAX_INDEX_SPECS
         ));
     }
-    Ok(Prefix::from_byte(family_byte(table_prefix, index_id)))
+    Ok(Prefix::from_byte(family_byte(table_prefix, index_id.get())))
 }
 
 pub(crate) fn primary_key_prefix_range(table_prefix: u8) -> KeyRange {

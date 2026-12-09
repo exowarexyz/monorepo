@@ -18,6 +18,7 @@ use commonware_storage::{
         value::VariableEncoding,
     },
 };
+use commonware_utils::NZU32;
 use connectrpc::{ConnectError, ConnectRpcService, ErrorCode, RequestContext, ServiceRequest};
 use exoware_qmdb::{
     adapter::upload::{stage_authenticated_range, stage_watermark, UploadOperation},
@@ -914,7 +915,7 @@ async fn clones_share_publication_roots_and_nodes() {
     let client = Keyless::new(store, ((0..=10000).into(), ()));
     let first = client.clone();
     let proof = first
-        .operation_range_proof(Location::new(14), Location::new(1), 1, None)
+        .operation_range_proof(Location::new(14), Location::new(1), NZU32!(1), None)
         .await
         .unwrap();
     assert_eq!(proof.ops_root, root);
@@ -925,7 +926,7 @@ async fn clones_share_publication_roots_and_nodes() {
     );
     fixture.store.state.lock().unwrap().calls.clear();
     let proof = client
-        .operation_range_proof(Location::new(14), Location::new(1), 1, None)
+        .operation_range_proof(Location::new(14), Location::new(1), NZU32!(1), None)
         .await
         .unwrap();
     assert_eq!(proof.ops_root, root);
@@ -945,7 +946,7 @@ async fn clones_share_publication_roots_and_nodes() {
 
     fixture.store.state.lock().unwrap().rows.remove(&key(3, 14));
     let proof = client
-        .operation_range_proof(Location::new(14), Location::new(1), 1, None)
+        .operation_range_proof(Location::new(14), Location::new(1), NZU32!(1), None)
         .await
         .unwrap();
     assert_eq!(proof.ops_root, root);
@@ -1543,7 +1544,7 @@ async fn cancelled_node_leader_does_not_make_follower_wait_for_replacement() {
     let client = Keyless::new(store, ((0..=10000).into(), ()));
     let read = |client: Keyless| async move {
         client
-            .operation_range_proof(Location::new(14), Location::new(1), 1, None)
+            .operation_range_proof(Location::new(14), Location::new(1), NZU32!(1), None)
             .await
     };
     let leader_gate = Gate::new();
@@ -1674,7 +1675,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 let client = Ordered::new(store, ordered_cfg(), key_cfg());
                 let first = client.clone();
                 let proof = first
-                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), NZU32!(1), None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1685,7 +1686,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 );
                 fixture.store.state.lock().unwrap().calls.clear();
                 let proof = client
-                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), NZU32!(1), None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1696,7 +1697,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 );
                 fixture.store.state.lock().unwrap().rows.remove(&key(3, 14));
                 let proof = client
-                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), NZU32!(1), None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1710,7 +1711,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 let client = Immutable::new(store, immutable_cfg());
                 let first = client.clone();
                 let proof = first
-                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), NZU32!(1), None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1721,7 +1722,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 );
                 fixture.store.state.lock().unwrap().calls.clear();
                 let proof = client
-                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), NZU32!(1), None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1732,7 +1733,7 @@ async fn ordered_and_immutable_clones_reuse_publication_and_proof_caches() {
                 );
                 fixture.store.state.lock().unwrap().rows.remove(&key(3, 14));
                 let proof = client
-                    .operation_range_proof(Location::new(14), Location::new(1), 1, None)
+                    .operation_range_proof(Location::new(14), Location::new(1), NZU32!(1), None)
                     .await
                     .unwrap();
                 assert_eq!(proof.ops_root, root);
@@ -1908,13 +1909,13 @@ async fn unordered_noncommit_tip_shares_floor_without_waiting_for_operation_scan
     let range_client = client.clone();
     let range = tokio::spawn(async move {
         range_client
-            .operation_range_proof(Location::new(6), Location::new(0), 2, None)
+            .operation_range_proof(Location::new(6), Location::new(0), NZU32!(2), None)
             .await
     });
     range_gate.wait().await;
     let mut singleton = tokio::spawn(async move {
         client
-            .operation_range_proof(Location::new(6), Location::new(6), 1, None)
+            .operation_range_proof(Location::new(6), Location::new(6), NZU32!(1), None)
             .await
     });
     let result = tokio::time::timeout(Duration::from_secs(1), &mut singleton).await;

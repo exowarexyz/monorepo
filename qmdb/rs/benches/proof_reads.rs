@@ -25,7 +25,7 @@ use commonware_storage::{
     },
     translator::TwoCap,
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use exoware_qmdb::{adapter::upload::Publication, proof::KeyLookupProof};
 use exoware_sdk::{
     limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
@@ -241,7 +241,7 @@ async fn run(delay: Duration, runs: usize) {
             let start = start.clone();
             async move {
                 let proof = client
-                    .get_range_proof(latest, start, None, BATCH as u32, None)
+                    .get_range_proof(latest, start, None, NZU32!(BATCH as u32), None)
                     .await
                     .unwrap();
                 assert_eq!(proof.entries.len(), BATCH);

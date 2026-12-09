@@ -17,7 +17,7 @@ use commonware_storage::{
     },
     translator::TwoCap,
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use exoware_sdk::limits::{MAX_KEY_LEN, MAX_VALUE_LEN};
 use std::num::NonZeroU64;
 
@@ -236,7 +236,7 @@ async fn test_unordered_round_trip() {
         .operation_range(
             source.latest_location,
             Location::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -284,7 +284,7 @@ async fn test_unordered_fixed_round_trip() {
         .operation_range(
             source.latest_location,
             Location::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await

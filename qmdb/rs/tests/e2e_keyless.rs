@@ -16,7 +16,7 @@ use commonware_storage::{
         value::FixedEncoding,
     },
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use exoware_sdk::StoreClient;
 use std::num::NonZeroU64;
 
@@ -291,7 +291,7 @@ where
         .operation_range(
             source.latest_location,
             Location::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -303,7 +303,7 @@ where
         .operation_range_proof(
             source.latest_location,
             Location::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -332,7 +332,12 @@ where
     assert_eq!(reconstructed_root, range_proof.ops_root);
 
     let suffix_proof = qmdb_client
-        .operation_range_proof(source.latest_location, source.latest_location, 1, None)
+        .operation_range_proof(
+            source.latest_location,
+            source.latest_location,
+            NZU32!(1),
+            None,
+        )
         .await
         .expect("suffix range proof");
     assert!(suffix_proof.verify::<commonware_cryptography::Sha256>());
@@ -390,7 +395,12 @@ where
         .is_err());
 
     let middle_proof = qmdb_client
-        .operation_range_proof(source.latest_location, source.latest_location - 1, 1, None)
+        .operation_range_proof(
+            source.latest_location,
+            source.latest_location - 1,
+            NZU32!(1),
+            None,
+        )
         .await
         .expect("middle range proof");
     assert!(middle_proof.verify::<commonware_cryptography::Sha256>());
@@ -463,7 +473,7 @@ async fn test_keyless_fixed_round_trip() {
         .operation_range(
             source.latest_location,
             Location::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await

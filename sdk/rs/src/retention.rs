@@ -2,11 +2,11 @@
 //! `log.retention.v1.SetRetention`).
 //!
 //! This module carries the wire-stable domain type plus its `commonware_codec` impls (so the
-//! rule can be persisted next to the log) and its validation.
+//! rule can be persisted next to the log).
 
-use anyhow::ensure;
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt, Write};
+use std::num::NonZeroU64;
 
 /// A sequence-log retention rule, interpreted directly over sequence numbers.
 /// Batches below its floor are evicted, and they can stay readable for a
@@ -14,8 +14,8 @@ use commonware_codec::{Buf, EncodeSize, Error as CodecError, FixedSize, Read, Re
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RetentionPolicy {
     /// Keep the newest `count` batches, sliding the retained window forward as
-    /// the frontier advances. `count` must be > 0.
-    KeepLatest { count: u64 },
+    /// the frontier advances.
+    KeepLatest { count: NonZeroU64 },
     /// Retain sequence numbers strictly greater than `threshold`.
     GreaterThan { threshold: u64 },
     /// Retain sequence numbers greater than or equal to `threshold`.
@@ -63,7 +63,7 @@ impl Read for RetentionPolicy {
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         match u8::read(buf)? {
             0 => Ok(Self::KeepLatest {
-                count: u64::read(buf)?,
+                count: NonZeroU64::read(buf)?,
             }),
             1 => Ok(Self::GreaterThan {
                 threshold: u64::read(buf)?,
@@ -77,19 +77,11 @@ impl Read for RetentionPolicy {
     }
 }
 
-/// Reject rules that cannot be enforced. `keep_latest` must keep at least one
-/// batch; the threshold and drop-all rules accept any value.
-pub fn validate_policy(policy: &RetentionPolicy) -> anyhow::Result<()> {
-    if let RetentionPolicy::KeepLatest { count } = policy {
-        ensure!(*count > 0, "keep_latest count must be > 0");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{validate_policy, RetentionPolicy};
+    use super::RetentionPolicy;
     use commonware_codec::{DecodeExt, Encode};
+    use std::num::NonZeroU64;
 
     fn round_trip(policy: &RetentionPolicy) {
         let encoded = policy.encode();
@@ -99,25 +91,18 @@ mod tests {
 
     #[test]
     fn codec_round_trip() {
-        round_trip(&RetentionPolicy::KeepLatest { count: 5 });
+        round_trip(&RetentionPolicy::KeepLatest {
+            count: NonZeroU64::new(5).unwrap(),
+        });
         round_trip(&RetentionPolicy::GreaterThan { threshold: 42 });
         round_trip(&RetentionPolicy::GreaterThanOrEqual { threshold: 7 });
         round_trip(&RetentionPolicy::DropAll);
     }
 
     #[test]
-    fn keep_latest_requires_positive_count() {
-        let err = validate_policy(&RetentionPolicy::KeepLatest { count: 0 })
-            .expect_err("count 0 rejected");
-        assert!(err.to_string().contains("keep_latest count must be > 0"));
-
-        validate_policy(&RetentionPolicy::KeepLatest { count: 1 }).expect("count 1 ok");
-    }
-
-    #[test]
-    fn other_rules_validate() {
-        validate_policy(&RetentionPolicy::GreaterThan { threshold: 0 }).expect("gt ok");
-        validate_policy(&RetentionPolicy::GreaterThanOrEqual { threshold: 0 }).expect("gte ok");
-        validate_policy(&RetentionPolicy::DropAll).expect("drop_all ok");
+    fn decode_rejects_zero_keep_latest_count() {
+        let mut encoded = vec![0u8];
+        encoded.extend_from_slice(&0u64.to_be_bytes());
+        RetentionPolicy::decode(bytes::Bytes::from(encoded)).expect_err("count 0 rejected");
     }
 }

@@ -50,6 +50,7 @@ use futures::StreamExt;
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
+    num::NonZeroUsize,
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
 };
@@ -556,11 +557,19 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
         let stream = futures::stream::try_unfold(state, |mut state| async move {
             if state.pending.is_empty() && state.extracted.is_none() {
                 let batch = match &state.input {
-                    Input::Reduce(_) => state.scan.next_batch(REDUCE_BATCH_ROWS).await,
+                    Input::Reduce(_) => {
+                        state
+                            .scan
+                            .next_batch(const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() })
+                            .await
+                    }
                     Input::ReduceMany(_) => {
                         state
                             .scan
-                            .next_batch_bounded(REDUCE_BATCH_ROWS, state.batch_bytes)
+                            .next_batch_bounded(
+                                const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() },
+                                state.batch_bytes,
+                            )
                             .await
                     }
                 }
@@ -1895,11 +1904,11 @@ mod tests {
         impl RangeScan for Rows {
             async fn next_batch_bounded(
                 &mut self,
-                max_items: usize,
+                max_items: NonZeroUsize,
                 _target_bytes: usize,
             ) -> Result<crate::RangeScanBatch, String> {
                 Ok(crate::RangeScanBatch {
-                    rows: self.0.drain(..max_items.min(self.0.len())).collect(),
+                    rows: self.0.drain(..max_items.get().min(self.0.len())).collect(),
                     extra: QueryExtra::new(),
                 })
             }

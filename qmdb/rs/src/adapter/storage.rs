@@ -14,12 +14,27 @@ use commonware_storage::{
     },
     qmdb::current::{grafting, proof::required_chunks},
 };
-use exoware_sdk::{keys::Key, ReadSession};
+use exoware_sdk::{keys::Key, limits::MAX_GET_MANY_KEYS, ClientError, ReadSession};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     marker::PhantomData,
+    num::NonZeroUsize,
     sync::Arc,
 };
+
+/// Collects the present rows for `keys`, at most [`MAX_GET_MANY_KEYS`] per Store request. An empty
+/// slice needs no request.
+pub(crate) async fn get_many_rows(
+    session: &ReadSession,
+    keys: &[&Key],
+) -> Result<HashMap<Key, Bytes>, ClientError> {
+    let mut rows = HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(MAX_GET_MANY_KEYS) {
+        let batch_size = NonZeroUsize::new(chunk.len()).expect("chunks are never empty");
+        rows.extend(session.get_many(chunk, batch_size).await?.collect().await?);
+    }
+    Ok(rows)
+}
 
 pub(crate) struct KvMerkleStorage<'a, F: Family, D> {
     pub(crate) session: &'a ReadSession,
@@ -88,30 +103,14 @@ async fn load_node_rows<F: Family>(
     session: &ReadSession,
     positions: &[Position<F>],
 ) -> Result<Vec<Option<Bytes>>, merkle::Error<F>> {
-    if positions.is_empty() {
-        return Ok(Vec::new());
-    }
     let keys = positions
         .iter()
         .map(|&position| encode_node_key(position))
         .collect::<Vec<_>>();
     let refs = keys.iter().collect::<Vec<_>>();
-    let mut rows = HashMap::with_capacity(keys.len());
-    for chunk_refs in refs.chunks(exoware_sdk::limits::MAX_GET_MANY_KEYS) {
-        rows.extend(
-            session
-                .get_many(chunk_refs, chunk_refs.len())
-                .await
-                .map_err(|error| {
-                    crate::error::store_read_error(error, "exoware-qmdb node fetch failed")
-                })?
-                .collect()
-                .await
-                .map_err(|error| {
-                    crate::error::store_read_error(error, "exoware-qmdb node fetch failed")
-                })?,
-        );
-    }
+    let rows = get_many_rows(session, &refs)
+        .await
+        .map_err(|error| crate::error::store_read_error(error, "exoware-qmdb node fetch failed"))?;
     Ok(keys.iter().map(|key| rows.get(key).cloned()).collect())
 }
 

@@ -26,6 +26,7 @@ use futures::{future::BoxFuture, FutureExt, Stream};
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
+    num::NonZeroU32,
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
@@ -60,7 +61,7 @@ pub(crate) trait OperationLogReader: Send + Sync + 'static {
         &self,
         resolved: ResolvedTip<Self::Family>,
         start_location: Location<Self::Family>,
-        max_locations: u32,
+        max_locations: NonZeroU32,
         max_response_bytes: Option<usize>,
     ) -> impl Future<Output = Result<OperationRangeProof<Self::Digest, Self::Family>, QmdbError>> + Send;
     fn operation_multi_proof_at(
@@ -440,6 +441,8 @@ impl<R: OperationLogReader> OperationLogService for OperationLogServer<R> {
         let reader = self.reader.clone();
         let max_response_bytes = self.max_response_bytes;
         async move {
+            let max_locations = NonZeroU32::new(request.max_locations)
+                .ok_or_else(|| qmdb_error_to_connect(QmdbError::InvalidRangeLength))?;
             let resolved = reader
                 .resolve_tip(Location::new(request.tip), request.min_sequence_number)
                 .await
@@ -448,7 +451,7 @@ impl<R: OperationLogReader> OperationLogService for OperationLogServer<R> {
                 .operation_range_proof_at(
                     resolved,
                     Location::new(request.start_location),
-                    request.max_locations,
+                    max_locations,
                     Some(max_response_bytes),
                 )
                 .await
@@ -802,7 +805,7 @@ mod authenticated_upload_subscription_tests {
             &self,
             _resolved: ResolvedTip<F>,
             _start_location: Location<F>,
-            _max_locations: u32,
+            _max_locations: NonZeroU32,
             _max_response_bytes: Option<usize>,
         ) -> Result<OperationRangeProof<Digest, F>, QmdbError> {
             unreachable!("ingestion does not build range proofs")

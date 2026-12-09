@@ -13,7 +13,7 @@ use commonware_storage::{
         value::{FixedEncoding, ValueEncoding, VariableEncoding},
     },
 };
-use commonware_utils::{iter::zip_eq, NZUsize, NZU16};
+use commonware_utils::{iter::zip_eq, NZUsize, NZU16, NZU32};
 use exoware_qmdb::{
     adapter::upload::{
         prepare_authenticated_range, prepare_publication, stage_authenticated_range,
@@ -181,7 +181,7 @@ async fn check_mirror<F, K, V, E>(
             );
         }
         let native_range = local
-            .operation_range(tip, Location::new(0), uploaded as u32, None)
+            .operation_range(tip, Location::new(0), NZU32!(uploaded as u32), None)
             .await
             .expect("native historical proof");
         // Current RPCs authenticate historical ranges through the source's canonical root
@@ -368,14 +368,14 @@ async fn check_mirror<F, K, V, E>(
                 .current_operation_range(
                     tip,
                     Location::new(0),
-                    uploaded as u32,
+                    NZU32!(uploaded as u32),
                     None,
                     &trusted_root,
                 )
                 .await
                 .expect("typed current range");
             let direct = local
-                .current_operation_range(tip, Location::new(0), uploaded as u32, None)
+                .current_operation_range(tip, Location::new(0), NZU32!(uploaded as u32), None)
                 .await
                 .expect("native current range");
             assert_eq!(typed.tip, direct.tip);

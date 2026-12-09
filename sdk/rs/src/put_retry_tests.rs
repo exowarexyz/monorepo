@@ -113,7 +113,7 @@ impl connectrpc::client::ClientTransport for PutTransport {
 
 fn retry_config(attempts: usize) -> RetryConfig {
     RetryConfig::standard()
-        .with_max_attempts(attempts)
+        .with_max_attempts(NonZeroUsize::new(attempts).unwrap())
         .with_initial_backoff(Duration::ZERO)
         .with_max_backoff(Duration::from_millis(100))
 }
@@ -415,8 +415,8 @@ async fn put_requires_complete_well_formed_positive_retry_details() {
 
 #[tokio::test(start_paused = true)]
 async fn put_obeys_attempt_budget_and_disabled_retries() {
-    for retry in [retry_config(3), RetryConfig::disabled(), retry_config(0)] {
-        let attempts = retry.max_attempts;
+    for retry in [retry_config(3), RetryConfig::disabled()] {
+        let attempts = retry.max_attempts.get();
         let transport =
             PutTransport::new((0..attempts).map(|_| Reply::Error(admission_error_ms(1))));
         let error = client(transport.clone(), retry)
