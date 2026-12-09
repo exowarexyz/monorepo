@@ -315,6 +315,12 @@ struct RocksGetManyState {
     snapshot: OwnedRocksSnapshot,
     keys: Vec<Bytes>,
     pos: usize,
+    /// Single overflow entry already fetched from RocksDB that did not fit in the previous
+    /// batch's byte budget. Drained first on the next pull so large values are not read twice.
+    pending: Option<(Bytes, Option<Bytes>)>,
+    /// Current per-call `multi_get` cap. Starts at 1 so the first pull probes one key before
+    /// growing toward `MULTI_GET_CHUNK_KEYS`.
+    chunk_cap: usize,
     /// Largest entry observed so far, used to shrink chunks so large values are read one by one.
     max_entry_bytes: usize,
 }
@@ -325,12 +331,14 @@ impl RocksGetManyState {
             snapshot,
             keys,
             pos: 0,
+            pending: None,
+            chunk_cap: 1,
             max_entry_bytes: 0,
         }
     }
 
     const fn is_done(&self) -> bool {
-        self.pos >= self.keys.len()
+        self.pending.is_none() && self.pos >= self.keys.len()
     }
 
     /// Reads one batch of entries from the pinned snapshot in request order, stopping at
@@ -347,16 +355,24 @@ impl RocksGetManyState {
 
         let mut batch = Vec::new();
         let mut bytes = 0usize;
+        if let Some((key, value)) = self.pending.take() {
+            let entry_bytes = key
+                .len()
+                .saturating_add(value.as_deref().map_or(0, <[u8]>::len));
+            bytes = entry_bytes;
+            batch.push((key, value));
+        }
+
         while batch.len() < max_items
             && (batch.is_empty() || bytes < target_bytes)
-            && !self.is_done()
+            && self.pos < self.keys.len()
         {
             let remaining_items = (max_items - batch.len()).min(self.keys.len() - self.pos);
             let remaining_budget = target_bytes.saturating_sub(bytes);
             let by_size = remaining_budget
                 .checked_div(self.max_entry_bytes)
-                .map_or(MULTI_GET_CHUNK_KEYS, |n| n.max(1));
-            let chunk_len = remaining_items.min(MULTI_GET_CHUNK_KEYS).min(by_size);
+                .map_or(self.chunk_cap, |n| n.max(1));
+            let chunk_len = remaining_items.min(self.chunk_cap).min(by_size);
             let chunk_keys = &self.keys[self.pos..self.pos + chunk_len];
 
             let results = self
@@ -370,17 +386,23 @@ impl RocksGetManyState {
                 let value_len = value.as_deref().map_or(0, <[u8]>::len);
                 let entry_bytes = key.len().saturating_add(value_len);
                 self.max_entry_bytes = self.max_entry_bytes.max(entry_bytes);
+                let value = value.map(Bytes::from);
                 if !batch.is_empty() && bytes.saturating_add(entry_bytes) > target_bytes {
+                    self.pending = Some((key.clone(), value));
+                    consumed += 1;
                     hit_target = true;
                     break;
                 }
                 bytes = bytes.saturating_add(entry_bytes);
-                batch.push((key.clone(), value.map(Bytes::from)));
+                batch.push((key.clone(), value));
                 consumed += 1;
             }
             self.pos += consumed;
             if hit_target {
                 break;
+            }
+            if bytes < target_bytes {
+                self.chunk_cap = (self.chunk_cap * 2).min(MULTI_GET_CHUNK_KEYS);
             }
         }
         Ok(batch)
@@ -3704,5 +3726,83 @@ mod tests {
             store.db.get(b"b").expect("get b").as_deref(),
             Some(&b"2"[..])
         );
+    }
+
+    #[tokio::test]
+    async fn get_many_state_probes_one_key_and_avoids_rereads() {
+        let dir = tempdir().expect("tempdir");
+        let store = RocksStore::open(dir.path(), None).expect("open db");
+
+        // Oversized values (key 2B + value 30B = 32B > target 16B): pull 1 reads only 1 key.
+        let big_keys: Vec<Bytes> = (0..3u8).map(|i| Bytes::from(format!("b{i}"))).collect();
+        store
+            .put_batch(
+                big_keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.clone(), Bytes::from(vec![i as u8; 30])))
+                    .collect(),
+            )
+            .await
+            .expect("seed big");
+        let mut big_state = RocksGetManyState::new(OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers), big_keys.clone());
+        let first = big_state
+            .next_batch_bounded(100, 16)
+            .expect("first big pull");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, big_keys[0]);
+        assert_eq!(big_state.pos, 1);
+        assert!(big_state.pending.is_none());
+        assert_eq!(big_state.chunk_cap, 1);
+
+        // Uniform 9B entries (key 2B + value 7B) with target 16B: overflow is stashed in pending
+        // so each key is fetched once and pos advances monotonically.
+        let med_keys: Vec<Bytes> = (0..3u8).map(|i| Bytes::from(format!("m{i}"))).collect();
+        store
+            .put_batch(
+                med_keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.clone(), Bytes::from(vec![0x10 + i as u8; 7])))
+                    .collect(),
+            )
+            .await
+            .expect("seed med");
+        let mut med_state = RocksGetManyState::new(OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers), med_keys.clone());
+        let p1 = med_state.next_batch_bounded(100, 16).expect("med pull 1");
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].0, med_keys[0]);
+        assert_eq!(med_state.pos, 2);
+        assert!(med_state.pending.is_some());
+
+        let p2 = med_state.next_batch_bounded(100, 16).expect("med pull 2");
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].0, med_keys[1]);
+        assert_eq!(med_state.pos, 3);
+        assert!(med_state.pending.is_some());
+
+        let p3 = med_state.next_batch_bounded(100, 16).expect("med pull 3");
+        assert_eq!(p3.len(), 1);
+        assert_eq!(p3[0].0, med_keys[2]);
+        assert!(med_state.is_done());
+
+        // Small entries ramp chunk_cap up to MULTI_GET_CHUNK_KEYS and return every entry in order.
+        let small_keys: Vec<Bytes> = (0..20u8).map(|i| Bytes::from(format!("s{i:02}"))).collect();
+        store
+            .put_batch(
+                small_keys
+                    .iter()
+                    .map(|k| (k.clone(), Bytes::from_static(b"v")))
+                    .collect(),
+            )
+            .await
+            .expect("seed small");
+        let mut small_state = RocksGetManyState::new(OwnedRocksSnapshot::capture(store.db.clone(), &store.frontiers), small_keys.clone());
+        let all = small_state
+            .next_batch_bounded(100, usize::MAX)
+            .expect("small pull");
+        assert_eq!(all.len(), small_keys.len());
+        assert_eq!(small_state.chunk_cap, MULTI_GET_CHUNK_KEYS);
+        assert!(small_state.is_done());
     }
 }
