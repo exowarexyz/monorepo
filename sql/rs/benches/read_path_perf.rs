@@ -749,8 +749,8 @@ fn check_zorder_results(name: &str, batches: &[RecordBatch]) {
         ]],
         "zorder_covering_ids" => point_ids.map(|i| vec![i]).collect(),
         "zorder_covering_xy_id" => point_ids.map(|i| vec![i % 128, i / 128, i]).collect(),
-        "zorder_covering_bool" => (1024..7168)
-            .filter(|i| i % 7 != 0)
+        "zorder_covering_bool" => (0..ZORDER_ROWS)
+            .filter(|i| (-3072..3072).contains(&(i - ZORDER_ROWS / 2)) && i % 7 != 0)
             .map(|i| vec![i])
             .collect(),
         _ => unreachable!("unknown Z-order benchmark {name}"),
@@ -851,7 +851,7 @@ fn read_path_perf(c: &mut Criterion) {
                 "{name}"
             );
             assert_eq!(traffic.lookup_keys.load(Ordering::Relaxed), 0, "{name}");
-            if *name == "zorder_covering_bool" {
+            if !aggregate {
                 assert!(
                     traffic.backend_rows.load(Ordering::Relaxed) > *expected_rows as u64,
                     "{name} must recheck false positives"

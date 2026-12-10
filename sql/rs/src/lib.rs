@@ -8891,14 +8891,16 @@ mod tests {
 
         let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).unwrap();
-        for (flag, expected) in [(true, [11, 14]), (false, [13, 15])] {
-            let sql = format!(
-                "SELECT id FROM points WHERE x BETWEEN -2 AND 2 AND flag = {flag} ORDER BY id"
-            );
+        for (filter, expected) in [
+            ("", &[11, 13, 14, 15][..]),
+            (" AND flag = true", &[11, 14]),
+            (" AND flag = false", &[13, 15]),
+        ] {
+            let sql = format!("SELECT id FROM points WHERE x BETWEEN -2 AND 2{filter} ORDER BY id");
             let plan = physical_plan_text(&explain_plan_rows(&ctx, &sql).await);
             assert!(plan.contains("mode=secondary_index(xf, z_order)"), "{plan}");
             let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
-            assert_eq!(collect_i64_column(&batches, 0), expected);
+            assert_eq!(collect_i64_column(&batches, 0), expected, "{sql}");
         }
         let _ = shutdown.send(());
     }

@@ -1,11 +1,10 @@
-use crate::codec::{primary_key_prefix, secondary_index_prefix};
+use crate::codec::{primary_key_prefix, secondary_index_prefix, zorder_bool_mask};
 use datafusion::{
     arrow::datatypes::{i256, DataType, Field, Schema, SchemaRef, TimeUnit},
     common::{DataFusionError, Result as DataFusionResult},
 };
 use exoware_sdk::{
     keys::{Key, Prefix},
-    kv_codec::interleave_ordered_key_fields,
     PrefixedStoreClient,
 };
 use std::{
@@ -460,7 +459,7 @@ pub(crate) struct ResolvedIndexSpec {
     /// This is the encoded length when all key columns have fixed-width kinds.
     pub(crate) key_columns_width: usize,
     /// Bits that must be zero for every Boolean in a packed Z-order key to be 0 or 1.
-    /// Empty for indexes without Z-order Boolean fields.
+    /// Trailing zero bytes are omitted. Empty for indexes without Z-order Boolean fields.
     pub(crate) zorder_bool_mask: Vec<u8>,
 }
 
@@ -652,30 +651,8 @@ impl TableModel {
                 ));
             }
 
-            let zorder_bool_mask = if spec.layout == IndexLayout::ZOrder
-                && key_columns
-                    .iter()
-                    .any(|&idx| self.column(idx).kind == ColumnKind::Boolean)
-            {
-                // Pack 11111110 for each Boolean using the same layout as the key.
-                let fields = key_columns
-                    .iter()
-                    .map(|&idx| {
-                        let kind = self.column(idx).kind;
-                        if kind == ColumnKind::Boolean {
-                            vec![0xfe]
-                        } else {
-                            vec![0; kind.key_width()]
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let mut mask = interleave_ordered_key_fields(&fields);
-                mask.truncate(
-                    mask.iter()
-                        .rposition(|&byte| byte != 0)
-                        .map_or(0, |i| i + 1),
-                );
-                mask
+            let zorder_bool_mask = if spec.layout == IndexLayout::ZOrder {
+                zorder_bool_mask(key_columns.iter().map(|&idx| self.column(idx).kind))
             } else {
                 Vec::new()
             };
