@@ -11,6 +11,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   UDEPS_VERSION: 0.1.57
+  NEXTEST_VERSION: 0.9.149
   CARGO_COOLDOWN_VERSION: 0.3.4
   NIGHTLY_VERSION: nightly-2026-06-21
 
@@ -48,8 +49,17 @@ jobs:
         uses: ./.github/actions/disk
       - name: Run setup
         uses: ./.github/actions/setup
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+        with:
+          tool: nextest@${{ env.NEXTEST_VERSION }}
+      # nextest runs the tests of every test binary in one pool, where cargo test runs the
+      # binaries one after another.
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo nextest run --cargo-verbose
+      # nextest does not run doc tests.
+      - name: Run doc tests
+        run: cargo test --doc
 
   dependencies:
     name: Dependencies
