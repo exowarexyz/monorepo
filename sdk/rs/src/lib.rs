@@ -1529,16 +1529,6 @@ impl ReduceManyOrder {
     }
 }
 
-/// Records a frame's sequence number in a session, if there is one.
-fn observe_reduce_many_sequence(
-    observed: Option<&ObservedSequence>,
-    frame: &connectrpc::StreamMessage<proto_query::ReduceManyFrame>,
-) {
-    if let (Some(sequence), Some(detail)) = (observed, frame.view().detail.as_option()) {
-        sequence.observe(detail.sequence_number);
-    }
-}
-
 /// Rejects params with a group-by, which the scalar `range_reduce_many` calls cannot return.
 /// Called before the request is sent, so a mistaken call reads nothing and leaves a session's
 /// floor alone.
@@ -2991,11 +2981,10 @@ impl StoreClient {
             })
             .await?;
         let observed_sequence = options.observed_sequence;
-        if let (Some(sequence), Some(detail)) =
-            (&observed_sequence, first.view().detail.as_option())
-        {
-            sequence.observe(detail.sequence_number);
-        }
+        observe_frame_detail(
+            observed_sequence.as_deref(),
+            first.view().detail.as_option(),
+        );
         let credential = self.credential;
         Ok(
             futures::stream::try_unfold((stream, Some(first)), move |(mut stream, first)| {
@@ -3010,11 +2999,10 @@ impl StoreClient {
                             .map_err(|err| client_error_from_connect(err, credential))?
                         {
                             Some(frame) => {
-                                if let (Some(sequence), Some(detail)) =
-                                    (&observed_sequence, frame.view().detail.as_option())
-                                {
-                                    sequence.observe(detail.sequence_number);
-                                }
+                                observe_frame_detail(
+                                    observed_sequence.as_deref(),
+                                    frame.view().detail.as_option(),
+                                );
                                 frame
                             }
                             None => return Ok(None),
@@ -3070,7 +3058,10 @@ impl StoreClient {
         // Check a frame before its sequence moves a session's floor.
         order.check(first.view())?;
         let observed_sequence = options.observed_sequence;
-        observe_reduce_many_sequence(observed_sequence.as_deref(), &first);
+        observe_frame_detail(
+            observed_sequence.as_deref(),
+            first.view().detail.as_option(),
+        );
         let credential = self.credential;
         Ok(futures::stream::try_unfold(
             (stream, Some(first), order),
@@ -3089,7 +3080,10 @@ impl StoreClient {
                         return Ok(None);
                     };
                     order.check(frame.view())?;
-                    observe_reduce_many_sequence(observed_sequence.as_deref(), &frame);
+                    observe_frame_detail(
+                        observed_sequence.as_deref(),
+                        frame.view().detail.as_option(),
+                    );
                     Ok(Some((frame, (stream, None, order))))
                 }
             },
@@ -6216,7 +6210,7 @@ mod tests {
         proto_query::Detail {
             sequence_number,
             extra: [(
-                "store_read_ops".to_string(),
+                "example_stat".to_string(),
                 buffa_types::google::protobuf::Value::from(3.0),
             )]
             .into_iter()
