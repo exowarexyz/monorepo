@@ -8869,19 +8869,25 @@ mod tests {
         {
             let table = &schema.tables()[0].1;
             let spec = &table.index_specs[0];
-            let valid = encode_secondary_index_key(
-                table.model.table_prefix,
-                spec,
-                &table.model,
-                &KvRow {
-                    values: row(-1, true, 12),
-                },
-            )
-            .unwrap();
+            let key_for = |x, flag, id| {
+                encode_secondary_index_key(
+                    table.model.table_prefix,
+                    spec,
+                    &table.model,
+                    &KvRow {
+                        values: row(x, flag, id),
+                    },
+                )
+                .unwrap()
+            };
             let mut entries = state.kv.lock().unwrap();
             // Leave only index entries so a fallback to primary rows cannot satisfy the query.
             entries.retain(|key, _| spec.prefix.matches(key));
+            let valid = key_for(-1, true, 12);
             let value = entries.remove(&valid).unwrap();
+            // The x-only scan visits ID 10. Give it an in-range payload so only the
+            // predicate on the packed x field can reject its out-of-range key.
+            *entries.get_mut(&key_for(-3, true, 10)).unwrap() = value.clone();
             let mut invalid = valid.to_vec();
             // In (x, flag), bit 6 of the flag is bit 13 of the packed tuple.
             // Change its byte from 0x01 to 0x03 while retaining its covering payload.
