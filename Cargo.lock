@@ -906,6 +906,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -1275,8 +1276,7 @@ dependencies = [
 [[package]]
 name = "commonware-actor"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce0659f0451202fed9a2d341e989ebdeaa8aceaef4175f643093b232a5e8f221"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -1289,8 +1289,7 @@ dependencies = [
 [[package]]
 name = "commonware-allocator"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b082335dcf74d7f9371c9f4a31983c76c0faac2d27626b1716e58ed117cd6d59"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "cc",
  "commonware-macros",
@@ -1300,8 +1299,7 @@ dependencies = [
 [[package]]
 name = "commonware-broadcast"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a449cb7f8c5a8b8fb65c55394de21fdd78682e30bda3c889c48a81b266294fa"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "commonware-actor",
  "commonware-codec",
@@ -1317,8 +1315,7 @@ dependencies = [
 [[package]]
 name = "commonware-codec"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993232f361f6ab0e2c00e04b0221d0fc808cbb0516c688e25da631a7ce3fd863"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -1333,8 +1330,7 @@ dependencies = [
 [[package]]
 name = "commonware-codec-macros"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2f22d7fa8c4f885376cd1c1db7ff3bb8520616d78da0c9e2325c68db145d423"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1345,8 +1341,7 @@ dependencies = [
 [[package]]
 name = "commonware-coding"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cdb28b8c1b5d77416a5d871348cdde2cc527e7df13a65c84e878daff6e9d9ed"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -1361,8 +1356,7 @@ dependencies = [
 [[package]]
 name = "commonware-consensus"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14831a17fec0a5925d4c607c34aeb8d9963e17ae151abb858bd12b29cf745c5a"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "bytes",
  "cfg-if",
@@ -1371,6 +1365,8 @@ dependencies = [
  "commonware-codec",
  "commonware-coding",
  "commonware-cryptography",
+ "commonware-cryptography-fn-dsa",
+ "commonware-cryptography-ml-dsa",
  "commonware-formatting",
  "commonware-macros",
  "commonware-math",
@@ -1392,8 +1388,7 @@ dependencies = [
 [[package]]
 name = "commonware-cryptography"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ae2a3ba5b6393574f49f984dd80d94a8f95025ffba0a2f8b5a79fbb2b317596"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1433,10 +1428,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-cryptography-fn-dsa"
+version = "2026.11.0"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
+dependencies = [
+ "bytes",
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-ml-dsa"
+version = "2026.11.0"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
+dependencies = [
+ "aws-lc-rs",
+ "aws-lc-sys",
+ "bytes",
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-utils",
+ "ml-dsa",
+ "rand_core 0.10.1",
+ "zeroize",
+]
+
+[[package]]
 name = "commonware-formatting"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6a3f4b6392a6e1abd6cb078b9f28c6356e32b4c4391ffa62330bc0ce681fd25"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "commonware-macros",
  "const-hex",
@@ -1445,8 +1474,7 @@ dependencies = [
 [[package]]
 name = "commonware-glue"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9db2969a481a9cd8865327e56927e01546b3b6295cc9e9e6e2f34ec78aed8ebe"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "ahash",
  "bytes",
@@ -1473,8 +1501,7 @@ dependencies = [
 [[package]]
 name = "commonware-macros"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "077750065c4f78c23f9a5648a6be6ec8611a48e055d7bf03c3e2108c3133617e"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "commonware-macros-impl",
  "tokio",
@@ -1483,8 +1510,7 @@ dependencies = [
 [[package]]
 name = "commonware-macros-impl"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb18c86bb95c0b698b37f2db39b2507b1b4d93508d2b5e498ae204e51fc2c602"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1496,8 +1522,7 @@ dependencies = [
 [[package]]
 name = "commonware-math"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21a311d39fb494ff8f09c2e900b6bf943bfccdfaf8ed41cc5d9b2dd505888b85"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -1510,8 +1535,7 @@ dependencies = [
 [[package]]
 name = "commonware-p2p"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50b64c9723ca2c2144496b74fd4ef91ba7701e12ddae82eff676fe94cb18bce9"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "commonware-actor",
  "commonware-codec",
@@ -1535,8 +1559,7 @@ dependencies = [
 [[package]]
 name = "commonware-parallel"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5609bd944f9726c0fafe28ae1b3e432e2700c86b975aa662d634bd5bd778fb87"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "cfg-if",
  "commonware-macros",
@@ -1551,8 +1574,7 @@ dependencies = [
 [[package]]
 name = "commonware-resolver"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31ea23e763d53754dfcffb9cebb8cf636afdfa1ffc659af5377b193324188d8c"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "ahash",
  "bytes",
@@ -1572,8 +1594,7 @@ dependencies = [
 [[package]]
 name = "commonware-runtime"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a0713e58b8be1c0685ae477dc78a33d8f7bc118177889ccc3322f782198661"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "ahash",
  "axum",
@@ -1592,7 +1613,6 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.4.3",
  "governor",
- "io-uring",
  "libc",
  "once_cell",
  "opentelemetry",
@@ -1612,8 +1632,7 @@ dependencies = [
 [[package]]
 name = "commonware-runtime-macros"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec613f53d9f78baa911209b8e8539b2b7293744b460cc5f953a26ae724655e33"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1624,8 +1643,7 @@ dependencies = [
 [[package]]
 name = "commonware-storage"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8f7be21ea4fef888dbdf0b0bba42eb63c42f3c28a58a26307b1472cd12f6360"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "ahash",
  "bytes",
@@ -1648,8 +1666,7 @@ dependencies = [
 [[package]]
 name = "commonware-stream"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64f4298f014691edfee87a44649da6411ef3a1e6bc1c21afc8ca72291b54a5d9"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "commonware-codec",
  "commonware-cryptography",
@@ -1665,8 +1682,7 @@ dependencies = [
 [[package]]
 name = "commonware-utils"
 version = "2026.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b180204ea5e160c02ddea982d470881c686d12f849c6dcc27e151031fc98f17"
+source = "git+https://github.com/commonwarexyz/monorepo?rev=5177cd8af9e72ccce69309689edfd76e56296d4b#5177cd8af9e72ccce69309689edfd76e56296d4b"
 dependencies = [
  "ahash",
  "bytes",
@@ -2920,6 +2936,7 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -3808,6 +3825,7 @@ version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "707114b52a152fa7bdb290cd7cd5912d9467273b6d74e21b8d81aca1f8533f6b"
 dependencies = [
+ "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -4053,17 +4071,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4250ce6452e92010fdf7268ccc5d14faa80bb12fc741938534c58f16804e03c7"
 dependencies = [
  "hybrid-array",
-]
-
-[[package]]
-name = "io-uring"
-version = "0.7.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed3bd0ecfbb87805f538bb7b32e5239ca0763890c623e349860ecba69469f2bb"
-dependencies = [
- "bitflags 2.13.1",
- "cfg-if",
- "libc",
 ]
 
 [[package]]
@@ -4546,6 +4553,34 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8",
+ "shake",
+ "signature",
+ "zeroize",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -6145,6 +6180,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6273,6 +6319,15 @@ checksum = "1d9efca8738c78ee9484207732f728b1ef517bbb1833d6fc0879ca898a522f6f"
 dependencies = [
  "base64ct",
  "der",
+]
+
+[[package]]
+name = "sponge-cursor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]
@@ -6436,7 +6491,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
