@@ -170,7 +170,7 @@ impl<D, F: Family> PreparedAuthenticatedRange<D, F> {
 pub fn prepare_authenticated_range<F, H, Op, S>(
     authenticated: &AuthenticatedOperationRange<'_, H::Digest, F>,
     expected_root: &H::Digest,
-    operation_cfg: &Op::Cfg,
+    op_cfg: &Op::Cfg,
     strategy: &S,
 ) -> Result<PreparedAuthenticatedRange<H::Digest, F>, QmdbError>
 where
@@ -182,7 +182,7 @@ where
     let extension = reconstruct_range::<F, H, _>(authenticated, strategy)?;
     if extension.root != *expected_root {
         return Err(QmdbError::ProofVerification {
-            kind: ProofKind::RangeCheckpoint,
+            kind: ProofKind::OperationRange,
         });
     }
 
@@ -190,17 +190,18 @@ where
     // is decoded when its rows are prepared, so one decoded operation is held at a time.
     let decode = |(offset, encoded): (usize, &Vec<u8>)| {
         let location = authenticated.start_location + offset as u64;
-        let operation = Op::decode_cfg(Copying(encoded), operation_cfg).map_err(|error| {
+        let operation = Op::decode_cfg(Copying(encoded), op_cfg).map_err(|error| {
             QmdbError::CorruptData(format!(
                 "failed to decode authenticated operation at {location}: {error}"
             ))
         })?;
-        if operation.encode().as_ref() != encoded {
+        let canonical = operation.encode();
+        if canonical.as_ref() != encoded {
             return Err(QmdbError::CorruptData(format!(
                 "authenticated operation at {location} is not canonically encoded"
             )));
         }
-        Ok((operation, encoded.clone()))
+        Ok((operation, Vec::from(canonical)))
     };
     let operations = authenticated
         .encoded_operations
@@ -416,7 +417,7 @@ where
         })?;
     let encoded_operations = operations
         .iter()
-        .map(|operation| operation.encode().to_vec())
+        .map(|operation| Vec::from(operation.encode()))
         .collect::<Vec<_>>();
     let inactive_peaks = F::inactive_peaks(end, floor);
     let authenticated = AuthenticatedOperationRange {
@@ -453,27 +454,28 @@ where
     rows.reserve(2 + publication.chunks.len() + publication.grafted_nodes.len());
     rows.push((
         encode_current_meta_key(latest_location),
-        CurrentBoundaryMetadata {
-            root: publication.root,
-            pruned_chunks: publication.pruned_chunks,
-        }
-        .encode()
-        .to_vec(),
+        Vec::from(
+            CurrentBoundaryMetadata {
+                root: publication.root,
+                pruned_chunks: publication.pruned_chunks,
+            }
+            .encode(),
+        ),
     ));
     rows.push((
         encode_ops_root_witness_key(latest_location),
-        publication.ops_root_witness.encode().to_vec(),
+        Vec::from(publication.ops_root_witness.encode()),
     ));
     for &(chunk_index, chunk) in &publication.chunks {
         rows.push((
             encode_chunk_key(chunk_index, latest_location),
-            chunk.encode().to_vec(),
+            Vec::from(chunk.encode()),
         ));
     }
     for &(ops_position, digest) in &publication.grafted_nodes {
         rows.push((
             encode_grafted_node_key(grafted_position::<F, N>(ops_position)?, latest_location),
-            digest.encode().to_vec(),
+            Vec::from(digest.encode()),
         ));
     }
     Ok(prepared)
@@ -616,7 +618,7 @@ where
         extension
             .new_nodes
             .into_iter()
-            .map(|(position, digest)| (encode_node_key(position), digest.encode().to_vec())),
+            .map(|(position, digest)| (encode_node_key(position), Vec::from(digest.encode()))),
     );
     rows.push((encode_presence_key(latest_location), Vec::new()));
     Ok(PreparedAuthenticatedRange {
@@ -627,30 +629,30 @@ where
     })
 }
 
-/// Stage the prepared rows and remaining supplied pins under the client's namespace.
+/// Stage the prepared rows and remaining supplied pins under the store's key prefix.
 pub fn stage_authenticated_range<D: Digest, F: Family>(
-    client: &PrefixedStoreClient,
+    store: &PrefixedStoreClient,
     prepared: PreparedAuthenticatedRange<D, F>,
     batch: &mut StoreWriteBatch,
 ) -> Result<(), QmdbError> {
     batch.reserve(prepared.rows.len() + prepared.pinned_nodes.len());
     for (key, value) in prepared.rows {
-        batch.push(client, &key, value)?;
+        batch.push(store, &key, value)?;
     }
     for (position, digest) in prepared.pinned_nodes {
-        batch.push(client, &encode_node_key(position), digest.encode())?;
+        batch.push(store, &encode_node_key(position), digest.encode())?;
     }
     Ok(())
 }
 
 /// Stage the watermark, the commit location that publishes the durable prefix, under the
-/// client's configured namespace.
+/// store's key prefix.
 ///
 /// The caller must only advance this location after every required row in the contiguous prefix
 /// is durable, or when those rows are staged in the same atomic Store batch. For current QMDBs,
 /// the current-state rows of every batch through this location must also be durable or staged.
 pub fn stage_watermark<F: Family>(
-    client: &PrefixedStoreClient,
+    store: &PrefixedStoreClient,
     watermark: Location<F>,
     batch: &mut StoreWriteBatch,
 ) -> Result<(), QmdbError> {
@@ -659,7 +661,7 @@ pub fn stage_watermark<F: Family>(
             "invalid published operation watermark {watermark}"
         )));
     }
-    batch.push(client, &encode_watermark_key(watermark), Vec::new())?;
+    batch.push(store, &encode_watermark_key(watermark), Vec::new())?;
     Ok(())
 }
 
@@ -1237,7 +1239,7 @@ mod tests {
             // Merge the staged batches out of order. Their union must equal the rows staged without
             // omission and hold no watermark for location 12. That watermark is staged after every
             // batch is merged.
-            let client = PrefixedStoreClient::empty(StoreClient::new("http://127.0.0.1:1"));
+            let client = StoreClient::new("http://127.0.0.1:1").unprefixed();
             let latest = Location::<F>::new(12);
             let mut durable = BTreeMap::new();
             for index in [2, 3, 1, 0] {

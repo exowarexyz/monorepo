@@ -1,4 +1,4 @@
-//! Ordered QMDB range-stream ConnectRPC e2e: streamed historical checkpoints
+//! Ordered QMDB range-stream ConnectRPC e2e: streamed historical operation range proofs
 //! plus client-side validation of tampered proofs.
 
 mod common;
@@ -27,17 +27,18 @@ use commonware_utils::{
 use exoware_qmdb::{
     adapter::upload::Publication,
     service::{
-        client::rpc::{CurrentOperationClient, OperationLogClient, OperationLogSubscribeProof},
+        client::rpc::{CurrentOperationClient, OperationLogClient, VerifiedSubscribeFrame},
         proto::qmdb::v1::{
             GetCurrentOperationRangeRequest as ProtoGetCurrentOperationRangeRequest,
             GetOperationRangeRequest as ProtoGetOperationRangeRequest,
             SubscribeRequest as ProtoSubscribeRequest,
         },
     },
-    QmdbError, MAX_OPERATION_SIZE,
+    QmdbError,
 };
 use exoware_sdk::{
     common::kv::v1::{filter as proto_filter, Filter as ProtoFilter},
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
     proto::PreferZstdHttpClient,
     PrefixedStoreClient, StoreClient,
 };
@@ -81,9 +82,7 @@ type MmbAnyDb = AnyOrderedQmdbDb<
     commonware_parallel::Sequential,
 >;
 
-async fn spawn_qmdb_server(
-    raw_store: PrefixedStoreClient,
-) -> (tokio::task::JoinHandle<()>, String) {
+async fn spawn_qmdb_server(store: PrefixedStoreClient) -> (tokio::task::JoinHandle<()>, String) {
     common::spawn_connect_service(exoware_qmdb::service::server::ordered_stack::<
         mmr::Family,
         Sha256,
@@ -91,7 +90,7 @@ async fn spawn_qmdb_server(
         Vec<u8>,
         N,
         VariableEncoding<Vec<u8>>,
-    >(raw_store, op_cfg(), key_cfg()))
+    >(store, op_cfg(), key_cfg()))
     .await
 }
 
@@ -108,7 +107,7 @@ fn current_operation_client(
 }
 
 async fn spawn_mmb_qmdb_server(
-    raw_store: PrefixedStoreClient,
+    store: PrefixedStoreClient,
 ) -> (tokio::task::JoinHandle<()>, String) {
     common::spawn_connect_service(exoware_qmdb::service::server::ordered_stack::<
         mmb::Family,
@@ -117,7 +116,7 @@ async fn spawn_mmb_qmdb_server(
         Vec<u8>,
         N,
         VariableEncoding<Vec<u8>>,
-    >(raw_store, op_cfg(), key_cfg()))
+    >(store, op_cfg(), key_cfg()))
     .await
 }
 
@@ -128,14 +127,11 @@ fn mmb_operation_log_client(
 }
 
 fn op_cfg() -> <BatchOperation as commonware_codec::Read>::Cfg {
-    (
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-    )
+    (key_cfg(), ((0..=MAX_VALUE_LEN).into(), ()))
 }
 
 fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+    ((0..=MAX_KEY_LEN).into(), ())
 }
 
 struct SourceBatch {
@@ -178,8 +174,8 @@ async fn build_source_batch() -> SourceBatch {
                 "current_ordered_variable_mmr_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_KEY_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );
@@ -260,8 +256,8 @@ async fn build_mmb_source_batch() -> MmbSourceBatch {
                 "current_ordered_variable_mmb_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_KEY_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );
@@ -336,8 +332,8 @@ async fn build_mmb_growing_source_batch() -> MmbGrowingSourceBatch {
                 "current_ordered_variable_mmb_growing_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_KEY_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );
@@ -428,14 +424,14 @@ async fn build_mmb_growing_source_batch() -> MmbGrowingSourceBatch {
 }
 
 async fn commit_upload(store_client: &StoreClient, batch: &SourceBatch) {
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_publications(&upload_client, &batch.publications)
         .await
         .expect("commit upload");
 }
 
 async fn commit_mmb_upload(store_client: &StoreClient, batch: &MmbSourceBatch) {
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_publications(&upload_client, &batch.publications)
         .await
         .expect("commit upload");
@@ -447,11 +443,10 @@ async fn test_ordered_current_operation_range_connect_emits_verifiable_proof() {
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let current = current_operation_client(&qmdb_url);
     let proof = current
-        .get_current_operation_range(
+        .current_operation_range(
             ProtoGetCurrentOperationRangeRequest {
                 tip: (source.operations.len() - 1) as u64,
                 start_location: 0,
@@ -474,8 +469,7 @@ async fn test_ordered_current_state_sync_from_connect_api_reconstructs_current_d
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let resolver = OperationLogClient::<_, mmr::Family, Sha256, BatchOperation>::plaintext(
         &qmdb_url,
         op_cfg(),
@@ -498,7 +492,7 @@ async fn test_ordered_current_state_sync_from_connect_api_reconstructs_current_d
             )
             .await,
         Err(QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::RangeCheckpoint
+            kind: exoware_qmdb::ProofKind::OperationRange
         })
     ));
 
@@ -569,8 +563,7 @@ async fn test_ordered_mmb_current_state_sync_from_nonzero_connect_api_reconstruc
     let expected_alpha = latest_mmb_value_for_key(&source.operations[start_index..], b"alpha");
     commit_mmb_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_mmb_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_mmb_qmdb_server(store_client.unprefixed()).await;
     let resolver = OperationLogClient::<_, mmb::Family, Sha256, MmbBatchOperation>::plaintext(
         &qmdb_url,
         op_cfg(),
@@ -638,8 +631,7 @@ async fn test_ordered_mmb_sync_source_returns_pinned_nodes_for_nonzero_fetches()
     );
     commit_mmb_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_mmb_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_mmb_qmdb_server(store_client.unprefixed()).await;
     let op_count = Location::new(source.operations.len() as u64);
     let hasher = commonware_storage::qmdb::hasher::<Sha256>();
 
@@ -699,8 +691,7 @@ async fn test_ordered_mmb_operation_range_client_rejects_missing_nonzero_pinned_
     );
     commit_mmb_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_mmb_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_mmb_qmdb_server(store_client.unprefixed()).await;
     let request = ProtoGetOperationRangeRequest {
         tip: (source.operations.len() - 1) as u64,
         start_location: start.as_u64(),
@@ -714,7 +705,7 @@ async fn test_ordered_mmb_operation_range_client_rejects_missing_nonzero_pinned_
             ..request.clone()
         })
         .await
-        .expect_err("caller floor must govern an uncached publication lookup");
+        .expect_err("caller floor must govern an uncached watermark lookup");
     assert_eq!(error.code, connectrpc::ErrorCode::Aborted);
     let mut response = common::operation_log_rpc_client(&qmdb_url)
         .get_operation_range(request.clone())
@@ -723,7 +714,7 @@ async fn test_ordered_mmb_operation_range_client_rejects_missing_nonzero_pinned_
         .into_view()
         .to_owned_message();
     let proof = mmb_operation_log_client(&qmdb_url)
-        .get_operation_range(request.clone(), &source.root)
+        .operation_range(request.clone(), &source.root)
         .await
         .expect("nonzero operation range verifies with pinned nodes");
     assert_eq!(proof.start_location, start);
@@ -757,13 +748,13 @@ async fn test_ordered_mmb_operation_range_client_rejects_missing_nonzero_pinned_
         .await;
     let connect_client = mmb_operation_log_client(&static_url);
     let err = connect_client
-        .get_operation_range(request, &source.root)
+        .operation_range(request, &source.root)
         .await
         .expect_err("missing pinned nodes should fail nonzero operation range verification");
     assert!(matches!(
         err,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::RangeCheckpoint
+            kind: exoware_qmdb::ProofKind::OperationRange
         }
     ));
 }
@@ -779,8 +770,7 @@ async fn test_ordered_mmb_operation_range_client_rejects_extra_nonzero_pinned_no
     );
     commit_mmb_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_mmb_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_mmb_qmdb_server(store_client.unprefixed()).await;
     let request = ProtoGetOperationRangeRequest {
         tip: (source.operations.len() - 1) as u64,
         start_location: start.as_u64(),
@@ -809,13 +799,13 @@ async fn test_ordered_mmb_operation_range_client_rejects_extra_nonzero_pinned_no
         .await;
     let connect_client = mmb_operation_log_client(&static_url);
     let err = connect_client
-        .get_operation_range(request, &source.root)
+        .operation_range(request, &source.root)
         .await
         .expect_err("extra pinned nodes should fail operation range verification");
     assert!(matches!(
         err,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::RangeCheckpoint
+            kind: exoware_qmdb::ProofKind::OperationRange
         }
     ));
 }
@@ -826,8 +816,7 @@ async fn test_ordered_mmb_operation_range_client_rejects_zero_start_pinned_nodes
     let source = build_mmb_source_batch().await;
     commit_mmb_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_mmb_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_mmb_qmdb_server(store_client.unprefixed()).await;
     let request = ProtoGetOperationRangeRequest {
         tip: (source.operations.len() - 1) as u64,
         start_location: 0,
@@ -856,13 +845,13 @@ async fn test_ordered_mmb_operation_range_client_rejects_zero_start_pinned_nodes
         .await;
     let connect_client = mmb_operation_log_client(&static_url);
     let err = connect_client
-        .get_operation_range(request, &source.root)
+        .operation_range(request, &source.root)
         .await
         .expect_err("zero-start pinned nodes should fail operation range verification");
     assert!(matches!(
         err,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::RangeCheckpoint
+            kind: exoware_qmdb::ProofKind::OperationRange
         }
     ));
 }
@@ -873,8 +862,7 @@ async fn test_ordered_operation_range_connect_uses_current_root_witness() {
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let request = ProtoGetOperationRangeRequest {
         tip: (source.operations.len() - 1) as u64,
         start_location: 0,
@@ -897,12 +885,24 @@ async fn test_ordered_operation_range_connect_uses_current_root_witness() {
 
     let connect_client = operation_log_client(&qmdb_url);
     let proof = connect_client
-        .get_operation_range(request, &source.root)
+        .operation_range(request.clone(), &source.root)
         .await
         .expect("get operation range");
     assert_eq!(proof.root, source.root);
     assert_eq!(proof.start_location, Location::new(0));
     assert_eq!(proof.operations, source.operations);
+
+    // A root the witness does not bind fails as an operation range proof.
+    let error = connect_client
+        .operation_range(request, &Sha256::fill(0xAB))
+        .await
+        .expect_err("witness must not verify under another root");
+    assert!(matches!(
+        error,
+        QmdbError::ProofVerification {
+            kind: exoware_qmdb::ProofKind::OperationRange
+        }
+    ));
 }
 
 fn match_exact(key: &[u8]) -> ProtoFilter {
@@ -992,8 +992,7 @@ async fn test_ordered_range_connect_subscribe_emits_verifiable_range_proof() {
         *source.inactivity_floor > 0,
         "test must not rely on inactivity_floor = 0"
     );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     let mut stream = connect_client
@@ -1004,15 +1003,14 @@ async fn test_ordered_range_connect_subscribe_emits_verifiable_range_proof() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     commit_upload(&store_client, &source).await;
 
-    let frame: OperationLogSubscribeProof<Digest, BatchOperation, mmr::Family> =
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            stream.message_with_root(common::trusted_root(source.root)),
-        )
-        .await
-        .expect("timeout")
-        .expect("stream result")
-        .expect("stream frame");
+    let frame: VerifiedSubscribeFrame<Digest, BatchOperation, mmr::Family> = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.message_with_root(common::trusted_root(source.root)),
+    )
+    .await
+    .expect("timeout")
+    .expect("stream result")
+    .expect("stream frame");
 
     assert!(frame.resume_sequence_number > 0);
     let expected: Vec<(Location<mmr::Family>, BatchOperation)> = source
@@ -1030,8 +1028,7 @@ async fn test_ordered_range_connect_client_rejects_invalid_streamed_proof() {
     let source = build_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let rpc = common::operation_log_rpc_client(&qmdb_url);
     let mut raw_stream = rpc
         .subscribe(ProtoSubscribeRequest {
@@ -1065,7 +1062,7 @@ async fn test_ordered_range_connect_client_rejects_invalid_streamed_proof() {
     assert!(matches!(
         err,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::BatchMulti
+            kind: exoware_qmdb::ProofKind::OperationMulti
         }
     ));
 }
@@ -1074,8 +1071,7 @@ async fn test_ordered_range_connect_client_rejects_invalid_streamed_proof() {
 async fn test_ordered_range_connect_subscribe_emits_multi_proof_for_matching_keys() {
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     let mut stream = connect_client
@@ -1089,15 +1085,14 @@ async fn test_ordered_range_connect_subscribe_emits_multi_proof_for_matching_key
     tokio::time::sleep(Duration::from_millis(50)).await;
     commit_upload(&store_client, &source).await;
 
-    let frame: OperationLogSubscribeProof<Digest, BatchOperation, mmr::Family> =
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            stream.message_with_root(common::trusted_root(source.root)),
-        )
-        .await
-        .expect("timeout")
-        .expect("stream result")
-        .expect("stream frame");
+    let frame: VerifiedSubscribeFrame<Digest, BatchOperation, mmr::Family> = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.message_with_root(common::trusted_root(source.root)),
+    )
+    .await
+    .expect("timeout")
+    .expect("stream result")
+    .expect("stream frame");
 
     let expected = all_operations_for_key(&source.operations, b"alpha");
     assert!(!expected.is_empty());
@@ -1114,8 +1109,7 @@ async fn test_ordered_mmb_range_connect_subscribe_verifies_range_and_multi_proof
         *source.inactivity_floor > 0,
         "test must not rely on inactivity_floor = 0"
     );
-    let (_qmdb_server, qmdb_url) =
-        spawn_mmb_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_mmb_qmdb_server(store_client.unprefixed()).await;
     let connect_client = mmb_operation_log_client(&qmdb_url);
 
     let mut range_stream = connect_client
@@ -1126,7 +1120,7 @@ async fn test_ordered_mmb_range_connect_subscribe_verifies_range_and_multi_proof
     tokio::time::sleep(Duration::from_millis(50)).await;
     commit_mmb_upload(&store_client, &source).await;
 
-    let range_frame: OperationLogSubscribeProof<Digest, MmbBatchOperation, mmb::Family> =
+    let range_frame: VerifiedSubscribeFrame<Digest, MmbBatchOperation, mmb::Family> =
         tokio::time::timeout(
             Duration::from_secs(5),
             range_stream.message_with_root(common::trusted_root(source.root)),
@@ -1153,7 +1147,7 @@ async fn test_ordered_mmb_range_connect_subscribe_verifies_range_and_multi_proof
         .await
         .expect("multi subscribe");
 
-    let multi_frame: OperationLogSubscribeProof<Digest, MmbBatchOperation, mmb::Family> =
+    let multi_frame: VerifiedSubscribeFrame<Digest, MmbBatchOperation, mmb::Family> =
         tokio::time::timeout(
             Duration::from_secs(5),
             multi_stream.message_with_root(common::trusted_root(source.root)),
@@ -1182,8 +1176,7 @@ async fn test_ordered_mmb_operation_log_any_sync_from_connect_api_reconstructs_a
     let expected_alpha = latest_mmb_value_for_key(&source.operations, b"alpha");
     commit_mmb_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_mmb_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_mmb_qmdb_server(store_client.unprefixed()).await;
     let resolver = OperationLogClient::<_, mmb::Family, Sha256, MmbBatchOperation>::plaintext(
         &qmdb_url,
         op_cfg(),
@@ -1253,8 +1246,7 @@ async fn test_ordered_mmb_operation_log_any_sync_from_nonzero_connect_api_recons
     let expected_alpha = latest_mmb_value_for_key(&source.operations[start_index..], b"alpha");
     commit_mmb_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_mmb_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_mmb_qmdb_server(store_client.unprefixed()).await;
     let resolver = OperationLogClient::<_, mmb::Family, Sha256, MmbBatchOperation>::plaintext(
         &qmdb_url,
         op_cfg(),
@@ -1339,8 +1331,7 @@ async fn test_ordered_mmb_operation_log_any_sync_accepts_target_update_from_grow
         latest_mmb_value_for_key(&source.updated.operations[start_index..], b"alpha");
     commit_mmb_upload(&store_client, &source.initial).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_mmb_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_mmb_qmdb_server(store_client.unprefixed()).await;
     let resolver = OperationLogClient::<_, mmb::Family, Sha256, MmbBatchOperation>::plaintext(
         &qmdb_url,
         op_cfg(),
@@ -1422,8 +1413,7 @@ async fn test_ordered_mmb_operation_log_any_sync_accepts_target_update_from_grow
 async fn test_ordered_range_connect_subscribe_replays_since_cursor() {
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     commit_upload(&store_client, &source).await;
@@ -1455,8 +1445,7 @@ async fn test_ordered_range_connect_subscribe_replays_since_cursor() {
 async fn test_ordered_range_connect_subscribe_matches_prefix_and_regex_filters() {
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     let mut prefix_stream = connect_client
@@ -1507,8 +1496,7 @@ async fn test_ordered_range_connect_subscribe_matches_prefix_and_regex_filters()
 async fn test_ordered_range_connect_subscribe_filters_by_value_regex_without_key() {
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     // Regex matches the literal "one", the value written for key "alpha" but
@@ -1524,15 +1512,14 @@ async fn test_ordered_range_connect_subscribe_filters_by_value_regex_without_key
     tokio::time::sleep(Duration::from_millis(50)).await;
     commit_upload(&store_client, &source).await;
 
-    let frame: OperationLogSubscribeProof<Digest, BatchOperation, mmr::Family> =
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            stream.message_with_root(common::trusted_root(source.root)),
-        )
-        .await
-        .expect("timeout")
-        .expect("stream result")
-        .expect("stream frame");
+    let frame: VerifiedSubscribeFrame<Digest, BatchOperation, mmr::Family> = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.message_with_root(common::trusted_root(source.root)),
+    )
+    .await
+    .expect("timeout")
+    .expect("stream result")
+    .expect("stream frame");
 
     let expected = all_operations_for_key(&source.operations, b"alpha");
     assert!(!expected.is_empty());
@@ -1543,8 +1530,7 @@ async fn test_ordered_range_connect_subscribe_filters_by_value_regex_without_key
 async fn test_ordered_range_connect_subscribe_intersects_key_and_value_filters() {
     let store_client = common::local_store_client().await;
     let source = build_source_batch().await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     // Key prefix matches alpha + beta; value regex excludes everything except

@@ -1,7 +1,7 @@
 use crate::{
     proof::{
-        CurrentOperationRangeProofResult, OperationRangeCheckpoint, RawBatchMultiProof,
-        RawKeyExclusionProof, RawKeyLookupProof, RawKeyRangeProof, RawKeyValueProof,
+        CurrentOperationRangeProof, KeyExclusionProof, KeyLookupProof, KeyRangeProof,
+        KeyValueProof, OperationMultiProof, OperationRangeProof,
     },
     service::proto::qmdb::v1::{
         GetCurrentOperationRangeResponse, GetManyResponse, GetOperationRangeResponse,
@@ -15,7 +15,7 @@ use commonware_storage::{
     merkle::Graftable,
     qmdb::{any::ordered, operation::Key as QmdbKey, value::ValueEncoding},
 };
-use connectrpc::PreEncoded;
+use connectrpc::{ConnectError, PreEncoded};
 
 const WIRE_VARINT: u64 = buffa::encoding::WireType::Varint as u64;
 const WIRE_LENGTH_DELIMITED: u64 = buffa::encoding::WireType::LengthDelimited as u64;
@@ -26,6 +26,15 @@ const fn tag_len(field: u32, wire: u64) -> usize {
 
 fn write_tag(buf: &mut impl BufMut, field: u32, wire: buffa::encoding::WireType) {
     buffa::encoding::Tag::new(field, wire).encode(buf);
+}
+
+fn ensure_response_size(bytes: usize, max_bytes: usize) -> Result<(), ConnectError> {
+    if bytes > max_bytes {
+        return Err(crate::error::response_too_large_connect_error(
+            bytes, max_bytes,
+        ));
+    }
+    Ok(())
 }
 
 fn message_bytes(len: usize, write: impl FnOnce(&mut BytesMut)) -> Bytes {
@@ -142,10 +151,10 @@ fn write_multi_proof_operation(buf: &mut impl BufMut, location: u64, encoded_ope
     write_bytes_field(buf, 2, encoded_operation);
 }
 
-fn operation_multi_proof_len<D: Digest, F: Graftable>(proof: &RawBatchMultiProof<D, F>) -> usize {
+fn operation_multi_proof_len<D: Digest, F: Graftable>(proof: &OperationMultiProof<D, F>) -> usize {
     codec_field_len(1, &proof.proof)
         + proof
-            .operations
+            .encoded_operations
             .iter()
             .map(|(location, encoded)| {
                 message_field_len(2, multi_proof_operation_len(location.as_u64(), encoded))
@@ -161,10 +170,10 @@ fn operation_multi_proof_len<D: Digest, F: Graftable>(proof: &RawBatchMultiProof
 
 fn write_operation_multi_proof<D: Digest, F: Graftable>(
     buf: &mut impl BufMut,
-    proof: &RawBatchMultiProof<D, F>,
+    proof: &OperationMultiProof<D, F>,
 ) {
     write_codec_field(buf, 1, &proof.proof);
-    for (location, encoded) in &proof.operations {
+    for (location, encoded) in &proof.encoded_operations {
         let inner_len = multi_proof_operation_len(location.as_u64(), encoded);
         write_message_field(buf, 2, inner_len);
         write_multi_proof_operation(buf, location.as_u64(), encoded);
@@ -175,9 +184,7 @@ fn write_operation_multi_proof<D: Digest, F: Graftable>(
     }
 }
 
-fn operation_range_checkpoint_len<D: Digest, F: Graftable>(
-    proof: &OperationRangeCheckpoint<D, F>,
-) -> usize {
+fn operation_range_proof_len<D: Digest, F: Graftable>(proof: &OperationRangeProof<D, F>) -> usize {
     codec_field_len(1, &proof.proof)
         + varint_field_len(2, proof.start_location.as_u64())
         + proof
@@ -198,9 +205,9 @@ fn operation_range_checkpoint_len<D: Digest, F: Graftable>(
             .sum::<usize>()
 }
 
-fn write_operation_range_checkpoint<D: Digest, F: Graftable>(
+fn write_operation_range_proof<D: Digest, F: Graftable>(
     buf: &mut impl BufMut,
-    proof: &OperationRangeCheckpoint<D, F>,
+    proof: &OperationRangeProof<D, F>,
 ) {
     write_codec_field(buf, 1, &proof.proof);
     write_u64_field(buf, 2, proof.start_location.as_u64());
@@ -218,26 +225,26 @@ fn write_operation_range_checkpoint<D: Digest, F: Graftable>(
 
 /// Encode `proof` as a `qmdb.v1.OperationRangeProof` protobuf message.
 pub fn encode_operation_range_proof<D: Digest, F: Graftable>(
-    proof: &OperationRangeCheckpoint<D, F>,
+    proof: &OperationRangeProof<D, F>,
 ) -> Vec<u8> {
-    message_bytes(operation_range_checkpoint_len(proof), |buf| {
-        write_operation_range_checkpoint(buf, proof);
+    message_bytes(operation_range_proof_len(proof), |buf| {
+        write_operation_range_proof(buf, proof);
     })
-    .to_vec()
+    .into()
 }
 
 /// Encode `proof` as a `qmdb.v1.OperationMultiProof` protobuf message.
 pub fn encode_operation_multi_proof<D: Digest, F: Graftable>(
-    proof: &RawBatchMultiProof<D, F>,
+    proof: &OperationMultiProof<D, F>,
 ) -> Vec<u8> {
     message_bytes(operation_multi_proof_len(proof), |buf| {
         write_operation_multi_proof(buf, proof);
     })
-    .to_vec()
+    .into()
 }
 
 fn current_operation_range_proof_len<D: Digest, Op: Encode, const N: usize, F: Graftable>(
-    proof: &CurrentOperationRangeProofResult<D, Op, N, F>,
+    proof: &CurrentOperationRangeProof<D, Op, N, F>,
 ) -> usize {
     codec_field_len(1, &proof.proof)
         + varint_field_len(2, proof.start_location.as_u64())
@@ -255,7 +262,7 @@ fn current_operation_range_proof_len<D: Digest, Op: Encode, const N: usize, F: G
 
 fn write_current_operation_range_proof<D: Digest, Op: Encode, const N: usize, F: Graftable>(
     buf: &mut impl BufMut,
-    proof: &CurrentOperationRangeProofResult<D, Op, N, F>,
+    proof: &CurrentOperationRangeProof<D, Op, N, F>,
 ) {
     write_codec_field(buf, 1, &proof.proof);
     write_u64_field(buf, 2, proof.start_location.as_u64());
@@ -276,21 +283,21 @@ fn write_key_exclusion_proof<P: Encode>(buf: &mut impl BufMut, proof: &P) {
 }
 
 fn key_value_proof_len<D: Digest, Op: Encode, const N: usize, F: Graftable>(
-    proof: &RawKeyValueProof<D, Op, N, F>,
+    proof: &KeyValueProof<D, Op, N, F>,
 ) -> usize {
     codec_field_len(1, &proof.proof) + codec_field_len(2, &proof.operation)
 }
 
 fn write_key_value_proof<D: Digest, Op: Encode, const N: usize, F: Graftable>(
     buf: &mut impl BufMut,
-    proof: &RawKeyValueProof<D, Op, N, F>,
+    proof: &KeyValueProof<D, Op, N, F>,
 ) {
     write_codec_field(buf, 1, &proof.proof);
     write_codec_field(buf, 2, &proof.operation);
 }
 
 fn key_lookup_result_hit_len<D: Digest, Op: Encode, const N: usize, F: Graftable>(
-    proof: &RawKeyValueProof<D, Op, N, F>,
+    proof: &KeyValueProof<D, Op, N, F>,
 ) -> usize {
     let proof_len = key_value_proof_len(proof);
     message_field_len(1, proof_len)
@@ -298,7 +305,7 @@ fn key_lookup_result_hit_len<D: Digest, Op: Encode, const N: usize, F: Graftable
 
 fn write_key_lookup_result_hit<D: Digest, Op: Encode, const N: usize, F: Graftable>(
     buf: &mut impl BufMut,
-    proof: &RawKeyValueProof<D, Op, N, F>,
+    proof: &KeyValueProof<D, Op, N, F>,
 ) {
     let proof_len = key_value_proof_len(proof);
     write_message_field(buf, 1, proof_len);
@@ -313,7 +320,7 @@ fn key_lookup_result_miss_len<
     F: Graftable,
     E: ValueEncoding<Value = V>,
 >(
-    proof: &RawKeyExclusionProof<D, K, V, N, F, E>,
+    proof: &KeyExclusionProof<D, K, V, N, F, E>,
 ) -> usize
 where
     commonware_storage::qmdb::current::ordered::proof::constant::ExclusionProof<F, K, E, D, N>:
@@ -332,7 +339,7 @@ fn write_key_lookup_result_miss<
     E: ValueEncoding<Value = V>,
 >(
     buf: &mut impl BufMut,
-    proof: &RawKeyExclusionProof<D, K, V, N, F, E>,
+    proof: &KeyExclusionProof<D, K, V, N, F, E>,
 ) where
     commonware_storage::qmdb::current::ordered::proof::constant::ExclusionProof<F, K, E, D, N>:
         Encode,
@@ -343,14 +350,19 @@ fn write_key_lookup_result_miss<
 }
 
 pub(crate) fn get_response<D: Digest, Op: Encode, const N: usize, F: Graftable>(
-    proof: &RawKeyValueProof<D, Op, N, F>,
-) -> PreEncoded<GetResponse> {
+    proof: &KeyValueProof<D, Op, N, F>,
+    max_bytes: usize,
+) -> Result<PreEncoded<GetResponse>, ConnectError> {
     let proof_len = key_value_proof_len(proof);
     let len = message_field_len(1, proof_len);
-    PreEncoded::from_bytes_unchecked(message_bytes(len, |buf| {
-        write_message_field(buf, 1, proof_len);
-        write_key_value_proof(buf, proof);
-    }))
+    ensure_response_size(len, max_bytes)?;
+    Ok(PreEncoded::from_bytes_unchecked(message_bytes(
+        len,
+        |buf| {
+            write_message_field(buf, 1, proof_len);
+            write_key_value_proof(buf, proof);
+        },
+    )))
 }
 
 /// One `CurrentKeyLookupResult` entry of a `GetMany` response.
@@ -360,7 +372,7 @@ pub(crate) trait LookupResult {
 }
 
 impl<D: Digest, Op: Encode, const N: usize, F: Graftable> LookupResult
-    for RawKeyValueProof<D, Op, N, F>
+    for KeyValueProof<D, Op, N, F>
 {
     fn result_len(&self) -> usize {
         key_lookup_result_hit_len(self)
@@ -372,7 +384,7 @@ impl<D: Digest, Op: Encode, const N: usize, F: Graftable> LookupResult
 }
 
 impl<D: Digest, K: QmdbKey, V, const N: usize, F: Graftable, E: ValueEncoding<Value = V>>
-    LookupResult for RawKeyLookupProof<D, K, V, N, F, E>
+    LookupResult for KeyLookupProof<D, K, V, N, F, E>
 where
     ordered::Operation<F, K, E>: Encode,
     commonware_storage::qmdb::current::ordered::proof::constant::ExclusionProof<F, K, E, D, N>:
@@ -393,7 +405,10 @@ where
     }
 }
 
-pub(crate) fn get_many_response<R: LookupResult>(results: &[R]) -> PreEncoded<GetManyResponse> {
+pub(crate) fn get_many_response<R: LookupResult>(
+    results: &[R],
+    max_bytes: usize,
+) -> Result<PreEncoded<GetManyResponse>, ConnectError> {
     let result_lens = results
         .iter()
         .map(LookupResult::result_len)
@@ -402,12 +417,16 @@ pub(crate) fn get_many_response<R: LookupResult>(results: &[R]) -> PreEncoded<Ge
         .iter()
         .map(|inner| message_field_len(1, *inner))
         .sum::<usize>();
-    PreEncoded::from_bytes_unchecked(message_bytes(len, |buf| {
-        for (result, result_len) in commonware_utils::iter::zip_eq(results, result_lens) {
-            write_message_field(buf, 1, result_len);
-            result.write_result(buf);
-        }
-    }))
+    ensure_response_size(len, max_bytes)?;
+    Ok(PreEncoded::from_bytes_unchecked(message_bytes(
+        len,
+        |buf| {
+            for (result, result_len) in commonware_utils::iter::zip_eq(results, result_lens) {
+                write_message_field(buf, 1, result_len);
+                result.write_result(buf);
+            }
+        },
+    )))
 }
 
 pub(crate) fn get_range_response<
@@ -418,8 +437,9 @@ pub(crate) fn get_range_response<
     F: Graftable,
     E: ValueEncoding<Value = V>,
 >(
-    proof: &RawKeyRangeProof<D, K, V, N, F, E>,
-) -> PreEncoded<GetRangeResponse>
+    proof: &KeyRangeProof<D, K, V, N, F, E>,
+    max_bytes: usize,
+) -> Result<PreEncoded<GetRangeResponse>, ConnectError>
 where
     ordered::Operation<F, K, E>: Encode,
     commonware_storage::qmdb::current::ordered::proof::constant::ExclusionProof<F, K, E, D, N>:
@@ -441,41 +461,57 @@ where
         + start_proof_len
             .map(|inner| message_field_len(2, inner))
             .unwrap_or_default();
-    PreEncoded::from_bytes_unchecked(message_bytes(len, |buf| {
-        for (entry, entry_len) in proof.entries.iter().zip(entry_lens) {
-            write_message_field(buf, 1, entry_len);
-            write_key_value_proof(buf, entry);
-        }
-        if let (Some(proof), Some(proof_len)) = (&proof.start_proof, start_proof_len) {
-            write_message_field(buf, 2, proof_len);
-            write_key_exclusion_proof(buf, &proof.proof);
-        }
-    }))
+    ensure_response_size(len, max_bytes)?;
+    Ok(PreEncoded::from_bytes_unchecked(message_bytes(
+        len,
+        |buf| {
+            for (entry, entry_len) in proof.entries.iter().zip(entry_lens) {
+                write_message_field(buf, 1, entry_len);
+                write_key_value_proof(buf, entry);
+            }
+            if let (Some(proof), Some(proof_len)) = (&proof.start_proof, start_proof_len) {
+                write_message_field(buf, 2, proof_len);
+                write_key_exclusion_proof(buf, &proof.proof);
+            }
+        },
+    )))
 }
 
 pub(crate) fn get_operation_range_response<D: Digest, F: Graftable>(
-    proof: &OperationRangeCheckpoint<D, F>,
-) -> PreEncoded<GetOperationRangeResponse> {
-    let proof_len = operation_range_checkpoint_len(proof);
-    PreEncoded::from_bytes_unchecked(message_bytes(message_field_len(1, proof_len), |buf| {
-        write_message_field(buf, 1, proof_len);
-        write_operation_range_checkpoint(buf, proof);
-    }))
+    proof: &OperationRangeProof<D, F>,
+    max_bytes: usize,
+) -> Result<PreEncoded<GetOperationRangeResponse>, ConnectError> {
+    let proof_len = operation_range_proof_len(proof);
+    let len = message_field_len(1, proof_len);
+    ensure_response_size(len, max_bytes)?;
+    Ok(PreEncoded::from_bytes_unchecked(message_bytes(
+        len,
+        |buf| {
+            write_message_field(buf, 1, proof_len);
+            write_operation_range_proof(buf, proof);
+        },
+    )))
 }
 
 pub(crate) fn get_operations_response<D: Digest, F: Graftable>(
-    proof: &RawBatchMultiProof<D, F>,
-) -> PreEncoded<GetOperationsResponse> {
+    proof: &OperationMultiProof<D, F>,
+    max_bytes: usize,
+) -> Result<PreEncoded<GetOperationsResponse>, ConnectError> {
     let proof_len = operation_multi_proof_len(proof);
-    PreEncoded::from_bytes_unchecked(message_bytes(message_field_len(1, proof_len), |buf| {
-        write_message_field(buf, 1, proof_len);
-        write_operation_multi_proof(buf, proof);
-    }))
+    let len = message_field_len(1, proof_len);
+    ensure_response_size(len, max_bytes)?;
+    Ok(PreEncoded::from_bytes_unchecked(message_bytes(
+        len,
+        |buf| {
+            write_message_field(buf, 1, proof_len);
+            write_operation_multi_proof(buf, proof);
+        },
+    )))
 }
 
 pub(crate) fn subscribe_response<D: Digest, F: Graftable>(
     resume_sequence_number: u64,
-    proof: &RawBatchMultiProof<D, F>,
+    proof: &OperationMultiProof<D, F>,
 ) -> PreEncoded<SubscribeResponse> {
     let proof_len = operation_multi_proof_len(proof);
     let len = varint_field_len(1, resume_sequence_number) + message_field_len(2, proof_len);
@@ -492,12 +528,84 @@ pub(crate) fn get_current_operation_range_response<
     const N: usize,
     F: Graftable,
 >(
-    proof: &CurrentOperationRangeProofResult<D, Op, N, F>,
-) -> PreEncoded<GetCurrentOperationRangeResponse> {
+    proof: &CurrentOperationRangeProof<D, Op, N, F>,
+    max_bytes: usize,
+) -> Result<PreEncoded<GetCurrentOperationRangeResponse>, ConnectError> {
     let proof_len = current_operation_range_proof_len(proof);
     let len = message_field_len(1, proof_len);
-    PreEncoded::from_bytes_unchecked(message_bytes(len, |buf| {
-        write_message_field(buf, 1, proof_len);
-        write_current_operation_range_proof(buf, proof);
-    }))
+    ensure_response_size(len, max_bytes)?;
+    Ok(PreEncoded::from_bytes_unchecked(message_bytes(
+        len,
+        |buf| {
+            write_message_field(buf, 1, proof_len);
+            write_current_operation_range_proof(buf, proof);
+        },
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_cryptography::{sha256::Digest as Sha256Digest, Sha256};
+    use commonware_storage::merkle::{mmr, Location, Proof};
+    use connectrpc::{CodecFormat, Encodable as _, ErrorCode};
+
+    #[test]
+    fn unary_response_encoders_enforce_exact_byte_cap() {
+        let range = OperationRangeProof::<Sha256Digest, mmr::Family> {
+            tip: Location::new(0),
+            ops_root: Sha256::fill(0x11),
+            ops_root_witness: None,
+            start_location: Location::new(0),
+            proof: Proof {
+                leaves: Location::new(1),
+                inactive_peaks: 0,
+                digests: Vec::new(),
+            },
+            pinned_nodes: Vec::new(),
+            encoded_operations: vec![Bytes::from(vec![0xAA; 64])],
+        };
+        let encoded_range = get_operation_range_response(&range, usize::MAX)
+            .expect("unbounded range encode")
+            .encode(CodecFormat::Proto)
+            .expect("serialize range");
+        assert!(get_operation_range_response(&range, encoded_range.len()).is_ok());
+        let err = get_operation_range_response(&range, encoded_range.len() - 1).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        let decoded = exoware_sdk::proto::decode_connect_error(&err).unwrap();
+        let info = decoded.error_info.unwrap();
+        assert_eq!(info.domain, crate::error::RESPONSE_TOO_LARGE_ERROR_DOMAIN);
+        assert_eq!(info.reason, crate::error::RESPONSE_TOO_LARGE_ERROR_REASON);
+        assert_eq!(
+            info.metadata.get("bytes").map(String::as_str),
+            Some(encoded_range.len().to_string().as_str())
+        );
+        assert_eq!(
+            info.metadata.get("max_bytes").map(String::as_str),
+            Some((encoded_range.len() - 1).to_string().as_str())
+        );
+
+        let multi = OperationMultiProof::<Sha256Digest, mmr::Family> {
+            tip: Location::new(0),
+            ops_root: Sha256::fill(0x22),
+            ops_root_witness: None,
+            proof: Proof {
+                leaves: Location::new(1),
+                inactive_peaks: 0,
+                digests: Vec::new(),
+            },
+            encoded_operations: vec![(Location::new(0), Bytes::from(vec![0xBB; 64]))],
+        };
+        let encoded_multi = get_operations_response(&multi, usize::MAX)
+            .expect("unbounded multi encode")
+            .encode(CodecFormat::Proto)
+            .expect("serialize multi");
+        assert!(get_operations_response(&multi, encoded_multi.len()).is_ok());
+        let err = get_operations_response(&multi, encoded_multi.len() - 1).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        let decoded = exoware_sdk::proto::decode_connect_error(&err).unwrap();
+        let info = decoded.error_info.unwrap();
+        assert_eq!(info.domain, crate::error::RESPONSE_TOO_LARGE_ERROR_DOMAIN);
+        assert_eq!(info.reason, crate::error::RESPONSE_TOO_LARGE_ERROR_REASON);
+    }
 }

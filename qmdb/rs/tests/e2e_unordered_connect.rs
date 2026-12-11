@@ -1,4 +1,4 @@
-//! Unordered QMDB ConnectRPC e2e: streamed range checkpoints plus client-side
+//! Unordered QMDB ConnectRPC e2e: streamed operation range proofs plus client-side
 //! validation of tampered proofs.
 
 mod common;
@@ -18,12 +18,12 @@ use commonware_storage::{
     },
     translator::TwoCap,
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use connectrpc::{client::ClientConfig, ErrorCode};
 use exoware_qmdb::{
     adapter::upload::Publication,
     service::{
-        client::rpc::{CurrentOperationClient, OperationLogClient, OperationLogSubscribeProof},
+        client::rpc::{CurrentOperationClient, OperationLogClient, VerifiedSubscribeFrame},
         proto::qmdb::v1::{
             GetCurrentOperationRangeRequest as ProtoGetCurrentOperationRangeRequest,
             GetManyRequest as ProtoGetManyRequest,
@@ -34,9 +34,13 @@ use exoware_qmdb::{
             SubscribeRequest as ProtoSubscribeRequest,
         },
     },
-    QmdbError, MAX_OPERATION_SIZE,
+    QmdbError,
 };
-use exoware_sdk::{proto::PreferZstdHttpClient, PrefixedStoreClient, StoreClient};
+use exoware_sdk::{
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    proto::PreferZstdHttpClient,
+    PrefixedStoreClient, StoreClient,
+};
 use std::{num::NonZeroU64, time::Duration};
 
 const N: usize = 32;
@@ -78,7 +82,7 @@ type CurrentDb = LocalCurrentUnorderedDb<
 >;
 
 async fn spawn_qmdb_range_server(
-    raw_store: PrefixedStoreClient,
+    store: PrefixedStoreClient,
 ) -> (tokio::task::JoinHandle<()>, String) {
     common::spawn_connect_service(
         exoware_qmdb::service::server::unordered_operation_log_stack::<
@@ -88,13 +92,13 @@ async fn spawn_qmdb_range_server(
             Vec<u8>,
             N,
             commonware_storage::qmdb::value::VariableEncoding<Vec<u8>>,
-        >(raw_store, op_cfg()),
+        >(store, op_cfg()),
     )
     .await
 }
 
 async fn spawn_mmb_qmdb_range_server(
-    raw_store: PrefixedStoreClient,
+    store: PrefixedStoreClient,
 ) -> (tokio::task::JoinHandle<()>, String) {
     common::spawn_connect_service(
         exoware_qmdb::service::server::unordered_operation_log_stack::<
@@ -104,13 +108,13 @@ async fn spawn_mmb_qmdb_range_server(
             Vec<u8>,
             N,
             commonware_storage::qmdb::value::VariableEncoding<Vec<u8>>,
-        >(raw_store, op_cfg()),
+        >(store, op_cfg()),
     )
     .await
 }
 
 async fn spawn_qmdb_full_server(
-    raw_store: PrefixedStoreClient,
+    store: PrefixedStoreClient,
 ) -> (tokio::task::JoinHandle<()>, String) {
     common::spawn_connect_service(exoware_qmdb::service::server::unordered_stack::<
         mmr::Family,
@@ -119,7 +123,7 @@ async fn spawn_qmdb_full_server(
         Vec<u8>,
         N,
         commonware_storage::qmdb::value::VariableEncoding<Vec<u8>>,
-    >(raw_store, fixed_key_op_cfg(), ()))
+    >(store, fixed_key_op_cfg(), ()))
     .await
 }
 
@@ -190,13 +194,13 @@ fn ordered_range_rpc_client(base: &str) -> OrderedKeyRangeServiceClient<PreferZs
 
 fn op_cfg() -> <BatchOperation as commonware_codec::Read>::Cfg {
     (
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
+        ((0..=MAX_KEY_LEN).into(), ()),
+        ((0..=MAX_VALUE_LEN).into(), ()),
     )
 }
 
 fn fixed_key_op_cfg() -> <FixedKeyOperation as commonware_codec::Read>::Cfg {
-    ((), ((0..=MAX_OPERATION_SIZE).into(), ()))
+    ((), ((0..=MAX_VALUE_LEN).into(), ()))
 }
 
 struct AnySourceBatch {
@@ -229,8 +233,8 @@ async fn build_any_source_batch() -> AnySourceBatch {
                 "any_unordered_variable_mmr_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_KEY_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );
@@ -309,8 +313,8 @@ async fn build_mmb_any_source_batch() -> MmbAnySourceBatch {
                 "any_unordered_variable_mmb_connect_source",
                 page_cache,
                 (
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
-                    ((0..=MAX_OPERATION_SIZE).into(), ()),
+                    ((0..=MAX_KEY_LEN).into(), ()),
+                    ((0..=MAX_VALUE_LEN).into(), ()),
                 ),
                 NZU64!(8),
             );
@@ -440,7 +444,7 @@ async fn build_current_source_batch() -> CurrentSourceBatch {
 
 async fn commit_upload(store_client: &StoreClient, batch: &AnySourceBatch) {
     common::commit_operations::<mmr::Family, BatchOperation>(
-        &PrefixedStoreClient::empty(store_client.clone()),
+        &store_client.unprefixed(),
         &batch.operations,
         &op_cfg(),
     )
@@ -450,7 +454,7 @@ async fn commit_upload(store_client: &StoreClient, batch: &AnySourceBatch) {
 
 async fn commit_mmb_upload(store_client: &StoreClient, batch: &MmbAnySourceBatch) {
     common::commit_operations::<mmb::Family, MmbBatchOperation>(
-        &PrefixedStoreClient::empty(store_client.clone()),
+        &store_client.unprefixed(),
         &batch.operations,
         &op_cfg(),
     )
@@ -459,12 +463,9 @@ async fn commit_mmb_upload(store_client: &StoreClient, batch: &MmbAnySourceBatch
 }
 
 async fn commit_current_upload(store_client: &StoreClient, batch: &CurrentSourceBatch) {
-    common::commit_publications(
-        &PrefixedStoreClient::empty(store_client.clone()),
-        &batch.publications,
-    )
-    .await
-    .expect("commit current upload");
+    common::commit_publications(&store_client.unprefixed(), &batch.publications)
+        .await
+        .expect("commit current upload");
 }
 
 fn latest_operation_for_fixed_key(
@@ -490,8 +491,7 @@ fn latest_operation_for_fixed_key(
 #[tokio::test]
 async fn test_unordered_range_stack_does_not_expose_key_lookup_or_ordered_range_services() {
     let store_client = common::local_store_client().await;
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_range_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_range_server(store_client.unprefixed()).await;
 
     let err = key_lookup_rpc_client(&qmdb_url)
         .get_many(ProtoGetManyRequest {
@@ -521,8 +521,7 @@ async fn test_unordered_connect_get_operation_range_returns_verifiable_proof() {
     let source = build_any_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_range_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_range_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     let request = ProtoGetOperationRangeRequest {
@@ -535,12 +534,12 @@ async fn test_unordered_connect_get_operation_range_returns_verifiable_proof() {
     let error = common::operation_log_rpc_client(&qmdb_url)
         .get_operation_range(request.clone())
         .await
-        .expect_err("caller floor must govern an uncached publication lookup");
+        .expect_err("caller floor must govern an uncached watermark lookup");
     assert_eq!(error.code, connectrpc::ErrorCode::Aborted);
 
     for min_sequence_number in [None, Some(1)] {
         let proof = connect_client
-            .get_operation_range(
+            .operation_range(
                 ProtoGetOperationRangeRequest {
                     tip: u64::try_from(source.operations.len() - 1).expect("tip fits"),
                     start_location: 1,
@@ -572,12 +571,11 @@ async fn test_unordered_connect_get_operations_returns_verifiable_multi_proof() 
     let source = build_any_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_range_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_range_server(store_client.unprefixed()).await;
     let tip = u64::try_from(source.operations.len() - 1).expect("tip fits");
     let locations = vec![0, tip / 2, tip];
     let verified = operation_log_client(&qmdb_url)
-        .get_operations(
+        .operations(
             ProtoGetOperationsRequest {
                 tip,
                 locations: locations.clone(),
@@ -607,8 +605,7 @@ async fn test_unordered_current_get_operations_authenticates_ops_root_witness() 
     let source = build_current_source_batch().await;
     commit_current_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_full_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_full_server(store_client.unprefixed()).await;
     let client = OperationLogClient::<PreferZstdHttpClient, mmr::Family, Sha256, FixedKeyOperation>::plaintext(
         &qmdb_url,
         fixed_key_op_cfg(),
@@ -622,7 +619,7 @@ async fn test_unordered_current_get_operations_authenticates_ops_root_witness() 
 
     // The trusted root is the current root. The witness binds the ops root to it.
     let verified = client
-        .get_operations(request.clone(), &source.root)
+        .operations(request.clone(), &source.root)
         .await
         .expect("get operations under current root");
     assert_eq!(verified.root, source.root);
@@ -635,36 +632,79 @@ async fn test_unordered_current_get_operations_authenticates_ops_root_witness() 
     );
 
     let error = client
-        .get_operations(request, &Sha256::fill(0xAB))
+        .operations(request, &Sha256::fill(0xAB))
         .await
         .expect_err("witness must not verify under another root");
     assert!(matches!(
         error,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::BatchMulti
+            kind: exoware_qmdb::ProofKind::OperationMulti
         }
     ));
 }
 
 #[tokio::test]
-async fn test_unordered_connect_get_many_returns_present_key_proofs() {
+async fn test_unordered_current_operations_return_the_current_root() {
     let store_client = common::local_store_client().await;
     let source = build_current_source_batch().await;
     commit_current_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_full_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_full_server(store_client.unprefixed()).await;
+    let tip = source.latest_location;
+    let locations = [Location::new(0), tip];
+    let expected = locations
+        .iter()
+        .map(|&location| {
+            (
+                location,
+                source.operations[location.as_u64() as usize].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    // The native reader derives the current root from the stored witness.
+    let native = exoware_qmdb::adapter::Unordered::<mmr::Family, Sha256, Digest, Vec<u8>, N>::new(
+        store_client.unprefixed(),
+        fixed_key_op_cfg(),
+    )
+    .operations(tip, &locations, None)
+    .await
+    .expect("native operations");
+    assert_eq!(native.tip, tip);
+    assert_eq!(native.root, source.root);
+    assert_eq!(native.operations, expected);
+
+    // The per-kind client verifies the same operations against the trusted root.
+    let client = key_lookup_client(&qmdb_url);
+    let verified = client
+        .operations(tip, &locations, None, &source.root)
+        .await
+        .expect("client operations");
+    assert_eq!(verified, native);
+    assert!(client
+        .operations(tip, &locations, None, &Sha256::fill(0xAB))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn test_unordered_connect_get_hits_returns_present_keys() {
+    let store_client = common::local_store_client().await;
+    let source = build_current_source_batch().await;
+    commit_current_upload(&store_client, &source).await;
+
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_full_server(store_client.unprefixed()).await;
     let connect_client = key_lookup_client(&qmdb_url);
 
     let results = connect_client
-        .get_many(
+        .get_hits(
             source.latest_location,
             &[source.alpha, source.beta],
             None,
             &source.root,
         )
         .await
-        .expect("get_many");
+        .expect("get_hits");
 
     let expected_alpha = latest_operation_for_fixed_key(&source.operations, source.alpha.as_ref());
     let expected_beta = latest_operation_for_fixed_key(&source.operations, source.beta.as_ref());
@@ -690,12 +730,11 @@ async fn test_unordered_current_operation_range_connect_returns_verifiable_proof
     let source = build_current_source_batch().await;
     commit_current_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_full_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_full_server(store_client.unprefixed()).await;
     let connect_client = current_operation_client(&qmdb_url);
 
     let proof = connect_client
-        .get_current_operation_range(
+        .current_operation_range(
             ProtoGetCurrentOperationRangeRequest {
                 tip: source.latest_location.as_u64(),
                 start_location: 0,
@@ -719,8 +758,7 @@ async fn test_unordered_current_endpoints_enforce_optional_sequence_minimum() {
     let source = build_current_source_batch().await;
     commit_current_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_full_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_full_server(store_client.unprefixed()).await;
     let lookup = key_lookup_rpc_client(&qmdb_url);
     let current = current_operation_client(&qmdb_url);
     let missing = Sha256::fill(0xCC);
@@ -747,7 +785,7 @@ async fn test_unordered_current_endpoints_enforce_optional_sequence_minimum() {
         .await
         .expect_err("cold unordered get_many must enforce the sequence minimum");
     let cold_current = current
-        .get_current_operation_range(
+        .current_operation_range(
             ProtoGetCurrentOperationRangeRequest {
                 tip: source.latest_location.as_u64() + 1,
                 start_location: 0,
@@ -788,7 +826,7 @@ async fn test_unordered_current_endpoints_enforce_optional_sequence_minimum() {
             .await
             .expect("unordered get_many at available sequence");
         let _ = current
-            .get_current_operation_range(
+            .current_operation_range(
                 ProtoGetCurrentOperationRangeRequest {
                     tip: source.latest_location.as_u64(),
                     start_location: 0,
@@ -824,7 +862,7 @@ async fn test_unordered_current_endpoints_enforce_optional_sequence_minimum() {
         .await
         .expect("cached unordered get_many uses the publication floor");
     let _ = current
-        .get_current_operation_range(
+        .current_operation_range(
             ProtoGetCurrentOperationRangeRequest {
                 tip: source.latest_location.as_u64(),
                 start_location: 0,
@@ -868,7 +906,7 @@ async fn aligned_commit_boundary<F: commonware_storage::merkle::Graftable + Part
             let cfg = common::current_variable_config(
                 case_name,
                 cache,
-                ((), ((0..=MAX_OPERATION_SIZE).into(), ())),
+                ((), ((0..=MAX_VALUE_LEN).into(), ())),
                 NZU64!(8),
             );
             let mut db = Db::<F>::init(context.child(case_name), cfg, None)
@@ -927,8 +965,8 @@ async fn aligned_commit_boundary<F: commonware_storage::merkle::Graftable + Part
     .expect("join source");
 
     let store = common::local_store_client().await;
-    let prefixed = PrefixedStoreClient::empty(store);
-    let op_cfg = ((), ((0..=MAX_OPERATION_SIZE).into(), ()));
+    let prefixed = store.unprefixed();
+    let op_cfg = ((), ((0..=MAX_VALUE_LEN).into(), ()));
     let (server, url) =
         common::spawn_connect_service(exoware_qmdb::service::server::unordered_stack::<
             F,
@@ -1019,7 +1057,7 @@ async fn current_boundary_nodes<F: commonware_storage::merkle::Graftable + Parti
             let cfg = common::current_variable_config(
                 case_name,
                 cache,
-                ((), ((0..=MAX_OPERATION_SIZE).into(), ())),
+                ((), ((0..=MAX_VALUE_LEN).into(), ())),
                 NZU64!(8),
             );
             let mut db = Db::<F>::init(context.child(case_name), cfg, None)
@@ -1125,8 +1163,8 @@ async fn current_boundary_nodes<F: commonware_storage::merkle::Graftable + Parti
     .expect("join source");
 
     let store = common::local_store_client().await;
-    let prefixed = PrefixedStoreClient::empty(store);
-    let op_cfg = ((), ((0..=MAX_OPERATION_SIZE).into(), ()));
+    let prefixed = store.unprefixed();
+    let op_cfg = ((), ((0..=MAX_VALUE_LEN).into(), ()));
     let (server, url) =
         common::spawn_connect_service(exoware_qmdb::service::server::unordered_stack::<
             F,
@@ -1162,7 +1200,7 @@ async fn current_boundary_nodes<F: commonware_storage::merkle::Graftable + Parti
             assert_eq!(proof.location, *location);
             assert_eq!(proof.operation, operations[**location as usize]);
             let proof = range_client
-                .get_current_operation_range(
+                .current_operation_range(
                     ProtoGetCurrentOperationRangeRequest {
                         tip,
                         start_location: **location,
@@ -1240,20 +1278,19 @@ async fn test_unordered_connect_omits_missing_and_rejects_duplicate_range_and_st
     let source = build_current_source_batch().await;
     commit_current_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_full_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_full_server(store_client.unprefixed()).await;
 
     let missing = Sha256::fill(0xCC);
     let connect_client = key_lookup_client(&qmdb_url);
     let existing = connect_client
-        .get_many(
+        .get_hits(
             source.latest_location,
             &[source.alpha, missing],
             None,
             &source.root,
         )
         .await
-        .expect("unordered get_many with missing key");
+        .expect("unordered get_hits with missing key");
     let expected_alpha = latest_operation_for_fixed_key(&source.operations, source.alpha.as_ref());
     assert_eq!(existing.len(), 1);
     assert_eq!(existing[0].location, expected_alpha.0);
@@ -1285,13 +1322,13 @@ async fn test_unordered_connect_omits_missing_and_rejects_duplicate_range_and_st
 
     let stale_root = Sha256::fill(0xDD);
     let err = connect_client
-        .get_many(source.latest_location, &[source.alpha], None, &stale_root)
+        .get_hits(source.latest_location, &[source.alpha], None, &stale_root)
         .await
         .expect_err("stale root should be rejected");
     assert!(matches!(
         err,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::CurrentKeyValue
+            kind: exoware_qmdb::ProofKind::KeyValue
         }
     ));
 }
@@ -1328,7 +1365,7 @@ async fn test_current_unordered_variable_fixed_keys_variable_values_mmr_get_many
     let store = common::local_store_client().await;
     let source = build_current_source_batch().await;
     commit_current_upload(&store, &source).await;
-    let (server, url) = spawn_qmdb_full_server(PrefixedStoreClient::empty(store)).await;
+    let (server, url) = spawn_qmdb_full_server(store.unprefixed()).await;
     let request = ProtoGetManyRequest {
         keys: vec![
             Bytes::copy_from_slice(source.alpha.as_ref()),
@@ -1411,8 +1448,7 @@ async fn test_unordered_connect_subscribe_emits_verifiable_range_proof() {
         *source.inactivity_floor > 0,
         "test must not rely on inactivity_floor = 0"
     );
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_range_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_range_server(store_client.unprefixed()).await;
     let connect_client = operation_log_client(&qmdb_url);
 
     let mut stream = connect_client
@@ -1423,15 +1459,14 @@ async fn test_unordered_connect_subscribe_emits_verifiable_range_proof() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     commit_upload(&store_client, &source).await;
 
-    let frame: OperationLogSubscribeProof<Digest, BatchOperation, mmr::Family> =
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            stream.message_with_root(common::trusted_root(source.root)),
-        )
-        .await
-        .expect("timeout")
-        .expect("stream result")
-        .expect("stream frame");
+    let frame: VerifiedSubscribeFrame<Digest, BatchOperation, mmr::Family> = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.message_with_root(common::trusted_root(source.root)),
+    )
+    .await
+    .expect("timeout")
+    .expect("stream result")
+    .expect("stream frame");
 
     assert!(frame.resume_sequence_number > 0);
     let expected: Vec<(Location<mmr::Family>, BatchOperation)> = source
@@ -1451,8 +1486,7 @@ async fn test_unordered_mmb_connect_subscribe_emits_verifiable_range_proof() {
         *source.inactivity_floor > 0,
         "test must not rely on inactivity_floor = 0"
     );
-    let (_qmdb_server, qmdb_url) =
-        spawn_mmb_qmdb_range_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_mmb_qmdb_range_server(store_client.unprefixed()).await;
     let connect_client = mmb_operation_log_client(&qmdb_url);
 
     let mut stream = connect_client
@@ -1463,7 +1497,7 @@ async fn test_unordered_mmb_connect_subscribe_emits_verifiable_range_proof() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     commit_mmb_upload(&store_client, &source).await;
 
-    let frame: OperationLogSubscribeProof<Digest, MmbBatchOperation, mmb::Family> =
+    let frame: VerifiedSubscribeFrame<Digest, MmbBatchOperation, mmb::Family> =
         tokio::time::timeout(
             Duration::from_secs(5),
             stream.message_with_root(common::trusted_root(source.root)),
@@ -1489,8 +1523,7 @@ async fn test_unordered_connect_client_rejects_invalid_streamed_proof() {
     let source = build_any_source_batch().await;
     commit_upload(&store_client, &source).await;
 
-    let (_qmdb_server, qmdb_url) =
-        spawn_qmdb_range_server(PrefixedStoreClient::empty(store_client.clone())).await;
+    let (_qmdb_server, qmdb_url) = spawn_qmdb_range_server(store_client.unprefixed()).await;
     let rpc = common::operation_log_rpc_client(&qmdb_url);
     let mut raw_stream = rpc
         .subscribe(ProtoSubscribeRequest {
@@ -1524,7 +1557,7 @@ async fn test_unordered_connect_client_rejects_invalid_streamed_proof() {
     assert!(matches!(
         err,
         QmdbError::ProofVerification {
-            kind: exoware_qmdb::ProofKind::BatchMulti
+            kind: exoware_qmdb::ProofKind::OperationMulti
         }
     ));
 }
@@ -1549,7 +1582,7 @@ async fn test_unordered_current_proofs_store_calls() {
     let new_client = || async {
         let client =
             exoware_qmdb::adapter::Unordered::<mmr::Family, Sha256, Digest, Vec<u8>, N>::new(
-                PrefixedStoreClient::empty(store_client.clone()),
+                store_client.unprefixed(),
                 fixed_key_op_cfg(),
             );
         client.latest_published_watermark().await.unwrap();
@@ -1558,36 +1591,64 @@ async fn test_unordered_current_proofs_store_calls() {
     let client = new_client().await;
     let tip = source.latest_location;
 
-    let calls = |get, get_many, range| common::StoreCalls {
-        get,
+    let calls = |get_many, range, range_many| common::StoreCalls {
+        get: 0,
         get_many,
         range,
+        range_many,
     };
-    // The first proof loads the tip; later ones read only their own rows and nodes
+
+    // The first proof loads the tip and reads its tail chunks with one RangeMany. Later proofs read
+    // only their own rows and nodes.
     assert_eq!(
-        store_calls(&query, client.get_raw(tip, source.alpha, None)).await,
-        calls(0, 2, 2),
+        store_calls(&query, client.get_proof(tip, &source.alpha, None)).await,
+        calls(2, 1, 1),
     );
     assert_eq!(
-        store_calls(&query, client.get_raw(tip, source.alpha, None)).await,
-        calls(0, 1, 1),
+        store_calls(&query, client.get_proof(tip, &source.alpha, None)).await,
+        calls(1, 1, 0),
+    );
+
+    // One RangeMany locates every key.
+    assert_eq!(
+        store_calls(
+            &query,
+            client.get_hit_proofs(tip, &[source.alpha, source.beta], None),
+        )
+        .await,
+        calls(2, 0, 1),
     );
     assert_eq!(
         store_calls(
             &query,
-            client.get_many_raw(tip, &[source.alpha, source.beta], None),
+            client.current_operation_range_proof(tip, tip - 2, NZU32!(2), None),
         )
         .await,
-        calls(0, 2, 2),
+        calls(0, 1, 0),
     );
-    assert_eq!(
-        store_calls(
-            &query,
-            client.current_operation_range_raw(tip, tip - 2, 2, None),
-        )
-        .await,
-        calls(0, 0, 1),
-    );
+
+    // Past the RangeMany cap, two requests locate the keys. A hit on each side of the split
+    // keeps its place.
+    use commonware_cryptography::Hasher as _;
+    let cap = exoware_sdk::limits::MAX_RANGE_MANY_RANGES;
+    let mut keys = (0..=cap as u64)
+        .map(|index| Sha256::hash(&[&index.to_be_bytes()]))
+        .collect::<Vec<_>>();
+    keys[0] = source.alpha;
+    keys[cap] = source.beta;
+    let split = store_calls(&query, async {
+        let hits = client.get_hits(tip, &keys, None).await?;
+        let found = hits
+            .into_iter()
+            .map(|hit| (hit.location, hit.operation))
+            .collect::<Vec<_>>();
+        let expected = [source.alpha, source.beta]
+            .map(|key| latest_operation_for_fixed_key(&source.operations, key.as_ref()));
+        assert_eq!(found, expected);
+        Ok(())
+    })
+    .await;
+    assert_eq!(split, calls(2, 0, 2));
 
     // A request proving several keys loads a cold tip once
     assert_eq!(
@@ -1595,11 +1656,119 @@ async fn test_unordered_current_proofs_store_calls() {
             &query,
             new_client()
                 .await
-                .get_many_raw(tip, &[source.alpha, source.beta], None),
+                .get_hit_proofs(tip, &[source.alpha, source.beta], None),
         )
         .await,
-        calls(0, 3, 3),
+        calls(3, 0, 2),
     );
+    for server in servers {
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_unordered_get_many_at_batches_found_operations() {
+    let (query, store_client, servers) = common::counting_store().await;
+    let source = build_current_source_batch().await;
+    commit_current_upload(&store_client, &source).await;
+    let client = exoware_qmdb::adapter::Unordered::<mmr::Family, Sha256, Digest, Vec<u8>, N>::new(
+        store_client.unprefixed(),
+        fixed_key_op_cfg(),
+    );
+    let tip = source.latest_location;
+    client.latest_published_watermark().await.unwrap();
+
+    // One RangeMany finds each key's latest update and one GetMany loads the found operations
+    let missing = Sha256::fill(0xC3);
+    let calls = store_calls(&query, async {
+        let values = client
+            .get_many_at(tip, &[source.alpha, missing, source.beta], None)
+            .await?
+            .into_iter()
+            .map(|value| value.and_then(|value| value.value))
+            .collect::<Vec<_>>();
+        assert_eq!(values, [Some(b"one".to_vec()), None, Some(b"two".to_vec())]);
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        calls,
+        common::StoreCalls {
+            get_many: 1,
+            range_many: 1,
+            ..Default::default()
+        }
+    );
+
+    // Past the RangeMany cap, keys split into one RangeMany (and its GetMany) per chunk
+    let mut keys = vec![missing; exoware_sdk::limits::MAX_RANGE_MANY_RANGES + 1];
+    keys[0] = source.alpha;
+    keys[exoware_sdk::limits::MAX_RANGE_MANY_RANGES] = source.beta;
+    let calls = store_calls(&query, async {
+        let values = client.get_many_at(tip, &keys, None).await?;
+        assert_eq!(values.len(), keys.len());
+        let found = values
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| Some((index, value.as_ref()?.key)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                (0, source.alpha),
+                (exoware_sdk::limits::MAX_RANGE_MANY_RANGES, source.beta)
+            ]
+        );
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        calls,
+        common::StoreCalls {
+            range_many: 2,
+            get_many: 2,
+            ..Default::default()
+        }
+    );
+
+    // Only found keys count toward an operation batch. 1,025 of these keys are found, one more
+    // than a batch holds.
+    let mut keys = vec![missing; 2048];
+    for key in keys.iter_mut().step_by(2) {
+        *key = source.alpha;
+    }
+    // The 257th found key is in the second frame of the first operation batch, so a lost frame
+    // shows.
+    keys[512] = source.beta;
+    keys.push(source.beta);
+    let calls = store_calls(&query, async {
+        let values = client.get_many_at(tip, &keys, None).await?;
+        assert_eq!(values.len(), keys.len());
+        for (key, value) in keys.iter().zip(values) {
+            assert_eq!(
+                value.as_ref().map(|value| value.key),
+                (*key != missing).then_some(*key)
+            );
+        }
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        calls,
+        common::StoreCalls {
+            range_many: 1,
+            get_many: 2,
+            ..Default::default()
+        }
+    );
+
+    // With a cached watermark, an empty lookup sends no requests.
+    let calls = store_calls(&query, async {
+        assert!(client.get_many_at(tip, &[], None).await?.is_empty());
+        Ok(())
+    })
+    .await;
+    assert_eq!(calls, common::StoreCalls::default());
     for server in servers {
         server.abort();
     }
@@ -1611,14 +1780,14 @@ async fn test_unordered_concurrent_cold_proofs_load_the_tip_once() {
     let source = build_current_source_batch().await;
     commit_current_upload(&store_client, &source).await;
     let client = exoware_qmdb::adapter::Unordered::<mmr::Family, Sha256, Digest, Vec<u8>, N>::new(
-        PrefixedStoreClient::empty(store_client),
+        store_client.unprefixed(),
         fixed_key_op_cfg(),
     );
     let tip = source.latest_location;
     client.latest_published_watermark().await.unwrap();
 
     query.take_calls();
-    futures::future::try_join_all((0..4).map(|_| client.get_raw(tip, source.alpha, None)))
+    futures::future::try_join_all((0..4).map(|_| client.get_proof(tip, &source.alpha, None)))
         .await
         .unwrap();
     // One tip batch, then one proof-node batch per request

@@ -18,7 +18,7 @@ pub(crate) enum PredicateConstraint {
     /// Equality with the supplied boolean value.
     BoolEq(bool),
     /// Equality with the supplied fixed-size binary bytes.
-    FixedBinaryEq(Vec<u8>),
+    FixedSizeBinaryEq(Vec<u8>),
     /// Inclusive range of signed integers or temporal values. Dates use days (`Date32`)
     /// or milliseconds (`Date64`) since the Unix epoch, and timestamps use microseconds.
     IntRange {
@@ -66,7 +66,7 @@ pub(crate) enum PredicateConstraint {
     /// Membership in the sorted, distinct unsigned integers.
     UInt64In(Vec<u64>),
     /// Membership in the sorted, distinct fixed-size binary values.
-    FixedBinaryIn(Vec<Vec<u8>>),
+    FixedSizeBinaryIn(Vec<Vec<u8>>),
 }
 
 /// Inclusive bounds for one primary-key field, after any preceding point fields.
@@ -166,10 +166,10 @@ pub(crate) fn primary_key_range_constraint(
                     .collect(),
             )
         }
-        (ColumnKind::FixedSizeBinary(expected), PredicateConstraint::FixedBinaryEq(value))
+        (ColumnKind::FixedSizeBinary(expected), PredicateConstraint::FixedSizeBinaryEq(value))
             if value.len() == expected =>
         {
-            primary_key_point(CellValue::FixedBinary(value.clone()), expected)
+            primary_key_point(CellValue::FixedSizeBinary(value.clone()), expected)
         }
         (ColumnKind::Utf8, PredicateConstraint::StringIn(values)) => {
             PrimaryKeyRangeConstraint::Terminal(
@@ -182,13 +182,13 @@ pub(crate) fn primary_key_range_constraint(
                     .collect(),
             )
         }
-        (ColumnKind::FixedSizeBinary(_), PredicateConstraint::FixedBinaryIn(values)) => {
+        (ColumnKind::FixedSizeBinary(_), PredicateConstraint::FixedSizeBinaryIn(values)) => {
             PrimaryKeyRangeConstraint::Terminal(
                 values
                     .iter()
                     .map(|v| PrimaryKeyTerminalRange {
-                        lower: CellValue::FixedBinary(v.clone()),
-                        upper: CellValue::FixedBinary(v.clone()),
+                        lower: CellValue::FixedSizeBinary(v.clone()),
+                        upper: CellValue::FixedSizeBinary(v.clone()),
                     })
                     .collect(),
             )
@@ -291,7 +291,14 @@ impl QueryPredicate {
             ColumnKind::Utf8 => scalar_to_string(literal).is_some(),
             ColumnKind::Int64 => scalar_to_i64(literal).is_some(),
             ColumnKind::UInt64 => scalar_to_u64(literal).is_some(),
-            ColumnKind::FixedSizeBinary(_) => scalar_to_fixed_binary(literal).is_some(),
+
+            // A fixed-size member of another width has no common comparison type with the
+            // column, so its list is left for DataFusion to plan and reject. A variable-width
+            // member of any length compares as bytes and is supported.
+            ColumnKind::FixedSizeBinary(width) => match literal {
+                ScalarValue::FixedSizeBinary(size, _) => usize::try_from(*size) == Ok(width),
+                _ => scalar_to_fixed_size_binary(literal).is_some(),
+            },
             _ => false,
         }
     }
@@ -302,7 +309,11 @@ impl QueryPredicate {
     }
 
     pub(crate) fn supports_filter(expr: &Expr, model: &TableModel) -> bool {
+        if parse_boolean_column_predicate(expr, model).is_some() {
+            return true;
+        }
         match expr {
+            Expr::Literal(ScalarValue::Boolean(_), _) => true,
             Expr::BinaryExpr(binary) if binary.op == Operator::And => {
                 Self::supports_filter(binary.left.as_ref(), model)
                     && Self::supports_filter(binary.right.as_ref(), model)
@@ -360,7 +371,7 @@ impl QueryPredicate {
                     ColumnKind::Decimal128 => scalar_to_i128(literal).is_some() && range_ops,
                     ColumnKind::UInt64 => scalar_to_u64(literal).is_some() && range_ops,
                     ColumnKind::FixedSizeBinary(_) => {
-                        op == Operator::Eq && scalar_to_fixed_binary(literal).is_some()
+                        op == Operator::Eq && scalar_to_fixed_size_binary(literal).is_some()
                     }
                     ColumnKind::Decimal256 => scalar_to_i256(literal).is_some() && range_ops,
                     ColumnKind::Binary | ColumnKind::List(_) => false,
@@ -370,7 +381,19 @@ impl QueryPredicate {
     }
 
     pub(crate) fn apply_expr(&mut self, expr: &Expr, model: &TableModel) {
+        if let Some((column, value)) = parse_boolean_column_predicate(expr, model) {
+            self.apply_comparison(
+                column,
+                Operator::Eq,
+                &ScalarValue::Boolean(Some(value)),
+                model,
+            );
+            return;
+        }
         match expr {
+            Expr::Literal(ScalarValue::Boolean(value), _) => {
+                self.contradiction |= *value != Some(true);
+            }
             Expr::IsNull(inner) => {
                 if let Some(column) = inner.try_as_col() {
                     if let Some(&col_idx) = model.columns_by_name.get(&column.name) {
@@ -611,31 +634,37 @@ impl QueryPredicate {
                 self.constraints
                     .insert(col_idx, PredicateConstraint::UInt64Range { min, max });
             }
-            ColumnKind::FixedSizeBinary(_) => {
+            ColumnKind::FixedSizeBinary(width) => {
                 if op != Operator::Eq {
                     return;
                 }
-                let Some(value) = scalar_to_fixed_binary(literal) else {
+
+                // A value of another width equals no value of the column.
+                let Some(value) =
+                    scalar_to_fixed_size_binary(literal).filter(|value| value.len() == width)
+                else {
                     self.contradiction = true;
                     return;
                 };
                 match self.constraints.get(&col_idx) {
-                    Some(PredicateConstraint::FixedBinaryEq(existing)) if *existing != value => {
+                    Some(PredicateConstraint::FixedSizeBinaryEq(existing))
+                        if *existing != value =>
+                    {
                         self.contradiction = true;
                     }
-                    Some(PredicateConstraint::FixedBinaryIn(existing)) => {
+                    Some(PredicateConstraint::FixedSizeBinaryIn(existing)) => {
                         if existing.contains(&value) {
                             self.constraints
-                                .insert(col_idx, PredicateConstraint::FixedBinaryEq(value));
+                                .insert(col_idx, PredicateConstraint::FixedSizeBinaryEq(value));
                         } else {
                             self.contradiction = true;
                         }
                     }
-                    Some(PredicateConstraint::FixedBinaryEq(_))
+                    Some(PredicateConstraint::FixedSizeBinaryEq(_))
                     | Some(PredicateConstraint::IsNotNull)
                     | None => {
                         self.constraints
-                            .insert(col_idx, PredicateConstraint::FixedBinaryEq(value));
+                            .insert(col_idx, PredicateConstraint::FixedSizeBinaryEq(value));
                     }
                     Some(_) => {
                         self.contradiction = true;
@@ -688,10 +717,9 @@ impl QueryPredicate {
                         }
                         return;
                     }
-                    Some(PredicateConstraint::StringIn(existing)) => existing
-                        .iter()
-                        .filter(|v| values.contains(v))
-                        .cloned()
+                    Some(PredicateConstraint::StringIn(existing)) => values
+                        .into_iter()
+                        .filter(|v| existing.binary_search(v).is_ok())
                         .collect(),
                     Some(PredicateConstraint::IsNotNull) | None => values,
                     _ => {
@@ -713,10 +741,9 @@ impl QueryPredicate {
                         .into_iter()
                         .filter(|v| in_bounds(*v, *min, *max))
                         .collect(),
-                    Some(PredicateConstraint::IntIn(existing)) => existing
-                        .iter()
-                        .filter(|v| values.contains(v))
-                        .copied()
+                    Some(PredicateConstraint::IntIn(existing)) => values
+                        .into_iter()
+                        .filter(|v| existing.binary_search(v).is_ok())
                         .collect(),
                     Some(PredicateConstraint::IsNotNull) | None => values,
                     _ => {
@@ -741,10 +768,9 @@ impl QueryPredicate {
                         .into_iter()
                         .filter(|v| in_bounds(*v, *min, *max))
                         .collect(),
-                    Some(PredicateConstraint::UInt64In(existing)) => existing
-                        .iter()
-                        .filter(|v| values.contains(v))
-                        .copied()
+                    Some(PredicateConstraint::UInt64In(existing)) => values
+                        .into_iter()
+                        .filter(|v| existing.binary_search(v).is_ok())
                         .collect(),
                     Some(PredicateConstraint::IsNotNull) | None => values,
                     _ => {
@@ -762,19 +788,23 @@ impl QueryPredicate {
                     PredicateConstraint::UInt64In,
                 );
             }
-            ColumnKind::FixedSizeBinary(_) => {
-                let values: Vec<_> = list.filter_map(scalar_to_fixed_binary).collect();
+            ColumnKind::FixedSizeBinary(width) => {
+                // A member of another width equals no value of the column, so it leaves the
+                // set. Every value a constraint holds then has the width that key bounds encode.
+                let values: Vec<_> = list
+                    .filter_map(scalar_to_fixed_size_binary)
+                    .filter(|value| value.len() == width)
+                    .collect();
                 let values = match self.constraints.get(&col_idx) {
-                    Some(PredicateConstraint::FixedBinaryEq(existing)) => {
+                    Some(PredicateConstraint::FixedSizeBinaryEq(existing)) => {
                         if !values.contains(existing) {
                             self.contradiction = true;
                         }
                         return;
                     }
-                    Some(PredicateConstraint::FixedBinaryIn(existing)) => existing
-                        .iter()
-                        .filter(|v| values.contains(v))
-                        .cloned()
+                    Some(PredicateConstraint::FixedSizeBinaryIn(existing)) => values
+                        .into_iter()
+                        .filter(|v| existing.binary_search(v).is_ok())
                         .collect(),
                     Some(PredicateConstraint::IsNotNull) | None => values,
                     _ => {
@@ -785,8 +815,8 @@ impl QueryPredicate {
                 self.set_values_constraint(
                     col_idx,
                     values,
-                    PredicateConstraint::FixedBinaryEq,
-                    PredicateConstraint::FixedBinaryIn,
+                    PredicateConstraint::FixedSizeBinaryEq,
+                    PredicateConstraint::FixedSizeBinaryIn,
                 );
             }
             _ => {}
@@ -815,11 +845,22 @@ impl QueryPredicate {
         self.constraints.insert(col_idx, constraint);
     }
 
+    /// Chooses the secondary index whose key ranges best narrow the scan, or `None` when no
+    /// index has a range to read.
+    ///
+    /// `max_logical_key_len` is the longest key the Store namespace holds. A range whose lower
+    /// bound is longer is not read, and no matching row is lost with it. A matching row lies in
+    /// the range of the listed values it holds. A text field of that range's lower bound is the
+    /// row's own value or the empty string, and every other field has one width, so the bound
+    /// is no longer than the row's key, which the namespace holds. A range that is not read can
+    /// still contain keys: those of rows that fail the predicate, and those of matching rows,
+    /// which a range that is read also contains. An index left without ranges is not chosen.
     pub(crate) fn choose_index_plan(
         &self,
         model: &TableModel,
         specs: &[ResolvedIndexSpec],
         access_plan: &ScanAccessPlan,
+        max_logical_key_len: usize,
     ) -> Option<IndexPlan> {
         // Skip index selection when no rows can match or primary-key point reads suffice.
         if self.contradiction || self.has_primary_key_points(model) {
@@ -830,41 +871,13 @@ impl QueryPredicate {
         // indexes and primary-key access available.
         let mut best: Option<IndexPlan> = None;
         for (spec_idx, spec) in specs.iter().enumerate() {
-            let (ranges, constrained_prefix_len, constrained_column_count) = match spec.layout {
-                IndexLayout::Lexicographic => {
-                    // Lexicographic bounds require constraints on a leading key prefix.
-                    let constrained_prefix_len = self.leading_constrained_prefix(model, spec);
-                    if constrained_prefix_len == 0 {
-                        continue;
-                    }
-                    let ranges = match self.expand_index_ranges(model, spec, constrained_prefix_len)
-                    {
-                        Ok(r) if !r.is_empty() => r,
-                        _ => continue,
-                    };
-                    (
-                        ranges,
-                        constrained_prefix_len,
-                        self.lexicographic_candidate_score(model, spec),
-                    )
-                }
-                IndexLayout::ZOrder => {
-                    // Z-order bounds can use constrained dimensions anywhere in the key.
-                    let constrained_column_count =
-                        self.zorder_constrained_column_count(model, spec);
-                    if constrained_column_count == 0 {
-                        continue;
-                    }
-                    let ranges = match self.expand_zorder_index_ranges(model, spec) {
-                        Ok(r) if !r.is_empty() => r,
-                        _ => continue,
-                    };
-                    (ranges, constrained_column_count, constrained_column_count)
-                }
+            let Some((mut ranges, constrained_prefix_len, constrained_column_count)) =
+                self.index_key_ranges(model, spec, max_logical_key_len)
+            else {
+                continue;
             };
 
             // Keep ranges disjoint so overlapping bounds do not return the same row twice.
-            let mut ranges = ranges;
             ranges.sort_by(|left, right| left.start.cmp(&right.start));
             let mut disjoint: Vec<KeyRange> = Vec::with_capacity(ranges.len());
             for range in ranges {
@@ -902,6 +915,47 @@ impl QueryPredicate {
             }
         }
         best
+    }
+
+    /// Builds the key ranges this predicate reads from one index, with the constrained prefix
+    /// length and the count of constrained columns that rank the index. Returns `None` when the
+    /// predicate constrains no usable column of the index, its bounds cannot be encoded, or
+    /// the lower bound of every range is longer than `max_logical_key_len`.
+    pub(crate) fn index_key_ranges(
+        &self,
+        model: &TableModel,
+        spec: &ResolvedIndexSpec,
+        max_logical_key_len: usize,
+    ) -> Option<(Vec<KeyRange>, usize, usize)> {
+        let (mut ranges, constrained_prefix_len, constrained_column_count) = match spec.layout {
+            IndexLayout::Lexicographic => {
+                // Lexicographic bounds require constraints on a leading key prefix.
+                let constrained_prefix_len = self.leading_constrained_prefix(model, spec);
+                if constrained_prefix_len == 0 {
+                    return None;
+                }
+                (
+                    self.expand_index_ranges(model, spec, constrained_prefix_len)
+                        .ok()?,
+                    constrained_prefix_len,
+                    self.lexicographic_candidate_score(model, spec),
+                )
+            }
+            IndexLayout::ZOrder => {
+                // Z-order bounds can use constrained dimensions anywhere in the key.
+                let constrained_column_count = self.zorder_constrained_column_count(model, spec);
+                if constrained_column_count == 0 {
+                    return None;
+                }
+                (
+                    self.expand_zorder_index_ranges(model, spec).ok()?,
+                    constrained_column_count,
+                    constrained_column_count,
+                )
+            }
+        };
+        ranges.retain(|range| range.start.len() <= max_logical_key_len);
+        (!ranges.is_empty()).then_some((ranges, constrained_prefix_len, constrained_column_count))
     }
 
     pub(crate) fn expand_index_ranges(
@@ -956,9 +1010,9 @@ impl QueryPredicate {
                         max: Some(v),
                     })
                     .collect(),
-                PredicateConstraint::FixedBinaryIn(vals) => vals
+                PredicateConstraint::FixedSizeBinaryIn(vals) => vals
                     .iter()
-                    .map(|v| PredicateConstraint::FixedBinaryEq(v.clone()))
+                    .map(|v| PredicateConstraint::FixedSizeBinaryEq(v.clone()))
                     .collect(),
                 other => vec![other.clone()],
             };
@@ -1054,8 +1108,8 @@ impl QueryPredicate {
             (ColumnKind::Utf8, PredicateConstraint::StringEq(_))
             | (ColumnKind::Utf8, PredicateConstraint::StringIn(_))
             | (ColumnKind::Boolean, PredicateConstraint::BoolEq(_))
-            | (ColumnKind::FixedSizeBinary(_), PredicateConstraint::FixedBinaryEq(_))
-            | (ColumnKind::FixedSizeBinary(_), PredicateConstraint::FixedBinaryIn(_))
+            | (ColumnKind::FixedSizeBinary(_), PredicateConstraint::FixedSizeBinaryEq(_))
+            | (ColumnKind::FixedSizeBinary(_), PredicateConstraint::FixedSizeBinaryIn(_))
             | (ColumnKind::Int64, PredicateConstraint::IntIn(_))
             | (ColumnKind::UInt64, PredicateConstraint::UInt64In(_)) => true,
             (ColumnKind::Int64, PredicateConstraint::IntRange { min, max })
@@ -1099,11 +1153,11 @@ impl QueryPredicate {
                 | (ColumnKind::Float64, PredicateConstraint::FloatRange { .. })
                 | (
                     ColumnKind::FixedSizeBinary(_),
-                    PredicateConstraint::FixedBinaryEq(_)
+                    PredicateConstraint::FixedSizeBinaryEq(_)
                 )
                 | (
                     ColumnKind::FixedSizeBinary(_),
-                    PredicateConstraint::FixedBinaryIn(_)
+                    PredicateConstraint::FixedSizeBinaryIn(_)
                 )
                 | (
                     ColumnKind::Decimal128,
@@ -1359,19 +1413,19 @@ impl QueryPredicate {
             ColumnKind::FixedSizeBinary(n) => {
                 let mut bytes = vec![0u8; n];
                 if let Some(constraint) = constraint {
-                    let PredicateConstraint::FixedBinaryEq(data) = constraint else {
+                    let PredicateConstraint::FixedSizeBinaryEq(data) = constraint else {
                         return Err(format!(
-                            "missing fixed-binary constraint for '{}'",
+                            "missing fixed-size-binary constraint for '{}'",
                             col.name
                         ));
                     };
-                    if data.len() > n {
+                    if data.len() != n {
                         return Err(format!(
-                            "fixed-binary constraint for '{}' exceeds width {}",
+                            "fixed-size-binary constraint for '{}' must have width {}",
                             col.name, n
                         ));
                     }
-                    bytes[..data.len()].copy_from_slice(data);
+                    bytes.copy_from_slice(data);
                 } else if upper {
                     bytes.fill(0xFF);
                 }
@@ -1416,7 +1470,7 @@ impl QueryPredicate {
                 PredicateConstraint::StringIn(v) => v.len(),
                 PredicateConstraint::IntIn(v) => v.len(),
                 PredicateConstraint::UInt64In(v) => v.len(),
-                PredicateConstraint::FixedBinaryIn(v) => v.len(),
+                PredicateConstraint::FixedSizeBinaryIn(v) => v.len(),
                 _ => 1,
             };
             count = count.saturating_mul(values);
@@ -1451,8 +1505,8 @@ impl QueryPredicate {
                 PredicateConstraint::UInt64In(v) => {
                     v.iter().copied().map(CellValue::UInt64).collect()
                 }
-                PredicateConstraint::FixedBinaryIn(v) => {
-                    v.iter().cloned().map(CellValue::FixedBinary).collect()
+                PredicateConstraint::FixedSizeBinaryIn(v) => {
+                    v.iter().cloned().map(CellValue::FixedSizeBinary).collect()
                 }
                 _ => match primary_key_range_constraint(kind, constraint) {
                     PrimaryKeyRangeConstraint::Point(point) => vec![point.value],
@@ -1610,7 +1664,7 @@ pub(crate) fn describe_predicate_constraint(constraint: &PredicateConstraint) ->
     match constraint {
         PredicateConstraint::StringEq(value) => format!("= '{}'", escape_plan_string(value)),
         PredicateConstraint::BoolEq(value) => format!("= {value}"),
-        PredicateConstraint::FixedBinaryEq(value) => format!("= 0x{}", hex_preview(value)),
+        PredicateConstraint::FixedSizeBinaryEq(value) => format!("= 0x{}", hex_preview(value)),
         PredicateConstraint::IntRange { min, max } => {
             describe_integral_range(min.map(|v| v.to_string()), max.map(|v| v.to_string()))
         }
@@ -1637,7 +1691,7 @@ pub(crate) fn describe_predicate_constraint(constraint: &PredicateConstraint) ->
         PredicateConstraint::UInt64In(values) => {
             describe_in_list(values.iter().map(ToString::to_string))
         }
-        PredicateConstraint::FixedBinaryIn(values) => {
+        PredicateConstraint::FixedSizeBinaryIn(values) => {
             describe_in_list(values.iter().map(|v| format!("0x{}", hex_preview(v))))
         }
     }
@@ -1758,8 +1812,10 @@ pub(crate) fn matches_constraint(value: &CellValue, constraint: &PredicateConstr
         (CellValue::UInt64(v), PredicateConstraint::UInt64In(values)) => {
             values.binary_search(v).is_ok()
         }
-        (CellValue::FixedBinary(v), PredicateConstraint::FixedBinaryEq(expected)) => v == expected,
-        (CellValue::FixedBinary(v), PredicateConstraint::FixedBinaryIn(values)) => {
+        (CellValue::FixedSizeBinary(v), PredicateConstraint::FixedSizeBinaryEq(expected)) => {
+            v == expected
+        }
+        (CellValue::FixedSizeBinary(v), PredicateConstraint::FixedSizeBinaryIn(values)) => {
             values.binary_search(v).is_ok()
         }
         (CellValue::Decimal256(v), PredicateConstraint::Decimal256Range { min, max }) => {
@@ -1961,6 +2017,20 @@ pub(crate) fn collect_or_equalities(
     }
 }
 
+fn parse_boolean_column_predicate<'a>(
+    expr: &'a Expr,
+    model: &TableModel,
+) -> Option<(&'a str, bool)> {
+    let (column, value) = match expr {
+        Expr::Column(column) => (column, true),
+        Expr::Not(inner) | Expr::IsFalse(inner) => (inner.try_as_col()?, false),
+        Expr::IsTrue(inner) => (inner.try_as_col()?, true),
+        _ => return None,
+    };
+    let col_idx = *model.columns_by_name.get(&column.name)?;
+    (model.column(col_idx).kind == ColumnKind::Boolean).then_some((&column.name, value))
+}
+
 pub(crate) fn parse_simple_comparison(expr: &Expr) -> Option<(&str, Operator, &ScalarValue)> {
     let Expr::BinaryExpr(binary) = expr else {
         return None;
@@ -2050,7 +2120,7 @@ pub(crate) const fn scalar_to_i128(value: &ScalarValue) -> Option<i128> {
     }
 }
 
-pub(crate) fn scalar_to_fixed_binary(value: &ScalarValue) -> Option<Vec<u8>> {
+pub(crate) fn scalar_to_fixed_size_binary(value: &ScalarValue) -> Option<Vec<u8>> {
     match value {
         ScalarValue::FixedSizeBinary(_, Some(v)) => Some(v.clone()),
         ScalarValue::Binary(Some(v)) => Some(v.clone()),
@@ -2069,6 +2139,99 @@ pub(crate) const fn scalar_to_i256(value: &ScalarValue) -> Option<i256> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::logical_expr::col;
+
+    #[test]
+    fn boolean_column_predicates_require_boolean_columns() {
+        let config = KvTableConfig::new(
+            0,
+            vec![
+                TableColumnConfig::new("id", datafusion::arrow::datatypes::DataType::Int64, false),
+                TableColumnConfig::new("b", datafusion::arrow::datatypes::DataType::Boolean, true),
+            ],
+            vec!["id".into()],
+            vec![],
+        )
+        .unwrap();
+        let model = TableModel::from_config(&config).unwrap();
+
+        // The column, its negation, IS TRUE, and IS FALSE each become an equality that NULL fails.
+        for (expr, expected) in [
+            (col("b"), true),
+            (Expr::Not(Box::new(col("b"))), false),
+            (col("b").is_true(), true),
+            (col("b").is_false(), false),
+        ] {
+            assert!(QueryPredicate::supports_filter(&expr, &model));
+            let predicate = QueryPredicate::from_filters(&[expr], &model);
+            assert!(
+                matches!(predicate.constraints.get(&1), Some(PredicateConstraint::BoolEq(value)) if *value == expected)
+            );
+            assert!(!matches_constraint(
+                &CellValue::Null,
+                &predicate.constraints[&1]
+            ));
+        }
+
+        // A non-Boolean column is no predicate, and IS NOT TRUE and IS NOT FALSE hold for NULL.
+        for expr in [
+            col("id"),
+            Expr::Not(Box::new(col("id"))),
+            col("b").is_not_true(),
+            col("b").is_not_false(),
+        ] {
+            assert!(!QueryPredicate::supports_filter(&expr, &model));
+        }
+    }
+
+    #[test]
+    fn literal_predicates_preserve_truth_and_contradictions() {
+        let config = KvTableConfig::new(
+            0,
+            vec![TableColumnConfig::new(
+                "id",
+                datafusion::arrow::datatypes::DataType::Int64,
+                false,
+            )],
+            vec!["id".into()],
+            vec![],
+        )
+        .unwrap();
+        let model = TableModel::from_config(&config).unwrap();
+        let equality = col("id").eq(Expr::Literal(ScalarValue::Int64(Some(1)), None));
+
+        // In either order, TRUE keeps the key equality, while FALSE and NULL leave no range.
+        for value in [Some(true), Some(false), None] {
+            let literal = Expr::Literal(ScalarValue::Boolean(value), None);
+            assert!(QueryPredicate::supports_filter(&literal, &model));
+            for filters in [
+                vec![equality.clone(), literal.clone()],
+                vec![literal, equality.clone()],
+            ] {
+                let predicate = QueryPredicate::from_filters(&filters, &model);
+                assert_eq!(predicate.contradiction, value != Some(true));
+                if predicate.contradiction {
+                    assert!(predicate.primary_key_ranges(&model, 64).unwrap().is_empty());
+                } else {
+                    assert!(matches!(
+                        predicate.constraints.get(&0),
+                        Some(PredicateConstraint::IntRange {
+                            min: Some(1),
+                            max: Some(1),
+                        })
+                    ));
+                }
+            }
+        }
+
+        // A lone TRUE constrains nothing and contradicts nothing.
+        let predicate = QueryPredicate::from_filters(
+            &[Expr::Literal(ScalarValue::Boolean(Some(true)), None)],
+            &model,
+        );
+        assert!(!predicate.contradiction);
+        assert!(predicate.constraints.is_empty());
+    }
 
     #[test]
     fn integral_constraints_preserve_extreme_values() {

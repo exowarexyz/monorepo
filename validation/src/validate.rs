@@ -6,13 +6,15 @@
 //! - sampled point lookups
 //! - sampled not-found lookups
 //! - sampled range query correctness
+//! - the same point and not-found lookups through RangeMany
+//! - row counts of those keys and of the sampled ranges through ReduceMany
 //!
 //! Overlap-ledger appends retry transient failures until the process is
 //! interrupted, so a chaos writer survives temporary outages.
 //!
 //! Example:
 //!   cargo run --release -p exoware-validation -- validate \
-//!     --url http://localhost:8080 \
+//!     --store-url http://localhost:8080 \
 //!     --keys 100
 
 use crate::{
@@ -36,29 +38,35 @@ use clap::ValueEnum;
 use exoware_sdk::{
     keys::{next_key, Key, MAX_KEY_LEN},
     kv_codec::KvReducedValue,
-    PrefixedStoreClient, RangeMode, RangeReduceOp, RangeReduceRequest, RangeReducerSpec,
+    limits::{MAX_RANGE_MANY_RANGES, MAX_REDUCE_MANY_RANGES},
+    to_domain_reduced_value_from_view, ClientError, PrefixedStoreClient, RangeManyRange, RangeMode,
+    RangeReduceOp, RangeReduceParams, RangeReducerSpec, ReduceManyRange, Value,
 };
 use futures::stream::{self, StreamExt};
 use rand::{rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    num::{NonZeroU64, NonZeroUsize},
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-const QUERY_RANGE_MAX_LIMIT: usize = 10_000;
+const QUERY_RANGE_MAX_LIMIT: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 // One streaming multi-get covers this many pending keys, bounding request
 // size while replacing per-key round trips during visibility polling.
 const VISIBILITY_KEYS_PER_CALL: usize = 1_024;
 
 // Midpoint of the usable band documented on `--range-page-timeout-secs`.
-const DEFAULT_RANGE_PAGE_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_RANGE_PAGE_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(10).unwrap();
 
 // Subsection checks of one range sample run this many at a time. Samples stay
 // sequential, so the validator holds at most this many page reads in flight.
 const RANGE_SUBSECTION_CONCURRENCY: usize = 4;
+
+// Rows per RangeMany frame. Small, so even CI's 15 lookups span several frames.
+const RANGE_MANY_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 // Standard validation owns the full write-then-read lifecycle for one run.
 // The overlap ledger modes split that lifecycle across processes so a chaos run
@@ -77,33 +85,33 @@ pub struct Args {
     mode: ValidateMode,
     #[command(flatten)]
     client: ClientArgs,
-    #[arg(long, default_value_t = 100)]
-    keys: u64,
-    #[arg(long, default_value_t = 25)]
-    batch_size: usize,
+    #[arg(long, default_value = "100")]
+    keys: NonZeroU64,
+    #[arg(long, default_value = "25")]
+    batch_size: NonZeroUsize,
     #[arg(long, default_value_t = 25)]
     lookup_samples: usize,
     #[arg(long, default_value_t = 10)]
     missing_samples: usize,
     #[arg(long, default_value_t = 10)]
     range_samples: usize,
-    #[arg(long, default_value_t = 32)]
-    max_range_limit: usize,
+    #[arg(long, default_value = "32")]
+    max_range_limit: NonZeroUsize,
     #[arg(long, default_value_t = 30)]
     max_visibility_wait_secs: u64,
     /// Time one range page may take before it counts as stalled and is retried.
     ///
-    /// Keep it over ~3s so a read's own retry cycle fits inside it — the SDK
-    /// allows three attempts backing off to 1s — and under 30s so it expires
-    /// before the SDK's HTTP timeout, which reports a transport error in place of
-    /// the scan's progress. `--max-visibility-wait-secs` must exceed this value,
+    /// Keep it over ~3s so a read's own retry cycle fits inside it. The SDK allows
+    /// three attempts backing off to 1s. Keep it under `--request-timeout-ms` so it
+    /// expires before the request timeout, which reports a deadline error in place
+    /// of the scan's progress. `--max-visibility-wait-secs` must exceed this value,
     /// and by a wide enough margin for the pages a scan needs: a phase issues a
     /// page only while it can still afford the whole bound, so a budget of one
     /// page issues none at all.
     #[arg(long, default_value_t = DEFAULT_RANGE_PAGE_TIMEOUT_SECS)]
-    range_page_timeout_secs: u64,
-    #[arg(long, default_value_t = 250)]
-    poll_interval_ms: u64,
+    range_page_timeout_secs: NonZeroU64,
+    #[arg(long, default_value = "250")]
+    poll_interval_ms: NonZeroU64,
     #[arg(long, default_value_t = 7)]
     seed: u64,
     #[arg(long, default_value_t = DEFAULT_VALUE_SIZE)]
@@ -121,7 +129,7 @@ pub struct Args {
     full_range_verify: bool,
     /// Page size for full-range verification mode.
     #[arg(long, default_value_t = QUERY_RANGE_MAX_LIMIT)]
-    range_page_size: usize,
+    range_page_size: NonZeroUsize,
     /// Path to the overlap-ledger state file used by overlap modes.
     #[arg(long)]
     ledger_path: Option<String>,
@@ -137,15 +145,15 @@ pub struct Args {
 pub struct Config {
     mode: ValidateMode,
     client: ClientConfig,
-    keys: u64,
-    batch_size: usize,
+    keys: NonZeroU64,
+    batch_size: NonZeroUsize,
     lookup_samples: usize,
     missing_samples: usize,
     range_samples: usize,
-    max_range_limit: usize,
+    max_range_limit: NonZeroUsize,
     max_visibility_wait_secs: u64,
-    range_page_timeout_secs: u64,
-    poll_interval_ms: u64,
+    range_page_timeout_secs: NonZeroU64,
+    poll_interval_ms: NonZeroU64,
     seed: u64,
     value_size: usize,
     max_value_size: usize,
@@ -153,7 +161,7 @@ pub struct Config {
     key_len: usize,
     namespace: Option<u64>,
     full_range_verify: bool,
-    range_page_size: usize,
+    range_page_size: NonZeroUsize,
     ledger_path: Option<String>,
     overlap_write_interval_ms: u64,
     overlap_min_writes: u64,
@@ -300,7 +308,7 @@ where
             detail = %last_detail,
             "Validation retry"
         );
-        tokio::time::sleep(ctx.poll_interval).await;
+        tokio::time::sleep(ctx.poll_interval.min(ctx.remaining())).await;
     }
 }
 
@@ -331,10 +339,10 @@ impl ScanProgress {
 /// A phase with less budget left than one page is allowed to take cannot see
 /// another request through, so the scan stops here.
 ///
-/// The wording opens with `range scan deadline exceeded`: `e2e-common.sh` in
-/// kv-mk1 greps for that phrase to classify a load-active witness failure as
-/// liveness lag rather than a safety violation. Every path that ends a scan for
-/// want of budget must produce it.
+/// The wording opens with `range scan deadline exceeded`. The hosted Store's
+/// end-to-end scripts grep for that phrase to classify a load-active witness
+/// failure as liveness lag rather than a safety violation. Every path that ends
+/// a scan for want of budget must produce it.
 fn budget_spent_detail(
     ctx: &ValidationCtx<'_>,
     remaining: Duration,
@@ -570,21 +578,21 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     let timings = PhaseTimings {
         budget: Duration::from_secs(cli.max_visibility_wait_secs),
-        page: Duration::from_secs(cli.range_page_timeout_secs),
-        poll: Duration::from_millis(cli.poll_interval_ms),
+        page: Duration::from_secs(cli.range_page_timeout_secs.get()),
+        poll: Duration::from_millis(cli.poll_interval_ms.get()),
     };
     match cli.mode {
         ValidateMode::Standard => {
-            run_standard_validation(&cli, &client, cli.client.endpoint(), timings).await
+            run_standard_validation(&cli, &client, cli.client.store_url(), timings).await
         }
         ValidateMode::OverlapLedgerWrite => {
             let namespace = cli
                 .namespace
                 .unwrap_or_else(|| default_run_namespace(cli.seed));
-            run_overlap_ledger_write_mode(&cli, &client, cli.client.endpoint(), namespace).await
+            run_overlap_ledger_write_mode(&cli, &client, cli.client.store_url(), namespace).await
         }
         ValidateMode::OverlapLedgerVerify => {
-            run_overlap_ledger_verify_mode(&cli, &client, cli.client.endpoint(), timings).await
+            run_overlap_ledger_verify_mode(&cli, &client, cli.client.store_url(), timings).await
         }
     }
 }
@@ -615,7 +623,7 @@ async fn run_standard_validation(
     if cli.full_range_verify {
         let min_sequence_number = run_write_phase(
             client,
-            cli.keys,
+            cli.keys.get(),
             cli.batch_size,
             namespace,
             &cli.ingest_retry,
@@ -637,9 +645,9 @@ async fn run_standard_validation(
             &ctx,
             &keyspace,
             namespace,
-            cli.keys,
+            cli.keys.get(),
             cli.value_size,
-            cli.range_page_size,
+            cli.range_page_size.get(),
         )
         .await?;
         tracing::info!(
@@ -650,7 +658,7 @@ async fn run_standard_validation(
         return Ok(());
     }
 
-    let records = build_records(&keyspace, cli.keys, |index| {
+    let records = build_records(&keyspace, cli.keys.get(), |index| {
         value_for_index(namespace, index, cli.value_size)
     })?;
     // A sorted view over borrowed records; cloning the dataset for ordering
@@ -683,6 +691,9 @@ async fn run_standard_validation(
     run_point_samples(&ctx(), &records, &point_indices).await?;
     run_missing_samples(&ctx(), &keyspace, &missing_indices).await?;
     run_range_samples(&ctx(), &sorted_records, &range_plans).await?;
+    let lookups = sampled_lookups(&records, &point_indices, &keyspace, &missing_indices);
+    run_range_many_samples(&ctx(), &lookups).await?;
+    run_reduce_many_samples(&ctx(), &lookups, &sorted_records, &range_plans).await?;
 
     tracing::info!(
         inserted_keys = records.len(),
@@ -714,7 +725,7 @@ async fn run_overlap_ledger_write_mode(
         "Starting overlap ledger writer"
     );
     let keyspace = Keyspace::validation_from_u64_namespace(namespace, cli.key_len)?;
-    let mut records = build_records(&keyspace, cli.keys, |index| {
+    let mut records = build_records(&keyspace, cli.keys.get(), |index| {
         overlap_value_for_index(namespace, index)
     })?;
     let mut sequence_number = run_write_phase(
@@ -747,9 +758,8 @@ async fn run_overlap_ledger_write_mode(
         let label = format!("overlap-ledger append index {}", next_index);
         let mut attempt = 0u64;
         loop {
-            let refs = [(&record.key, record.value.as_slice())];
             let ingest = client.ingest();
-            let ingest_future = ingest.put(&refs);
+            let ingest_future = ingest.put(&record.key, &record.value);
             tokio::pin!(ingest_future);
             let put_result = tokio::select! {
                 _ = &mut shutdown => break 'writer,
@@ -853,14 +863,14 @@ async fn run_overlap_ledger_verify_mode(
         &ctx(),
         &sorted_records,
         RangeMode::Forward,
-        cli.range_page_size,
+        cli.range_page_size.get(),
     )
     .await?;
     wait_for_exact_range_match(
         &ctx(),
         &sorted_records,
         RangeMode::Reverse,
-        cli.range_page_size,
+        cli.range_page_size.get(),
     )
     .await?;
     wait_for_reduce_count_match(&ctx(), &sorted_records).await?;
@@ -874,25 +884,15 @@ async fn run_overlap_ledger_verify_mode(
 }
 
 fn validate_config(cli: &Config) -> anyhow::Result<()> {
-    ensure!(cli.keys > 0, "--keys must be > 0");
-    ensure!(cli.batch_size > 0, "--batch-size must be > 0");
-    ensure!(
-        cli.range_page_timeout_secs > 0,
-        "--range-page-timeout-secs must be > 0"
-    );
     // A phase that cannot afford one page's full bound refuses to issue any page
     // at all, so reject that pairing here rather than at the first scan.
     ensure!(
-        cli.max_visibility_wait_secs > cli.range_page_timeout_secs,
+        cli.max_visibility_wait_secs > cli.range_page_timeout_secs.get(),
         "--max-visibility-wait-secs ({}) must exceed --range-page-timeout-secs ({})",
         cli.max_visibility_wait_secs,
         cli.range_page_timeout_secs
     );
-    ensure!(cli.poll_interval_ms > 0, "--poll-interval-ms must be > 0");
-    ensure!(cli.max_range_limit > 0, "--max-range-limit must be > 0");
-    cli.ingest_retry.validate()?;
     validate_value_size(cli.value_size, cli.max_value_size)?;
-    ensure!(cli.range_page_size > 0, "--range-page-size must be > 0");
     ensure!(
         cli.range_page_size <= QUERY_RANGE_MAX_LIMIT,
         "--range-page-size must be <= {}",
@@ -1027,15 +1027,7 @@ async fn wait_for_reduce_count_match(
     let last = expected_records
         .last()
         .context("expected_records must not be empty for range reduction match")?;
-    let request = RangeReduceRequest {
-        reducers: vec![RangeReducerSpec {
-            op: RangeReduceOp::CountAll,
-            expr: None,
-            filter: None,
-        }],
-        group_by: Vec::new(),
-        filter: None,
-    };
+    let request = count_all_params();
     let expected_count = expected_records.len() as u64;
 
     poll_until(ctx, "range reduce", |attempt| {
@@ -1053,16 +1045,12 @@ async fn wait_for_reduce_count_match(
             .await
         {
             Ok(values) => {
-                let actual = match values.as_slice() {
-                    [Some(KvReducedValue::UInt64(v))] => *v,
-                    [Some(KvReducedValue::Int64(v))] if *v >= 0 => *v as u64,
-                    other => {
-                        return PollOutcome::Permanent(anyhow!(
-                            "unexpected range reduce count response on {}: {:?}",
-                            ctx.query_url,
-                            other
-                        ));
-                    }
+                let Some(actual) = reduced_count(&values) else {
+                    return PollOutcome::Permanent(anyhow!(
+                        "unexpected range reduce count response on {}: {:?}",
+                        ctx.query_url,
+                        values
+                    ));
                 };
                 if actual >= expected_count {
                     tracing::info!(
@@ -1096,6 +1084,29 @@ async fn wait_for_reduce_count_match(
     .await
 }
 
+/// A reduction that counts every row of a range.
+fn count_all_params() -> RangeReduceParams {
+    RangeReduceParams {
+        reducers: vec![RangeReducerSpec {
+            op: RangeReduceOp::CountAll,
+            expr: None,
+            filter: None,
+        }],
+        group_by: Vec::new(),
+        filter: None,
+    }
+}
+
+/// The row count in the results of a [`count_all_params`] reduction, or `None` if they hold
+/// anything else.
+fn reduced_count(values: &[Option<KvReducedValue>]) -> Option<u64> {
+    match values {
+        [Some(KvReducedValue::UInt64(v))] => Some(*v),
+        [Some(KvReducedValue::Int64(v))] => u64::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
 async fn overlap_shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -1123,7 +1134,7 @@ async fn overlap_shutdown_signal() {
 async fn run_write_phase(
     client: &PrefixedStoreClient,
     total_keys: u64,
-    batch_size: usize,
+    batch_size: NonZeroUsize,
     namespace: u64,
     ingest_retry: &IngestRetryArgs,
     mut materialize: impl FnMut(u64) -> anyhow::Result<Record>,
@@ -1134,7 +1145,7 @@ async fn run_write_phase(
         namespace,
         "Starting write phase"
     );
-    let batch_size = u64::try_from(batch_size).context("batch size does not fit in u64")?;
+    let batch_size = u64::try_from(batch_size.get()).context("batch size does not fit in u64")?;
     let mut chunk_idx = 0u64;
     let mut start_idx = 0u64;
     let mut last_sequence_number = 0u64;
@@ -1181,7 +1192,7 @@ async fn check_batch_visibility(
     let mut by_key: HashMap<&Key, usize> =
         batch.iter().map(|&idx| (&records[idx].key, idx)).collect();
     let keys: Vec<&Key> = batch.iter().map(|&idx| &records[idx].key).collect();
-    let batch_size = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+    let batch_size = NonZeroUsize::new(keys.len()).expect("visibility batches are not empty");
     let permanent = |err: anyhow::Error| {
         PollOutcome::Permanent(err.context(format!(
             "point-read visibility query failed against {}",
@@ -1696,6 +1707,304 @@ async fn run_range_samples(
     Ok(())
 }
 
+/// A sampled key and the record it must return, or `None` for a key no run writes.
+type Lookup<'a> = (Key, Option<&'a Record>);
+
+/// The point and missing-key samples as one list of lookups.
+fn sampled_lookups<'a>(
+    records: &'a [Record],
+    point_indices: &[usize],
+    keyspace: &Keyspace,
+    missing_indices: &[u64],
+) -> Vec<Lookup<'a>> {
+    let inserted = point_indices.iter().map(|&idx| {
+        let record = &records[idx];
+        (record.key.clone(), Some(record))
+    });
+    let missing = missing_indices
+        .iter()
+        .map(|&idx| (keyspace.missing_key(idx), None));
+    inserted.chain(missing).collect()
+}
+
+/// Looks up every sampled key in RangeMany requests of one-row reverse ranges, the way a
+/// client reads many keys at one sequence number.
+async fn run_range_many_samples(
+    ctx: &ValidationCtx<'_>,
+    lookups: &[Lookup<'_>],
+) -> anyhow::Result<()> {
+    tracing::info!(
+        query_url = %ctx.query_url,
+        samples = lookups.len(),
+        "Running RangeMany lookup samples"
+    );
+    for (request_idx, lookups) in lookups.chunks(MAX_RANGE_MANY_RANGES).enumerate() {
+        let ranges: Vec<_> = lookups
+            .iter()
+            .map(|(key, _)| RangeManyRange {
+                start: key.clone(),
+                end: key.clone(),
+                limit: 1,
+                mode: RangeMode::Reverse,
+            })
+            .collect();
+        let label = format!("RangeMany lookup request {request_idx}");
+        poll_many_request(ctx, &label, || {
+            check_range_many_request(ctx, &ranges, lookups)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// A RangeMany or ReduceMany phase ran out of budget. The wording opens with the phrase
+/// [`budget_spent_detail`] documents, so the hosted Store's scripts read it as lag.
+fn many_deadline_error(detail: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!("range scan deadline exceeded: phase budget spent, {detail}")
+}
+
+/// Retry the whole request after a transient failure, including a stalled frame, until the
+/// phase runs out of budget.
+async fn poll_many_request<F: Future<Output = Result<(), RangeScanError>>>(
+    ctx: &ValidationCtx<'_>,
+    label: &str,
+    mut request: impl FnMut() -> F,
+) -> anyhow::Result<()> {
+    let context = || {
+        format!(
+            "{label} on {} at sequence floor {}",
+            ctx.query_url, ctx.min_sequence_number
+        )
+    };
+    loop {
+        // Boxed to keep the callers' futures small.
+        let failure = match Box::pin(request()).await {
+            Ok(()) => return Ok(()),
+            Err(RangeScanError::Transient(err)) => err,
+            Err(RangeScanError::Permanent(err)) => return Err(err.context(context())),
+        };
+        tokio::time::sleep(ctx.poll_interval.min(ctx.remaining())).await;
+        if ctx.remaining().is_zero() {
+            let detail = format!("last failure: {failure:#}");
+            return Err(many_deadline_error(detail).context(context()));
+        }
+    }
+}
+
+/// Bound each stream open and frame read by both the stall timeout and the phase deadline.
+async fn within_page<T>(
+    ctx: &ValidationCtx<'_>,
+    step: impl Future<Output = Result<T, ClientError>>,
+) -> Result<T, RangeScanError> {
+    let deadline_error = || RangeScanError::Permanent(many_deadline_error("waiting on a response"));
+    let remaining = ctx.remaining();
+    if remaining.is_zero() {
+        return Err(deadline_error());
+    }
+    let result = tokio::time::timeout(remaining.min(ctx.page_timeout), step).await;
+    if ctx.remaining().is_zero() {
+        return Err(deadline_error());
+    }
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) if is_transient_query_error(&err) => {
+            Err(RangeScanError::Transient(err.into()))
+        }
+        Ok(Err(err)) => Err(RangeScanError::Permanent(err.into())),
+        Err(_) => Err(RangeScanError::Transient(anyhow!(
+            "response stalled for {:?}",
+            ctx.page_timeout
+        ))),
+    }
+}
+
+/// Check each result as it arrives. The SDK checks the range index, row limit and that
+/// every requested range reported before the stream ended.
+async fn check_range_many_request(
+    ctx: &ValidationCtx<'_>,
+    ranges: &[RangeManyRange],
+    lookups: &[Lookup<'_>],
+) -> Result<(), RangeScanError> {
+    let query = ctx.client.query();
+    let open = query.range_many_with_min_sequence_number(
+        ranges,
+        RANGE_MANY_BATCH_SIZE,
+        ctx.min_sequence_number,
+    );
+    let mut stream = within_page(ctx, open).await?;
+    while let Some(chunk) = within_page(ctx, stream.next_chunk()).await? {
+        for (index, rows) in chunk.results {
+            check_range_many_lookup(&lookups[index], &rows).map_err(RangeScanError::Permanent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check the rows reported for a single lookup.
+fn check_range_many_lookup(
+    (key, record): &Lookup<'_>,
+    rows: &[(Key, Value)],
+) -> anyhow::Result<()> {
+    match (record, rows) {
+        (Some(record), [(row_key, value)]) => {
+            ensure!(
+                *row_key == record.key,
+                "key {} returned key {}",
+                hex::encode(key),
+                hex::encode(row_key)
+            );
+            ensure!(
+                value.as_ref() == record.value.as_slice(),
+                "key {} returned a different value",
+                hex::encode(key)
+            );
+        }
+        (Some(_), rows) => bail!(
+            "key {} returned {} rows, expected its one record",
+            hex::encode(key),
+            rows.len()
+        ),
+        (None, []) => {}
+        (None, rows) => bail!(
+            "missing key {} returned {} rows, expected none",
+            hex::encode(key),
+            rows.len()
+        ),
+    }
+    Ok(())
+}
+
+/// The row count a ReduceMany range must report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExpectedCount {
+    /// A single key: 1 if this run wrote it, 0 if not.
+    Exactly(u64),
+    /// A sampled window: at least this run's rows in it, since other runs on a shared store
+    /// can add rows.
+    AtLeast(u64),
+}
+
+impl RangePlan {
+    /// A singleton has exactly one row even on a shared Store.
+    const fn expected_count(&self) -> ExpectedCount {
+        if self.start_idx == self.end_idx {
+            ExpectedCount::Exactly(1)
+        } else {
+            ExpectedCount::AtLeast((self.end_idx - self.start_idx + 1) as u64)
+        }
+    }
+}
+
+/// Counts the rows of every sampled key and range window in ReduceMany requests.
+async fn run_reduce_many_samples(
+    ctx: &ValidationCtx<'_>,
+    lookups: &[Lookup<'_>],
+    sorted_records: &[&Record],
+    range_plans: &[RangePlan],
+) -> anyhow::Result<()> {
+    let keys = lookups.iter().map(|(key, record)| {
+        let count = ExpectedCount::Exactly(u64::from(record.is_some()));
+        (key.clone(), key.clone(), count)
+    });
+    let windows = range_plans.iter().map(|plan| {
+        (
+            sorted_records[plan.start_idx].key.clone(),
+            sorted_records[plan.end_idx].key.clone(),
+            plan.expected_count(),
+        )
+    });
+    let checks: Vec<_> = keys.chain(windows).collect();
+    tracing::info!(
+        query_url = %ctx.query_url,
+        samples = checks.len(),
+        "Running ReduceMany count samples"
+    );
+    let params = [count_all_params()];
+    for (request_idx, checks) in checks.chunks(MAX_REDUCE_MANY_RANGES).enumerate() {
+        let ranges: Vec<_> = checks
+            .iter()
+            .map(|(start, end, _)| ReduceManyRange {
+                start: start.clone(),
+                end: end.clone(),
+                params_index: 0,
+            })
+            .collect();
+        let expected: Vec<_> = checks.iter().map(|(_, _, count)| *count).collect();
+        let label = format!("ReduceMany count request {request_idx}");
+        poll_many_request(ctx, &label, || {
+            check_reduce_many_request(ctx, &params, &ranges, &expected)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// Check scalar counts in request order. The SDK checks each result's index and shape.
+async fn check_reduce_many_request(
+    ctx: &ValidationCtx<'_>,
+    params: &[RangeReduceParams],
+    ranges: &[ReduceManyRange],
+    expected: &[ExpectedCount],
+) -> Result<(), RangeScanError> {
+    let query = ctx.client.query();
+    let open = query.range_reduce_many_stream_with_min_sequence_number(
+        params,
+        ranges,
+        ctx.min_sequence_number,
+    );
+    let mut stream = within_page(ctx, open).await?;
+    while let Some(frame) = within_page(ctx, async { stream.next().await.transpose() }).await? {
+        for result in frame.view().results.iter() {
+            let index = result.range_index as usize;
+            let values = result
+                .results
+                .iter()
+                .map(|result| {
+                    result
+                        .value
+                        .as_option()
+                        .map(to_domain_reduced_value_from_view)
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| RangeScanError::Permanent(ClientError::WireFormat(err).into()))?;
+            check_reduce_many_count(&ranges[index], expected[index], &values)
+                .map_err(RangeScanError::Permanent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check the scalar count against the expected cardinality of this range.
+fn check_reduce_many_count(
+    range: &ReduceManyRange,
+    expected: ExpectedCount,
+    values: &[Option<KvReducedValue>],
+) -> anyhow::Result<()> {
+    let range = || {
+        format!(
+            "{}..={}",
+            hex::encode(&range.start),
+            hex::encode(&range.end)
+        )
+    };
+    let count = reduced_count(values)
+        .with_context(|| format!("range {} returned {values:?}, not a count", range()))?;
+    match expected {
+        ExpectedCount::Exactly(want) => ensure!(
+            count == want,
+            "range {} counted {count} rows, expected {want}",
+            range()
+        ),
+        ExpectedCount::AtLeast(want) => ensure!(
+            count >= want,
+            "range {} counted {count} rows, expected at least {want}",
+            range()
+        ),
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RangeSubsectionCheck {
     plan: RangePlan,
@@ -1723,7 +2032,7 @@ fn sample_missing_indices(count: usize, rng: &mut StdRng) -> Vec<u64> {
 fn build_range_plans(
     total_records: usize,
     range_samples: usize,
-    max_range_limit: usize,
+    max_range_limit: NonZeroUsize,
     rng: &mut StdRng,
 ) -> Vec<RangePlan> {
     if total_records == 0 || range_samples == 0 {
@@ -1736,7 +2045,7 @@ fn build_range_plans(
         let window = end_idx - start_idx + 1;
         // Varying the page size exercises limit truncation and pagination on
         // windows both smaller and larger than one page.
-        let page_cap = window.min(max_range_limit.max(1));
+        let page_cap = window.min(max_range_limit.get());
         let page_size = rng.random_range(1..=page_cap);
         plans.push(RangePlan {
             start_idx,
@@ -1822,7 +2131,8 @@ mod tests {
         common::kv::v1::Entry,
         query::{
             GetManyEntry, GetManyFrame, GetManyRequest, GetRequest, GetResponse, RangeFrame,
-            RangeRequest, ReduceRequest, ReduceResponse, Service as QueryService,
+            RangeManyFrame, RangeManyRequest, RangeRequest, ReduceManyFrame, ReduceManyRequest,
+            ReduceRequest, ReduceResponse, Service as QueryService,
             ServiceServer as QueryServiceServer,
         },
         transport::set_tcp_nodelay,
@@ -1837,6 +2147,7 @@ mod tests {
         MissingGet,
         PermanentError,
         Delayed { delay: Duration },
+        Stalled,
     }
 
     #[allow(refining_impl_trait)]
@@ -1848,6 +2159,7 @@ mod tests {
         ) -> connectrpc::ServiceResult<GetResponse> {
             match self {
                 Self::MissingGet => connectrpc::Response::ok(GetResponse::default()),
+                Self::Stalled => std::future::pending().await,
                 _ => Err(ConnectError::unimplemented("test harness")),
             }
         }
@@ -1863,7 +2175,7 @@ mod tests {
                         .keys
                         .iter()
                         .map(|key| GetManyEntry {
-                            key: key.to_vec(),
+                            key: key.to_vec().into(),
                             ..Default::default()
                         })
                         .collect();
@@ -1886,7 +2198,7 @@ mod tests {
             match self {
                 Self::Duplicate { key, value } => {
                     let entry = Entry {
-                        key: key.to_vec(),
+                        key: key.clone(),
                         value: value.clone().into(),
                         ..Default::default()
                     };
@@ -1899,7 +2211,9 @@ mod tests {
                 Self::Empty => Ok(connectrpc::Response::stream(stream::iter([Ok(
                     RangeFrame::default(),
                 )]))),
-                Self::MissingGet => Err(ConnectError::unimplemented("test harness")),
+                Self::MissingGet | Self::Stalled => {
+                    Err(ConnectError::unimplemented("test harness"))
+                }
                 Self::PermanentError => Err(ConnectError::invalid_argument("range rejected")),
                 Self::Delayed { delay } => {
                     tokio::time::sleep(*delay).await;
@@ -1917,6 +2231,25 @@ mod tests {
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceResponse>> {
             Err(ConnectError::unimplemented("test harness"))
         }
+
+        async fn range_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, RangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
+            if let Self::Delayed { delay } = self {
+                tokio::time::sleep(*delay).await;
+            }
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: RequestContext,
+            _request: ServiceRequest<'_, ReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ReduceManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
     }
 
     /// `page` under `budget` lets a scan issue requests at all: a scan given a
@@ -1930,6 +2263,12 @@ mod tests {
     }
 
     async fn spawn_range_harness(harness: RangeHarness) -> PrefixedStoreClient {
+        let url = serve_range_harness(harness).await;
+        build_client(&ClientConfig::new(url, NonZeroUsize::MIN).expect("client config"))
+            .expect("client")
+    }
+
+    async fn serve_range_harness(harness: RangeHarness) -> String {
         let connect = ConnectRpcService::new(QueryServiceServer::new(harness));
         let app = Router::new().fallback_service(connect);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1943,7 +2282,7 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve test app");
         });
-        build_client(&ClientConfig::new(url, 1).expect("client config")).expect("client")
+        url
     }
 
     #[tokio::test]
@@ -2054,10 +2393,49 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_stalled_point_read_ends_as_a_visibility_timeout() {
+        let namespace = 42;
+        let keyspace = Keyspace::validation_from_u64_namespace(namespace, DEFAULT_KEY_LEN).unwrap();
+        let record = Record {
+            key: keyspace.inserted_key(0),
+            value: value_for_index(namespace, 0, DEFAULT_VALUE_SIZE),
+        };
+        let url = serve_range_harness(RangeHarness::Stalled).await;
+        let config = ClientConfig::new(url, NonZeroUsize::MIN)
+            .expect("client config")
+            .with_request_timeout(Duration::from_millis(50));
+        let client = build_client(&config).expect("client");
+
+        let ctx = ValidationCtx::new(
+            &client,
+            "test",
+            1,
+            test_timings(Duration::from_millis(300), Duration::from_millis(100)),
+        );
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_point_samples(&ctx, &[record], &[0]),
+        )
+        .await
+        .expect("a stalled store must not hang validation")
+        .expect_err("a read that never completes must fail the phase");
+
+        let detail = format!("{err:#}");
+        assert!(
+            detail.contains("timeout on query"),
+            "a stalled read is lag and must end as the phase timeout: {detail}"
+        );
+        assert!(
+            detail.contains("point lookup transient failure"),
+            "a request timeout must be re-polled and not fail fast: {detail}"
+        );
+    }
+
     /// A stall landing within one poll interval of the deadline ends the phase
     /// without any retry re-entering the scan, so the stall itself has to report
-    /// the spent budget. kv-mk1's `witness_failure_is_pure_visibility_lag` greps
-    /// for that phrase; without it a hung witness reads as a safety violation.
+    /// the spent budget. The hosted Store's end-to-end scripts grep for that
+    /// phrase. Without it a hung witness reads as a safety violation.
     #[tokio::test]
     async fn a_stall_that_spends_the_budget_reports_the_deadline_phrase() {
         let namespace = 42;
@@ -2108,6 +2486,54 @@ mod tests {
         );
     }
 
+    /// Runs one RangeMany lookup against a Store that never answers and returns the failure.
+    async fn stalled_range_many_failure(timings: PhaseTimings) -> String {
+        let keyspace = Keyspace::validation_from_u64_namespace(42, DEFAULT_KEY_LEN).unwrap();
+        let client = spawn_range_harness(RangeHarness::Delayed {
+            delay: Duration::from_secs(30),
+        })
+        .await;
+        let ctx = ValidationCtx::new(&client, "test", 1, timings);
+        let err = run_range_many_samples(&ctx, &[(keyspace.missing_key(0), None)])
+            .await
+            .expect_err("a Store that never answers must fail the phase");
+        format!("{err:#}")
+    }
+
+    /// The budget runs out while a response is awaited.
+    #[tokio::test]
+    async fn range_many_cut_short_by_the_budget_reports_the_deadline_phrase() {
+        let detail = stalled_range_many_failure(PhaseTimings {
+            budget: Duration::from_millis(200),
+            page: Duration::from_secs(1),
+            poll: Duration::from_millis(1),
+        })
+        .await;
+        assert!(
+            detail.contains("range scan deadline exceeded"),
+            "the e2e liveness classifier greps for this phrase: {detail}"
+        );
+    }
+
+    /// The budget runs out in the wait between a stalled attempt and its retry.
+    #[tokio::test]
+    async fn range_many_out_of_retries_reports_the_deadline_phrase() {
+        let detail = stalled_range_many_failure(PhaseTimings {
+            budget: Duration::from_millis(300),
+            page: Duration::from_millis(200),
+            poll: Duration::from_millis(250),
+        })
+        .await;
+        assert!(
+            detail.contains("range scan deadline exceeded"),
+            "the e2e liveness classifier greps for this phrase: {detail}"
+        );
+        assert!(
+            detail.contains("response stalled for 200ms"),
+            "the failure that spent the budget must still be named: {detail}"
+        );
+    }
+
     #[tokio::test]
     async fn range_scan_refuses_a_page_it_cannot_time_in_full() {
         let namespace = 42;
@@ -2151,7 +2577,7 @@ mod tests {
             RangeScanError::Permanent(err) => err.to_string(),
             other => panic!("an unaffordable budget is a permanent failure: {other:?}"),
         };
-        // kv-mk1's e2e log classifier greps for this phrase; see
+        // The hosted Store's end-to-end scripts grep for this phrase. See
         // `range_scan_deadline_error`.
         assert!(detail.contains("range scan deadline exceeded"));
         assert!(detail.contains("under the 10s one page is allowed"));
@@ -2264,7 +2690,7 @@ mod tests {
     #[test]
     fn range_plans_stay_in_bounds_and_cap_page_size() {
         let mut rng = StdRng::seed_from_u64(1);
-        let plans = build_range_plans(50, 25, 7, &mut rng);
+        let plans = build_range_plans(50, 25, NonZeroUsize::new(7).unwrap(), &mut rng);
         assert_eq!(plans.len(), 25);
         for plan in plans {
             assert!(plan.start_idx <= plan.end_idx);
@@ -2367,7 +2793,7 @@ mod tests {
     fn validate_config_rejects_a_phase_budget_under_one_page_bound() {
         let mut config = sample_config(DEFAULT_VALUE_SIZE);
         config.max_visibility_wait_secs = 5;
-        config.range_page_timeout_secs = 10;
+        config.range_page_timeout_secs = NonZeroU64::new(10).unwrap();
 
         let err = validate_config(&config)
             .expect_err("a phase that cannot afford one page must be rejected up front");
@@ -2382,7 +2808,7 @@ mod tests {
     fn validate_config_rejects_a_budget_equal_to_one_page_bound() {
         let mut config = sample_config(DEFAULT_VALUE_SIZE);
         config.max_visibility_wait_secs = 10;
-        config.range_page_timeout_secs = 10;
+        config.range_page_timeout_secs = NonZeroU64::new(10).unwrap();
 
         // Equal bounds issue no page at all: any time spent reaching the guard
         // leaves the budget just under what one whole page requires.
@@ -2395,22 +2821,23 @@ mod tests {
     fn sample_config(value_size: usize) -> Config {
         Config {
             mode: ValidateMode::Standard,
-            client: ClientConfig::new("http://localhost:8080", 3).unwrap(),
-            keys: 100,
-            batch_size: 25,
+            client: ClientConfig::new("http://localhost:8080", NonZeroUsize::new(3).unwrap())
+                .unwrap(),
+            keys: NonZeroU64::new(100).unwrap(),
+            batch_size: NonZeroUsize::new(25).unwrap(),
             lookup_samples: 25,
             missing_samples: 10,
             range_samples: 10,
-            max_range_limit: 32,
+            max_range_limit: NonZeroUsize::new(32).unwrap(),
             max_visibility_wait_secs: 30,
             range_page_timeout_secs: DEFAULT_RANGE_PAGE_TIMEOUT_SECS,
-            poll_interval_ms: 250,
+            poll_interval_ms: NonZeroU64::new(250).unwrap(),
             seed: 7,
             value_size,
             max_value_size: DEFAULT_MAX_VALUE_SIZE,
             ingest_retry: IngestRetryArgs {
-                attempts: 150,
-                backoff_ms: 200,
+                attempts: NonZeroUsize::new(150).unwrap(),
+                backoff_ms: NonZeroU64::new(200).unwrap(),
             },
             key_len: DEFAULT_KEY_LEN,
             namespace: None,
@@ -2423,16 +2850,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_config_accepts_value_size_at_explicit_kv_mk1_limit() {
-        let mut config = sample_config(crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE);
-        config.max_value_size = crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE;
+    fn validate_config_accepts_value_size_at_explicit_compat_limit() {
+        let mut config = sample_config(crate::value::COMPAT_MAX_VALUE_SIZE);
+        config.max_value_size = crate::value::COMPAT_MAX_VALUE_SIZE;
         assert!(validate_config(&config).is_ok());
     }
 
     #[test]
     fn validate_config_rejects_value_size_above_explicit_limit() {
-        let mut config = sample_config(crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE + 1);
-        config.max_value_size = crate::value::KV_MK1_COMPAT_MAX_VALUE_SIZE;
+        let mut config = sample_config(crate::value::COMPAT_MAX_VALUE_SIZE + 1);
+        config.max_value_size = crate::value::COMPAT_MAX_VALUE_SIZE;
         assert!(validate_config(&config).is_err());
     }
 
@@ -2445,7 +2872,7 @@ mod tests {
     #[test]
     fn validate_config_accepts_large_batch_size() {
         let mut config = sample_config(160);
-        config.batch_size = 250_000;
+        config.batch_size = NonZeroUsize::new(250_000).unwrap();
         assert!(validate_config(&config).is_ok());
     }
 
@@ -2464,5 +2891,77 @@ mod tests {
         assert!(validate_config(&config).is_err());
         config.namespace = Some(42);
         assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn range_many_lookup_checks_hits_and_misses() {
+        let key = Key::from_static(b"a");
+        let record = Record {
+            key: key.clone(),
+            value: b"value".to_vec(),
+        };
+        let hit = (key.clone(), Some(&record));
+        let miss = (Key::from_static(b"b"), None);
+        let rows = [(key.clone(), Value::from_static(b"value"))];
+        assert!(check_range_many_lookup(&hit, &rows).is_ok());
+        assert!(check_range_many_lookup(&miss, &[]).is_ok());
+        assert!(check_range_many_lookup(&hit, &[]).is_err());
+        assert!(check_range_many_lookup(&miss, &rows).is_err());
+        assert!(check_range_many_lookup(&hit, &[(key, Value::from_static(b"other"))]).is_err());
+        assert!(check_range_many_lookup(&hit, &[(miss.0, Value::from_static(b"value"))]).is_err());
+    }
+
+    #[test]
+    fn reduce_many_sample_windows_require_exact_counts_only_for_single_keys() {
+        let mut plan = RangePlan {
+            start_idx: 3,
+            end_idx: 3,
+            page_size: 1,
+        };
+        let mut range = ReduceManyRange {
+            start: Key::from_static(b"a"),
+            end: Key::from_static(b"a"),
+            params_index: 0,
+        };
+        let count = |n| [Some(KvReducedValue::UInt64(n))];
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &count(1)).is_ok());
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &count(2)).is_err());
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &[None]).is_err());
+        range.end = Key::from_static(b"b");
+        plan.end_idx += 1;
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &count(1)).is_err());
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &count(2)).is_ok());
+        assert!(check_reduce_many_count(&range, plan.expected_count(), &count(5)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn many_frame_wait_distinguishes_a_stall_from_the_phase_deadline() {
+        let client =
+            build_client(&ClientConfig::new("http://localhost:8080", NonZeroUsize::MIN).unwrap())
+                .unwrap();
+        let mut ctx = ValidationCtx::new(
+            &client,
+            "test",
+            1,
+            test_timings(Duration::from_secs(20), Duration::from_millis(5)),
+        );
+        assert!(matches!(
+            within_page::<()>(&ctx, std::future::pending()).await,
+            Err(RangeScanError::Transient(_))
+        ));
+        // A later frame has less phase budget available than its individual timeout.
+        ctx.deadline = Instant::now() + Duration::from_millis(5);
+        ctx.page_timeout = Duration::from_secs(10);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            within_page::<()>(&ctx, std::future::pending()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(RangeScanError::Permanent(_))));
+        assert!(matches!(
+            within_page(&ctx, async { Ok(()) }).await,
+            Err(RangeScanError::Permanent(_))
+        ));
     }
 }

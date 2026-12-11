@@ -2,7 +2,7 @@
 
 use super::{connect_error_to_qmdb, proof_digest_cap};
 use crate::{
-    proof::VerifiedCurrentRange,
+    proof::VerifiedCurrentOperationRange,
     request::OperationWindow,
     service::proto::qmdb::v1::{
         CurrentOperationRangeProof as ProtoCurrentOperationRangeProof,
@@ -26,7 +26,7 @@ use std::{fmt::Display, marker::PhantomData, sync::Arc};
 pub struct CurrentOperationClient<T, F, H, Op: Read, const N: usize> {
     rpc: CurrentOperationServiceClient<T>,
     op_cfg: Arc<Op::Cfg>,
-    _marker: PhantomData<(F, H, Op)>,
+    _marker: PhantomData<(F, H)>,
 }
 
 impl<T, F, H, Op, const N: usize> Clone for CurrentOperationClient<T, F, H, Op, N>
@@ -49,10 +49,15 @@ where
     H: Hasher,
     Op: Encode + Read,
 {
+    /// Client for the endpoint at `base` over plaintext HTTP.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `base` is not a valid URI.
     pub fn plaintext(base: &str, op_cfg: Op::Cfg) -> Self {
         Self::new(
             PreferZstdHttpClient::plaintext(),
-            ClientConfig::new(base.parse().expect("qmdb uri")),
+            super::super::plaintext_client_config(base),
             op_cfg,
         )
     }
@@ -67,6 +72,7 @@ where
     Op: Encode + Read,
 {
     pub fn new(transport: T, config: ClientConfig, op_cfg: Op::Cfg) -> Self {
+        let config = super::super::with_default_response_limits(config);
         Self::from_service_client(
             CurrentOperationServiceClient::new(transport, config),
             op_cfg,
@@ -81,11 +87,11 @@ where
         }
     }
 
-    pub async fn get_current_operation_range(
+    pub async fn current_operation_range(
         &self,
         request: GetCurrentOperationRangeRequest,
         expected_root: &H::Digest,
-    ) -> Result<VerifiedCurrentRange<H::Digest, Op, N, F>, QmdbError> {
+    ) -> Result<VerifiedCurrentOperationRange<H::Digest, Op, N, F>, QmdbError> {
         let tip = Location::<F>::new(request.tip);
         let window =
             OperationWindow::new(request.tip, request.start_location, request.max_locations)?;
@@ -107,7 +113,7 @@ where
             expected_root,
             window,
         )?;
-        Ok(VerifiedCurrentRange {
+        Ok(VerifiedCurrentOperationRange {
             tip,
             root,
             start_location: Location::<F>::new(proof.start_location),
@@ -174,7 +180,7 @@ where
         .collect::<Result<Vec<_>, QmdbError>>()?;
     if !proof.verify::<H, _, N>(start, &decoded_operations, &chunks, root) {
         return Err(QmdbError::ProofVerification {
-            kind: crate::ProofKind::CurrentRange,
+            kind: crate::ProofKind::CurrentOperationRange,
         });
     }
     Ok((*root, decoded_operations, chunks))

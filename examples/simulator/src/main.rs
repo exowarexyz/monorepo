@@ -3,7 +3,7 @@
 use clap::{Arg, ArgAction, Command};
 use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use exoware_simulator::{rocks::WRITER_THREAD_PREFIX, server};
-use std::{path::PathBuf, time::Duration};
+use std::{num::NonZeroU32, path::PathBuf, time::Duration};
 use tracing::error;
 
 // Pin a 2 GiB arena that mimalloc never purges, and purge other freed memory
@@ -69,7 +69,7 @@ async fn main() -> std::process::ExitCode {
                                 .long(MAX_OPEN_FILES_FLAG)
                                 .help("Table files RocksDB keeps open. The process open-file limit must exceed it.")
                                 .default_value(server::DEFAULT_MAX_OPEN_FILES.to_string().leak() as &str)
-                                .value_parser(clap::value_parser!(i32).range(1..))
+                                .value_parser(clap::value_parser!(u32).range(1..=i64::from(i32::MAX)))
                                 .action(ArgAction::Set),
                         ),
                 ),
@@ -106,8 +106,10 @@ async fn main() -> std::process::ExitCode {
             Some((server::RUN_CMD, m)) => {
                 let directory = m.get_one::<PathBuf>(DIRECTORY_FLAG).unwrap();
                 let port = m.get_one::<u16>(PORT_FLAG).unwrap();
-                let max_open_files = m.get_one::<i32>(MAX_OPEN_FILES_FLAG).unwrap();
-                match server::run(directory, *port, *max_open_files).await {
+                let max_open_files = m.get_one::<u32>(MAX_OPEN_FILES_FLAG).unwrap();
+                let max_open_files =
+                    NonZeroU32::new(*max_open_files).expect("the flag must be at least 1");
+                match server::run(directory, *port, max_open_files).await {
                     Ok(()) => return std::process::ExitCode::SUCCESS,
                     Err(e) => {
                         error!(error = ?e, "server failed");

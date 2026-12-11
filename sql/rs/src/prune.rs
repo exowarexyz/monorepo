@@ -1,4 +1,5 @@
-use crate::{types::ColumnKind, KvSchema};
+use crate::KvSchema;
+use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use exoware_sdk::{
     kv_codec::Utf8,
     prune_policy::{
@@ -6,6 +7,7 @@ use exoware_sdk::{
     },
     selector::Selector,
 };
+use std::num::NonZeroUsize;
 
 const VERSION_WIDTH_BYTES: usize = 8;
 const ORDERED_UTF8_REGEX: &str = r"(?:\x01[\x00-\x02]|[^\x00\x01\xFF])*\x00";
@@ -18,34 +20,43 @@ impl KvSchema {
     /// the policy through the same [`exoware_sdk::PrefixedStoreClient`] used to
     /// create this schema.
     ///
-    /// Store pruning does not cascade to secondary indexes. Disable this
-    /// primary-row retention policy before adding indexes to the table.
+    /// A Prune request replaces the stored policies as a whole, so send the
+    /// policies of all tables in one request. A stored policy also covers
+    /// versions written later. Pruning is best effort, so old versions can stay
+    /// readable for a while after the request.
+    ///
+    /// Store pruning does not cascade to secondary indexes, so end this policy
+    /// before adding an index to the table. Versions can still disappear for a
+    /// while after a request replaces the policy, so an index added right away
+    /// can hold entries for versions that are gone.
+    ///
+    /// To end the policy, send a request that leaves it out. A request needs at
+    /// least one policy, so if no other policy should stay stored, send one
+    /// with the same scope and
+    /// `RetainPolicy::GreaterThanOrEqual { threshold: 0 }` to keep every
+    /// version.
     pub fn keep_latest_versions_policy(
         &self,
         table_name: &str,
-        count: usize,
-    ) -> Result<PrunePolicy, String> {
+        count: NonZeroUsize,
+    ) -> DataFusionResult<PrunePolicy> {
         let table = self
             .tables()
             .iter()
             .find(|(name, _)| name == table_name)
             .map(|(_, table)| table)
-            .ok_or_else(|| format!("unknown table '{table_name}' for version retention"))?;
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "unknown table '{table_name}' for version retention"
+                ))
+            })?;
         if !table.index_specs.is_empty() {
-            return Err(format!(
+            return Err(DataFusionError::Plan(format!(
                 "version retention requires an unindexed table; '{table_name}' has secondary indexes"
-            ));
+            )));
         }
         let model = &table.model;
-        let [entity, ColumnKind::UInt64] = model.primary_key_kinds.as_slice() else {
-            return Err(format!(
-                "table '{table_name}' requires an (entity, UInt64 version) primary key for version retention"
-            ));
-        };
-        if model.primary_key_indices[0] == model.primary_key_indices[1] {
-            return Err("entity and version must be distinct primary key columns".to_string());
-        }
-        let entity_regex = match entity.fixed_key_width() {
+        let entity_regex = match model.versioned_entity_kind(table_name)?.fixed_key_width() {
             Some(width) => format!(".{{{width}}}"),
             None => ORDERED_UTF8_REGEX.to_string(),
         };
@@ -68,14 +79,14 @@ impl KvSchema {
             },
             retain: RetainPolicy::KeepLatest { count },
         };
-        validate_policy(&policy).map_err(|e| e.to_string())?;
+        validate_policy(&policy).map_err(|e| DataFusionError::Plan(e.to_string()))?;
         Ok(policy)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ORDERED_UTF8_REGEX;
+    use super::{DataFusionError, DataFusionResult, ORDERED_UTF8_REGEX};
     use crate::{
         codec::{decode_variable_text, encode_primary_key, encode_string_variable, family_byte},
         types::{KvTableConfig, TableColumnConfig, TableModel, PRIMARY_FAMILY_DISCRIMINATOR},
@@ -86,9 +97,9 @@ mod tests {
         kv_codec::Utf8,
         prune_policy::{validate_policy, OrderEncoding, RetainPolicy},
         selector::compile_payload_regex,
-        StoreClient, StoreKeyPrefix,
+        StoreClient,
     };
-    use std::collections::HashSet;
+    use std::{collections::HashSet, num::NonZeroUsize};
 
     fn keys_scope(policy: &super::PrunePolicy) -> &super::KeysScope {
         &policy.scope
@@ -109,8 +120,8 @@ mod tests {
     }
 
     fn versioned_schema(entity_type: DataType) -> KvSchema {
-        let client = StoreClient::new("http://localhost:8080").prefixed(StoreKeyPrefix::identity());
-        let mut schema = KvSchema::new(client);
+        let store = StoreClient::new("http://localhost:8080").unprefixed();
+        let mut schema = KvSchema::new(store);
         for i in 0..3 {
             schema = schema
                 .table(
@@ -122,7 +133,7 @@ mod tests {
                 .expect("preceding table");
         }
         schema
-            .table_versioned(
+            .versioned_table(
                 "documents",
                 vec![
                     TableColumnConfig::new("entity", entity_type, false),
@@ -135,13 +146,13 @@ mod tests {
             .expect("versioned table")
     }
 
-    fn policy(entity_type: DataType, count: usize) -> Result<super::PrunePolicy, String> {
-        versioned_schema(entity_type).keep_latest_versions_policy("documents", count)
+    fn policy(entity_type: DataType) -> DataFusionResult<super::PrunePolicy> {
+        versioned_schema(entity_type).keep_latest_versions_policy("documents", NonZeroUsize::MIN)
     }
 
     #[test]
     fn keep_latest_versions_builds_expected_policy_for_fixed_width_entity() {
-        let policy = policy(DataType::FixedSizeBinary(32), 1).expect("policy");
+        let policy = policy(DataType::FixedSizeBinary(32)).expect("policy");
         let scope = keys_scope(&policy);
         assert_eq!(
             &scope.selector.prefix[..],
@@ -160,29 +171,31 @@ mod tests {
             scope.order_by.as_ref().expect("order_by").encoding,
             OrderEncoding::U64Be
         );
-        assert_eq!(policy.retain, RetainPolicy::KeepLatest { count: 1 });
+        assert_eq!(
+            policy.retain,
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN
+            }
+        );
         validate_policy(&policy).expect("policy should validate");
-    }
-
-    #[test]
-    fn keep_latest_versions_rejects_zero_count() {
-        let err = policy(DataType::FixedSizeBinary(32), 0).expect_err("zero count should fail");
-        assert!(err.contains("count must be > 0"));
     }
 
     #[test]
     fn keep_latest_versions_rejects_unknown_table() {
         let err = versioned_schema(DataType::Utf8)
-            .keep_latest_versions_policy("missing", 1)
+            .keep_latest_versions_policy("missing", NonZeroUsize::MIN)
             .expect_err("unknown table should fail");
-        assert!(err.contains("unknown table 'missing'"));
+        assert!(
+            matches!(&err, DataFusionError::Plan(msg) if msg.contains("unknown table 'missing'")),
+            "{err}"
+        );
     }
 
     #[test]
     fn keep_latest_versions_rejects_indexed_tables() {
-        let client = StoreClient::new("http://localhost:8080").prefixed(StoreKeyPrefix::identity());
-        let schema = KvSchema::new(client)
-            .table_versioned(
+        let store = StoreClient::new("http://localhost:8080").unprefixed();
+        let schema = KvSchema::new(store)
+            .versioned_table(
                 "documents",
                 vec![
                     TableColumnConfig::new("entity", DataType::Utf8, false),
@@ -198,9 +211,16 @@ mod tests {
             )
             .expect("indexed table");
         let err = schema
-            .keep_latest_versions_policy("documents", 1)
+            .keep_latest_versions_policy("documents", NonZeroUsize::MIN)
             .expect_err("primary-only pruning would leave secondary entries");
-        assert!(err.contains("'documents' has secondary indexes"));
+        assert!(
+            matches!(
+                &err,
+                DataFusionError::Plan(msg)
+                    if msg.contains("'documents' has secondary indexes")
+            ),
+            "{err}"
+        );
     }
 
     #[test]
@@ -211,9 +231,8 @@ mod tests {
             vec!["version", "entity"],
             vec!["version", "version"],
         ] {
-            let client =
-                StoreClient::new("http://localhost:8080").prefixed(StoreKeyPrefix::identity());
-            let schema = KvSchema::new(client)
+            let store = StoreClient::new("http://localhost:8080").unprefixed();
+            let schema = KvSchema::new(store)
                 .table(
                     "documents",
                     vec![
@@ -226,7 +245,10 @@ mod tests {
                 )
                 .expect("valid table");
             assert!(
-                schema.keep_latest_versions_policy("documents", 1).is_err(),
+                matches!(
+                    schema.keep_latest_versions_policy("documents", NonZeroUsize::MIN),
+                    Err(DataFusionError::Plan(_))
+                ),
                 "unsupported primary key {primary_key:?}"
             );
         }
@@ -237,7 +259,7 @@ mod tests {
         let schema = versioned_schema(DataType::Utf8);
         assert_eq!(schema.table_count(), 4);
         let policy = schema
-            .keep_latest_versions_policy("documents", 1)
+            .keep_latest_versions_policy("documents", NonZeroUsize::MIN)
             .expect("original table policy");
         assert_eq!(policy.scope.selector.prefix.as_ref(), &[family_byte(3, 0)]);
         let err = schema
@@ -249,12 +271,14 @@ mod tests {
             )
             .err()
             .expect("duplicate table name should fail");
-        assert_eq!(err, "duplicate table name 'documents'");
+        assert!(
+            matches!(err, DataFusionError::Plan(msg) if msg == "duplicate table name 'documents'")
+        );
     }
 
     #[test]
     fn keep_latest_versions_utf8_builds_expected_policy() {
-        let policy = policy(DataType::Utf8, 1).expect("policy");
+        let policy = policy(DataType::Utf8).expect("policy");
         let scope = keys_scope(&policy);
         assert_eq!(
             &scope.selector.prefix[..],
@@ -273,7 +297,12 @@ mod tests {
             scope.order_by.as_ref().expect("order_by").encoding,
             OrderEncoding::U64Be
         );
-        assert_eq!(policy.retain, RetainPolicy::KeepLatest { count: 1 });
+        assert_eq!(
+            policy.retain,
+            RetainPolicy::KeepLatest {
+                count: NonZeroUsize::MIN
+            }
+        );
         validate_policy(&policy).expect("policy should validate");
     }
 
@@ -284,7 +313,7 @@ mod tests {
     // equal to the big-endian version.
     #[test]
     fn keep_latest_versions_utf8_matches_variable_length_entity_payloads() {
-        let policy = policy(DataType::Utf8, 1).expect("policy");
+        let policy = policy(DataType::Utf8).expect("policy");
         let scope = keys_scope(&policy);
         let regex = compile_payload_regex(&scope.selector.payload_regex).expect("regex");
         let model = entity_version_model(DataType::Utf8);
@@ -351,7 +380,7 @@ mod tests {
 
     #[test]
     fn keep_latest_versions_matches_fixed_width_entity_payloads() {
-        let policy = policy(DataType::UInt64, 1).expect("policy");
+        let policy = policy(DataType::UInt64).expect("policy");
         let scope = keys_scope(&policy);
         let regex = compile_payload_regex(&scope.selector.payload_regex).expect("regex");
         let model = entity_version_model(DataType::UInt64);
@@ -385,7 +414,7 @@ mod tests {
 
     #[test]
     fn keep_latest_versions_utf8_regex_rejects_malformed_payloads() {
-        let policy = policy(DataType::Utf8, 1).expect("policy");
+        let policy = policy(DataType::Utf8).expect("policy");
         let scope = keys_scope(&policy);
         let regex = compile_payload_regex(&scope.selector.payload_regex).expect("regex");
 

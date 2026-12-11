@@ -19,7 +19,9 @@ use commonware_storage::{
         verify::ProofExt as _,
     },
 };
-use commonware_utils::{bitmap::Readable as _, iter::zip_eq, sequence::FixedBytes, NZUsize, NZU16};
+use commonware_utils::{
+    bitmap::Readable as _, iter::zip_eq, sequence::FixedBytes, NZUsize, NZU16, NZU32,
+};
 use exoware_qmdb::{
     adapter::upload::{
         prepare_authenticated_range, prepare_publication, stage_authenticated_range,
@@ -33,9 +35,12 @@ use exoware_qmdb::{
             GetRangeRequest, GetRequest, SubscribeRequest,
         },
     },
-    MAX_OPERATION_SIZE,
 };
-use exoware_sdk::{proto::PreferZstdHttpClient, PrefixedStoreClient, StoreWriteBatch};
+use exoware_sdk::{
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    proto::PreferZstdHttpClient,
+    StoreWriteBatch,
+};
 use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 
 const N: usize = 32;
@@ -52,8 +57,12 @@ const KEY_BYTES: [&[u8]; 7] = [
     b"\xff\xff\xff",
 ];
 
-fn byte_cfg() -> <Vec<u8> as Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+fn key_byte_cfg() -> <Vec<u8> as Read>::Cfg {
+    ((0..=MAX_KEY_LEN).into(), ())
+}
+
+fn value_byte_cfg() -> <Vec<u8> as Read>::Cfg {
+    ((0..=MAX_VALUE_LEN).into(), ())
 }
 
 fn fixed_key(index: usize) -> FixedBytes<32> {
@@ -76,10 +85,10 @@ mod variable_variable_keys_variable_values {
         vec![index; usize::from(index) + 1]
     }
     pub fn key_cfg() -> <Key as Read>::Cfg {
-        byte_cfg()
+        key_byte_cfg()
     }
     pub fn value_cfg() -> <Value as Read>::Cfg {
-        byte_cfg()
+        value_byte_cfg()
     }
     pub fn op_cfg<F: Graftable>() -> <Operation<F, Key, Encoding> as Read>::Cfg {
         (key_cfg(), value_cfg())
@@ -102,7 +111,7 @@ mod variable_fixed_keys_variable_values {
     }
     pub const fn key_cfg() -> <Key as Read>::Cfg {}
     pub fn value_cfg() -> <Value as Read>::Cfg {
-        byte_cfg()
+        value_byte_cfg()
     }
     pub fn op_cfg<F: Graftable>() -> <Operation<F, Key, Encoding> as Read>::Cfg {
         (key_cfg(), value_cfg())
@@ -141,7 +150,7 @@ mod variable_variable_keys_fixed_values {
         FixedBytes::new([index; 32])
     }
     pub fn key_cfg() -> <Key as Read>::Cfg {
-        byte_cfg()
+        key_byte_cfg()
     }
     pub const fn value_cfg() -> <Value as Read>::Cfg {}
     pub fn op_cfg<F: Graftable>() -> <Operation<F, Key, Encoding> as Read>::Cfg {
@@ -240,7 +249,7 @@ async fn verify_snapshots<F, K, V, E>(
         .iter()
         .all(|snapshot| snapshot.publications.is_some() == is_current));
     let store = common::local_store_client().await;
-    let prefixed = PrefixedStoreClient::empty(store);
+    let prefixed = store.unprefixed();
     let native = Arc::new(
         exoware_qmdb::adapter::Ordered::<F, Sha256, K, V, N, E>::new(
             prefixed.clone(),
@@ -394,11 +403,14 @@ async fn verify_snapshots<F, K, V, E>(
             .await
             .expect("publish source boundary");
         assert_eq!(
-            native.ops_root_at(tip).await.expect("native ops root"),
+            native
+                .ops_root_at(tip, None)
+                .await
+                .expect("native ops root"),
             snapshot.ops_root
         );
         assert_eq!(
-            native.root_at(tip).await.expect("native root"),
+            native.root_at(tip, None).await.expect("native root"),
             snapshot.root
         );
 
@@ -587,7 +599,7 @@ async fn verify_snapshots<F, K, V, E>(
         }
         assert_ne!(snapshot.root, wrong_root);
         let queried = native
-            .query_many_at(&all_keys, tip)
+            .get_many_at(tip, &all_keys, None)
             .await
             .expect("native ordered lookup rows");
         for (key, row) in zip_eq(&all_keys, queried) {
@@ -640,25 +652,25 @@ async fn verify_snapshots<F, K, V, E>(
                 ..Default::default()
             };
             let proof = historical
-                .get_operation_range(request.clone(), &snapshot.root)
+                .operation_range(request.clone(), &snapshot.root)
                 .await
                 .expect("Connect historical range");
             assert_eq!(proof.root, snapshot.root);
             assert_eq!(proof.start_location, Location::new(start));
             assert_eq!(proof.operations, snapshot.operations[start as usize..]);
             assert!(historical
-                .get_operation_range(request, &wrong_root)
+                .operation_range(request, &wrong_root)
                 .await
                 .is_err());
-            let checkpoint = native
-                .operation_range_checkpoint(tip, Location::new(start), count as u32, None)
+            let native_proof = native
+                .operation_range_proof(tip, Location::new(start), NZU32!(count as u32), None)
                 .await
-                .expect("native checkpoint");
-            assert_eq!(checkpoint.ops_root, snapshot.ops_root);
-            assert_eq!(checkpoint.ops_root_witness.is_some(), is_current);
-            assert!(checkpoint.verify::<Sha256>());
+                .expect("native native_proof");
+            assert_eq!(native_proof.ops_root, snapshot.ops_root);
+            assert_eq!(native_proof.ops_root_witness.is_some(), is_current);
+            assert!(native_proof.verify::<Sha256>());
             assert_eq!(
-                checkpoint.encoded_operations,
+                native_proof.encoded_operations,
                 snapshot.operations[start as usize..]
                     .iter()
                     .map(|operation| operation.encode().to_vec())
@@ -668,7 +680,10 @@ async fn verify_snapshots<F, K, V, E>(
 
         if is_current {
             assert_eq!(
-                native.root_at(tip).await.expect("native current root"),
+                native
+                    .root_at(tip, None)
+                    .await
+                    .expect("native current root"),
                 snapshot.root
             );
             let request = GetCurrentOperationRangeRequest {
@@ -678,17 +693,17 @@ async fn verify_snapshots<F, K, V, E>(
                 ..Default::default()
             };
             let current = current_operations
-                .get_current_operation_range(request.clone(), &snapshot.root)
+                .current_operation_range(request.clone(), &snapshot.root)
                 .await
                 .expect("Connect current range");
             assert_eq!(current.operations, snapshot.operations);
             assert_eq!(current.root, snapshot.root);
             assert!(current_operations
-                .get_current_operation_range(request, &wrong_root)
+                .current_operation_range(request, &wrong_root)
                 .await
                 .is_err());
             let native_current = native
-                .current_operation_range(tip, Location::new(0), count as u32, None)
+                .current_operation_range(tip, Location::new(0), NZU32!(count as u32), None)
                 .await
                 .expect("native current range");
             assert_eq!(native_current.root, snapshot.root);
@@ -728,7 +743,8 @@ async fn verify_snapshots<F, K, V, E>(
                         assert_update(&one.operation, key, value);
                         assert!(lookup.get(tip, key, None, &wrong_root).await.is_err());
                     }
-                    (None, VerifiedKeyLookup::Miss { key: missed }) => {
+                    (None, VerifiedKeyLookup::Miss { root, key: missed }) => {
+                        assert_eq!(root, snapshot.root);
                         assert_eq!(&missed, key);
                     }
                     _ => panic!("lookup disagrees with source state"),
@@ -741,13 +757,14 @@ async fn verify_snapshots<F, K, V, E>(
             let mut seen = Vec::new();
             loop {
                 let page = lookup
-                    .get_range(tip, cursor.clone(), None, 2, None, &snapshot.root)
+                    .get_range(tip, cursor.clone(), None, NZU32!(2), None, &snapshot.root)
                     .await
                     .expect("Connect ordered page");
                 assert!(lookup
-                    .get_range(tip, cursor.clone(), None, 2, None, &wrong_root)
+                    .get_range(tip, cursor.clone(), None, NZU32!(2), None, &wrong_root)
                     .await
                     .is_err());
+                assert_eq!(page.root, snapshot.root);
                 assert!(page.entries.len() <= 2);
                 for entry in page.entries {
                     let Operation::Update(update) = entry.operation else {
@@ -781,7 +798,7 @@ async fn verify_snapshots<F, K, V, E>(
                     tip,
                     all_keys[1].clone(),
                     Some(all_keys[5].clone()),
-                    20,
+                    NZU32!(20),
                     None,
                     &snapshot.root,
                 )
@@ -813,9 +830,18 @@ async fn verify_snapshots<F, K, V, E>(
                         assert_same_key_value(typed, direct)
                     }
                     (
-                        VerifiedKeyLookup::Miss { key: typed },
-                        VerifiedKeyLookup::Miss { key: direct },
-                    ) => assert_eq!(typed, direct),
+                        VerifiedKeyLookup::Miss {
+                            root: typed_root,
+                            key: typed,
+                        },
+                        VerifiedKeyLookup::Miss {
+                            root: direct_root,
+                            key: direct,
+                        },
+                    ) => {
+                        assert_eq!(typed_root, direct_root);
+                        assert_eq!(typed, direct);
+                    }
                     _ => panic!("typed and native lookups disagree"),
                 }
             }
@@ -833,7 +859,7 @@ async fn verify_snapshots<F, K, V, E>(
                     tip,
                     all_keys[1].clone(),
                     Some(all_keys[5].clone()),
-                    20,
+                    NZU32!(20),
                     None,
                     &snapshot.root,
                 )
@@ -844,18 +870,25 @@ async fn verify_snapshots<F, K, V, E>(
                     tip,
                     all_keys[1].clone(),
                     Some(all_keys[5].clone()),
-                    20,
+                    NZU32!(20),
                     None,
                 )
                 .await
                 .expect("native get_range");
+            assert_eq!(typed.root, direct.root);
             assert_eq!(typed.next_start_key, direct.next_start_key);
             assert_eq!(typed.entries.len(), direct.entries.len());
             for (typed, direct) in typed.entries.iter().zip(&direct.entries) {
                 assert_same_key_value(typed, direct);
             }
             let typed = lookup
-                .current_operation_range(tip, Location::new(0), count as u32, None, &snapshot.root)
+                .current_operation_range(
+                    tip,
+                    Location::new(0),
+                    NZU32!(count as u32),
+                    None,
+                    &snapshot.root,
+                )
                 .await
                 .expect("typed current range");
             assert_eq!(typed.tip, native_current.tip);
@@ -864,11 +897,17 @@ async fn verify_snapshots<F, K, V, E>(
             assert_eq!(typed.operations, native_current.operations);
             assert_eq!(typed.chunks, native_current.chunks);
             let typed_ops = lookup
-                .operation_range(tip, Location::new(0), count as u32, None, &snapshot.root)
+                .operation_range(
+                    tip,
+                    Location::new(0),
+                    NZU32!(count as u32),
+                    None,
+                    &snapshot.root,
+                )
                 .await
                 .expect("typed operation range");
             let native_ops = native
-                .operation_range(tip, Location::new(0), count as u32, None)
+                .operation_range(tip, Location::new(0), NZU32!(count as u32), None)
                 .await
                 .expect("native operation range");
             assert_eq!(typed_ops.tip, native_ops.tip);
@@ -877,9 +916,12 @@ async fn verify_snapshots<F, K, V, E>(
             assert_eq!(typed_ops.operations, native_ops.operations);
         } else {
             // Without current state the canonical root is the operations-log root
-            assert_eq!(native.root_at(tip).await.expect("root"), snapshot.ops_root);
+            assert_eq!(
+                native.root_at(tip, None).await.expect("root"),
+                snapshot.ops_root
+            );
             assert!(current_operations
-                .get_current_operation_range(
+                .current_operation_range(
                     GetCurrentOperationRangeRequest {
                         tip: *tip,
                         start_location: 0,

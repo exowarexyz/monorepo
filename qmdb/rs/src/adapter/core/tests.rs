@@ -1,14 +1,13 @@
 use super::*;
-use crate::{
-    adapter::{Immutable, Keyless, Ordered, Unordered},
-    MAX_OPERATION_SIZE,
-};
+use crate::adapter::{Immutable, Keyless, Ordered, Unordered};
 use commonware_cryptography::Sha256;
 use commonware_storage::merkle::mmr;
 use commonware_utils::sequence::FixedBytes;
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport};
 use exoware_sdk::{
-    proto::PreferZstdHttpClient, PrefixedStoreClient, RetryConfig, StoreClient, StoreWriteBatch,
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    proto::PreferZstdHttpClient,
+    RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -105,7 +104,7 @@ fn gated_session(
         .build()
         .unwrap();
     (
-        ReadSession::fixed(PrefixedStoreClient::empty(raw), None),
+        ReadSession::fixed(raw.unprefixed(), None),
         permits,
         starts,
         origin,
@@ -114,6 +113,75 @@ fn gated_session(
 
 fn assert_pending<T>(poll: std::task::Poll<T>) {
     assert!(poll.is_pending());
+}
+
+#[test]
+fn response_budget_enforces_limit_and_saturates() {
+    let budget = ResponseBudget::new(10);
+    budget.charge(4).unwrap();
+    budget.charge(6).unwrap();
+    let err = budget.charge(1).unwrap_err();
+    assert!(matches!(
+        err,
+        QmdbError::ResponseTooLarge { bytes: 11, max: 10 }
+    ));
+
+    let saturated = ResponseBudget::new(10);
+    saturated.charge(5).unwrap();
+    let err = saturated.charge(usize::MAX).unwrap_err();
+    assert!(matches!(
+        err,
+        QmdbError::ResponseTooLarge {
+            bytes: usize::MAX,
+            max: 10,
+        }
+    ));
+}
+
+#[tokio::test]
+async fn get_many_at_rejects_an_overlong_key_before_fetching_operations() {
+    let (_server, url) = exoware_simulator::open_temp().await.unwrap();
+    let raw = StoreClient::new(&url);
+    let store = raw.prefixed(StoreKeyPrefix::new("p").unwrap());
+    let tip = Location::<mmr::Family>::new(5);
+    let mut batch = StoreWriteBatch::new();
+    crate::adapter::upload::stage_watermark(&store, tip, &mut batch).unwrap();
+    // An update row whose operation row is missing.
+    batch
+        .push(
+            &store,
+            &encode_update_key(b"a", tip).unwrap(),
+            b"".as_slice(),
+        )
+        .unwrap();
+    batch.commit(&raw).await.unwrap();
+    let client: Unordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Unordered::new(
+        store,
+        (
+            ((0..=MAX_KEY_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
+        ),
+    );
+    // Alone, that key fails on its missing operation.
+    let err = client
+        .get_many_at(tip, &[b"a".to_vec()], None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, QmdbError::CorruptData(message) if message.contains("missing operation row"))
+    );
+
+    // The 243-byte key exceeds the key prefix limit only, and the 244-byte key the QMDB layout
+    // limit. Either fails the read before the earlier key's missing operation is found.
+    let keys = [b"a".to_vec(), vec![1; 243]];
+    let err = client.get_many_at(tip, &keys, None).await.unwrap_err();
+    assert!(matches!(err, QmdbError::Client(_)), "{err:?}");
+    let keys = [b"a".to_vec(), vec![1; 244]];
+    let err = client.get_many_at(tip, &keys, None).await.unwrap_err();
+    assert!(
+        matches!(err, QmdbError::SortableKeyTooLarge { .. }),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -130,7 +198,7 @@ async fn publication_cache_distinguishes_absent_from_zero_and_keeps_smaller_publ
         .retry_config(RetryConfig::disabled())
         .build()
         .unwrap();
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let session = ReadSession::fixed(store.clone(), None);
     let mut sequence = 0;
 
@@ -152,18 +220,23 @@ async fn publication_cache_distinguishes_absent_from_zero_and_keeps_smaller_publ
         let cache = PublicationCache::<mmr::Family>::default();
         for (requested, accepted) in [6, 0, 3, 5, 6].into_iter().zip(accepted) {
             calls.store(0, Ordering::SeqCst);
-            let watermark = Location::<mmr::Family>::new(requested);
-            let result = cache.require(&session, watermark).await;
+            let requested_tip = Location::<mmr::Family>::new(requested);
+            let result = cache.require(&session, requested_tip).await;
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(!accepted));
             if accepted {
                 let resolved = result.unwrap();
-                assert_eq!(resolved.location, watermark);
+                assert_eq!(resolved.tip, requested_tip);
                 assert_eq!(resolved.sequence_number, sequence);
+            } else if let Some(published) = published {
+                assert!(matches!(
+                    result,
+                    Err(QmdbError::WatermarkTooLow { tip, watermark })
+                        if tip == requested && watermark == published
+                ));
             } else {
                 assert!(matches!(
                     result,
-                    Err(QmdbError::WatermarkTooLow { requested: actual, available })
-                        if actual == requested && available == published.unwrap_or(0)
+                    Err(QmdbError::NoPublishedWatermark { tip }) if tip == requested
                 ));
             }
             assert_eq!(session.min_sequence_number(), None);
@@ -185,7 +258,7 @@ async fn publication_cache_coalesces_misses_and_refreshes_without_data_observati
         .retry_config(RetryConfig::disabled())
         .build()
         .unwrap();
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let cache = Arc::new(PublicationCache::<mmr::Family>::default());
     let first = Location::new(5);
     let second = Location::new(10);
@@ -204,7 +277,7 @@ async fn publication_cache_coalesces_misses_and_refreshes_without_data_observati
     });
     let mut observed_reads = 0;
     for (resolved, observed) in futures::future::join_all(readers).await {
-        assert_eq!(resolved.location, first);
+        assert_eq!(resolved.tip, first);
         assert_eq!(resolved.sequence_number, first_sequence);
         if let Some(sequence) = observed {
             assert_eq!(sequence, first_sequence);
@@ -233,7 +306,7 @@ async fn publication_cache_coalesces_misses_and_refreshes_without_data_observati
 
     let historical_session = ReadSession::fixed(store.clone(), None);
     let historical = cache.require(&historical_session, first).await.unwrap();
-    assert_eq!(historical.location, first);
+    assert_eq!(historical.tip, first);
     assert_eq!(historical.sequence_number, second_sequence);
     assert_eq!(historical_session.evaluated_sequence(), None);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -257,7 +330,7 @@ async fn publication_cache_coalesces_misses_and_refreshes_without_data_observati
     );
     let caller = ReadSession::fixed(store.clone(), Some(data_sequence));
     let resolved = cache.require(&caller, first).await.unwrap();
-    assert_eq!(resolved.location, first);
+    assert_eq!(resolved.tip, first);
     assert_eq!(resolved.sequence_number, second_sequence);
     assert_eq!(caller.evaluated_sequence(), None);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -307,7 +380,7 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
         .retry_config(RetryConfig::disabled())
         .build()
         .unwrap();
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let watermark = Location::<mmr::Family>::new(5);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&store, watermark, &mut batch).unwrap();
@@ -316,27 +389,27 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
     let ordered: Ordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Ordered::new(
         store.clone(),
         (
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_KEY_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         ),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
+        ((0..=MAX_KEY_LEN).into(), ()),
     );
     let unordered: Unordered<mmr::Family, Sha256, Vec<u8>, Vec<u8>, 32> = Unordered::new(
         store.clone(),
         (
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
-            ((0..=MAX_OPERATION_SIZE).into(), ()),
+            ((0..=MAX_KEY_LEN).into(), ()),
+            ((0..=MAX_VALUE_LEN).into(), ()),
         ),
     );
     let immutable: Immutable<mmr::Family, Sha256, FixedBytes<32>, Vec<u8>> =
-        Immutable::new(store.clone(), ((), ((0..=MAX_OPERATION_SIZE).into(), ())));
+        Immutable::new(store.clone(), ((), ((0..=MAX_VALUE_LEN).into(), ())));
     let keyless: Keyless<mmr::Family, Sha256, Vec<u8>> =
-        Keyless::new(store.clone(), ((0..=MAX_OPERATION_SIZE).into(), ()));
+        Keyless::new(store.clone(), ((0..=MAX_VALUE_LEN).into(), ()));
 
     macro_rules! warm_resolver {
         ($client:expr) => {{
-            let result = $client.resolve_watermark(watermark, None).await.unwrap();
-            assert_eq!(result.location, watermark);
+            let result = $client.resolve_tip(watermark, None).await.unwrap();
+            assert_eq!(result.tip, watermark);
             assert_eq!(result.sequence_number, publication_sequence);
         }};
     }
@@ -356,14 +429,14 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
     macro_rules! check_resolver {
         ($client:expr) => {{
             let result = $client
-                .resolve_watermark(watermark, Some(caller_floor))
+                .resolve_tip(watermark, Some(caller_floor))
                 .await
                 .unwrap();
-            assert_eq!(result.location, watermark);
+            assert_eq!(result.tip, watermark);
             assert_eq!(result.sequence_number, publication_sequence);
 
-            let cached = $client.resolve_watermark(watermark, None).await.unwrap();
-            assert_eq!(cached.location, watermark);
+            let cached = $client.resolve_tip(watermark, None).await.unwrap();
+            assert_eq!(cached.tip, watermark);
             assert_eq!(cached.sequence_number, publication_sequence);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         }};
@@ -378,7 +451,7 @@ async fn client_resolvers_keep_cached_publication_evidence_with_a_higher_caller_
 async fn publication_cache_hits_bypass_blocked_miss_and_refresh() {
     let (_server, url) = exoware_simulator::open_temp().await.unwrap();
     let raw = StoreClient::new(&url);
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let covered = Location::<mmr::Family>::new(5);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&store, covered, &mut batch).unwrap();
@@ -405,8 +478,8 @@ async fn publication_cache_hits_bypass_blocked_miss_and_refresh() {
     assert!(matches!(
         miss.await,
         Err(QmdbError::WatermarkTooLow {
-            requested: 10,
-            available: 5
+            tip: 10,
+            watermark: 5
         })
     ));
 
@@ -431,7 +504,7 @@ async fn publication_cache_hits_bypass_blocked_miss_and_refresh() {
 async fn publication_cache_cancelled_lookup_releases_gate_and_waiter_retries() {
     let (_server, url) = exoware_simulator::open_temp().await.unwrap();
     let raw = StoreClient::new(&url);
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let watermark = Location::<mmr::Family>::new(5);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&store, watermark, &mut batch).unwrap();
@@ -458,24 +531,24 @@ async fn publication_cache_cancelled_lookup_releases_gate_and_waiter_retries() {
 #[tokio::test]
 async fn publication_cache_failed_lookup_preserves_evidence_and_allows_retry() {
     let (_bad_server, bad_url) = exoware_simulator::open_temp().await.unwrap();
-    let bad_raw = StoreClient::new(&bad_url);
-    let bad_store = PrefixedStoreClient::empty(bad_raw.clone());
+    let bad_client = StoreClient::new(&bad_url);
+    let bad_store = bad_client.unprefixed();
     let covered = Location::<mmr::Family>::new(5);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&bad_store, covered, &mut batch).unwrap();
-    let covered_sequence = batch.commit(&bad_raw).await.unwrap();
+    let covered_sequence = batch.commit(&bad_client).await.unwrap();
     let corrupt = WATERMARK_PREFIX.encode(&[255]).unwrap();
     let mut batch = StoreWriteBatch::new();
     batch.push(&bad_store, &corrupt, b"".as_slice()).unwrap();
-    batch.commit(&bad_raw).await.unwrap();
+    batch.commit(&bad_client).await.unwrap();
 
     let (_good_server, good_url) = exoware_simulator::open_temp().await.unwrap();
-    let good_raw = StoreClient::new(&good_url);
-    let good_store = PrefixedStoreClient::empty(good_raw.clone());
+    let good_client = StoreClient::new(&good_url);
+    let good_store = good_client.unprefixed();
     let requested = Location::<mmr::Family>::new(10);
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&good_store, requested, &mut batch).unwrap();
-    let requested_sequence = batch.commit(&good_raw).await.unwrap();
+    let requested_sequence = batch.commit(&good_client).await.unwrap();
 
     let (session, permits, mut starts, origin) = gated_session(&bad_url);
     let cache = PublicationCache::<mmr::Family>::default();
@@ -519,12 +592,12 @@ async fn publication_lookups_respect_sdk_retry_budget() {
             })
             .retry_config(
                 RetryConfig::disabled()
-                    .with_max_attempts(attempts)
+                    .with_max_attempts(std::num::NonZeroUsize::new(attempts).unwrap())
                     .with_initial_backoff(std::time::Duration::ZERO),
             )
             .build()
             .unwrap();
-        let session = ReadSession::fixed(PrefixedStoreClient::empty(raw), Some(1));
+        let session = ReadSession::fixed(raw.unprefixed(), Some(1));
         let cache = PublicationCache::<mmr::Family>::default();
 
         let error = cache.refresh(&session).await.unwrap_err();
@@ -555,7 +628,7 @@ async fn publication_cache_observations_answer_requires_without_store_reads() {
             .require(&session, Location::new(watermark))
             .await
             .unwrap();
-        assert_eq!(published.location.as_u64(), watermark);
+        assert_eq!(published.tip.as_u64(), watermark);
         assert_eq!(published.sequence_number, sequence);
     }
     assert!(
@@ -568,7 +641,7 @@ async fn publication_cache_observations_answer_requires_without_store_reads() {
 async fn publication_cache_keeps_observations_made_during_a_lookup() {
     let (_server, url) = exoware_simulator::open_temp().await.unwrap();
     let raw = StoreClient::new(&url);
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&store, Location::<mmr::Family>::new(5), &mut batch)
         .unwrap();
@@ -599,7 +672,7 @@ async fn publication_cache_keeps_observations_made_during_a_lookup() {
     permits.add_permits(1);
     assert_eq!(refresh.await.unwrap(), Some(Location::new(12)));
     let published = cache.published().unwrap();
-    assert_eq!(published.location.as_u64(), 12);
+    assert_eq!(published.tip.as_u64(), 12);
     assert_eq!(published.sequence_number, 60);
     assert!(starts.try_recv().is_err(), "only one lookup ran");
 }
@@ -617,7 +690,7 @@ fn publication_cache_keeps_sequence_paired_with_greatest_watermark() {
     ] {
         cache.remember(location.map(Location::new), sequence);
         let known = cache.published().unwrap();
-        assert_eq!(known.location.as_u64(), expected_location);
+        assert_eq!(known.tip.as_u64(), expected_location);
         assert_eq!(known.sequence_number, expected_sequence);
     }
 }
@@ -634,7 +707,7 @@ async fn publication_cache_refresh_preserves_evidence_on_lagging_and_empty_repli
         (&empty_url, None, 4),
     ] {
         let raw = StoreClient::new(url);
-        let store = PrefixedStoreClient::empty(raw.clone());
+        let store = raw.unprefixed();
         let mut batch = StoreWriteBatch::new();
         if let Some(watermark) = watermark {
             crate::adapter::upload::stage_watermark(
@@ -668,7 +741,7 @@ async fn publication_cache_refresh_preserves_evidence_on_lagging_and_empty_repli
         .retry_config(RetryConfig::disabled())
         .build()
         .unwrap();
-    let session = ReadSession::fixed(PrefixedStoreClient::empty(raw), None);
+    let session = ReadSession::fixed(raw.unprefixed(), None);
     let cache = PublicationCache::<mmr::Family>::default();
     let watermark = Location::new(5);
     assert_eq!(cache.refresh(&session).await.unwrap(), Some(watermark));
@@ -689,15 +762,15 @@ async fn publication_cache_refresh_preserves_evidence_on_lagging_and_empty_repli
         assert!(matches!(
             cache.require(&session, Location::new(10)).await,
             Err(QmdbError::WatermarkTooLow {
-                requested: 10,
-                available: 5
+                tip: 10,
+                watermark: 5
             })
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     let raw = StoreClient::new(&new_url);
-    let store = PrefixedStoreClient::empty(raw.clone());
+    let store = raw.unprefixed();
     let mut batch = StoreWriteBatch::new();
     crate::adapter::upload::stage_watermark(&store, Location::<mmr::Family>::new(10), &mut batch)
         .unwrap();
@@ -713,4 +786,111 @@ async fn publication_cache_refresh_preserves_evidence_on_lagging_and_empty_repli
         next_sequence
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn validate_get_many_keys_rejects_empty_duplicate_and_overlong_keys() {
+    assert!(matches!(
+        validate_get_many_keys::<&[u8]>(&[]),
+        Err(QmdbError::EmptyProofRequest)
+    ));
+    let keys = [b"a".to_vec(), b"b".to_vec(), b"a".to_vec()];
+    assert!(matches!(
+        validate_get_many_keys(&keys),
+        Err(QmdbError::DuplicateRequestedKey { key }) if key == b"a"
+    ));
+
+    // The overlong key fails the whole request even though it is not first.
+    let keys = [b"a".to_vec(), vec![1; 244]];
+    assert!(matches!(
+        validate_get_many_keys(&keys),
+        Err(QmdbError::SortableKeyTooLarge { raw_len: 244, .. })
+    ));
+    validate_get_many_keys(&[b"a".to_vec(), vec![1; 243]]).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn try_join_bounded_keeps_order_and_bound() {
+    let input_count = 4 * PROOF_CONCURRENCY as u64;
+
+    // Later inputs finish first, no more than the bound run at once, and a future is
+    // built only when a slot opens.
+    let running = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let built = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let peak_built = Arc::new(AtomicUsize::new(0));
+    let outputs = try_join_bounded(0..input_count, |index| {
+        let live = built.fetch_add(1, Ordering::SeqCst) + 1 - finished.load(Ordering::SeqCst);
+        peak_built.fetch_max(live, Ordering::SeqCst);
+        let (running, peak, finished) = (running.clone(), peak.clone(), finished.clone());
+        async move {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(input_count - index)).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            finished.fetch_add(1, Ordering::SeqCst);
+            Ok(index)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(outputs, (0..input_count).collect::<Vec<_>>());
+    assert_eq!(peak.load(Ordering::SeqCst), PROOF_CONCURRENCY);
+    assert_eq!(peak_built.load(Ordering::SeqCst), PROOF_CONCURRENCY);
+}
+
+#[tokio::test(start_paused = true)]
+async fn try_join_bounded_refills_slots_while_the_first_input_is_pending() {
+    let input_count = 4 * PROOF_CONCURRENCY;
+    let completed = std::cell::Cell::new(0);
+    let outputs = try_join_bounded(0..input_count, async |index| {
+        if index == 0 {
+            // Paused time advances only after the other runnable inputs finish.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert_eq!(completed.get(), input_count - 1);
+        }
+        completed.set(completed.get() + 1);
+        Ok(index)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outputs, (0..input_count).collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn try_join_bounded_returns_the_first_error_and_drops_the_rest() {
+    /// Counts the input futures that have been built and not yet dropped.
+    struct Live(Arc<AtomicUsize>);
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    // Input 1 fails at once while every other input never finishes.
+    let built = AtomicUsize::new(0);
+    let live = Arc::new(AtomicUsize::new(0));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        try_join_bounded(0..4 * PROOF_CONCURRENCY, |index| {
+            built.fetch_add(1, Ordering::SeqCst);
+            live.fetch_add(1, Ordering::SeqCst);
+            let guard = Live(live.clone());
+            async move {
+                let _guard = guard;
+                if index == 1 {
+                    return Err(QmdbError::CorruptData("1".to_string()));
+                }
+                std::future::pending::<Result<usize, QmdbError>>().await
+            }
+        }),
+    )
+    .await
+    .expect("an error must not wait on other inputs");
+    assert!(matches!(result, Err(QmdbError::CorruptData(message)) if message == "1"));
+
+    // No input starts after the error, and the ones still running are dropped.
+    assert_eq!(built.load(Ordering::SeqCst), PROOF_CONCURRENCY);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
 }

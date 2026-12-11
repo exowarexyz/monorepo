@@ -21,6 +21,7 @@ use commonware_storage::{
     },
 };
 use connectrpc::client::{ClientConfig, ClientTransport};
+use exoware_sdk::proto::PreferZstdHttpClient;
 use http_body::Body;
 use std::{fmt::Display, marker::PhantomData, sync::Arc};
 
@@ -42,7 +43,7 @@ pub struct KeyRangeClient<
     update_cfg: Arc<<ordered::Update<K, E> as Read>::Cfg>,
     key_cfg: Arc<K::Cfg>,
     value_cfg: Arc<V::Cfg>,
-    _marker: PhantomData<(F, H, K, V, E)>,
+    _marker: PhantomData<H>,
 }
 
 impl<T, F, H, K, V, const N: usize, E> Clone for KeyRangeClient<T, F, H, K, V, N, E>
@@ -67,6 +68,39 @@ where
     }
 }
 
+impl<F, H, K, V, const N: usize, E> KeyRangeClient<PreferZstdHttpClient, F, H, K, V, N, E>
+where
+    F: Graftable,
+    H: Hasher,
+    K: QmdbKey,
+    V: commonware_codec::Codec + Clone,
+    E: ValueEncoding<Value = V>,
+    ordered::Operation<F, K, E>: Encode + Read,
+    ordered::Update<K, E>: Read,
+{
+    /// Client for the endpoint at `base` over plaintext HTTP.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `base` is not a valid URI.
+    pub fn plaintext(
+        base: &str,
+        op_cfg: <ordered::Operation<F, K, E> as Read>::Cfg,
+        update_cfg: <ordered::Update<K, E> as Read>::Cfg,
+        key_cfg: K::Cfg,
+        value_cfg: V::Cfg,
+    ) -> Self {
+        Self::new(
+            PreferZstdHttpClient::plaintext(),
+            super::super::plaintext_client_config(base),
+            op_cfg,
+            update_cfg,
+            key_cfg,
+            value_cfg,
+        )
+    }
+}
+
 impl<T, F, H, K, V, const N: usize, E> KeyRangeClient<T, F, H, K, V, N, E>
 where
     T: ClientTransport,
@@ -87,6 +121,7 @@ where
         key_cfg: K::Cfg,
         value_cfg: V::Cfg,
     ) -> Self {
+        let config = super::super::with_default_response_limits(config);
         Self::from_service_client(
             OrderedKeyRangeServiceClient::new(transport, config),
             op_cfg,
@@ -211,6 +246,7 @@ where
     .cloned();
 
     Ok(VerifiedKeyRange {
+        root: *root,
         entries,
         next_start_key,
     })

@@ -23,19 +23,17 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{NZUsize, NZU16, NZU64};
-use exoware_qmdb::{
-    adapter::upload::{
-        prepare_publication, stage_authenticated_range, stage_watermark, Publication,
-    },
-    MAX_OPERATION_SIZE,
+use exoware_qmdb::adapter::upload::{
+    prepare_publication, stage_authenticated_range, stage_watermark, Publication,
 };
 use exoware_sdk::{
-    transport::set_tcp_nodelay, PreferZstdLayer, PrefixedStoreClient, StoreClient, StoreKeyPrefix,
-    StoreWriteBatch,
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    transport::set_tcp_nodelay,
+    PreferZstdLayer, PrefixedStoreClient, StoreClient, StoreKeyPrefix, StoreWriteBatch,
 };
 use std::{
     net::{IpAddr, SocketAddr},
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     path::PathBuf,
 };
 use tower_http::cors::CorsLayer;
@@ -72,22 +70,29 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     Run {
+        /// Store base URL.
         #[arg(long)]
         store_url: String,
+        /// Prefix for this instance's keys in the Store.
         #[arg(long, default_value = "")]
         store_prefix: String,
-        #[arg(long, default_value = "0.0.0.0")]
+        /// Address to listen on. The default accepts only connections from this machine.
+        #[arg(long, default_value = "127.0.0.1")]
         host: IpAddr,
+        /// Port to listen on.
         #[arg(long, default_value_t = 8081)]
         port: u16,
     },
     Seed {
+        /// Store base URL.
         #[arg(long)]
         store_url: String,
+        /// Prefix for this instance's keys in the Store.
         #[arg(long, default_value = "")]
         store_prefix: String,
-        #[arg(long, default_value_t = 2)]
-        interval_secs: u64,
+        /// Seconds between uploaded batches.
+        #[arg(long, default_value = "2")]
+        interval_secs: NonZeroU32,
         /// Directory for the local ordered-QMDB state. Reuse it to resume the
         /// same Store prefix after a restart, and use a fresh one for a reset
         /// Store or a different `--store-prefix`.
@@ -121,14 +126,11 @@ async fn upload(
 }
 
 fn op_cfg() -> <Operation as commonware_codec::Read>::Cfg {
-    (
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-    )
+    (key_cfg(), ((0..=MAX_VALUE_LEN).into(), ()))
 }
 
 fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+    ((0..=MAX_KEY_LEN).into(), ())
 }
 
 async fn run(
@@ -163,7 +165,7 @@ async fn run(
 async fn seed(
     store_url: &str,
     store_prefix: String,
-    interval_secs: u64,
+    interval_secs: NonZeroU32,
     directory: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     info!(
@@ -243,7 +245,9 @@ async fn seed(
                 "local source opened"
             );
 
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(u64::from(
+                interval_secs.get(),
+            )));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             // Keep the signal listener registered while each batch is written and uploaded.
@@ -336,5 +340,25 @@ async fn main() -> std::process::ExitCode {
             eprintln!("qmdb failed: {err}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_host(host_args: &[&str]) -> IpAddr {
+        let args = ["qmdb", "run", "--store-url", "http://127.0.0.1:8080"];
+        let cli = Cli::try_parse_from(args.iter().chain(host_args)).unwrap();
+        let Command::Run { host, .. } = cli.command else {
+            panic!("the arguments must parse as the run command");
+        };
+        host
+    }
+
+    #[test]
+    fn run_listens_on_loopback_unless_a_host_is_given() {
+        assert_eq!(run_host(&[]), IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(run_host(&["--host", "0.0.0.0"]), IpAddr::from([0, 0, 0, 0]));
     }
 }

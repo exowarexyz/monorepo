@@ -28,15 +28,18 @@ use commonware_storage::{
     },
     translator::TwoCap,
 };
-use commonware_utils::{NZUsize, NZU16, NZU64};
+use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
 use exoware_qmdb::{
     adapter::upload::{
         prepare_publication, stage_authenticated_range, stage_watermark, Publication,
     },
-    proof::RawKeyLookupProof,
-    ProofKind, QmdbError, MAX_OPERATION_SIZE,
+    proof::KeyLookupProof,
+    ProofKind, QmdbError,
 };
-use exoware_sdk::{PrefixedStoreClient, StoreClient};
+use exoware_sdk::{
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    StoreClient,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
@@ -64,21 +67,18 @@ where
     F: Graftable,
     BatchOperation<F>: commonware_codec::Codec,
 {
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_publications(&upload_client, &source.publications)
         .await
         .expect("commit upload");
 }
 
 fn op_cfg<F: Family>() -> <BatchOperation<F> as commonware_codec::Read>::Cfg {
-    (
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-        ((0..=MAX_OPERATION_SIZE).into(), ()),
-    )
+    (key_cfg(), ((0..=MAX_VALUE_LEN).into(), ()))
 }
 
 fn key_cfg() -> <Vec<u8> as commonware_codec::Read>::Cfg {
-    ((0..=MAX_OPERATION_SIZE).into(), ())
+    ((0..=MAX_KEY_LEN).into(), ())
 }
 
 struct VariableSource<F: Graftable> {
@@ -324,7 +324,7 @@ async fn test_ordered_round_trip() {
     upload_source(&store_client, &source).await;
 
     let qmdb_client = VariableClient::<mmr::Family>::new(
-        PrefixedStoreClient::empty(store_client.clone()),
+        store_client.unprefixed(),
         op_cfg::<mmr::Family>(),
         key_cfg(),
     );
@@ -335,12 +335,13 @@ async fn test_ordered_round_trip() {
     assert_eq!(watermark, Some(source.latest_location));
 
     let queried = qmdb_client
-        .query_many_at(
-            &[b"alpha".as_slice(), b"beta".as_slice()],
+        .get_many_at(
             source.latest_location,
+            &[b"alpha".to_vec(), b"beta".to_vec()],
+            None,
         )
         .await
-        .expect("query_many_at");
+        .expect("get_many_at");
     assert_eq!(
         queried[0].as_ref().and_then(|v| v.value.clone()),
         source.values[b"alpha".as_slice()]
@@ -354,7 +355,7 @@ async fn test_ordered_round_trip() {
         .operation_range(
             source.latest_location,
             Location::<mmr::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -370,7 +371,7 @@ async fn test_ordered_mmb_round_trip() {
     upload_source(&store_client, &source).await;
 
     let qmdb_client = VariableClient::<mmb::Family>::new(
-        PrefixedStoreClient::empty(store_client.clone()),
+        store_client.unprefixed(),
         op_cfg::<mmb::Family>(),
         key_cfg(),
     );
@@ -384,7 +385,7 @@ async fn test_ordered_mmb_round_trip() {
         .operation_range(
             source.latest_location,
             Location::<mmb::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -395,7 +396,7 @@ async fn test_ordered_mmb_round_trip() {
         .current_operation_range(
             source.latest_location,
             Location::<mmb::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -434,14 +435,14 @@ async fn test_ordered_mmb_multi_peak_grafted_chunk_round_trip() {
         "test must cross a grafted chunk boundary"
     );
 
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_publications(&upload_client, &source.publications)
         .await
         .expect("commit upload");
 
     let qmdb_client: exoware_qmdb::adapter::Ordered<mmb::Family, Sha256, Vec<u8>, Vec<u8>, N> =
         exoware_qmdb::adapter::Ordered::new(
-            PrefixedStoreClient::empty(store_client.clone()),
+            store_client.unprefixed(),
             op_cfg::<mmb::Family>(),
             key_cfg(),
         );
@@ -449,7 +450,7 @@ async fn test_ordered_mmb_multi_peak_grafted_chunk_round_trip() {
         .current_operation_range(
             source.latest_location,
             Location::<mmb::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -552,7 +553,7 @@ async fn assert_incremental_seed_batches_keep_current_proofs_verifiable<F>(
         .expect("join");
 
     // Upload each publication in its own Store batch, in order.
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     for publication in &publications {
         common::commit_publications(&upload_client, std::slice::from_ref(publication))
             .await
@@ -560,11 +561,8 @@ async fn assert_incremental_seed_batches_keep_current_proofs_verifiable<F>(
     }
 
     // The last batch's first fresh key proves against the source root at the last tip.
-    let qmdb_client: VariableClient<F> = exoware_qmdb::adapter::Ordered::new(
-        PrefixedStoreClient::empty(store_client.clone()),
-        op_cfg::<F>(),
-        key_cfg(),
-    );
+    let qmdb_client: VariableClient<F> =
+        exoware_qmdb::adapter::Ordered::new(store_client.unprefixed(), op_cfg::<F>(), key_cfg());
     let key_proof = qmdb_client
         .get(latest_location, &latest_key, None)
         .await
@@ -605,7 +603,7 @@ async fn assert_incremental_seed_batches_keep_current_proofs_verifiable<F>(
             latest_location,
             b"k-00000000".to_vec(),
             Some(b"k-00000020".to_vec()),
-            10,
+            NZU32!(10),
             None,
         )
         .await
@@ -662,7 +660,7 @@ async fn test_ordered_mmb_persistent_interleaved_seed_batches_keep_current_proof
                     )
                     .await
                     .expect("init");
-                    let upload_client = PrefixedStoreClient::empty(store.clone());
+                    let upload_client = store.unprefixed();
                     let initial =
                         Publication::initial(&db).expect("initial publication must be readable");
                     common::commit_publications(&upload_client, &[initial])
@@ -708,20 +706,20 @@ async fn test_ordered_mmb_persistent_interleaved_seed_batches_keep_current_proof
     // At the last tip, the reader must return both source roots and a key proof against the current
     // root.
     let qmdb_client: VariableClient<mmb::Family> = exoware_qmdb::adapter::Ordered::new(
-        PrefixedStoreClient::empty(store_client.clone()),
+        store_client.unprefixed(),
         op_cfg::<mmb::Family>(),
         key_cfg(),
     );
     assert_eq!(
         qmdb_client
-            .root_at(latest_location)
+            .root_at(latest_location, None)
             .await
             .expect("current root"),
         expected_root
     );
     assert_eq!(
         qmdb_client
-            .ops_root_at(latest_location)
+            .ops_root_at(latest_location, None)
             .await
             .expect("ops root"),
         expected_ops_root
@@ -746,28 +744,34 @@ async fn test_ordered_fixed_round_trip() {
     let store_client = common::local_store_client().await;
     let source = build_fixed_source::<mmr::Family>().await;
 
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_publications(&upload_client, &source.publications)
         .await
         .expect("commit fixed upload");
 
-    let qmdb_client =
-        FixedClient::<mmr::Family>::new(PrefixedStoreClient::empty(store_client.clone()), (), ());
+    let qmdb_client = FixedClient::<mmr::Family>::new(store_client.unprefixed(), (), ());
     let watermark = qmdb_client
         .latest_published_watermark()
         .await
         .expect("watermark");
     assert_eq!(watermark, Some(source.latest_location));
 
-    let keys: Vec<Vec<u8>> = source.values.keys().cloned().collect();
+    let keys = source
+        .values
+        .keys()
+        .map(|key| {
+            commonware_codec::DecodeExt::decode(commonware_codec::Copying(key.as_slice()))
+                .expect("digest key")
+        })
+        .collect::<Vec<commonware_cryptography::sha256::Digest>>();
     let queried = qmdb_client
-        .query_many_at(&keys, source.latest_location)
+        .get_many_at(source.latest_location, &keys, None)
         .await
-        .expect("fixed query_many_at");
+        .expect("fixed get_many_at");
     for (key, value) in keys.iter().zip(queried.iter()) {
         assert_eq!(
             value.as_ref().and_then(|value| value.value),
-            source.values[key.as_slice()]
+            source.values[key.as_ref()]
         );
     }
 
@@ -775,7 +779,7 @@ async fn test_ordered_fixed_round_trip() {
         .operation_range(
             source.latest_location,
             Location::<mmr::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -786,7 +790,7 @@ async fn test_ordered_fixed_round_trip() {
         .current_operation_range(
             source.latest_location,
             Location::<mmr::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -816,12 +820,12 @@ async fn test_root_at_returns_current_root() {
     upload_source(&store_client, &source).await;
 
     let qmdb_client = VariableClient::<mmr::Family>::new(
-        PrefixedStoreClient::empty(store_client.clone()),
+        store_client.unprefixed(),
         op_cfg::<mmr::Family>(),
         key_cfg(),
     );
     let root = qmdb_client
-        .root_at(source.latest_location)
+        .root_at(source.latest_location, None)
         .await
         .expect("root_at");
     let publication = source
@@ -839,7 +843,7 @@ async fn test_current_operation_range_proof() {
     upload_source(&store_client, &source).await;
 
     let qmdb_client = VariableClient::<mmr::Family>::new(
-        PrefixedStoreClient::empty(store_client.clone()),
+        store_client.unprefixed(),
         op_cfg::<mmr::Family>(),
         key_cfg(),
     );
@@ -847,7 +851,7 @@ async fn test_current_operation_range_proof() {
         .current_operation_range(
             source.latest_location,
             Location::<mmr::Family>::new(0),
-            source.operations.len() as u32,
+            NZU32!(source.operations.len() as u32),
             None,
         )
         .await
@@ -863,7 +867,7 @@ async fn test_key_value_proof() {
     upload_source(&store_client, &source).await;
 
     let qmdb_client = VariableClient::<mmr::Family>::new(
-        PrefixedStoreClient::empty(store_client.clone()),
+        store_client.unprefixed(),
         op_cfg::<mmr::Family>(),
         key_cfg(),
     );
@@ -888,15 +892,12 @@ async fn assert_point_proof_reads_bounded_bitmap_chunks<F: Graftable>() {
     )
     .await;
     assert!(source.operations.len() / (N * 8) > 3);
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_publications(&upload_client, &source.publications)
         .await
         .unwrap();
-    let qmdb_client: VariableClient<F> = exoware_qmdb::adapter::Ordered::new(
-        PrefixedStoreClient::empty(store_client),
-        op_cfg::<F>(),
-        key_cfg(),
-    );
+    let qmdb_client: VariableClient<F> =
+        exoware_qmdb::adapter::Ordered::new(store_client.unprefixed(), op_cfg::<F>(), key_cfg());
     query.bitmap_chunks.lock().unwrap().clear();
     let proof = qmdb_client
         .get(source.latest_location, &b"k-00000007".to_vec(), None)
@@ -932,12 +933,12 @@ async fn test_ordered_mmr_exclusion_proof_reads_one_update_page() {
         write_count,
     )
     .await;
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     common::commit_publications(&upload_client, &source.publications)
         .await
         .unwrap();
     let qmdb_client: VariableClient<mmr::Family> = exoware_qmdb::adapter::Ordered::new(
-        PrefixedStoreClient::empty(store_client),
+        store_client.unprefixed(),
         op_cfg::<mmr::Family>(),
         key_cfg(),
     );
@@ -947,11 +948,11 @@ async fn test_ordered_mmr_exclusion_proof_reads_one_update_page() {
     let missing = b"k-00002040x".to_vec();
     query.reset_update_reads();
     let mut lookups = qmdb_client
-        .get_many_raw(source.latest_location, std::slice::from_ref(&missing), None)
+        .get_many_proofs(source.latest_location, std::slice::from_ref(&missing), None)
         .await
         .unwrap();
     let (scans, rows) = query.update_reads();
-    let Some(RawKeyLookupProof::Miss(proof)) = lookups.pop() else {
+    let Some(KeyLookupProof::Miss(proof)) = lookups.pop() else {
         panic!("missing key should be a miss");
     };
     assert_eq!(proof.root, source.root);
@@ -1072,7 +1073,7 @@ where
     // Upload all three publications without a watermark. The reader must report no watermark and
     // reject a root request at each batch tip.
     let store_client = common::local_store_client().await;
-    let upload_client = PrefixedStoreClient::empty(store_client.clone());
+    let upload_client = store_client.unprefixed();
     let qmdb_client: VariableClient<F> =
         exoware_qmdb::adapter::Ordered::new(upload_client.clone(), op_cfg::<F>(), key_cfg());
     let mut batch = StoreWriteBatch::new();
@@ -1099,8 +1100,8 @@ where
     );
     for (tip, _, _) in &expected {
         assert!(matches!(
-            qmdb_client.root_at(*tip).await,
-            Err(exoware_qmdb::QmdbError::WatermarkTooLow { requested, available: 0 })
+            qmdb_client.root_at(*tip, None).await,
+            Err(exoware_qmdb::QmdbError::NoPublishedWatermark { tip: requested })
                 if requested == tip.as_u64()
         ));
     }
@@ -1119,14 +1120,14 @@ where
         Some(latest)
     );
     assert_eq!(
-        qmdb_client.root_at(Location::new(0)).await.unwrap(),
+        qmdb_client.root_at(Location::new(0), None).await.unwrap(),
         initial_root
     );
 
     // Each batch tip serves its own root and its own value of `alpha`.
     for (tip, expected_root, expected_value) in expected {
         let root = qmdb_client
-            .root_at(tip)
+            .root_at(tip, None)
             .await
             .unwrap_or_else(|error| panic!("uploaded tip {tip} must have a current root: {error}"));
         assert_eq!(root, expected_root);
@@ -1174,16 +1175,13 @@ async fn test_ordered_current_proofs_store_calls() {
         300,
     )
     .await;
-    common::commit_publications(
-        &PrefixedStoreClient::empty(store_client.clone()),
-        &source.publications,
-    )
-    .await
-    .unwrap();
+    common::commit_publications(&store_client.unprefixed(), &source.publications)
+        .await
+        .unwrap();
     // A new client starts with an empty read cache
     let new_client = || async {
         let client: VariableClient<mmr::Family> = exoware_qmdb::adapter::Ordered::new(
-            PrefixedStoreClient::empty(store_client.clone()),
+            store_client.unprefixed(),
             op_cfg::<mmr::Family>(),
             key_cfg(),
         );
@@ -1196,59 +1194,130 @@ async fn test_ordered_current_proofs_store_calls() {
     let key = |index: usize| format!("k-{index:08}").into_bytes();
     let present = [key(7), key(150), key(290)];
     let missing = b"k-00000150x".to_vec();
-    let calls = |get, get_many, range| common::StoreCalls {
-        get,
+    let calls = |get_many, range, range_many| common::StoreCalls {
+        get: 0,
         get_many,
         range,
+        range_many,
     };
-    // The first proof loads the tip; later ones read only their own rows and nodes
+
+    // The first proof loads the tip and reads its tail chunks with one RangeMany. Later proofs read
+    // only their own rows and nodes.
     assert_eq!(
-        store_calls(&query, client.get_raw(tip, key(7), None)).await,
-        calls(0, 2, 3),
+        store_calls(&query, client.get_proof(tip, &key(7), None)).await,
+        calls(2, 2, 1),
     );
     assert_eq!(
-        store_calls(&query, client.get_raw(tip, key(7), None)).await,
-        calls(0, 1, 2),
+        store_calls(&query, client.get_proof(tip, &key(7), None)).await,
+        calls(1, 2, 0),
     );
+
+    // One RangeMany locates every key, and another reads the one grafted node these proofs need.
     assert_eq!(
-        store_calls(&query, client.get_many_raw(tip, &present, None)).await,
-        calls(0, 3, 6),
-    );
-    assert_eq!(
-        store_calls(
-            &query,
-            client.get_many_raw(tip, std::slice::from_ref(&missing), None),
-        )
-        .await,
-        calls(0, 1, 3),
-    );
-    assert_eq!(
-        store_calls(&query, client.get_range_raw(tip, key(10), None, 5, None)).await,
-        calls(0, 5, 6),
+        store_calls(&query, client.get_many_proofs(tip, &present, None)).await,
+        calls(3, 2, 2),
     );
     assert_eq!(
         store_calls(
             &query,
-            client.current_operation_range_raw(tip, tip - 4, 4, None),
+            client.get_many_proofs(tip, std::slice::from_ref(&missing), None),
         )
         .await,
-        calls(0, 1, 2),
+        calls(1, 2, 1),
+    );
+    assert_eq!(
+        store_calls(
+            &query,
+            client.get_range_proof(tip, key(10), None, NZU32!(5), None)
+        )
+        .await,
+        calls(5, 6, 0),
+    );
+    assert_eq!(
+        store_calls(
+            &query,
+            client.current_operation_range_proof(tip, tip - 4, NZU32!(4), None),
+        )
+        .await,
+        calls(1, 1, 1),
     );
 
     // Requests proving several keys load a cold tip once
     assert_eq!(
-        store_calls(&query, new_client().await.get_many_raw(tip, &present, None)).await,
-        calls(0, 4, 7),
+        store_calls(
+            &query,
+            new_client().await.get_many_proofs(tip, &present, None)
+        )
+        .await,
+        calls(4, 2, 3),
     );
     assert_eq!(
         store_calls(
             &query,
             new_client()
                 .await
-                .get_range_raw(tip, key(10), None, 5, None),
+                .get_range_proof(tip, key(10), None, NZU32!(5), None),
         )
         .await,
-        calls(0, 6, 7),
+        calls(6, 6, 1),
+    );
+    for server in servers {
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_ordered_range_proof_reads_its_chunks_in_one_request() {
+    let (query, store_client, servers) = common::counting_store().await;
+    let source = build_variable_source_with_write_count::<mmr::Family, N>(
+        "current_ordered_variable_range_chunks_source",
+        2048,
+    )
+    .await;
+    common::commit_publications(&store_client.unprefixed(), &source.publications)
+        .await
+        .unwrap();
+    let client: VariableClient<mmr::Family> = exoware_qmdb::adapter::Ordered::new(
+        store_client.unprefixed(),
+        op_cfg::<mmr::Family>(),
+        key_cfg(),
+    );
+    let tip = source.latest_location;
+
+    // Load the tip first, so the counted reads are the range proof's own.
+    let warm = client
+        .get_proof(tip, &b"k-00000007".to_vec(), None)
+        .await
+        .unwrap();
+    assert_eq!(warm.root, source.root);
+
+    // The range covers the whole log, so its proof needs no nodes. The chunks the tip did not
+    // cache share one RangeMany, beside the scan of the operations.
+    let chunk_bits = (N * 8) as u64;
+    let complete_chunks = (*tip + 1) / chunk_bits;
+    assert!(complete_chunks > 3);
+    query.bitmap_chunks.lock().unwrap().clear();
+    let calls = store_calls(
+        &query,
+        client.current_operation_range_proof(
+            tip,
+            Location::new(0),
+            std::num::NonZeroU32::MAX,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        calls,
+        common::StoreCalls {
+            range: 1,
+            range_many: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        *query.bitmap_chunks.lock().unwrap(),
+        (0..complete_chunks).collect()
     );
     for server in servers {
         server.abort();
@@ -1263,27 +1332,24 @@ async fn test_ordered_current_proof_reads_overlap() {
         300,
     )
     .await;
-    common::commit_publications(
-        &PrefixedStoreClient::empty(store_client.clone()),
-        &source.publications,
-    )
-    .await
-    .unwrap();
+    common::commit_publications(&store_client.unprefixed(), &source.publications)
+        .await
+        .unwrap();
     let client: VariableClient<mmr::Family> = exoware_qmdb::adapter::Ordered::new(
-        PrefixedStoreClient::empty(store_client),
+        store_client.unprefixed(),
         op_cfg::<mmr::Family>(),
         key_cfg(),
     );
     let tip = source.latest_location;
     let key = b"k-00000007".to_vec();
     // Load the tip first, so the gated reads are the proof's own
-    let warm = client.get_raw(tip, &key, None).await.unwrap();
+    let warm = client.get_proof(tip, &key, None).await.unwrap();
     assert_eq!(warm.root, source.root);
     let deadline = std::time::Duration::from_secs(10);
 
     // A key proof reads its operation row and nodes while reading its chunk
     query.require_overlap(exoware_qmdb::CHUNK_FAMILY);
-    let proof = tokio::time::timeout(deadline, client.get_raw(tip, &key, None))
+    let proof = tokio::time::timeout(deadline, client.get_proof(tip, &key, None))
         .await
         .expect("operation batch and chunk read must overlap")
         .unwrap();
@@ -1293,7 +1359,7 @@ async fn test_ordered_current_proof_reads_overlap() {
     query.require_overlap(common::OPERATION_FAMILY);
     let range = tokio::time::timeout(
         deadline,
-        client.current_operation_range_raw(tip, tip - 4, 4, None),
+        client.current_operation_range_proof(tip, tip - 4, NZU32!(4), None),
     )
     .await
     .expect("node batch and operation scan must overlap")

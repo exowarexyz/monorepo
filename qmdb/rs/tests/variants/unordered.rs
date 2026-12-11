@@ -13,7 +13,7 @@ use commonware_storage::{
         value::{FixedEncoding, ValueEncoding, VariableEncoding},
     },
 };
-use commonware_utils::{iter::zip_eq, NZUsize, NZU16};
+use commonware_utils::{iter::zip_eq, NZUsize, NZU16, NZU32};
 use exoware_qmdb::{
     adapter::upload::{
         prepare_authenticated_range, prepare_publication, stage_authenticated_range,
@@ -23,9 +23,11 @@ use exoware_qmdb::{
         client::rpc::{CurrentOperationClient, OperationLogClient},
         proto::qmdb::v1::{GetCurrentOperationRangeRequest, GetOperationRangeRequest},
     },
-    MAX_OPERATION_SIZE,
 };
-use exoware_sdk::{PrefixedStoreClient, StoreWriteBatch};
+use exoware_sdk::{
+    limits::{MAX_KEY_LEN, MAX_VALUE_LEN},
+    StoreWriteBatch,
+};
 use std::{fmt::Debug, num::NonZeroU64, sync::Arc};
 
 const N: usize = 32;
@@ -58,7 +60,7 @@ async fn check_mirror<F, K, V, E>(
     F::PendingChunk<Digest>: 'static,
 {
     let store = common::local_store_client().await;
-    let prefixed = PrefixedStoreClient::empty(store.clone());
+    let prefixed = store.unprefixed();
     let local = Arc::new(
         exoware_qmdb::adapter::Unordered::<F, Sha256, K, V, N, E>::new(
             prefixed.clone(),
@@ -165,11 +167,11 @@ async fn check_mirror<F, K, V, E>(
 
         let uploaded = snapshot.operations.len();
         assert_eq!(
-            local.ops_root_at(tip).await.expect("ops root"),
+            local.ops_root_at(tip, None).await.expect("ops root"),
             snapshot.ops_root
         );
         let found = local
-            .query_many_at(&keys, tip)
+            .get_many_at(tip, &keys, None)
             .await
             .expect("native lookup");
         for (found, expected) in zip_eq(&found, &snapshot.values) {
@@ -179,7 +181,7 @@ async fn check_mirror<F, K, V, E>(
             );
         }
         let native_range = local
-            .operation_range(tip, Location::new(0), uploaded as u32, None)
+            .operation_range(tip, Location::new(0), NZU32!(uploaded as u32), None)
             .await
             .expect("native historical proof");
         // Current RPCs authenticate historical ranges through the source's canonical root
@@ -189,9 +191,9 @@ async fn check_mirror<F, K, V, E>(
             .map_or(snapshot.ops_root, |publication| publication.root);
         assert_eq!(native_range.root, trusted_root);
         assert_eq!(native_range.operations, snapshot.operations);
-        assert_eq!(local.root_at(tip).await.expect("root"), trusted_root);
+        assert_eq!(local.root_at(tip, None).await.expect("root"), trusted_root);
         assert_eq!(
-            local.ops_root_at(tip).await.expect("ops root"),
+            local.ops_root_at(tip, None).await.expect("ops root"),
             snapshot.ops_root
         );
         let request = GetOperationRangeRequest {
@@ -201,7 +203,7 @@ async fn check_mirror<F, K, V, E>(
             ..Default::default()
         };
         let proof = remote
-            .get_operation_range(request.clone(), &trusted_root)
+            .operation_range(request.clone(), &trusted_root)
             .await
             .expect("remote historical proof");
         assert_eq!(proof.root, trusted_root);
@@ -217,7 +219,7 @@ async fn check_mirror<F, K, V, E>(
         .await;
         if uploaded >= 3 {
             let suffix = remote
-                .get_operation_range(
+                .operation_range(
                     GetOperationRangeRequest {
                         start_location: 1,
                         max_locations: 2,
@@ -230,7 +232,7 @@ async fn check_mirror<F, K, V, E>(
             assert_eq!(suffix.operations, snapshot.operations[1..3]);
         }
         assert!(remote
-            .get_operation_range(request.clone(), &wrong_root)
+            .operation_range(request.clone(), &wrong_root)
             .await
             .is_err());
 
@@ -275,14 +277,14 @@ async fn check_mirror<F, K, V, E>(
                 op_cfg.clone(),
             );
         assert!(bad_remote
-            .get_operation_range(request, &trusted_root)
+            .operation_range(request, &trusted_root)
             .await
             .is_err());
         bad_server.abort();
 
         if snapshot.publication.is_some() {
             assert_eq!(
-                local.root_at(tip).await.expect("current root"),
+                local.root_at(tip, None).await.expect("current root"),
                 trusted_root
             );
             let range_request = GetCurrentOperationRangeRequest {
@@ -292,19 +294,19 @@ async fn check_mirror<F, K, V, E>(
                 ..Default::default()
             };
             let proof = current
-                .get_current_operation_range(range_request.clone(), &trusted_root)
+                .current_operation_range(range_request.clone(), &trusted_root)
                 .await
                 .expect("current operation range");
             assert_eq!(proof.root, trusted_root);
             assert_eq!(proof.operations, snapshot.operations);
             assert!(current
-                .get_current_operation_range(range_request, &wrong_root)
+                .current_operation_range(range_request, &wrong_root)
                 .await
                 .is_err());
 
             // Reversed request order also checks omission of absent or deleted keys
             let results = lookup
-                .get_many(
+                .get_hits(
                     tip,
                     &keys.iter().rev().cloned().collect::<Vec<_>>(),
                     None,
@@ -342,13 +344,13 @@ async fn check_mirror<F, K, V, E>(
 
             // Store-direct reads and verified service reads agree through the same API
             let typed = lookup
-                .get_many(tip, &keys, None, &trusted_root)
+                .get_hits(tip, &keys, None, &trusted_root)
                 .await
-                .expect("typed get_many");
+                .expect("typed get_hits");
             let direct = local
-                .get_many(tip, &keys, None)
+                .get_hits(tip, &keys, None)
                 .await
-                .expect("native get_many");
+                .expect("native get_hits");
             assert_eq!(typed.len(), direct.len());
             for (typed, direct) in typed.iter().zip(&direct) {
                 assert_same_key_value(typed, direct);
@@ -366,14 +368,14 @@ async fn check_mirror<F, K, V, E>(
                 .current_operation_range(
                     tip,
                     Location::new(0),
-                    uploaded as u32,
+                    NZU32!(uploaded as u32),
                     None,
                     &trusted_root,
                 )
                 .await
                 .expect("typed current range");
             let direct = local
-                .current_operation_range(tip, Location::new(0), uploaded as u32, None)
+                .current_operation_range(tip, Location::new(0), NZU32!(uploaded as u32), None)
                 .await
                 .expect("native current range");
             assert_eq!(typed.tip, direct.tip);
@@ -391,7 +393,7 @@ async fn check_mirror<F, K, V, E>(
         .as_ref()
         .map_or(first.ops_root, |publication| publication.root);
     let proof = remote
-        .get_operation_range(
+        .operation_range(
             GetOperationRangeRequest {
                 tip: first.operations.len() as u64 - 1,
                 start_location: 0,
@@ -440,17 +442,20 @@ macro_rules! values {
 }
 
 macro_rules! codec_cfg {
-    (variable) => {
-        ((0..=MAX_OPERATION_SIZE).into(), ())
+    (key, variable) => {
+        ((0..=MAX_KEY_LEN).into(), ())
     };
-    (fixed) => {
+    (value, variable) => {
+        ((0..=MAX_VALUE_LEN).into(), ())
+    };
+    ($role:ident, fixed) => {
         ()
     };
 }
 
 macro_rules! op_cfg {
     (variable, $key:ident, $value:ident) => {
-        (codec_cfg!($key), codec_cfg!($value))
+        (codec_cfg!(key, $key), codec_cfg!(value, $value))
     };
     (fixed, fixed, fixed) => {
         ()
@@ -606,7 +611,7 @@ macro_rules! case {
                 snapshots,
                 keys,
                 op_cfg!($encoding, $key, $value),
-                codec_cfg!($key),
+                codec_cfg!(key, $key),
             )
             .await;
         }

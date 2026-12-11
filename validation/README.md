@@ -18,16 +18,26 @@ cargo run -p exoware-simulator --bin simulator -- server run --port 8080
 ```
 
 In another terminal, write a small fixture and check its visibility, point reads,
-missing keys, and sampled forward and reverse ranges:
+missing keys, and sampled forward and reverse ranges. The same command then
+repeats the point and missing-key lookups through RangeMany, and counts those
+keys and the sampled ranges through ReduceMany:
 
 ```bash
-cargo run -p exoware-validation -- validate --url http://localhost:8080 \
+cargo run -p exoware-validation -- validate --store-url http://localhost:8080 \
   --keys 100 --lookup-samples 25 --missing-samples 10 --range-samples 10
 ```
 
-All commands default to `http://localhost:8080`. Use `--url` to select another
+All commands default to `http://localhost:8080`. Use `--store-url` to select another
 deployment. Requests use zstd compression by default. Pass
 `--request-compression none` to disable it.
+
+Each wait on the store is bounded by `--request-timeout-ms`, which defaults to
+30 seconds, so a store that stops answering produces an error instead of a
+hang. A scan that keeps delivering rows can run longer. `load` retries a
+request that timed out, and `bench` counts it in `errors`. `validate` polls
+again until its visibility budget is spent. It does not cut short a request
+already in flight, so a phase can end after its budget by up to one request
+timeout for each batch still pending.
 
 ## Prepare and measure a workload
 
@@ -67,7 +77,8 @@ The commands use different success criteria:
 - `bench` exits nonzero on tool errors such as invalid configuration or a failed
   report write. Backend operation failures increment `errors`, and successful
   reads with absent values increment `read_misses`. Both can occur with a zero
-  exit status. Inspect them before accepting a result.
+  exit status. Inspect them before accepting a result. Progress logs report the
+  running `errors` count.
 
 [Benchmark reports](src/report.rs) contain the normalized configuration,
 seed, operation counters, and separate read/write/scan latency histograms.
@@ -92,7 +103,7 @@ cargo run --release -p exoware-validation -- bench \
   --manifest bench-report.json --output replay-report.json
 ```
 
-Replay uses the report's endpoint, namespace, compression, and workload settings.
+Replay uses the report's Store URL, namespace, compression, and workload settings.
 Workload flags cannot override a manifest. The CLI rejects incompatible key,
 value, or workload-generator versions. Keep generated reports with the binary
 revision used to produce them.

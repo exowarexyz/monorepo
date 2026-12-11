@@ -5,6 +5,12 @@ on:
     branches: ["main"]
   pull_request:
 
+# A new push to a pull request cancels the run for its older commit. Every other run gets its
+# own group, so runs on main are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -69,8 +75,6 @@ jobs:
     name: QMDB Web
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -112,8 +116,6 @@ jobs:
     name: Simplex Web
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -159,8 +161,6 @@ jobs:
     name: SQL Web
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      BUF_TOKEN: ${{ secrets.BUF_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

@@ -1,3 +1,12 @@
+//! SQL over an Exoware Store, built on DataFusion.
+//!
+//! Names starting with `Kv` belong to the Store-backed key-layout layer. [`KvSchema`]
+//! declares tables and maps rows and indexes to Store keys, and the `KvScanExec` and
+//! `KvAggregateExec` plan nodes read them. Names starting with `Sql` belong to the session
+//! and serving layer. [`SqlContext`] runs queries and [`SqlServer`] serves them over Connect.
+//! Within a table, [`TableColumnConfig`] declares a column and [`IndexSpec`] declares a
+//! secondary index.
+
 pub mod proto;
 mod prune;
 pub mod server;
@@ -7,6 +16,7 @@ mod builder;
 mod codec;
 mod diagnostics;
 mod filter;
+mod nesting;
 mod predicate;
 mod scan;
 mod schema;
@@ -16,13 +26,13 @@ mod writer;
 
 pub use aggregate::KvAggregateExtensionPlanner;
 pub use schema::KvSchema;
-pub use server::{sql_connect_stack, SqlConnect, SqlServer};
+pub use server::{sql_stack, SqlConnect, SqlServer};
 pub use session::{SqlContext, SqlContextBuilder};
 pub use types::{
-    default_orders_index_specs, CellValue, IndexBackfillEvent, IndexBackfillOptions,
-    IndexBackfillReport, IndexLayout, IndexSpec, TableColumnConfig,
+    CellValue, IndexBackfillEvent, IndexBackfillOptions, IndexBackfillReport, IndexLayout,
+    IndexSpec, TableColumnConfig,
 };
-pub use writer::{BatchReceipt, BatchWriter, PreparedBatch, TableWriter};
+pub use writer::{BatchWriter, PreparedUpload, UploadReceipt};
 
 #[cfg(test)]
 mod tests {
@@ -32,6 +42,7 @@ mod tests {
         aggregate::*, builder::*, codec::*, diagnostics::*, filter::*, predicate::*, scan::*,
         types::*, writer::*, *,
     };
+    use async_trait::async_trait;
     use axum::{
         serve::{Listener, ListenerExt},
         Router,
@@ -50,9 +61,18 @@ mod tests {
             datatypes::{i256, DataType, Field, TimeUnit},
             record_batch::RecordBatch,
         },
-        common::{config::ConfigOptions, ScalarValue},
+        common::{
+            config::ConfigOptions, internal_err, DataFusionError, Result as DataFusionResult,
+            ScalarValue,
+        },
         functions_aggregate::expr_fn::sum,
-        logical_expr::{col, expr::Case, in_list, Cast, Expr, Operator, TryCast},
+        logical_expr::{
+            async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl},
+            col,
+            expr::Case,
+            in_list, Cast, ColumnarValue, Expr, Operator, ScalarFunctionArgs, ScalarUDF,
+            ScalarUDFImpl, Signature, TryCast, Volatility,
+        },
         physical_expr::{expressions::Column, LexOrdering, PhysicalSortExpr},
         physical_optimizer::{
             limit_pushdown::LimitPushdown, pushdown_sort::PushdownSort, PhysicalOptimizerRule,
@@ -71,16 +91,18 @@ mod tests {
             PutRequest as ProtoPutRequest, PutResponse as ProtoPutResponse,
             Service as IngestService, ServiceServer as IngestServiceServer,
         },
-        parse_range_traversal_direction,
+        parse_range_mode,
         store::query::v1::{
             GetManyFrame as ProtoGetManyFrame, GetManyRequest as ProtoGetManyRequest,
             GetRequest as ProtoGetRequest, GetResponse as ProtoGetResponse,
-            RangeFrame as ProtoRangeFrame, RangeRequest as ProtoRangeRequest,
+            RangeFrame as ProtoRangeFrame, RangeManyFrame as ProtoRangeManyFrame,
+            RangeManyRequest as ProtoRangeManyRequest, RangeRequest as ProtoRangeRequest,
+            ReduceManyFrame as ProtoReduceManyFrame, ReduceManyRequest as ProtoReduceManyRequest,
             ReduceRequest as ProtoReduceRequest, ReduceResponse as ProtoReduceResponse,
             Service as QueryService, ServiceServer as QueryServiceServer,
         },
         transport::set_tcp_nodelay,
-        PrefixedStoreClient, RangeMode, RangeTraversalDirection, StoreBatchUpload, StoreClient,
+        RangeMode, StoreClient, StoreWriteBatchUpload,
     };
     use exoware_server::{
         Query, QueryExtra, QueryResult, QueryState, RangeScan, RangeScanBatch, RangeScanResult,
@@ -89,6 +111,7 @@ mod tests {
     use futures::{stream, TryStreamExt};
     use std::{
         collections::{BTreeMap, HashSet},
+        num::{NonZeroU8, NonZeroUsize},
         ops::Bound::{Included, Unbounded},
         sync::{
             atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
@@ -128,7 +151,7 @@ mod tests {
         fetch: Option<usize>,
     ) -> KvScanExec {
         let table = KvTable {
-            client: PrefixedStoreClient::empty(client),
+            store: client.unprefixed(),
             model,
             index_specs: Arc::new(Vec::new()),
         };
@@ -157,7 +180,7 @@ mod tests {
     }
 
     fn matches_secondary_index_key(table_prefix: u8, index_id: u8, key: &Key) -> bool {
-        secondary_index_prefix(table_prefix, index_id)
+        secondary_index_prefix(table_prefix, NonZeroU8::new(index_id).unwrap())
             .expect("secondary prefix")
             .matches(key)
     }
@@ -221,12 +244,78 @@ mod tests {
         (model, specs)
     }
 
+    /// Async identity function over Int64 that has no synchronous implementation.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct AsyncIdentity {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for AsyncIdentity {
+        fn name(&self) -> &str {
+            "async_identity"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> DataFusionResult<DataType> {
+            Ok(DataType::Int64)
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
+            internal_err!("async_identity only runs asynchronously")
+        }
+    }
+
+    #[async_trait]
+    impl AsyncScalarUDFImpl for AsyncIdentity {
+        async fn invoke_async_with_args(
+            &self,
+            args: ScalarFunctionArgs,
+        ) -> DataFusionResult<ColumnarValue> {
+            Ok(args.args[0].clone())
+        }
+    }
+
+    /// The scalar function `async_identity`, which only runs asynchronously.
+    pub(super) fn async_identity() -> ScalarUDF {
+        AsyncScalarUDF::new(Arc::new(AsyncIdentity {
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+        }))
+        .into_scalar_udf()
+    }
+
     pub(super) fn decode_reduce_request(body: &[u8]) -> exoware_sdk::query::ReduceRequest {
         let envelope = connectrpc::envelope::Envelope::decode(&mut bytes::BytesMut::from(body))
             .unwrap()
             .unwrap();
         assert!(!envelope.is_compressed());
         exoware_sdk::query::ReduceRequest::decode_from_slice(&envelope.data).unwrap()
+    }
+
+    /// One Reduce request per range of a ReduceMany request body, with that range's params,
+    /// so tests can check each range's reduction as they did when each was its own request.
+    pub(super) fn decode_reduce_many_request(
+        body: &[u8],
+    ) -> Vec<exoware_sdk::query::ReduceRequest> {
+        let envelope = connectrpc::envelope::Envelope::decode(&mut bytes::BytesMut::from(body))
+            .unwrap()
+            .unwrap();
+        assert!(!envelope.is_compressed());
+        let request =
+            exoware_sdk::query::ReduceManyRequest::decode_from_slice(&envelope.data).unwrap();
+        request
+            .ranges
+            .into_iter()
+            .map(|range| exoware_sdk::query::ReduceRequest {
+                start: range.start,
+                end: range.end,
+                params: Some(request.params[range.params_index as usize].clone()).into(),
+                min_sequence_number: request.min_sequence_number,
+                ..Default::default()
+            })
+            .collect()
     }
 
     #[derive(Clone)]
@@ -248,9 +337,13 @@ mod tests {
     }
 
     impl RangeScan for MockRangeScan {
-        async fn next_batch(&mut self, max_items: usize) -> Result<RangeScanBatch, String> {
+        async fn next_batch_bounded(
+            &mut self,
+            max_items: NonZeroUsize,
+            _target_bytes: usize,
+        ) -> Result<RangeScanBatch, String> {
             Ok(RangeScanBatch {
-                rows: self.rows.by_ref().take(max_items).collect(),
+                rows: self.rows.by_ref().take(max_items.get()).collect(),
                 extra: QueryExtra::new(),
             })
         }
@@ -258,6 +351,7 @@ mod tests {
 
     impl Query for MockState {
         type RangeScan = MockRangeScan;
+        type GetManyScan = exoware_server::VecGetManyScan;
 
         async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
             let values = self.kv.lock().unwrap();
@@ -272,19 +366,40 @@ mod tests {
         async fn get_many(
             &self,
             keys: Vec<Bytes>,
-        ) -> Result<QueryResult<Vec<(Bytes, Option<Bytes>)>>, String> {
+        ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
             let values = self.kv.lock().unwrap();
             let sequence_number = self.current_sequence();
-            Ok(QueryResult {
-                value: keys
-                    .into_iter()
-                    .map(|key| {
-                        let value = values.get(&key).cloned();
-                        (key, value)
-                    })
-                    .collect(),
+            let entries = keys
+                .into_iter()
+                .map(|key| {
+                    let value = values.get(&key).cloned();
+                    (key, value)
+                })
+                .collect();
+            Ok(exoware_server::GetManyScanResult {
+                scan: exoware_server::VecGetManyScan::new(entries, QueryExtra::new()),
                 sequence_number,
-                extra: QueryExtra::new(),
+            })
+        }
+
+        async fn range_scan_many(
+            &self,
+            ranges: Vec<exoware_server::ScanRange>,
+        ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+            // Test data only changes between queries, so each range's own scan reads the
+            // same state. ReduceMany reaches this through the server.
+            let sequence_number = self.current_sequence();
+            let mut scans = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                scans.push(
+                    self.range_scan(range.start, range.end, range.limit, range.forward)
+                        .await?
+                        .scan,
+                );
+            }
+            Ok(exoware_server::RangeScanManyResult {
+                scans,
+                sequence_number,
             })
         }
 
@@ -331,7 +446,7 @@ mod tests {
             results: results
                 .into_iter()
                 .map(|(key, value)| ProtoEntry {
-                    key: key.to_vec(),
+                    key,
                     value: value.into(),
                     ..Default::default()
                 })
@@ -394,6 +509,21 @@ mod tests {
                 state
                     .range_reduce_calls
                     .fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            // Count each range, as each was one Reduce request before ReduceMany.
+            Some("ReduceMany") => {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                state.range_reduce_calls.fetch_add(
+                    decode_reduce_many_request(&body).len(),
+                    AtomicOrdering::SeqCst,
+                );
+                return next
+                    .run(axum::extract::Request::from_parts(
+                        parts,
+                        axum::body::Body::from(body),
+                    ))
+                    .await;
             }
             _ => {}
         }
@@ -502,7 +632,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -513,7 +643,7 @@ mod tests {
                 vec![],
             )
             .expect("schema must build");
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("schema must register");
 
         // Complete primary-key points are read directly, so the plan reports the key
@@ -543,7 +673,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -557,7 +687,7 @@ mod tests {
                     .with_cover_columns(vec!["amount_cents".to_string()])],
             )
             .expect("schema");
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         let explain =
@@ -569,9 +699,277 @@ mod tests {
         assert!(explain.contains("full_scan_like=true"));
         assert_explain_includes_query_stats_surface(
             &explain,
-            QueryStatsExplainSurface::StreamedRangeDetail,
+            QueryStatsExplainSurface::StreamedRange,
         );
 
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn boolean_predicates_use_index_ranges_and_reduce() {
+        use datafusion::{arrow::array::BooleanArray, datasource::MemTable};
+
+        let state = MockState {
+            kv: Arc::new(Mutex::new(BTreeMap::new())),
+            range_calls: Arc::new(AtomicUsize::new(0)),
+            range_reduce_calls: Arc::new(AtomicUsize::new(0)),
+            sequence_number: Arc::new(AtomicU64::new(0)),
+        };
+        let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
+        let client = StoreClient::new(&base_url);
+        let mut schema = KvSchema::new(client.unprefixed());
+        for (name, nullable) in [("flags", false), ("nullable_flags", true)] {
+            schema = schema
+                .table(
+                    name,
+                    vec![
+                        TableColumnConfig::new("id", DataType::Int64, false),
+                        TableColumnConfig::new("b", DataType::Boolean, nullable),
+                    ],
+                    vec!["id".into()],
+                    if nullable {
+                        vec![]
+                    } else {
+                        vec![IndexSpec::new("b_idx", vec!["b".into()]).unwrap()]
+                    },
+                )
+                .unwrap();
+        }
+        let native = DataFusionSessionContext::new();
+
+        // Write the same rows to the Store and to in-memory tables that serve as the reference.
+        let mut writer = schema.batch_writer();
+        for (name, table) in schema.tables() {
+            let mut values = vec![Some(false), Some(true)];
+            if name == "nullable_flags" {
+                values.push(None);
+            }
+            for (id, value) in values.iter().enumerate() {
+                writer
+                    .insert(
+                        name,
+                        vec![
+                            CellValue::Int64(id as i64),
+                            value.map_or(CellValue::Null, CellValue::Boolean),
+                        ],
+                    )
+                    .unwrap();
+            }
+            let batch = RecordBatch::try_new(
+                table.model.schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..values.len() as i64)),
+                    Arc::new(BooleanArray::from(values)),
+                ],
+            )
+            .unwrap();
+            native
+                .register_table(
+                    name,
+                    Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap()),
+                )
+                .unwrap();
+        }
+        writer.flush().await.unwrap();
+        let ctx = SqlContext::new(client.unprefixed());
+        ctx.register_schema(schema).unwrap();
+
+        // Each Boolean predicate matches DataFusion, and on the indexed table it reads a
+        // constrained range of the index.
+        for table in ["flags", "nullable_flags"] {
+            for predicate in [
+                "b",
+                "b = true",
+                "NOT b",
+                "b = false",
+                "b IS TRUE",
+                "b IS FALSE",
+            ] {
+                let sql = format!("SELECT id FROM {table} WHERE {predicate} ORDER BY id");
+                let actual = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+                let expected = native.sql(&sql).await.unwrap().collect().await.unwrap();
+                assert_eq!(
+                    collect_i64_column(&actual, 0),
+                    collect_i64_column(&expected, 0)
+                );
+                if table == "flags" {
+                    let plan = physical_plan_text(&explain_plan_rows(&ctx, &sql).await);
+                    assert!(
+                        plan.contains("secondary_index(b_idx, lexicographic)"),
+                        "{plan}"
+                    );
+                    assert!(!plan.contains("predicate=<none>"), "{plan}");
+                    assert!(!plan.contains("full_scan_like=true"), "{plan}");
+                }
+            }
+
+            // A count under a Boolean predicate runs as a Reduce without reading rows.
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE b");
+            let plan = physical_plan_text(&explain_plan_rows(&ctx, &sql).await);
+            assert!(plan.contains("KvAggregateExec"), "{plan}");
+            state.range_calls.store(0, AtomicOrdering::SeqCst);
+            state.range_reduce_calls.store(0, AtomicOrdering::SeqCst);
+            let actual = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            assert_count_scalar(&actual[0], 0, 0, 1);
+            assert_eq!(state.range_calls.load(AtomicOrdering::SeqCst), 0);
+            assert!(state.range_reduce_calls.load(AtomicOrdering::SeqCst) > 0);
+        }
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn literal_predicates_skip_store_reads_for_contradictions() {
+        let state = MockState {
+            kv: Arc::new(Mutex::new(BTreeMap::new())),
+            range_calls: Arc::new(AtomicUsize::new(0)),
+            range_reduce_calls: Arc::new(AtomicUsize::new(0)),
+            sequence_number: Arc::new(AtomicU64::new(0)),
+        };
+        let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
+        let client = StoreClient::new(&base_url);
+        let schema = KvSchema::new(client.unprefixed())
+            .table(
+                "t",
+                vec![
+                    TableColumnConfig::new("id", DataType::Int64, false),
+                    TableColumnConfig::new("s", DataType::Utf8, false),
+                    TableColumnConfig::new("x", DataType::Int64, false),
+                ],
+                vec!["id".into()],
+                vec![],
+            )
+            .unwrap();
+        let mut writer = schema.batch_writer();
+        writer
+            .insert(
+                "t",
+                vec![
+                    CellValue::Int64(1),
+                    CellValue::Utf8("a".into()),
+                    CellValue::Int64(7),
+                ],
+            )
+            .unwrap();
+        writer.flush().await.unwrap();
+        let ctx = SqlContext::new(client.unprefixed());
+        ctx.register_schema(schema).unwrap();
+
+        // Contradictory equalities on a value column plan an empty scan and read nothing.
+        let sql = "SELECT id FROM t WHERE s = 'a' AND s = 'b'";
+        let plan = physical_plan_text(&explain_plan_rows(&ctx, sql).await);
+        assert!(plan.contains("mode=empty"), "{plan}");
+        assert!(plan.contains("ranges=0"), "{plan}");
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        assert!(batches.iter().all(|batch| batch.num_rows() == 0));
+        assert_eq!(state.range_calls.load(AtomicOrdering::SeqCst), 0);
+
+        // A contradictory aggregate returns a zero count and a null sum without a range read.
+        let batches = ctx
+            .sql("SELECT COUNT(*), SUM(x) FROM t WHERE id = 1 AND id = 2")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_count_scalar(&batches[0], 0, 0, 0);
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(1), 0).unwrap(),
+            ScalarValue::Int64(None)
+        );
+        assert_eq!(state.range_calls.load(AtomicOrdering::SeqCst), 0);
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn exclusive_float_bounds_keep_limit_requests_bounded() {
+        let state = MockState {
+            kv: Arc::new(Mutex::new(BTreeMap::new())),
+            range_calls: Arc::new(AtomicUsize::new(0)),
+            range_reduce_calls: Arc::new(AtomicUsize::new(0)),
+            sequence_number: Arc::new(AtomicU64::new(0)),
+        };
+        let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
+        let client = StoreClient::new(&base_url);
+        let tables = [
+            ("one_boundary", 1, true),
+            ("many_boundaries", 64, true),
+            ("reverse_rows", 64, false),
+        ];
+        let mut schema = KvSchema::new(client.unprefixed());
+        for (name, _, indexed) in tables {
+            schema = schema
+                .table(
+                    name,
+                    vec![
+                        TableColumnConfig::new("id", DataType::Int64, false),
+                        TableColumnConfig::new("x", DataType::Float64, false),
+                    ],
+                    vec!["id".into()],
+                    if indexed {
+                        vec![IndexSpec::new("x_idx", vec!["x".into()]).unwrap()]
+                    } else {
+                        vec![]
+                    },
+                )
+                .unwrap();
+        }
+
+        // Each table holds one row at 0.0, `boundary_rows` rows at 1.0, and one row at 2.0.
+        let mut writer = schema.batch_writer();
+        for (name, boundary_rows, _) in tables {
+            for id in 0..=boundary_rows + 1 {
+                let x = if id == 0 {
+                    0.0
+                } else if id == boundary_rows + 1 {
+                    2.0
+                } else {
+                    1.0
+                };
+                writer
+                    .insert(name, vec![CellValue::Int64(id), CellValue::Float64(x)])
+                    .unwrap();
+            }
+        }
+        writer.flush().await.unwrap();
+        let ctx = SqlContext::new(client.unprefixed());
+        ctx.register_schema(schema).unwrap();
+
+        // A strict bound's index range also holds the rows equal to the bound, so the LIMIT
+        // does not size the request, and one request serves any number of boundary rows.
+        let mut request_counts = Vec::new();
+        let mut plans = Vec::new();
+        for (name, boundary_rows, _) in &tables[..2] {
+            for (predicate, expected) in [("x > 1.0", boundary_rows + 1), ("x < 1.0", 0)] {
+                let sql = format!("SELECT id FROM {name} WHERE {predicate} LIMIT 1");
+                state.range_calls.store(0, AtomicOrdering::SeqCst);
+                let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+                assert_eq!(collect_i64_column(&batches, 0), vec![expected]);
+                request_counts.push(state.range_calls.load(AtomicOrdering::SeqCst));
+                plans.push(physical_plan_text(&explain_plan_rows(&ctx, &sql).await));
+            }
+        }
+        assert_eq!(request_counts[0], request_counts[2], "{request_counts:?}");
+        assert!(
+            request_counts.iter().all(|&count| count == 1),
+            "{request_counts:?}"
+        );
+        for plan in plans {
+            assert!(
+                plan.contains("secondary_index(x_idx, lexicographic)"),
+                "{plan}"
+            );
+            assert!(plan.contains("exact=false, row_recheck=true"), "{plan}");
+        }
+
+        // A reverse primary-key scan rechecks the bound on each row and also needs one request.
+        let sql = "SELECT id FROM reverse_rows WHERE x < 1.0 ORDER BY id DESC LIMIT 1";
+        let plan = physical_plan_text(&explain_plan_rows(&ctx, sql).await);
+        assert!(plan.contains("direction=Some(Reverse)"), "{plan}");
+        assert!(plan.contains("exact=false, row_recheck=true"), "{plan}");
+        state.range_calls.store(0, AtomicOrdering::SeqCst);
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(collect_i64_column(&batches, 0), vec![0]);
+        assert_eq!(state.range_calls.load(AtomicOrdering::SeqCst), 1);
         let _ = shutdown_tx.send(());
     }
 
@@ -586,7 +984,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -600,7 +998,7 @@ mod tests {
                     .with_cover_columns(vec!["amount_cents".to_string()])],
             )
             .expect("schema");
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         let explain = physical_plan_text(
@@ -619,7 +1017,7 @@ mod tests {
         assert!(explain.contains("full_scan_like=false"));
         assert_explain_includes_query_stats_surface(
             &explain,
-            QueryStatsExplainSurface::StreamedRangeDetail,
+            QueryStatsExplainSurface::StreamedRange,
         );
 
         let _ = shutdown_tx.send(());
@@ -636,7 +1034,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "points",
                 vec![
@@ -653,7 +1051,7 @@ mod tests {
                 ],
             )
             .expect("schema");
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         let explain = physical_plan_text(
@@ -683,7 +1081,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -697,7 +1095,7 @@ mod tests {
                     .with_cover_columns(vec!["amount_cents".to_string()])],
             )
             .expect("schema");
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         let explain = physical_plan_text(
@@ -712,18 +1110,14 @@ mod tests {
         assert!(explain.contains("grouped=true"));
         assert!(explain.contains("job0{mode=secondary_index(status_idx, lexicographic)"));
         assert!(explain.contains("predicate=status = 'open'"));
-        assert!(explain.contains("exact=false"));
-        assert!(explain.contains("row_recheck=true"));
-        assert_explain_includes_query_stats_surface(
-            &explain,
-            QueryStatsExplainSurface::RangeReduceDetail,
-        );
+        assert!(explain.contains("exact=true, row_recheck=false"));
+        assert_explain_includes_query_stats_surface(&explain, QueryStatsExplainSurface::ReduceMany);
 
         let _ = shutdown_tx.send(());
     }
 
     #[test]
-    fn index_spec_constructor_sets_name_and_keys() {
+    fn index_spec_constructor_sets_name_and_keys_and_rejects_empty_arguments() {
         let spec = IndexSpec::new(
             "status_customer",
             vec!["status".to_string(), "customer_id".to_string()],
@@ -732,6 +1126,14 @@ mod tests {
         assert_eq!(spec.name(), "status_customer");
         assert_eq!(spec.key_columns(), &["status", "customer_id"]);
         assert!(spec.cover_columns().is_empty());
+        assert!(matches!(
+            IndexSpec::new(" ", vec!["status".to_string()]),
+            Err(DataFusionError::Plan(msg)) if msg == "index name must not be empty"
+        ));
+        assert!(matches!(
+            IndexSpec::new("status_customer", vec![]),
+            Err(DataFusionError::Plan(msg)) if msg == "key_columns must not be empty"
+        ));
     }
 
     #[test]
@@ -961,7 +1363,7 @@ mod tests {
         );
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &predicate);
         let plan = predicate
-            .choose_index_plan(&model, &specs, &access_plan)
+            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
             .expect("exists");
         assert_eq!(plan.spec_idx, 0);
         assert_eq!(plan.constrained_prefix_len, 2);
@@ -1006,7 +1408,7 @@ mod tests {
 
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &predicate);
         let plan = predicate
-            .choose_index_plan(&model, &specs, &access_plan)
+            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
             .expect("exists");
         assert_eq!(specs[plan.spec_idx].name, "status_covering");
     }
@@ -1034,7 +1436,7 @@ mod tests {
 
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &predicate);
         let plan = predicate
-            .choose_index_plan(&model, &specs, &access_plan)
+            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
             .expect("exists");
         assert_eq!(specs[plan.spec_idx].name, "xy_z");
         assert_eq!(specs[plan.spec_idx].layout, IndexLayout::ZOrder);
@@ -1076,7 +1478,7 @@ mod tests {
                 };
                 let access = ScanAccessPlan::new(&model, &Some(vec![]), &predicate);
                 let plan = predicate
-                    .choose_index_plan(&model, &specs, &access)
+                    .choose_index_plan(&model, &specs, &access, exoware_sdk::keys::MAX_KEY_LEN)
                     .unwrap();
                 if y_count == 64 {
                     // 64 distinct values per column expand to exactly the 4096-range budget.
@@ -1088,7 +1490,12 @@ mod tests {
                     assert_eq!(ranges.unwrap_err(), "index range budget exceeded");
                     assert_eq!(plan.spec_idx, 1);
                     assert!(predicate
-                        .choose_index_plan(&model, &specs[..1], &access)
+                        .choose_index_plan(
+                            &model,
+                            &specs[..1],
+                            &access,
+                            exoware_sdk::keys::MAX_KEY_LEN
+                        )
                         .is_none());
                 }
             }
@@ -1708,7 +2115,7 @@ mod tests {
             .insert(active_idx, PredicateConstraint::BoolEq(true));
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &pred);
         let plan = pred
-            .choose_index_plan(&model, &specs, &access_plan)
+            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
             .expect("should find index");
         assert_eq!(plan.spec_idx, 0);
         assert_eq!(plan.constrained_prefix_len, 1);
@@ -1944,9 +2351,100 @@ mod tests {
             assert!(!pred.contradiction);
             assert!(matches!(
                 pred.constraints.get(&hash_idx),
-                Some(PredicateConstraint::FixedBinaryEq(v)) if v == &vec![0xAA, 0xAA]
+                Some(PredicateConstraint::FixedSizeBinaryEq(v)) if v == &vec![0xAA, 0xAA]
             ));
         }
+    }
+
+    /// Two IN lists on one column keep only their shared values.
+    #[test]
+    fn in_lists_on_one_column_intersect() {
+        let config = KvTableConfig::new(
+            0,
+            vec![
+                TableColumnConfig::new("id", DataType::Int64, false),
+                TableColumnConfig::new("label", DataType::Utf8, true),
+                TableColumnConfig::new("score", DataType::Int64, true),
+                TableColumnConfig::new("version", DataType::UInt64, true),
+                TableColumnConfig::new("hash", DataType::FixedSizeBinary(2), true),
+            ],
+            vec!["id".to_string()],
+            vec![],
+        )
+        .unwrap();
+        let model = TableModel::from_config(&config).unwrap();
+        let idx = |name: &str| *model.columns_by_name.get(name).unwrap();
+        let list = |name: &str, values: Vec<ScalarValue>| {
+            in_list(
+                col(name),
+                values.into_iter().map(|v| Expr::Literal(v, None)).collect(),
+                false,
+            )
+        };
+        let s = |v: &str| ScalarValue::Utf8(Some(v.to_string()));
+        let i = |v: i64| ScalarValue::Int64(Some(v));
+        let u = |v: u64| ScalarValue::UInt64(Some(v));
+        let b = |v: [u8; 2]| ScalarValue::FixedSizeBinary(2, Some(v.to_vec()));
+
+        // The lists are unsorted and repeat values. The result is stored sorted and distinct.
+        let cases = [
+            (
+                "label",
+                list("label", vec![s("d"), s("b"), s("a"), s("b")]),
+                list("label", vec![s("c"), s("b"), s("d"), s("d")]),
+                PredicateConstraint::StringIn(vec!["b".into(), "d".into()]),
+            ),
+            (
+                "score",
+                list("score", vec![i(9), i(-1), i(3), i(3)]),
+                list("score", vec![i(3), i(7), i(-1), i(-1)]),
+                PredicateConstraint::IntIn(vec![-1, 3]),
+            ),
+            (
+                "version",
+                list("version", vec![u(u64::MAX), u(2), u(5), u(2)]),
+                list("version", vec![u(5), u(1), u(u64::MAX), u(5)]),
+                PredicateConstraint::UInt64In(vec![5, u64::MAX]),
+            ),
+            (
+                "hash",
+                list("hash", vec![b([9, 9]), b([0, 1]), b([1, 0]), b([0, 1])]),
+                list("hash", vec![b([1, 0]), b([2, 2]), b([0, 1]), b([1, 0])]),
+                PredicateConstraint::FixedSizeBinaryIn(vec![vec![0, 1], vec![1, 0]]),
+            ),
+        ];
+        for (column, left, right, expected) in &cases {
+            for filters in [[left.clone(), right.clone()], [right.clone(), left.clone()]] {
+                let pred = QueryPredicate::from_filters(&filters, &model);
+                assert!(!pred.contradiction);
+                // `PredicateConstraint` has no `PartialEq`, so compare the debug output.
+                assert_eq!(
+                    format!("{:?}", pred.constraints.get(&idx(column))),
+                    format!("{:?}", Some(expected))
+                );
+            }
+        }
+
+        // One shared value becomes a single-value constraint. No shared value matches no rows.
+        let pred = QueryPredicate::from_filters(
+            &[
+                list("label", vec![s("a"), s("b")]),
+                list("label", vec![s("b"), s("c")]),
+            ],
+            &model,
+        );
+        assert!(matches!(
+            pred.constraints.get(&idx("label")),
+            Some(PredicateConstraint::StringEq(v)) if v == "b"
+        ));
+        let pred = QueryPredicate::from_filters(
+            &[
+                list("score", vec![i(1), i(2)]),
+                list("score", vec![i(3), i(4)]),
+            ],
+            &model,
+        );
+        assert!(pred.contradiction);
     }
 
     #[test]
@@ -3012,7 +3510,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "users",
                 vec![
@@ -3034,7 +3532,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         for (name, expected_age) in [("alice", 30i64), ("bob", 25), ("", 99)] {
@@ -3087,7 +3585,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders_nc",
                 vec![
@@ -3137,7 +3635,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         for table in ["orders_nc", "orders_cov"] {
@@ -3340,7 +3838,7 @@ mod tests {
             let mut bucket = vec![0u8; 16];
             bucket[0] = first_byte;
 
-            let pk = CellValue::FixedBinary(id.clone());
+            let pk = CellValue::FixedSizeBinary(id.clone());
             let primary = encode_primary_key(model.table_prefix, &[&pk], &model).unwrap();
             // The family prefix bytes are fixed; the payload begins byte-aligned
             // immediately after them.
@@ -3352,8 +3850,8 @@ mod tests {
 
             let row = KvRow {
                 values: vec![
-                    CellValue::FixedBinary(id),
-                    CellValue::FixedBinary(bucket.clone()),
+                    CellValue::FixedSizeBinary(id),
+                    CellValue::FixedSizeBinary(bucket.clone()),
                 ],
             };
             let index =
@@ -3375,7 +3873,7 @@ mod tests {
     #[test]
     fn kv_schema_auto_assigns_sequential_prefixes() {
         let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "alpha",
                 vec![TableColumnConfig::new("id", DataType::Int64, false)],
@@ -3407,7 +3905,7 @@ mod tests {
     #[test]
     fn kv_schema_allows_max_codec_table_count_and_rejects_overflow() {
         let client = StoreClient::new("http://localhost:8080");
-        let mut schema = KvSchema::new(PrefixedStoreClient::empty(client));
+        let mut schema = KvSchema::new(client.unprefixed());
         for idx in 0..MAX_TABLES {
             schema = schema
                 .table(
@@ -3429,7 +3927,7 @@ mod tests {
         match overflow {
             Ok(_) => panic!("overflow table should be rejected"),
             Err(err) => assert!(
-                err.contains(&format!(
+                err.to_string().contains(&format!(
                     "too many tables for key layout (max {MAX_TABLES})"
                 )),
                 "overflow table should be rejected with key-layout error"
@@ -3505,10 +4003,10 @@ mod tests {
 
     #[tokio::test]
     async fn kv_schema_register_all_enables_join() {
-        let client = PrefixedStoreClient::empty(StoreClient::new("http://localhost:8080"));
-        let ctx = SqlContext::new(client.clone());
+        let store = StoreClient::new("http://localhost:8080").unprefixed();
+        let ctx = SqlContext::new(store.clone());
 
-        let result = KvSchema::new(client)
+        let result = KvSchema::new(store)
             .table(
                 "customers",
                 vec![
@@ -3555,9 +4053,9 @@ mod tests {
     #[tokio::test]
     async fn kv_schema_three_way_join() {
         let client = StoreClient::new("http://localhost:8080");
-        let ctx = SqlContext::new(PrefixedStoreClient::empty(client.clone()));
+        let ctx = SqlContext::new(client.unprefixed());
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "products",
                 vec![
@@ -3605,22 +4103,6 @@ mod tests {
             )
             .await;
         assert!(plan.is_ok(), "three-way JOIN must plan: {:?}", plan.err());
-    }
-
-    #[test]
-    fn kv_schema_orders_table_convenience() {
-        let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
-            .orders_table(
-                "my_orders",
-                vec![IndexSpec::new(
-                    "region_customer",
-                    vec!["region".to_string(), "customer_id".to_string()],
-                )
-                .unwrap()],
-            )
-            .unwrap();
-        assert_eq!(schema.table_count(), 1);
     }
 
     #[test]
@@ -3766,7 +4248,7 @@ mod tests {
         );
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &pred);
         let plan = pred
-            .choose_index_plan(&model, &specs, &access_plan)
+            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
             .expect("should find index");
         assert_eq!(plan.ranges.len(), 2);
     }
@@ -3863,7 +4345,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_fixed_binary_in_values_deduplicated() {
+    fn duplicate_fixed_size_binary_in_values_deduplicated() {
         let config = KvTableConfig::new(
             0,
             vec![
@@ -3898,7 +4380,7 @@ mod tests {
         assert_eq!(
             ranges.len(),
             2,
-            "duplicate FixedBinary IN values must be deduped"
+            "duplicate FixedSizeBinary IN values must be deduped"
         );
     }
 
@@ -4006,7 +4488,7 @@ mod tests {
     #[test]
     fn batch_writer_encodes_rows_across_tables() {
         let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "customers",
                 vec![
@@ -4029,14 +4511,14 @@ mod tests {
             )
             .unwrap();
 
-        let mut batch = schema.batch_writer();
-        batch
+        let mut writer = schema.batch_writer();
+        writer
             .insert(
                 "customers",
                 vec![CellValue::Int64(1), CellValue::Utf8("Alice".to_string())],
             )
             .unwrap();
-        batch
+        writer
             .insert(
                 "orders",
                 vec![
@@ -4046,7 +4528,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        batch
+        writer
             .insert(
                 "orders",
                 vec![
@@ -4058,13 +4540,13 @@ mod tests {
             .unwrap();
 
         // 1 customer base row + 2 order base rows + 2 order index rows = 5
-        assert_eq!(batch.pending_count(), 5);
+        assert_eq!(writer.pending_entry_count(), 5);
     }
 
     #[test]
     fn batch_writer_rejects_unknown_table() {
         let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "t1",
                 vec![TableColumnConfig::new("id", DataType::Int64, false)],
@@ -4073,16 +4555,16 @@ mod tests {
             )
             .unwrap();
 
-        let mut batch = schema.batch_writer();
-        let result = batch.insert("nonexistent", vec![CellValue::Int64(1)]);
+        let mut writer = schema.batch_writer();
+        let result = writer.insert("nonexistent", vec![CellValue::Int64(1)]);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("unknown table"));
+        assert!(result.unwrap_err().to_string().contains("unknown table"));
     }
 
     #[test]
     fn batch_writer_rejects_wrong_column_count() {
         let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "t1",
                 vec![
@@ -4094,16 +4576,16 @@ mod tests {
             )
             .unwrap();
 
-        let mut batch = schema.batch_writer();
-        let result = batch.insert("t1", vec![CellValue::Int64(1)]);
+        let mut writer = schema.batch_writer();
+        let result = writer.insert("t1", vec![CellValue::Int64(1)]);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("expected 2"));
+        assert!(result.unwrap_err().to_string().contains("expected 2"));
     }
 
     #[test]
     fn batch_writer_rejects_non_pk_type_mismatch() {
         let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "t1",
                 vec![
@@ -4115,14 +4597,17 @@ mod tests {
             )
             .unwrap();
 
-        let mut batch = schema.batch_writer();
-        let result = batch.insert(
+        let mut writer = schema.batch_writer();
+        let result = writer.insert(
             "t1",
             vec![CellValue::Int64(1), CellValue::Utf8("bad".to_string())],
         );
-        assert!(result.is_err());
         assert!(
-            result.unwrap_err().contains("type mismatch"),
+            matches!(
+                result.unwrap_err(),
+                DataFusionError::Plan(msg)
+                    if msg == "column 'amount' type mismatch (expected Int64, got Utf8(\"bad\"))"
+            ),
             "non-PK schema-invalid values must be rejected at insert-time"
         );
     }
@@ -4130,7 +4615,7 @@ mod tests {
     #[test]
     fn batch_writer_entries_use_distinct_table_prefixes() {
         let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "a",
                 vec![TableColumnConfig::new("id", DataType::Int64, false)],
@@ -4146,17 +4631,17 @@ mod tests {
             )
             .unwrap();
 
-        let mut batch = schema.batch_writer();
-        batch.insert("a", vec![CellValue::Int64(42)]).unwrap();
-        batch.insert("b", vec![CellValue::Int64(42)]).unwrap();
+        let mut writer = schema.batch_writer();
+        writer.insert("a", vec![CellValue::Int64(42)]).unwrap();
+        writer.insert("b", vec![CellValue::Int64(42)]).unwrap();
 
-        assert_eq!(batch.pending_count(), 2);
+        assert_eq!(writer.pending_entry_count(), 2);
         assert_ne!(
-            batch.pending_entries[0].0, batch.pending_entries[1].0,
+            writer.pending_entries[0].0, writer.pending_entries[1].0,
             "same PK in different tables must produce different keys"
         );
         assert_ne!(
-            batch.pending_entries[0].0[0], batch.pending_entries[1].0[0],
+            writer.pending_entries[0].0[0], writer.pending_entries[1].0[0],
             "table prefix byte must differ"
         );
     }
@@ -4164,7 +4649,7 @@ mod tests {
     #[tokio::test]
     async fn batch_writer_trait_failure_requeues_prepared_before_new_pending() {
         let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "t",
                 vec![TableColumnConfig::new("id", DataType::Int64, false)],
@@ -4173,20 +4658,21 @@ mod tests {
             )
             .unwrap();
 
-        let mut batch = schema.batch_writer();
-        batch.insert("t", vec![CellValue::Int64(1)]).unwrap();
-        let prepared = batch.prepare_flush().unwrap().expect("prepared row");
+        let mut writer = schema.batch_writer();
+        writer.insert("t", vec![CellValue::Int64(1)]).unwrap();
+        let prepared = writer.prepare_upload().unwrap().expect("prepared row");
         assert_eq!(prepared.request_id(), 0);
         assert_eq!(prepared.entry_count(), 1);
 
-        batch.insert("t", vec![CellValue::Int64(2)]).unwrap();
-        StoreBatchUpload::mark_upload_failed(&batch, prepared, "commit failed".to_string()).await;
-        assert_eq!(batch.pending_count(), 2);
+        writer.insert("t", vec![CellValue::Int64(2)]).unwrap();
+        StoreWriteBatchUpload::mark_upload_failed(&writer, prepared, "commit failed".to_string())
+            .await;
+        assert_eq!(writer.pending_entry_count(), 2);
 
-        let retry = batch.prepare_flush().unwrap().expect("retry row");
+        let retry = writer.prepare_upload().unwrap().expect("retry row");
         assert_eq!(retry.request_id(), 0);
         assert_eq!(retry.entry_count(), 1);
-        let next = batch.prepare_flush().unwrap().expect("new pending row");
+        let next = writer.prepare_upload().unwrap().expect("new pending row");
         assert_eq!(next.request_id(), 1);
         assert_eq!(next.entry_count(), 1);
     }
@@ -4194,7 +4680,7 @@ mod tests {
     #[test]
     fn batch_writer_supports_nullable_columns() {
         let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "t",
                 vec![
@@ -4206,17 +4692,17 @@ mod tests {
             )
             .unwrap();
 
-        let mut batch = schema.batch_writer();
-        batch
+        let mut writer = schema.batch_writer();
+        writer
             .insert("t", vec![CellValue::Int64(1), CellValue::Null])
             .unwrap();
-        assert_eq!(batch.pending_count(), 1);
+        assert_eq!(writer.pending_entry_count(), 1);
     }
 
     #[test]
     fn non_nullable_column_rejects_null_in_batch_writer() {
         let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "t",
                 vec![
@@ -4230,8 +4716,8 @@ mod tests {
             .unwrap();
 
         // NULL in non-nullable column "name" must fail
-        let mut batch = schema.batch_writer();
-        let result = batch.insert(
+        let mut writer = schema.batch_writer();
+        let result = writer.insert(
             "t",
             vec![
                 CellValue::Int64(1),
@@ -4239,15 +4725,18 @@ mod tests {
                 CellValue::Utf8("ok".to_string()),
             ],
         );
-        assert!(result.is_err());
         assert!(
-            result.unwrap_err().contains("not nullable"),
-            "error should mention non-nullable constraint"
+            matches!(
+                result.unwrap_err(),
+                DataFusionError::Plan(msg)
+                    if msg == "column 'name' is not nullable but received NULL"
+            ),
+            "NULL in a non-nullable column must be rejected at insert-time"
         );
 
         // NULL in nullable column "note" must succeed
-        let mut batch = schema.batch_writer();
-        batch
+        let mut writer = schema.batch_writer();
+        writer
             .insert(
                 "t",
                 vec![
@@ -4257,11 +4746,11 @@ mod tests {
                 ],
             )
             .unwrap();
-        assert_eq!(batch.pending_count(), 1);
+        assert_eq!(writer.pending_entry_count(), 1);
 
         // All non-null values must succeed
-        let mut batch = schema.batch_writer();
-        batch
+        let mut writer = schema.batch_writer();
+        writer
             .insert(
                 "t",
                 vec![
@@ -4271,7 +4760,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        assert_eq!(batch.pending_count(), 1);
+        assert_eq!(writer.pending_entry_count(), 1);
     }
 
     #[test]
@@ -4333,7 +4822,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_binary_primary_key_round_trip() {
+    fn fixed_size_binary_primary_key_round_trip() {
         let config = KvTableConfig::new(
             0,
             vec![
@@ -4348,7 +4837,7 @@ mod tests {
         let hash_val = vec![0xABu8; 32];
         let row = KvRow {
             values: vec![
-                CellValue::FixedBinary(hash_val.clone()),
+                CellValue::FixedSizeBinary(hash_val.clone()),
                 CellValue::Int64(100),
             ],
         };
@@ -4359,11 +4848,11 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         let decoded = decode_base_row(pk, &encoded, &model).unwrap();
-        assert!(matches!(&decoded.values[0], CellValue::FixedBinary(v) if *v == hash_val));
+        assert!(matches!(&decoded.values[0], CellValue::FixedSizeBinary(v) if *v == hash_val));
     }
 
     #[test]
-    fn fixed_binary_key_rejects_wrong_length() {
+    fn fixed_size_binary_key_rejects_wrong_length() {
         let config = KvTableConfig::new(
             0,
             vec![
@@ -4378,7 +4867,10 @@ mod tests {
 
         // Too short (10 bytes for a 16-byte column)
         let short_row = KvRow {
-            values: vec![CellValue::FixedBinary(vec![0xAB; 10]), CellValue::Int64(1)],
+            values: vec![
+                CellValue::FixedSizeBinary(vec![0xAB; 10]),
+                CellValue::Int64(1),
+            ],
         };
         let result = encode_primary_key_from_row(model.table_prefix, &short_row, &model);
         assert!(result.is_err());
@@ -4389,7 +4881,10 @@ mod tests {
 
         // Too long (20 bytes for a 16-byte column)
         let long_row = KvRow {
-            values: vec![CellValue::FixedBinary(vec![0xCD; 20]), CellValue::Int64(2)],
+            values: vec![
+                CellValue::FixedSizeBinary(vec![0xCD; 20]),
+                CellValue::Int64(2),
+            ],
         };
         let result = encode_primary_key_from_row(model.table_prefix, &long_row, &model);
         assert!(result.is_err());
@@ -4397,13 +4892,16 @@ mod tests {
 
         // Exact length (16 bytes) must succeed.
         let ok_row = KvRow {
-            values: vec![CellValue::FixedBinary(vec![0xEF; 16]), CellValue::Int64(3)],
+            values: vec![
+                CellValue::FixedSizeBinary(vec![0xEF; 16]),
+                CellValue::Int64(3),
+            ],
         };
         assert!(encode_primary_key_from_row(model.table_prefix, &ok_row, &model).is_ok());
     }
 
     #[test]
-    fn fixed_binary_index_key_rejects_wrong_length() {
+    fn fixed_size_binary_index_key_rejects_wrong_length() {
         let config = KvTableConfig::new(
             0,
             vec![
@@ -4419,7 +4917,10 @@ mod tests {
 
         // Wrong length (4 bytes for an 8-byte column)
         let bad_row = KvRow {
-            values: vec![CellValue::Int64(1), CellValue::FixedBinary(vec![0x01; 4])],
+            values: vec![
+                CellValue::Int64(1),
+                CellValue::FixedSizeBinary(vec![0x01; 4]),
+            ],
         };
         let result = encode_secondary_index_key(model.table_prefix, &specs[0], &model, &bad_row);
         assert!(result.is_err());
@@ -4427,7 +4928,10 @@ mod tests {
 
         // Correct length (8 bytes)
         let ok_row = KvRow {
-            values: vec![CellValue::Int64(1), CellValue::FixedBinary(vec![0x02; 8])],
+            values: vec![
+                CellValue::Int64(1),
+                CellValue::FixedSizeBinary(vec![0x02; 8]),
+            ],
         };
         assert!(encode_secondary_index_key(model.table_prefix, &specs[0], &model, &ok_row).is_ok());
     }
@@ -4527,7 +5031,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_binary_primary_key_encode_decode() {
+    fn fixed_size_binary_primary_key_encode_decode() {
         let config = KvTableConfig::new(
             7,
             vec![
@@ -4540,10 +5044,10 @@ mod tests {
         .unwrap();
         let model = TableModel::from_config(&config).unwrap();
         let data = vec![0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let pk = CellValue::FixedBinary(data.clone());
+        let pk = CellValue::FixedSizeBinary(data.clone());
         let key = encode_primary_key(7, &[&pk], &model).expect("pk key encodes");
         let decoded = decode_primary_key(7, &key, &model).unwrap();
-        assert!(matches!(&decoded[0], CellValue::FixedBinary(v) if *v == data));
+        assert!(matches!(&decoded[0], CellValue::FixedSizeBinary(v) if *v == data));
     }
 
     #[test]
@@ -4677,14 +5181,14 @@ mod tests {
         let model = TableModel::from_config(&config).unwrap();
 
         let entity = vec![0xAA; 32];
-        let pk_entity = CellValue::FixedBinary(entity.clone());
+        let pk_entity = CellValue::FixedSizeBinary(entity.clone());
         let pk_version = CellValue::UInt64(42);
         let key =
             encode_primary_key(1, &[&pk_entity, &pk_version], &model).expect("pk key encodes");
 
         let decoded = decode_primary_key(1, &key, &model).unwrap();
         assert_eq!(decoded.len(), 2);
-        assert!(matches!(&decoded[0], CellValue::FixedBinary(v) if *v == entity));
+        assert!(matches!(&decoded[0], CellValue::FixedSizeBinary(v) if *v == entity));
         assert!(matches!(&decoded[1], CellValue::UInt64(42)));
     }
 
@@ -4703,7 +5207,7 @@ mod tests {
         let model = TableModel::from_config(&config).unwrap();
 
         let entity = vec![0xBB; 32];
-        let pk_entity = CellValue::FixedBinary(entity);
+        let pk_entity = CellValue::FixedSizeBinary(entity);
 
         let key_v1 = encode_primary_key(0, &[&pk_entity, &CellValue::UInt64(1)], &model)
             .expect("pk key encodes");
@@ -4734,7 +5238,7 @@ mod tests {
 
         let row = KvRow {
             values: vec![
-                CellValue::FixedBinary(vec![0xCC; 16]),
+                CellValue::FixedSizeBinary(vec![0xCC; 16]),
                 CellValue::UInt64(7),
                 CellValue::Utf8("hello".to_string()),
             ],
@@ -4742,12 +5246,15 @@ mod tests {
         let encoded = encode_base_row_value(&row, &model).unwrap();
         // Both PK columns should be None in stored value
         let decoded = decode_base_row(
-            vec![CellValue::FixedBinary(vec![0xCC; 16]), CellValue::UInt64(7)],
+            vec![
+                CellValue::FixedSizeBinary(vec![0xCC; 16]),
+                CellValue::UInt64(7),
+            ],
             &encoded,
             &model,
         )
         .unwrap();
-        assert!(matches!(&decoded.values[0], CellValue::FixedBinary(v) if v.len() == 16));
+        assert!(matches!(&decoded.values[0], CellValue::FixedSizeBinary(v) if v.len() == 16));
         assert!(matches!(&decoded.values[1], CellValue::UInt64(7)));
         assert!(matches!(&decoded.values[2], CellValue::Utf8(v) if v == "hello"));
     }
@@ -4771,7 +5278,7 @@ mod tests {
         let entity_data = vec![0xDD; 16];
         let row = KvRow {
             values: vec![
-                CellValue::FixedBinary(entity_data.clone()),
+                CellValue::FixedSizeBinary(entity_data.clone()),
                 CellValue::UInt64(99),
                 CellValue::Int64(42),
             ],
@@ -4783,7 +5290,7 @@ mod tests {
         assert_eq!(decoded.primary_key_values.len(), 2);
         assert!(matches!(
             &decoded.primary_key_values[0],
-            CellValue::FixedBinary(v) if *v == entity_data
+            CellValue::FixedSizeBinary(v) if *v == entity_data
         ));
         assert!(matches!(
             &decoded.primary_key_values[1],
@@ -4797,10 +5304,10 @@ mod tests {
     }
 
     #[test]
-    fn table_versioned_convenience() {
+    fn versioned_table_convenience() {
         let client = StoreClient::new("http://localhost:8080");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
-            .table_versioned(
+        let schema = KvSchema::new(client.unprefixed())
+            .versioned_table(
                 "documents",
                 vec![
                     TableColumnConfig::new("doc_id", DataType::FixedSizeBinary(32), false),
@@ -4813,6 +5320,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(schema.table_count(), 1);
+    }
+
+    #[test]
+    fn versioned_table_rejects_invalid_version_columns() {
+        let versioned = |version_type: DataType, entity: &str, version: &str| {
+            KvSchema::new(StoreClient::new("http://localhost:8080").unprefixed()).versioned_table(
+                "documents",
+                vec![
+                    TableColumnConfig::new("doc_id", DataType::UInt64, false),
+                    TableColumnConfig::new("version", version_type, false),
+                ],
+                entity,
+                version,
+                vec![],
+            )
+        };
+
+        let err = versioned(DataType::Int64, "doc_id", "version")
+            .err()
+            .expect("Int64 version must be rejected");
+        assert!(
+            matches!(&err, DataFusionError::Plan(msg) if msg.contains("UInt64 version")),
+            "{err}"
+        );
+        let err = versioned(DataType::UInt64, "doc_id", "doc_id")
+            .err()
+            .expect("entity reused as version must be rejected");
+        assert!(
+            matches!(&err, DataFusionError::Plan(msg) if msg.contains("distinct")),
+            "{err}"
+        );
     }
 
     #[test]
@@ -4859,7 +5397,7 @@ mod tests {
         let model = TableModel::from_config(&config).unwrap();
         assert_eq!(model.primary_key_width, 24); // 16 + 8
 
-        let entity = CellValue::FixedBinary(vec![0xAA; 16]);
+        let entity = CellValue::FixedSizeBinary(vec![0xAA; 16]);
         // Partial prefix: only entity, no version
         let upper =
             encode_primary_key_bound(0, &[&entity], &model, true).expect("pk bound encodes");
@@ -4921,7 +5459,7 @@ mod tests {
         // Simulate predicate: entity = X'CC..CC' AND version <= 42
         let mut pred = QueryPredicate::default();
         pred.constraints
-            .insert(0, PredicateConstraint::FixedBinaryEq(vec![0xCC; 16]));
+            .insert(0, PredicateConstraint::FixedSizeBinaryEq(vec![0xCC; 16]));
         pred.constraints.insert(
             1,
             PredicateConstraint::UInt64Range {
@@ -4941,7 +5479,7 @@ mod tests {
         let expected_start = encode_primary_key(
             0,
             &[
-                &CellValue::FixedBinary(vec![0xCC; 16]),
+                &CellValue::FixedSizeBinary(vec![0xCC; 16]),
                 &CellValue::UInt64(0),
             ],
             &model,
@@ -4956,7 +5494,7 @@ mod tests {
         let expected_end_prefix = encode_primary_key(
             0,
             &[
-                &CellValue::FixedBinary(vec![0xCC; 16]),
+                &CellValue::FixedSizeBinary(vec![0xCC; 16]),
                 &CellValue::UInt64(42),
             ],
             &model,
@@ -5008,7 +5546,7 @@ mod tests {
 
         let mut pred = QueryPredicate::default();
         pred.constraints
-            .insert(0, PredicateConstraint::FixedBinaryEq(vec![0xDD; 16]));
+            .insert(0, PredicateConstraint::FixedSizeBinaryEq(vec![0xDD; 16]));
 
         let ranges = pred
             .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
@@ -5034,7 +5572,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_binary_eq_constraint_extracted() {
+    fn fixed_size_binary_eq_constraint_extracted() {
         let config = KvTableConfig::new(
             0,
             vec![
@@ -5061,9 +5599,9 @@ mod tests {
         assert!(
             matches!(
                 pred.constraints.get(&0),
-                Some(PredicateConstraint::FixedBinaryEq(v)) if *v == vec![0xAA; 16]
+                Some(PredicateConstraint::FixedSizeBinaryEq(v)) if *v == vec![0xAA; 16]
             ),
-            "should extract FixedBinaryEq constraint"
+            "should extract FixedSizeBinaryEq constraint"
         );
     }
 
@@ -5264,7 +5802,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_binary_in_list_pushdown() {
+    fn fixed_size_binary_in_list_pushdown() {
         let config = KvTableConfig::new(
             0,
             vec![
@@ -5291,9 +5829,9 @@ mod tests {
         assert!(
             matches!(
                 pred.constraints.get(&0),
-                Some(PredicateConstraint::FixedBinaryIn(v)) if v.len() == 2
+                Some(PredicateConstraint::FixedSizeBinaryIn(v)) if v.len() == 2
             ),
-            "should extract FixedBinaryIn with 2 values"
+            "should extract FixedSizeBinaryIn with 2 values"
         );
 
         // Verify range generation produces 2 ranges (one per entity)
@@ -5645,7 +6183,7 @@ mod tests {
     }
 
     #[test]
-    fn choose_index_plan_uses_fixed_binary_leading_constraint() {
+    fn choose_index_plan_uses_fixed_size_binary_leading_constraint() {
         let config = KvTableConfig::new(
             0,
             vec![
@@ -5666,8 +6204,8 @@ mod tests {
         let pred = QueryPredicate::from_filters(&[filter], &model);
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &pred);
         let plan = pred
-            .choose_index_plan(&model, &specs, &access_plan)
-            .expect("fixed-binary equality should choose an index");
+            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
+            .expect("fixed-size-binary equality should choose an index");
 
         assert_eq!(plan.constrained_prefix_len, 1);
         assert_eq!(plan.ranges.len(), 1);
@@ -5701,7 +6239,7 @@ mod tests {
         let pred = QueryPredicate::from_filters(&[filter], &model);
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &pred);
         let plan = pred
-            .choose_index_plan(&model, &specs, &access_plan)
+            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
             .expect("decimal256 range should choose an index");
 
         assert_eq!(plan.constrained_prefix_len, 1);
@@ -5724,7 +6262,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let seed_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let seed_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -5765,7 +6303,7 @@ mod tests {
             assert_eq!(index_rows, 0);
         }
 
-        let backfill_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let backfill_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -5784,8 +6322,8 @@ mod tests {
                 "orders",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
-                    start_from_primary_key: None,
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
+                    start_cursor: None,
                 },
             )
             .await
@@ -5876,7 +6414,7 @@ mod tests {
                 CellValue::Timestamp(-1 - i),
                 CellValue::Decimal128(-12_345 * i as i128),
                 CellValue::Decimal256(i256::from_i128(7 - i as i128)),
-                CellValue::FixedBinary(vec![0xFF, i as u8]),
+                CellValue::FixedSizeBinary(vec![0xFF, i as u8]),
                 CellValue::UInt64(if odd { u64::MAX } else { i as u64 }),
                 if odd {
                     CellValue::Null
@@ -5907,7 +6445,7 @@ mod tests {
             let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
             let client = StoreClient::new(&base_url);
             let schema = |indexes| {
-                KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+                KvSchema::new(client.unprefixed())
                     .table("t", columns(), vec!["id".into(), "seq".into()], indexes)
                     .unwrap()
             };
@@ -5923,8 +6461,8 @@ mod tests {
                         "t",
                         &[],
                         IndexBackfillOptions {
-                            row_batch_size: 4,
-                            start_from_primary_key: None,
+                            row_batch_size: NonZeroUsize::new(4).unwrap(),
+                            start_cursor: None,
                         },
                     )
                     .await
@@ -5952,7 +6490,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let seed_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let seed_schema = KvSchema::new(client.unprefixed())
             .table(
                 "points",
                 vec![
@@ -5981,7 +6519,7 @@ mod tests {
         }
         writer.flush().await.expect("seed flush");
 
-        let backfill_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let backfill_schema = KvSchema::new(client.unprefixed())
             .table(
                 "points",
                 vec![
@@ -6003,8 +6541,8 @@ mod tests {
                 "points",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
-                    start_from_primary_key: None,
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
+                    start_cursor: None,
                 },
             )
             .await
@@ -6056,7 +6594,7 @@ mod tests {
     #[tokio::test]
     async fn backfill_added_indexes_requires_append_only_index_evolution() {
         let client = StoreClient::new("http://127.0.0.1:1");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6078,9 +6616,14 @@ mod tests {
             .backfill_added_indexes("orders", &previous_specs)
             .await
             .expect_err("non-append-only evolution should be rejected");
-        assert!(err
-            .to_string()
-            .contains("index evolution must be append-only"));
+        assert!(
+            matches!(
+                &err,
+                DataFusionError::Plan(msg)
+                    if msg.contains("index evolution must be append-only")
+            ),
+            "{err}"
+        );
     }
 
     /// Backfill rejects changes to an existing index's cover columns or layout.
@@ -6090,7 +6633,7 @@ mod tests {
         let table = |previous: Vec<IndexSpec>| {
             // The current schema gives status_idx a cover column and amount_idx a ZOrder layout.
             let client = StoreClient::new("http://127.0.0.1:1");
-            let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+            let schema = KvSchema::new(client.unprefixed())
                 .table(
                     "orders",
                     vec![
@@ -6135,9 +6678,14 @@ mod tests {
             let err = table(previous)
                 .await
                 .expect_err("changed cover columns or layout must be rejected");
-            assert!(err
-                .to_string()
-                .contains("index evolution must be append-only"));
+            assert!(
+                matches!(
+                    &err,
+                    DataFusionError::Plan(msg)
+                        if msg.contains("index evolution must be append-only")
+                ),
+                "{err}"
+            );
         }
     }
 
@@ -6149,7 +6697,7 @@ mod tests {
         let existing = IndexSpec::new("status_idx", vec!["status".to_string()])
             .expect("valid")
             .with_cover_columns(vec!["amount_cents".to_string()]);
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6170,7 +6718,7 @@ mod tests {
                 "orders",
                 &[existing],
                 IndexBackfillOptions::default(),
-                Some(&progress_tx),
+                &progress_tx,
             )
             .await
             .expect("no-op backfill should succeed");
@@ -6191,34 +6739,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backfill_added_indexes_rejects_zero_row_batch_size() {
-        let client = StoreClient::new("http://127.0.0.1:1");
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
-            .table(
-                "orders",
-                vec![
-                    TableColumnConfig::new("id", DataType::Int64, false),
-                    TableColumnConfig::new("status", DataType::Utf8, false),
-                ],
-                vec!["id".to_string()],
-                vec![IndexSpec::new("status_idx", vec!["status".to_string()]).expect("valid")],
-            )
-            .expect("schema");
-        let err = schema
-            .backfill_added_indexes_with_options(
-                "orders",
-                &[],
-                IndexBackfillOptions {
-                    row_batch_size: 0,
-                    start_from_primary_key: None,
-                },
-            )
-            .await
-            .expect_err("row_batch_size=0 should fail");
-        assert!(err.to_string().contains("row_batch_size must be > 0"));
-    }
-
-    #[tokio::test]
     async fn backfill_added_indexes_emits_progress_events() {
         let state = MockState {
             kv: Arc::new(Mutex::new(BTreeMap::new())),
@@ -6229,7 +6749,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let seed_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let seed_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6256,7 +6776,7 @@ mod tests {
         }
         writer.flush().await.expect("seed flush");
 
-        let backfill_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let backfill_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6275,10 +6795,10 @@ mod tests {
                 "orders",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
-                    start_from_primary_key: None,
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
+                    start_cursor: None,
                 },
-                Some(&progress_tx),
+                &progress_tx,
             )
             .await
             .expect("backfill should succeed");
@@ -6299,7 +6819,7 @@ mod tests {
                     saw_started = true;
                     assert_eq!(table_name, "orders");
                     assert_eq!(indexes_backfilled, 1);
-                    assert_eq!(row_batch_size, 2);
+                    assert_eq!(row_batch_size.get(), 2);
                 }
                 IndexBackfillEvent::Progress {
                     scanned_rows,
@@ -6335,12 +6855,12 @@ mod tests {
         };
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let prefix = exoware_sdk::StoreKeyPrefix::new(vec![42; 245]).unwrap();
-        let client = StoreClient::new(&base_url).prefixed(prefix.clone());
+        let store = StoreClient::new(&base_url).prefixed(prefix.clone());
         let columns = vec![
             TableColumnConfig::new("id", DataType::Int64, false),
             TableColumnConfig::new("tag", DataType::FixedSizeBinary(0), false),
         ];
-        let seed = KvSchema::new(client.clone())
+        let seed = KvSchema::new(store.clone())
             .table("rows", columns.clone(), vec!["id".into()], vec![])
             .unwrap();
         let mut writer = seed.batch_writer();
@@ -6348,12 +6868,12 @@ mod tests {
             writer
                 .insert(
                     "rows",
-                    vec![CellValue::Int64(id), CellValue::FixedBinary(vec![])],
+                    vec![CellValue::Int64(id), CellValue::FixedSizeBinary(vec![])],
                 )
                 .unwrap();
         }
         writer.flush().await.unwrap();
-        let schema = KvSchema::new(client)
+        let schema = KvSchema::new(store)
             .table(
                 "rows",
                 columns,
@@ -6367,10 +6887,10 @@ mod tests {
                 "rows",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 1,
-                    start_from_primary_key: None,
+                    row_batch_size: NonZeroUsize::new(1).unwrap(),
+                    start_cursor: None,
                 },
-                Some(&tx),
+                &tx,
             )
             .await
             .unwrap();
@@ -6396,8 +6916,8 @@ mod tests {
                 "rows",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 1,
-                    start_from_primary_key: Some(cursor),
+                    row_batch_size: NonZeroUsize::new(1).unwrap(),
+                    start_cursor: Some(cursor),
                 },
             )
             .await
@@ -6412,7 +6932,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backfill_added_indexes_can_resume_from_primary_key() {
+    async fn backfill_added_indexes_can_resume_from_start_cursor() {
         let state = MockState {
             kv: Arc::new(Mutex::new(BTreeMap::new())),
             range_calls: Arc::new(AtomicUsize::new(0)),
@@ -6422,7 +6942,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let seed_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let seed_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6449,7 +6969,7 @@ mod tests {
         }
         writer.flush().await.expect("seed flush");
 
-        let backfill_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let backfill_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6483,8 +7003,8 @@ mod tests {
                 "orders",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
-                    start_from_primary_key: Some(resume_key.clone()),
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
+                    start_cursor: Some(resume_key.clone()),
                 },
             )
             .await
@@ -6505,7 +7025,7 @@ mod tests {
             .primary_key_prefix
             .strip(&resume_key)
             .expect("resume payload");
-        let wrong_prefix = secondary_index_prefix(model.table_prefix, 1)
+        let wrong_prefix = secondary_index_prefix(model.table_prefix, NonZeroU8::MIN)
             .expect("secondary prefix")
             .encode(&resume_payload)
             .expect("wrong prefix key");
@@ -6514,13 +7034,16 @@ mod tests {
                 "orders",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
-                    start_from_primary_key: Some(wrong_prefix),
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
+                    start_cursor: Some(wrong_prefix),
                 },
             )
             .await
             .expect_err("wrong key prefix must be rejected");
-        assert!(err.to_string().contains("primary-key prefix"));
+        assert!(
+            matches!(&err, DataFusionError::Plan(msg) if msg.contains("primary-key prefix")),
+            "{err}"
+        );
 
         let _ = shutdown_tx.send(());
     }
@@ -6536,7 +7059,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6575,7 +7098,7 @@ mod tests {
             guard.insert(key, Bytes::new());
         }
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
         let df = ctx
             .sql("SELECT amount_cents FROM orders WHERE status = 'open'")
@@ -6603,7 +7126,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6642,7 +7165,7 @@ mod tests {
             guard.insert(key, Bytes::from_static(b"not-codec"));
         }
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
         let df = ctx
             .sql("SELECT amount_cents FROM orders WHERE status = 'open'")
@@ -6668,7 +7191,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6717,7 +7240,7 @@ mod tests {
             .expect("row");
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         let df = ctx
@@ -6764,7 +7287,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let seed_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let seed_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6791,7 +7314,7 @@ mod tests {
         }
         writer.flush().await.expect("seed flush");
 
-        let backfill_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let backfill_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6804,7 +7327,7 @@ mod tests {
             )
             .expect("backfill schema");
 
-        let task_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let task_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6823,10 +7346,10 @@ mod tests {
                     "orders",
                     &[],
                     IndexBackfillOptions {
-                        row_batch_size: 2,
-                        start_from_primary_key: None,
+                        row_batch_size: NonZeroUsize::new(2).unwrap(),
+                        start_cursor: None,
                     },
-                    Some(&progress_tx),
+                    &progress_tx,
                 )
                 .await
         });
@@ -6847,8 +7370,8 @@ mod tests {
                 "orders",
                 &[],
                 IndexBackfillOptions {
-                    row_batch_size: 2,
-                    start_from_primary_key: Some(resume_cursor),
+                    row_batch_size: NonZeroUsize::new(2).unwrap(),
+                    start_cursor: Some(resume_cursor),
                 },
             )
             .await
@@ -6884,7 +7407,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let seed_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let seed_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6911,7 +7434,7 @@ mod tests {
         }
         seed_writer.flush().await.expect("seed flush");
 
-        let backfill_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let backfill_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6926,7 +7449,7 @@ mod tests {
             )
             .expect("backfill schema");
 
-        let task_schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let task_schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -6947,10 +7470,10 @@ mod tests {
                     "orders",
                     &[],
                     IndexBackfillOptions {
-                        row_batch_size: 5,
-                        start_from_primary_key: None,
+                        row_batch_size: NonZeroUsize::new(5).unwrap(),
+                        start_cursor: None,
                     },
-                    Some(&progress_tx),
+                    &progress_tx,
                 )
                 .await
         });
@@ -7066,6 +7589,22 @@ mod tests {
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoReduceResponse>> {
             Err(ConnectError::unimplemented("test harness"))
         }
+
+        async fn range_many(
+            &self,
+            _ctx: Context,
+            _request: ServiceRequest<'_, ProtoRangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoRangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: Context,
+            _request: ServiceRequest<'_, ProtoReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoReduceManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
     }
 
     #[derive(Clone)]
@@ -7102,9 +7641,9 @@ mod tests {
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoRangeFrame>> {
             let limit = request.limit.map(|v| v as usize).unwrap_or(usize::MAX);
             self.observed_limit.store(limit, AtomicOrdering::SeqCst);
-            let mode = match parse_range_traversal_direction(request.mode) {
-                Ok(RangeTraversalDirection::Forward) => 0,
-                Ok(RangeTraversalDirection::Reverse) => 1,
+            let mode = match parse_range_mode(request.mode) {
+                Ok(RangeMode::Forward) => 0,
+                Ok(RangeMode::Reverse) => 1,
                 Err(_) => usize::MAX,
             };
             self.observed_mode.store(mode, AtomicOrdering::SeqCst);
@@ -7141,6 +7680,22 @@ mod tests {
             _ctx: Context,
             _request: ServiceRequest<'_, ProtoReduceRequest>,
         ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoReduceResponse>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn range_many(
+            &self,
+            _ctx: Context,
+            _request: ServiceRequest<'_, ProtoRangeManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoRangeManyFrame>> {
+            Err(ConnectError::unimplemented("test harness"))
+        }
+
+        async fn reduce_many(
+            &self,
+            _ctx: Context,
+            _request: ServiceRequest<'_, ProtoReduceManyRequest>,
+        ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<ProtoReduceManyFrame>> {
             Err(ConnectError::unimplemented("test harness"))
         }
     }
@@ -7203,7 +7758,7 @@ mod tests {
             scan.execute(0, missing_session.task_ctx()),
             Err(datafusion::common::DataFusionError::Configuration(_))
         ));
-        let session_ctx = SqlContext::new(scan.client.clone());
+        let session_ctx = SqlContext::new(scan.store.clone());
         let mut stream = scan
             .execute(0, session_ctx.datafusion().task_ctx())
             .expect("scan execute should start");
@@ -7276,7 +7831,7 @@ mod tests {
         });
 
         let client = StoreClient::new(&url);
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "items",
                 vec![TableColumnConfig::new("id", DataType::Int64, false)],
@@ -7284,7 +7839,7 @@ mod tests {
                 vec![],
             )
             .expect("schema");
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
         let (batches, ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
@@ -7453,17 +8008,15 @@ mod tests {
     #[tokio::test]
     async fn kv_scan_reverse_sort_pushdown_survives_limit_pushdown_first() {
         // Control the pass order that exposed the lost reverse pushdown.
-        let schema = KvSchema::new(PrefixedStoreClient::empty(StoreClient::new(
-            "http://127.0.0.1:0",
-        )))
-        .table(
-            "events",
-            vec![TableColumnConfig::new("id", DataType::Int64, false)],
-            vec!["id".to_string()],
-            vec![],
-        )
-        .expect("schema");
-        let ctx = SqlContext::builder(schema.client().clone())
+        let schema = KvSchema::new(StoreClient::new("http://127.0.0.1:0").unprefixed())
+            .table(
+                "events",
+                vec![TableColumnConfig::new("id", DataType::Int64, false)],
+                vec!["id".to_string()],
+                vec![],
+            )
+            .expect("schema");
+        let ctx = SqlContext::builder(schema.store().clone())
             .configure_datafusion(|builder| builder.with_physical_optimizer_rules(vec![]))
             .build();
         ctx.register_schema(schema).expect("register");
@@ -7581,7 +8134,7 @@ mod tests {
         });
 
         let client = StoreClient::new(&url);
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "tx_activity",
                 vec![
@@ -7599,7 +8152,7 @@ mod tests {
                 vec![],
             )
             .expect("schema");
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         let (batches, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -7654,7 +8207,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "tx_activity",
                 vec![
@@ -7672,7 +8225,7 @@ mod tests {
                 vec![],
             )
             .expect("schema");
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         let explain = physical_plan_text(
@@ -7710,7 +8263,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "tx_activity",
                 vec![
@@ -7728,7 +8281,7 @@ mod tests {
                 vec![],
             )
             .expect("schema");
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         let explain = physical_plan_text(
@@ -7766,7 +8319,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "tx_activity",
                 vec![
@@ -7809,7 +8362,7 @@ mod tests {
             .expect("matching lower key");
         writer.flush().await.expect("seed rows");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
         let sql = "SELECT account, height \
                    FROM tx_activity \
@@ -7860,7 +8413,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "events",
                 vec![TableColumnConfig::new("id", DataType::Int64, false)],
@@ -7876,7 +8429,7 @@ mod tests {
         }
         writer.flush().await.expect("seed rows");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
         let sql = "SELECT id \
                    FROM events \
@@ -7918,7 +8471,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "events",
                 vec![TableColumnConfig::new("id", DataType::Int64, false)],
@@ -7934,7 +8487,7 @@ mod tests {
         }
         writer.flush().await.expect("seed rows");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
         let sql = "SELECT id \
                    FROM events \
@@ -7975,7 +8528,7 @@ mod tests {
         };
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "events",
                 vec![TableColumnConfig::new("id", DataType::Int64, false)],
@@ -7991,7 +8544,7 @@ mod tests {
         }
         writer.flush().await.expect("seed rows");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         // Without an inner ORDER BY, LIMIT constrains the row count but not the selected rows.
@@ -8066,7 +8619,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client.clone()))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "items",
                 vec![TableColumnConfig::new("id", DataType::Utf8, false)],
@@ -8080,7 +8633,7 @@ mod tests {
             .expect("row");
         writer.flush().await.expect("seed rows");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         let oversized = "a".repeat(
@@ -8121,7 +8674,7 @@ mod tests {
             sequence_number: Arc::new(AtomicU64::new(0)),
         };
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
-        let schema = KvSchema::new(PrefixedStoreClient::empty(StoreClient::new(&base_url)))
+        let schema = KvSchema::new(StoreClient::new(&base_url).unprefixed())
             .table(
                 "orders",
                 vec![
@@ -8148,7 +8701,7 @@ mod tests {
         }
         writer.flush().await.expect("seed rows");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
         // The two-row index frames contain one matching row followed by a rejection,
         // then a row whose residual predicate can either fail or satisfy the limit
@@ -8195,7 +8748,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "points",
                 vec![
@@ -8236,7 +8789,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         let batches = ctx
@@ -8283,7 +8836,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -8318,7 +8871,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -8376,7 +8929,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "inc_pk",
                 vec![
@@ -8399,7 +8952,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -8473,7 +9026,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "inc_pk",
                 vec![
@@ -8496,7 +9049,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -8575,7 +9128,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "points",
                 vec![
@@ -8616,7 +9169,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -8668,7 +9221,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -8703,7 +9256,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -8755,7 +9308,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -8790,7 +9343,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -8840,7 +9393,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -8875,7 +9428,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -8928,7 +9481,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -8963,7 +9516,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -9021,7 +9574,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -9051,7 +9604,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -9103,7 +9656,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -9133,7 +9686,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -9182,7 +9735,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -9219,7 +9772,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -9263,7 +9816,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -9299,7 +9852,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -9357,7 +9910,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "events",
                 vec![
@@ -9400,7 +9953,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -9473,7 +10026,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -9508,7 +10061,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -9563,7 +10116,7 @@ mod tests {
             sequence_number: Arc::new(AtomicU64::new(0)),
         };
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
-        let schema = KvSchema::new(PrefixedStoreClient::empty(StoreClient::new(&base_url)))
+        let schema = KvSchema::new(StoreClient::new(&base_url).unprefixed())
             .table(
                 "orders",
                 vec![
@@ -9594,7 +10147,7 @@ mod tests {
                 .expect("row");
         }
         writer.flush().await.expect("flush");
-        let ctx = SqlContext::builder(schema.client().clone())
+        let ctx = SqlContext::builder(schema.store().clone())
             .with_config(SessionConfig::new().with_batch_size(2))
             .build();
         ctx.register_schema(schema).expect("register");
@@ -9851,7 +10404,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -9881,7 +10434,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         // Without an alias the optimizer drops the identity projection above the
@@ -9959,7 +10512,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "metrics",
                 vec![
@@ -9982,7 +10535,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -10029,7 +10582,7 @@ mod tests {
         let (base_url, shutdown_tx) = spawn_mock_server(state.clone()).await;
         let client = StoreClient::new(&base_url);
 
-        let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+        let schema = KvSchema::new(client.unprefixed())
             .table(
                 "orders",
                 vec![
@@ -10066,7 +10619,7 @@ mod tests {
         }
         writer.flush().await.expect("flush");
 
-        let ctx = SqlContext::new(schema.client().clone());
+        let ctx = SqlContext::new(schema.store().clone());
         ctx.register_schema(schema).expect("register");
 
         state.range_calls.store(0, AtomicOrdering::SeqCst);
@@ -10168,7 +10721,7 @@ mod tests {
             let servers = spawn_e2e_servers().await;
             let client = servers.client();
 
-            let schema = KvSchema::new(PrefixedStoreClient::empty(client))
+            let schema = KvSchema::new(client.unprefixed())
                 .table(
                     "orders",
                     vec![
@@ -10204,7 +10757,7 @@ mod tests {
             }
             writer.flush().await.expect("flush batch");
 
-            let ctx = SqlContext::new(schema.client().clone());
+            let ctx = SqlContext::new(schema.store().clone());
             ctx.register_schema(schema).expect("register tables");
 
             let batches = ctx

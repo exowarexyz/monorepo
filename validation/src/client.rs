@@ -4,10 +4,13 @@ use exoware_sdk::{
     ClientError, ConnectRequestCompression, PrefixedStoreClient, RetryConfig, StoreClient,
 };
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 const DEFAULT_INITIAL_BACKOFF_MS: u64 = 50;
 const DEFAULT_MAX_BACKOFF_MS: u64 = 1_000;
+
+// No retry runs until a request fails, so a request on a dead connection has to time out.
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
 // Deterministic validation values contain long zero-filled regions. Zstd keeps
 // generated write batches small without changing the SDK default for callers
@@ -34,41 +37,63 @@ impl From<RequestCompression> for ConnectRequestCompression {
 /// Shared SDK client CLI flags for validation commands.
 #[derive(clap::Args, Clone, Debug)]
 pub struct ClientArgs {
+    /// Store base URL.
     #[arg(long, default_value = "http://localhost:8080")]
-    pub url: String,
+    pub store_url: String,
     /// Max client read retry attempts for lookup/range calls.
-    #[arg(long, default_value_t = 3)]
-    pub read_retry_attempts: usize,
+    #[arg(long, default_value = "3")]
+    pub read_retry_attempts: NonZeroUsize,
     /// Request-body compression for outgoing RPCs.
     #[arg(long, value_enum, default_value_t = RequestCompression::Zstd)]
     pub request_compression: RequestCompression,
+    /// Milliseconds one request may wait on the store before it fails as timed out.
+    ///
+    /// Bounds each point read and write attempt as a whole, and each wait for the next frame
+    /// of a range or multi-get.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_REQUEST_TIMEOUT_MS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub request_timeout_ms: u64,
 }
 
 impl ClientArgs {
     pub fn into_config(self) -> anyhow::Result<ClientConfig> {
-        Ok(ClientConfig::new(self.url, self.read_retry_attempts)?
-            .with_request_compression(self.request_compression))
+        let request_timeout = self.request_timeout();
+        Ok(ClientConfig::new(self.store_url, self.read_retry_attempts)?
+            .with_request_compression(self.request_compression)
+            .with_request_timeout(request_timeout))
+    }
+
+    pub const fn request_timeout(&self) -> Duration {
+        Duration::from_millis(self.request_timeout_ms)
     }
 }
 
 /// Normalized SDK client settings shared by validation commands.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
-    endpoint: String,
-    read_retry_attempts: usize,
+    store_url: String,
+    read_retry_attempts: NonZeroUsize,
     request_compression: RequestCompression,
+    request_timeout: Duration,
 }
 
 impl ClientConfig {
-    /// Builds a client config from CLI-style endpoint and retry inputs.
-    pub fn new(endpoint: impl Into<String>, read_retry_attempts: usize) -> anyhow::Result<Self> {
-        let config = Self {
-            endpoint: normalize_endpoint(&endpoint.into()),
+    /// Builds a client config from CLI-style Store URL and retry inputs.
+    pub fn new(
+        store_url: impl Into<String>,
+        read_retry_attempts: NonZeroUsize,
+    ) -> anyhow::Result<Self> {
+        let store_url = normalize_store_url(&store_url.into());
+        validate_store_url(&store_url)?;
+        Ok(Self {
+            store_url,
             read_retry_attempts,
             request_compression: RequestCompression::default(),
-        };
-        validate_config(&config)?;
-        Ok(config)
+            request_timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
+        })
     }
 
     /// Overrides the request-body compression (see [`RequestCompression`]).
@@ -77,13 +102,19 @@ impl ClientConfig {
         self
     }
 
-    /// Returns the normalized endpoint passed to the SDK client.
-    pub fn endpoint(&self) -> &str {
-        &self.endpoint
+    /// Overrides how long one request may wait on the store.
+    pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Returns the normalized Store URL passed to the SDK client.
+    pub fn store_url(&self) -> &str {
+        &self.store_url
     }
 
     /// Returns the maximum number of attempts for SDK reads.
-    pub const fn read_retry_attempts(&self) -> usize {
+    pub const fn read_retry_attempts(&self) -> NonZeroUsize {
         self.read_retry_attempts
     }
 
@@ -91,13 +122,19 @@ impl ClientConfig {
     pub const fn request_compression(&self) -> RequestCompression {
         self.request_compression
     }
+
+    /// Returns how long one request may wait on the store.
+    pub const fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
 }
 
 /// Constructs the SDK client used by load, bench, and validate commands.
 pub fn build_client(config: &ClientConfig) -> anyhow::Result<PrefixedStoreClient> {
     let client = StoreClient::builder()
-        .url(config.endpoint())
+        .url(config.store_url())
         .connect_request_compression(config.request_compression.into())
+        .request_timeout(config.request_timeout)
         .retry_config(
             RetryConfig::standard()
                 .with_max_attempts(config.read_retry_attempts())
@@ -109,7 +146,7 @@ pub fn build_client(config: &ClientConfig) -> anyhow::Result<PrefixedStoreClient
     // Workload keys already embed a run namespace after a leading entropy byte so they remain
     // spread across physical shards. The identity prefix exposes the public logical API without
     // adding a fixed prefix that would defeat that distribution.
-    Ok(PrefixedStoreClient::empty(client))
+    Ok(client.unprefixed())
 }
 
 /// Ingest error codes that can self-resolve, so retrying the same batch is worthwhile.
@@ -135,10 +172,15 @@ pub(crate) fn is_transient_ingest_error(err: &ClientError) -> bool {
 
 /// Query error codes worth re-polling; anything else fails validation fast so
 /// store bugs are not retried into a timeout.
+///
+/// A request that ran out of time returned no answer to compare, so it is re-polled.
 pub(crate) const fn is_transient_query_code(code: ErrorCode) -> bool {
     matches!(
         code,
-        ErrorCode::Aborted | ErrorCode::ResourceExhausted | ErrorCode::Unavailable
+        ErrorCode::Aborted
+            | ErrorCode::DeadlineExceeded
+            | ErrorCode::ResourceExhausted
+            | ErrorCode::Unavailable
     )
 }
 
@@ -149,29 +191,20 @@ pub(crate) fn is_transient_query_error(err: &ClientError) -> bool {
     }
 }
 
-fn validate_config(config: &ClientConfig) -> anyhow::Result<()> {
-    ensure!(
-        config.read_retry_attempts > 0,
-        "read_retry_attempts must be > 0"
-    );
-    validate_endpoint(&config.endpoint)?;
-    Ok(())
-}
-
-fn validate_endpoint(endpoint: &str) -> anyhow::Result<()> {
-    let uri = endpoint
+fn validate_store_url(store_url: &str) -> anyhow::Result<()> {
+    let uri = store_url
         .parse::<http::Uri>()
-        .with_context(|| format!("invalid endpoint URL `{endpoint}`"))?;
+        .with_context(|| format!("invalid Store URL `{store_url}`"))?;
     ensure!(
         matches!(uri.scheme_str(), Some("http" | "https")),
-        "endpoint must use http:// or https://"
+        "Store URL must use http:// or https://"
     );
-    ensure!(uri.authority().is_some(), "endpoint must include a host");
+    ensure!(uri.authority().is_some(), "Store URL must include a host");
     Ok(())
 }
 
-fn normalize_endpoint(endpoint: &str) -> String {
-    endpoint.trim_end_matches('/').to_string()
+fn normalize_store_url(store_url: &str) -> String {
+    store_url.trim_end_matches('/').to_string()
 }
 
 #[cfg(test)]
@@ -201,38 +234,49 @@ mod tests {
     }
 
     #[test]
-    fn config_normalizes_endpoint() {
-        let config =
-            ClientConfig::new("http://localhost:8080/", 3).expect("client config should parse");
-        assert_eq!(config.endpoint(), "http://localhost:8080");
+    fn config_normalizes_store_url() {
+        let config = ClientConfig::new("http://localhost:8080/", NonZeroUsize::new(3).unwrap())
+            .expect("client config should parse");
+        assert_eq!(config.store_url(), "http://localhost:8080");
     }
 
     #[test]
-    fn config_preserves_endpoint_without_trailing_slash() {
-        let config =
-            ClientConfig::new("http://localhost:8080", 3).expect("client config should parse");
-        assert_eq!(config.endpoint(), "http://localhost:8080");
+    fn config_preserves_store_url_without_trailing_slash() {
+        let config = ClientConfig::new("http://localhost:8080", NonZeroUsize::new(3).unwrap())
+            .expect("client config should parse");
+        assert_eq!(config.store_url(), "http://localhost:8080");
     }
 
     #[test]
-    fn config_rejects_zero_read_retry_attempts() {
-        assert!(ClientConfig::new("http://localhost:8080", 0).is_err());
+    fn request_timeout_cli_defaults_to_a_bound_and_rejects_zero() {
+        let parsed = ClientCli::try_parse_from(["validation"]).unwrap();
+        let config = parsed.client.into_config().unwrap();
+        assert_eq!(config.request_timeout(), Duration::from_secs(30));
+
+        let parsed =
+            ClientCli::try_parse_from(["validation", "--request-timeout-ms", "250"]).unwrap();
+        let config = parsed.client.into_config().unwrap();
+        assert_eq!(config.request_timeout(), Duration::from_millis(250));
+
+        assert!(ClientCli::try_parse_from(["validation", "--request-timeout-ms", "0"]).is_err());
     }
 
     #[test]
-    fn config_rejects_relative_endpoint() {
-        let err = ClientConfig::new("not-a-url", 3).expect_err("relative URL should be rejected");
+    fn config_rejects_relative_store_url() {
+        let err = ClientConfig::new("not-a-url", NonZeroUsize::new(3).unwrap())
+            .expect_err("relative URL should be rejected");
         assert!(err.to_string().contains("http:// or https://"));
     }
 
     #[test]
-    fn build_client_rejects_malformed_endpoint_without_panicking() {
+    fn build_client_rejects_malformed_store_url_without_panicking() {
         let config = ClientConfig {
-            endpoint: "http://[::1".to_string(),
-            read_retry_attempts: 3,
+            store_url: "http://[::1".to_string(),
+            read_retry_attempts: NonZeroUsize::new(3).unwrap(),
             request_compression: RequestCompression::default(),
+            request_timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
         };
-        build_client(&config).expect_err("malformed endpoint should be rejected");
+        build_client(&config).expect_err("malformed Store URL should be rejected");
     }
 
     #[test]
@@ -249,6 +293,7 @@ mod tests {
     #[test]
     fn transient_query_codes_cover_consistency_and_gateway_transients() {
         assert!(is_transient_query_code(ErrorCode::Aborted));
+        assert!(is_transient_query_code(ErrorCode::DeadlineExceeded));
         assert!(is_transient_query_code(ErrorCode::ResourceExhausted));
         assert!(is_transient_query_code(ErrorCode::Unavailable));
         assert!(!is_transient_query_code(ErrorCode::InvalidArgument));
