@@ -1,4 +1,4 @@
-use crate::codec::{primary_key_prefix, secondary_index_prefix};
+use crate::codec::{primary_key_prefix, secondary_index_prefix, zorder_bool_mask};
 use datafusion::{
     arrow::datatypes::{i256, DataType, Field, Schema, SchemaRef, TimeUnit},
     common::{DataFusionError, Result as DataFusionResult},
@@ -458,6 +458,9 @@ pub(crate) struct ResolvedIndexSpec {
     /// Sum of reserved key widths in bytes, excluding the family byte and primary key.
     /// This is the encoded length when all key columns have fixed-width kinds.
     pub(crate) key_columns_width: usize,
+    /// Bits that must be zero for every Boolean in a packed Z-order key to be 0 or 1.
+    /// Trailing zero bytes are omitted. Empty for indexes without Z-order Boolean fields.
+    pub(crate) zorder_bool_mask: Vec<u8>,
 }
 
 /// Shared schema and key layout for encoding, planning, and reading a table.
@@ -648,6 +651,12 @@ impl TableModel {
                 ));
             }
 
+            let zorder_bool_mask = if spec.layout == IndexLayout::ZOrder {
+                zorder_bool_mask(key_columns.iter().map(|&idx| self.column(idx).kind))
+            } else {
+                Vec::new()
+            };
+
             out.push(ResolvedIndexSpec {
                 id,
                 prefix,
@@ -656,6 +665,7 @@ impl TableModel {
                 key_columns,
                 value_column_mask,
                 key_columns_width,
+                zorder_bool_mask,
             });
         }
 

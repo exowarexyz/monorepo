@@ -1,9 +1,9 @@
-use crate::keys::{read_bit_be, read_bits_to_bytes, write_bit_be, Key};
+use crate::keys::{read_bit_be, write_bit_be, Key};
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
     Buf, Copying, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write,
 };
-use std::{borrow::Cow, cmp::Ordering};
+use std::cmp::Ordering;
 
 /// Maximum list nesting accepted by the stored-value decoder.
 const MAX_STORED_LIST_DEPTH: usize = 8;
@@ -427,15 +427,37 @@ pub fn interleave_ordered_key_fields(fields: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+fn zorder_bit_len(field_widths: &[u8]) -> Option<usize> {
+    field_widths
+        .iter()
+        .try_fold(0usize, |len, &width| len.checked_add(usize::from(width)))?
+        .checked_mul(8)
+}
+
+fn active_field_count(widths: &[u8], byte: usize) -> usize {
+    widths
+        .iter()
+        .filter(|&&width| usize::from(width) > byte)
+        .count()
+}
+
+// Widths are whole bytes. For the eight bit planes of a given byte, the same
+// fields contribute in the same order, so successive bits have a fixed stride.
+fn read_zorder_byte(key: &[u8], first_bit: usize, stride: usize) -> u8 {
+    let mut value = 0;
+    for bit in 0..8 {
+        value = (value << 1) | u8::from(read_bit_be(key, first_bit + bit * stride));
+    }
+    value
+}
+
+/// Unpacks every field from an interleaved tuple. The input must contain exactly
+/// the number of bytes declared by `field_widths`.
 pub fn deinterleave_ordered_key_fields(
     interleaved: &[u8],
     field_widths: &[u8],
 ) -> Option<Vec<Vec<u8>>> {
-    let total_bits = field_widths
-        .iter()
-        .map(|width| usize::from(*width) * 8)
-        .sum::<usize>();
-    if interleaved.len() * 8 != total_bits {
+    if zorder_bit_len(field_widths)? / 8 != interleaved.len() {
         return None;
     }
     let max_bits = field_widths
@@ -471,6 +493,8 @@ pub fn extract_key_field(
     decode_ordered_key_field_bytes(bytes, kind)
 }
 
+/// Reads one field from an interleaved tuple starting at `bit_offset` in the key.
+/// The complete tuple must fit in the key. Additional bits may follow it.
 pub fn extract_zorder_key_field(
     key: &Key,
     bit_offset: usize,
@@ -478,28 +502,23 @@ pub fn extract_zorder_key_field(
     field_widths: &[u8],
     kind: KvFieldKind,
 ) -> Option<KvReducedValue> {
-    let total_width = field_widths
-        .iter()
-        .map(|width| usize::from(*width))
-        .sum::<usize>();
-    let interleaved = extract_key_bytes(key, bit_offset, total_width)?;
-    let fields = deinterleave_ordered_key_fields(&interleaved, field_widths)?;
-    let bytes = fields.get(field_position)?;
-    decode_ordered_key_field_bytes(bytes, kind)
-}
-
-fn extract_key_bytes(key: &Key, bit_offset: usize, width: usize) -> Option<Cow<'_, [u8]>> {
-    let end_bit = bit_offset.checked_add(width.checked_mul(8)?)?;
-    if end_bit > key.len() * 8 {
+    let width = usize::from(*field_widths.get(field_position)?);
+    let end_bit = bit_offset.checked_add(zorder_bit_len(field_widths)?)?;
+    if end_bit.div_ceil(8) > key.len() {
         return None;
     }
-    if bit_offset.is_multiple_of(8) {
-        let byte_offset = bit_offset / 8;
-        return Some(Cow::Borrowed(key.get(byte_offset..byte_offset + width)?));
+
+    let mut scratch = [0; u8::MAX as usize];
+    let bytes = &mut scratch[..width];
+    let (preceding, remaining) = field_widths.split_at(field_position);
+    let mut plane_start = bit_offset;
+    for (byte, output) in bytes.iter_mut().enumerate() {
+        let rank = active_field_count(preceding, byte);
+        let stride = rank + active_field_count(remaining, byte);
+        *output = read_zorder_byte(key, plane_start + rank, stride);
+        plane_start += 8 * stride;
     }
-    let mut out = vec![0u8; width];
-    read_bits_to_bytes(key, bit_offset, &mut out, width * 8);
-    Some(Cow::Owned(out))
+    decode_ordered_key_field_bytes(bytes, kind)
 }
 
 pub fn extract_stored_field(
@@ -921,26 +940,98 @@ mod tests {
     }
 
     #[test]
-    fn extract_key_bytes_borrows_aligned_ranges_and_shifts_unaligned_ranges() {
-        let key = Key::from(vec![0x12, 0x34]);
-        assert!(matches!(
-            extract_key_bytes(&key, 8, 1),
-            Some(Cow::Borrowed([0x34]))
-        ));
-        assert_eq!(
-            extract_key_bytes(&key, 4, 1).as_deref(),
-            Some([0x23].as_slice())
-        );
-        assert_eq!(extract_key_bytes(&key, 9, 1), None);
+    fn zorder_full_tuple_requires_exact_length() {
+        let widths = [2, 1];
+        assert_eq!(deinterleave_ordered_key_fields(&[0; 2], &widths), None);
+        assert_eq!(deinterleave_ordered_key_fields(&[0; 4], &widths), None);
     }
 
     #[test]
     fn zorder_interleave_round_trips_mixed_width_fields() {
+        let widths = [4, 2, 1];
         let fields = vec![vec![0x80, 0x01, 0x02, 0x03], vec![0xAA, 0xBB], vec![0xCC]];
         let interleaved = interleave_ordered_key_fields(&fields);
-        let decoded =
-            deinterleave_ordered_key_fields(&interleaved, &[4, 2, 1]).expect("deinterleave");
+        let decoded = deinterleave_ordered_key_fields(&interleaved, &widths).expect("deinterleave");
         assert_eq!(decoded, fields);
+
+        // Place the interleaved bits at every bit offset, with set bits on both
+        // sides so a read outside the fields shows up.
+        let total_bits = interleaved.len() * 8;
+        for offset in 0..8 {
+            let mut key = vec![0xff; (offset + total_bits).div_ceil(8) + 1];
+            for bit in 0..total_bits {
+                write_bit_be(&mut key, offset + bit, read_bit_be(&interleaved, bit));
+            }
+            let key = Key::from(key);
+            for (position, (&width, expected)) in widths.iter().zip(&fields).enumerate() {
+                let kind = KvFieldKind::FixedSizeBinary(width);
+                assert_eq!(
+                    extract_zorder_key_field(&key, offset, position, &widths, kind),
+                    Some(KvReducedValue::FixedSizeBinary(expected.clone().into())),
+                    "offset={offset} position={position}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zorder_field_requires_the_complete_tuple() {
+        // The first field ends before the last byte of the tuple.
+        let widths = [1, 2];
+        let key = Key::from_static(&[0; 3]);
+        for offset in [1, usize::MAX] {
+            assert_eq!(
+                extract_zorder_key_field(&key, offset, 0, &widths, KvFieldKind::Boolean),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn zorder_field_rejects_out_of_range_positions() {
+        let widths = [1, 2];
+        let key = Key::from_static(&[0; 3]);
+        for position in [2, 3, usize::MAX] {
+            assert_eq!(
+                extract_zorder_key_field(&key, 0, position, &widths, KvFieldKind::Boolean),
+                None
+            );
+        }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn zorder_rejects_tuple_bit_length_overflow() {
+        let widths = vec![128; (usize::MAX / (128 * 8)) + 1];
+        assert_eq!(deinterleave_ordered_key_fields(&[], &widths), None);
+        assert_eq!(
+            extract_zorder_key_field(&Key::new(), 0, 0, &widths, KvFieldKind::Boolean),
+            None
+        );
+    }
+
+    #[test]
+    fn zorder_decoders_agree_when_shorter_fields_end() {
+        let widths = [1, 0, 2];
+        // 0xa5 and 0x3c alternate bits for two bytes, then 0x96 stands alone.
+        let packed = [0x8d, 0x72, 0x96];
+        let fields = deinterleave_ordered_key_fields(&packed, &widths).unwrap();
+        assert_eq!(fields, [vec![0xa5], vec![], vec![0x3c, 0x96]]);
+
+        // The same packed bytes starting three bits into a key.
+        let key = Key::from_static(&[0x11, 0xae, 0x52, 0xc0]);
+        for (position, (&width, expected)) in widths.iter().zip(fields).enumerate() {
+            assert_eq!(
+                extract_zorder_key_field(
+                    &key,
+                    3,
+                    position,
+                    &widths,
+                    KvFieldKind::FixedSizeBinary(width)
+                ),
+                Some(KvReducedValue::FixedSizeBinary(expected.into()))
+            );
+        }
     }
 
     #[test]
