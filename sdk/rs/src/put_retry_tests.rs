@@ -525,19 +525,37 @@ async fn put_deadline_covers_attempts_and_sends_remaining_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn put_without_configured_timeout_allows_upload_beyond_thirty_seconds() {
+async fn put_without_configured_timeout_fails_after_thirty_seconds() {
     let transport = PutTransport::new([Reply::Success(47)]);
     transport.replies.lock().unwrap()[0].0 = Duration::from_secs(31);
+    let started = tokio::time::Instant::now();
     assert_eq!(
         client(transport.clone(), retry_config(3))
             .send_put(batch())
             .await
-            .unwrap(),
-        47
+            .unwrap_err()
+            .rpc_code(),
+        Some(ErrorCode::DeadlineExceeded)
     );
-    assert!(!transport.requests.lock().unwrap()[0]
-        .headers
-        .contains_key("connect-timeout-ms"));
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+    assert_eq!(
+        transport.requests.lock().unwrap()[0].headers["connect-timeout-ms"],
+        "30000"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn put_with_configured_timeout_allows_upload_beyond_thirty_seconds() {
+    let transport = PutTransport::new([Reply::Success(47)]);
+    transport.replies.lock().unwrap()[0].0 = Duration::from_secs(31);
+    let client = StoreClient::builder()
+        .url("http://ingest.internal")
+        .client_transport(transport)
+        .retry_config(retry_config(3))
+        .request_timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    assert_eq!(client.send_put(batch()).await.unwrap(), 47);
 }
 
 #[tokio::test(start_paused = true)]

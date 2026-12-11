@@ -31,6 +31,14 @@ All commands default to `http://localhost:8080`. Use `--store-url` to select ano
 deployment. Requests use zstd compression by default. Pass
 `--request-compression none` to disable it.
 
+Each wait on the store is bounded by `--request-timeout-ms`, which defaults to
+30 seconds, so a store that stops answering produces an error instead of a
+hang. A scan that keeps delivering rows can run longer. `load` retries a
+request that timed out, and `bench` counts it in `errors`. `validate` polls
+again until its visibility budget is spent. It does not cut short a request
+already in flight, so a phase can end after its budget by up to one request
+timeout for each batch still pending.
+
 ## Prepare and measure a workload
 
 `load` writes a deterministic keyspace. `bench` measures a mix of point reads,
@@ -69,7 +77,8 @@ The commands use different success criteria:
 - `bench` exits nonzero on tool errors such as invalid configuration or a failed
   report write. Backend operation failures increment `errors`, and successful
   reads with absent values increment `read_misses`. Both can occur with a zero
-  exit status. Inspect them before accepting a result.
+  exit status. Inspect them before accepting a result. Progress logs report the
+  running `errors` count.
 
 [Benchmark reports](src/report.rs) contain the normalized configuration,
 seed, operation counters, and separate read/write/scan latency histograms.
