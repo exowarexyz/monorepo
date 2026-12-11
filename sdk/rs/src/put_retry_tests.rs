@@ -127,7 +127,7 @@ fn client(transport: PutTransport, retry: RetryConfig) -> StoreClient {
         .unwrap()
 }
 
-fn batch() -> Vec<proto::common::Entry> {
+pub(crate) fn batch() -> Vec<proto::common::Entry> {
     [
         (&b"tenant/first"[..], &b"one"[..]),
         (&b"tenant/second"[..], &b"two"[..]),
@@ -161,7 +161,7 @@ fn admission_error(delay: ProtoDuration) -> ConnectError {
         ))
 }
 
-fn admission_error_ms(milliseconds: i32) -> ConnectError {
+pub(crate) fn admission_error_ms(milliseconds: i32) -> ConnectError {
     admission_error(ProtoDuration {
         nanos: milliseconds * 1_000_000,
         ..Default::default()
