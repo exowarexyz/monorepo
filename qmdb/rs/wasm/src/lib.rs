@@ -1080,8 +1080,7 @@ where
             .start_proof
             .as_option()
             .ok_or_else(|| js_err("key range missing start boundary proof"))?;
-        verify_key_exclusion_from_proto::<F, H>(proof, &start_key, root, config)
-            .map_err(js_err)?
+        verify_key_exclusion_from_proto::<F, H>(proof, &start_key, root, config).map_err(js_err)?
     } else {
         None
     };
