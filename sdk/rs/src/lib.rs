@@ -1223,6 +1223,9 @@ pub struct RangeStream {
     rows_seen: usize,
     final_count: Option<usize>,
     finished: bool,
+    /// The error that ended the stream. Every later read returns it, so a failed stream never
+    /// reads as one that ended.
+    failed: Option<ConnectError>,
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
@@ -1246,6 +1249,7 @@ impl RangeStream {
             rows_seen: 0,
             final_count: None,
             finished: false,
+            failed: None,
             observed_sequence,
             key_prefix,
             credential,
@@ -1284,6 +1288,9 @@ impl RangeStream {
 
     pub async fn next_chunk(&mut self) -> Result<Option<RangeChunk>, ClientError> {
         loop {
+            if let Some(err) = &self.failed {
+                return Err(client_error_from_connect(err.clone(), self.credential));
+            }
             if self.finished {
                 return Ok(None);
             }
@@ -1293,7 +1300,7 @@ impl RangeStream {
             } else {
                 let Some(frame) = within_timeout(self.frame_timeout, self.stream.message())
                     .await
-                    .inspect_err(|_| self.finished = true)
+                    .inspect_err(|err| self.failed = Some(err.clone()))
                     .map_err(|err| client_error_from_connect(err, self.credential))?
                 else {
                     self.finished = true;
@@ -1577,6 +1584,9 @@ pub struct GetManyStream {
     >,
     pending_frame: Option<connectrpc::StreamMessage<exoware_proto::query::GetManyFrame>>,
     finished: bool,
+    /// The error that ended the stream. Every later read returns it, so a failed stream never
+    /// reads as one that ended.
+    failed: Option<ConnectError>,
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
@@ -1598,6 +1608,7 @@ impl GetManyStream {
             stream,
             pending_frame: None,
             finished: false,
+            failed: None,
             observed_sequence,
             key_prefix,
             credential,
@@ -1631,6 +1642,9 @@ impl GetManyStream {
 
     pub async fn next_chunk(&mut self) -> Result<Option<GetManyChunk>, ClientError> {
         loop {
+            if let Some(err) = &self.failed {
+                return Err(client_error_from_connect(err.clone(), self.credential));
+            }
             if self.finished {
                 return Ok(None);
             }
@@ -1639,7 +1653,7 @@ impl GetManyStream {
             } else {
                 let Some(frame) = within_timeout(self.frame_timeout, self.stream.message())
                     .await
-                    .inspect_err(|_| self.finished = true)
+                    .inspect_err(|err| self.failed = Some(err.clone()))
                     .map_err(|err| client_error_from_connect(err, self.credential))?
                 else {
                     self.finished = true;
@@ -2271,10 +2285,10 @@ impl StoreClientBuilder {
     ///
     /// A unary call must finish within the timeout. A query stream must open and deliver its
     /// first frame within it. After that each wait for the next frame is bounded by it, so a
-    /// stream that keeps delivering is never cut off. A stream that fails a wait is finished and
-    /// delivers nothing more. Reading it again returns the end of the stream, or an error from a
-    /// [`RangeManyStream`]. A subscription must return its response headers within it and is
-    /// unbounded afterwards, because a subscription with nothing to deliver is healthy.
+    /// stream that keeps delivering is never cut off. A stream that fails a wait delivers nothing
+    /// more. Every later `next_chunk` call fails too, and a reduction stream ends after its error.
+    /// A subscription must return its response headers within it and is unbounded afterwards,
+    /// because a subscription with nothing to deliver is healthy.
     ///
     /// Defaults to 30 seconds on every transport, so a call on a dead connection fails instead of
     /// waiting forever. Overrides the timeout supplied by [`Self::balanced_http2_transport`].
@@ -6023,6 +6037,8 @@ mod tests {
         (client, sender)
     }
 
+    // A failed stream read through `next_chunk` keeps failing instead of reading as ended. A
+    // reduction stream ends after its error.
     #[tokio::test(start_paused = true)]
     async fn query_streams_fail_when_a_later_frame_stalls() {
         let timeout = Duration::from_millis(25);
@@ -6038,7 +6054,7 @@ mod tests {
             .unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_streaming_deadline(stream.next_chunk()).await;
-        assert!(stream.next_chunk().await.unwrap().is_none());
+        assert_streaming_deadline(stream.next_chunk()).await;
 
         let frame = proto_query::GetManyFrame {
             detail: range_frame().detail,
@@ -6052,7 +6068,7 @@ mod tests {
             .unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_streaming_deadline(stream.next_chunk()).await;
-        assert!(stream.next_chunk().await.unwrap().is_none());
+        assert_streaming_deadline(stream.next_chunk()).await;
 
         let (client, _body) = client_stalled_after(Some(stream_frame(&count_frame(None))), timeout);
         let mut stream = client
@@ -6064,7 +6080,6 @@ mod tests {
         assert_streaming_deadline(async { stream.next().await.transpose() }).await;
         assert!(stream.next().await.is_none());
 
-        // A failed RangeMany stream keeps failing instead of reading as ended.
         let frame = range_many_frame_at(1);
         let (client, _body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
         let mut stream = client
@@ -6086,6 +6101,43 @@ mod tests {
         assert!(stream.next().await.unwrap().is_ok());
         assert_streaming_deadline(async { stream.next().await.transpose() }).await;
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn query_streams_keep_failing_after_a_server_error() {
+        let timeout = Duration::from_secs(1);
+        let end = br#"{"error":{"code":"internal","message":"cursor failed"}}"#;
+        let key = Key::from(b"key".to_vec());
+
+        let body = http_body::Frame::data(stream_body(&[range_frame()], end));
+        let (client, _body) = client_stalled_after(Some(body), timeout);
+        let mut stream = client
+            .query()
+            .range_stream(&key, &key, 10, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        for _ in 0..2 {
+            let error = stream.next_chunk().await.unwrap_err();
+            assert_eq!(error.rpc_code(), Some(ErrorCode::Internal));
+        }
+
+        let frame = proto_query::GetManyFrame {
+            detail: range_frame().detail,
+            ..Default::default()
+        };
+        let body = http_body::Frame::data(stream_body(&[frame], end));
+        let (client, _body) = client_stalled_after(Some(body), timeout);
+        let mut stream = client
+            .query()
+            .get_many(&[&key], NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert!(stream.next_chunk().await.unwrap().is_some());
+        for _ in 0..2 {
+            let error = stream.next_chunk().await.unwrap_err();
+            assert_eq!(error.rpc_code(), Some(ErrorCode::Internal));
+        }
     }
 
     #[tokio::test(start_paused = true)]
