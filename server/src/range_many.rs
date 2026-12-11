@@ -38,12 +38,10 @@ enum Item {
 struct Pulled<S> {
     /// Index of the cursor's range.
     range: u32,
-    /// The cursor, handed back for its next pull.
-    scan: S,
     /// Whether an earlier pull of this cursor returned rows.
     had_rows: bool,
-    /// The batch, or the cursor's error.
-    result: Result<RangeScanBatch, String>,
+    /// A successful pull returns the cursor for its next batch.
+    result: Result<(S, RangeScanBatch), String>,
 }
 
 /// Pulls every cursor to its end, `concurrency` at a time. A cursor has at most one pull in flight, so
@@ -70,10 +68,15 @@ impl<S: RangeScan + 'static> Pulls<S> {
         let bytes = self.target_bytes / slots;
         self.active.push(
             async move {
-                let result = scan.next_batch_bounded(rows, bytes).await;
+                let result = if slots > 1 {
+                    scan.next_batch_concurrent(rows, bytes).await
+                } else {
+                    scan.next_batch_bounded(rows, bytes)
+                        .await
+                        .map(|batch| (scan, batch))
+                };
                 Pulled {
                     range,
-                    scan,
                     had_rows,
                     result,
                 }
@@ -97,14 +100,13 @@ impl<S: RangeScan + 'static> Pulls<S> {
             }
             let Some(Pulled {
                 range,
-                scan,
                 had_rows,
                 result,
             }) = self.active.next().await
             else {
                 return Ok(None);
             };
-            let batch = result?;
+            let (scan, batch) = result?;
             if batch.rows.is_empty() {
                 // A range that sent rows ends silently.
                 if had_rows {
@@ -348,6 +350,63 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn concurrent_pulls_stop_when_only_one_cursor_remains() {
+        struct Probe(usize);
+
+        impl RangeScan for Probe {
+            async fn next_batch_bounded(
+                &mut self,
+                rows: NonZeroUsize,
+                bytes: usize,
+            ) -> Result<RangeScanBatch, String> {
+                // The final cursor gets the full frame and runs inline.
+                assert_eq!((rows.get(), bytes), (8, 1024));
+                if self.0 == 0 {
+                    return Ok(RangeScanBatch::default());
+                }
+                self.0 -= 1;
+                batch(vec![row("b", 1)])
+            }
+
+            async fn next_batch_concurrent(
+                self,
+                rows: NonZeroUsize,
+                bytes: usize,
+            ) -> Result<(Self, RangeScanBatch), String> {
+                assert_eq!((rows.get(), bytes), (4, 512));
+                if self.0 == 0 {
+                    return Ok((self, RangeScanBatch::default()));
+                }
+                // Let the empty range end before we launch another pull.
+                tokio::task::yield_now().await;
+                Ok((Self(self.0 - 1), batch(vec![row("a", 1)])?))
+            }
+        }
+
+        let frames = collect(vec![Probe(0), Probe(2)], 8, 1024);
+        let rows = rows_by_range(&frames);
+        assert!(rows[&0].is_empty());
+        assert_eq!(rows[&1], ["a", "b"]);
+
+        let frames = collect(vec![Probe(1)], 8, 1024);
+        assert_eq!(rows_by_range(&frames)[&0], ["b"]);
+
+        let result = RangeScanManyResult {
+            scans: vec![Probe(1), Probe(1)],
+            sequence_number: 7,
+        };
+        let stream = range_many_frames(
+            result,
+            NonZeroUsize::new(8).unwrap(),
+            1024,
+            NonZeroUsize::MIN,
+        );
+        let rows = rows_by_range(&futures::executor::block_on(stream.collect::<Vec<_>>()));
+        assert_eq!(rows[&0], ["b"]);
+        assert_eq!(rows[&1], ["b"]);
     }
 
     #[test]

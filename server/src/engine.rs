@@ -100,6 +100,28 @@ pub trait RangeScan: Send {
     ) -> impl Future<Output = Result<RangeScanBatch, String>> + Send {
         self.next_batch_bounded(max_items, usize::MAX)
     }
+
+    /// Pull a bounded batch while the caller drives other cursors on the same task.
+    /// Taking ownership lets a backend move the pull to another worker. The
+    /// default calls [`Self::next_batch_bounded`] inline.
+    ///
+    /// The caller may alternate between these methods on the same cursor.
+    /// Both must advance it in the same order and honor the same limits and
+    /// EOF rules. An error or cancellation ends the cursor. If an override
+    /// starts a task, it should cancel that task when the future is dropped.
+    fn next_batch_concurrent(
+        mut self,
+        max_items: NonZeroUsize,
+        target_bytes: usize,
+    ) -> impl Future<Output = Result<(Self, RangeScanBatch), String>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            let batch = self.next_batch_bounded(max_items, target_bytes).await?;
+            Ok((self, batch))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -258,9 +280,10 @@ pub trait Query: Sequence {
     ) -> impl Future<Output = Result<RangeScanResult<Self::RangeScan>, String>> + Send;
 
     /// One cursor per range, all evaluated at one sequence number. Serves
-    /// `store.query.v1.RangeMany` and `store.query.v1.ReduceMany`. ReduceMany
-    /// asks for forward ranges with no limit and reads them with
-    /// `next_batch_bounded`.
+    /// `store.query.v1.RangeMany` and `store.query.v1.ReduceMany`. RangeMany
+    /// uses [`RangeScan::next_batch_concurrent`] when it can drive several
+    /// cursors together. ReduceMany asks for forward ranges with no limit
+    /// and reads each with [`RangeScan::next_batch_bounded`].
     ///
     /// The server holds every cursor but pulls only a few at once, so defer
     /// expensive per-cursor work to the first pull. ReduceMany reads each
