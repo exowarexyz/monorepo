@@ -79,12 +79,16 @@ The [query interface](src/query.rs) serves six RPCs with four methods.
 | `range` | One ordered range cursor | Range, Reduce |
 | `range_many` | One cursor per input in request order | RangeMany, ReduceMany |
 
-Each open returns `AtSequence`. Pin a single snapshot when opening a group,
+The three cursor methods return `AtSequence`. Its `value` holds the cursor
+or vector of cursors. Its `sequence_number` identifies the selected snapshot.
+Pin a single snapshot when opening a group,
 even for cursors first read much later. The server checks the selected
 sequence against the requested minimum before consuming the cursors.
 The default `range` opens a group of one. Override it for a cheaper single
 open or when only single reads need metadata. The [simulator](../examples/simulator/src/rocks.rs)
-pins iterators at open and seeks on the first pull.
+creates iterators when the group opens and seeks on the first pull. This
+pins ranges across subsequent commits. A pruning compaction can still
+remove rows between iterator creations or between lookup batches.
 
 To migrate a backend, replace the two scan traits and their borrowed and
 concurrent pull methods with `BatchCursor::next_batch(self, request)`.
@@ -101,8 +105,8 @@ may carry final detail. Callers process items and detail before deciding
 whether to pull again. On error or cancellation the cursor cannot be reused.
 
 RangeMany sets `request.shares_task()` when one task polls multiple cursors.
-A backend can ignore this hint. It owns any decision to move work to another
-thread, including resource limits and cleanup. ReduceMany already schedules
+A backend can ignore this hint. The backend decides whether to move work to
+another thread and manages resource limits and cleanup. ReduceMany already schedules
 whole reductions independently, so its pulls leave the hint unset.
 The hint never changes the data, sequence or limits.
 

@@ -260,8 +260,8 @@ impl Ingest for Backend {
 
 struct Cursor {
     rows: std::vec::IntoIter<(Bytes, Bytes)>,
-    /// A range not read yet. `range_many` cursors read on their first pull, as real
-    /// backends do, so opening many ranges costs nothing up front.
+    /// Defer copying a grouped range's rows until the first pull. This models
+    /// a backend that plans only the ranges the caller actually reads.
     pending: Option<(Rows, exoware_server::RangeSpec)>,
     traffic: Arc<Traffic>,
 }

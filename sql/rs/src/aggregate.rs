@@ -2558,8 +2558,7 @@ mod tests {
 
     struct Cursor {
         rows: std::vec::IntoIter<(Bytes, Bytes)>,
-        /// For a `range_many` cursor, the scan counter its rows join on the first pull,
-        /// as a real backend reads a range only when pulled.
+        /// Count a grouped range's rows on its first pull. Unused cursors cost no reads.
         uncounted: Option<Arc<AtomicUsize>>,
     }
 

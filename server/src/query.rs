@@ -7,7 +7,7 @@ use std::{collections::HashMap, future::Future, num::NonZeroUsize};
 
 /// Backend-defined query metadata.
 ///
-/// Keep this lightweight: streaming query RPCs may emit detail on every frame.
+/// Keep this small because the server may repeat it on every response frame.
 pub type QueryExtra = HashMap<String, buffa_types::google::protobuf::Value>;
 
 /// A query value, its evaluation sequence, and backend-specific metadata.
@@ -76,8 +76,9 @@ pub trait Query: Sequence {
     /// unbounded and a zero limit yields no rows. Each cursor respects its own traversal order.
     ///
     /// RangeMany and ReduceMany hold the entire group but advance a bounded number at once.
-    /// Defer expensive work until the first pull where snapshot isolation permits. Either
-    /// service can drop cursors without ever pulling them. Both send only the sequence number.
+    /// The server may drop cursors before their first pull. Defer expensive work until
+    /// then if the snapshot permits it. Both RPCs report the group's sequence number
+    /// and discard per-batch backend metadata.
     fn range_many(
         &self,
         specs: Vec<RangeSpec>,

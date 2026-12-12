@@ -567,8 +567,8 @@ impl<S: BatchCursor<Item = RangeRow>> PartitionStream for ReducePartition<S> {
                 let Some(cursor) = state.cursor.take() else {
                     return Ok(None);
                 };
-                // Bound raw values before extracting fields. A single reduction may read up
-                // to one maximum-sized value per page. Concurrent inputs share a smaller budget.
+                // Even a small aggregate can read large values. Limit raw pages before
+                // extracting fields. Each concurrent reduction gets a smaller byte target.
                 let target = match state.input {
                     Input::Reduce(_) => exoware_sdk::limits::MAX_VALUE_LEN,
                     Input::ReduceMany(_) => state.batch_bytes,
