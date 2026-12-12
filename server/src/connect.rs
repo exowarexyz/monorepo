@@ -250,8 +250,17 @@ fn lookup_keys(keys: impl Iterator<Item = Bytes>) -> (Vec<Key>, HashMap<Bytes, u
         *count += 1;
     }
     if unique.len() < len / 2 {
-        counts.shrink_to_fit();
+        // Each slice pins the entire request. Detach each distinct key once and
+        // share that copy with a smaller map for the lifetime of the stream.
         unique.shrink_to_fit();
+        counts = unique
+            .iter_mut()
+            .map(|key| {
+                let count = counts[&*key];
+                *key = Bytes::copy_from_slice(key);
+                (key.clone(), count)
+            })
+            .collect();
     }
     (unique, counts)
 }
@@ -4237,10 +4246,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_slow_lookup_consumer_retains_only_distinct_keys() {
-        let key = Bytes::from_static(b"a");
-        let (keys, counts) = lookup_keys(std::iter::repeat_n(key.clone(), 65_536));
+        let wire = Bytes::from(vec![b'a'; 65_536]);
+        let (keys, counts) = lookup_keys((0..wire.len()).map(|i| wire.slice(i..i + 1)));
+        assert!(wire.is_unique(), "lookup keys still pin the request");
         assert_eq!(keys.len(), 1);
         assert!(keys.capacity() < 16 && counts.capacity() < 16);
+        let key = keys.into_iter().next().unwrap();
         assert_eq!(counts[&key], 65_536);
         let cursor = crate::VecLookupCursor::new(vec![(key, None)], QueryExtra::new());
         let mut frames = Box::pin(get_many_stream(
