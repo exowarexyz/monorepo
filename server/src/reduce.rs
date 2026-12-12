@@ -378,8 +378,7 @@ fn match_function(op: RangeReduceOp) -> Arc<AggregateUDF> {
 /// How a reduction reads its cursor.
 #[derive(Clone)]
 pub(crate) enum Input {
-    /// A Reduce. Its pages have no byte target, and the `extra` of the last page read is kept
-    /// here for the response frames.
+    /// A Reduce keeps the last page's metadata for the response frames.
     Reduce(Arc<Mutex<QueryExtra>>),
     /// One of this many ReduceMany reductions that can run at once. Each pulls pages against
     /// its input budget (see [`input_batch_bytes`]). Pages cut by bytes can batch a range's
@@ -568,11 +567,15 @@ impl<S: BatchCursor<Item = RangeRow>> PartitionStream for ReducePartition<S> {
                 let Some(cursor) = state.cursor.take() else {
                     return Ok(None);
                 };
-                let mut request =
-                    BatchRequest::new(const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() });
-                if matches!(state.input, Input::ReduceMany(_)) {
-                    request = request.with_target_bytes(state.batch_bytes);
-                }
+                // Bound raw values before extracting fields. A single reduction may read up
+                // to one maximum-sized value per page. Concurrent inputs share a smaller budget.
+                let target = match state.input {
+                    Input::Reduce(_) => exoware_sdk::limits::MAX_VALUE_LEN,
+                    Input::ReduceMany(_) => state.batch_bytes,
+                };
+                let request =
+                    BatchRequest::new(const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() })
+                        .with_target_bytes(target);
                 let batch = pull(cursor, request)
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
@@ -1910,6 +1913,10 @@ mod tests {
                 mut self,
                 request: BatchRequest,
             ) -> Result<crate::Batch<Self>, String> {
+                assert!(request
+                    .target_bytes
+                    .is_some_and(|bytes| bytes <= exoware_sdk::limits::MAX_VALUE_LEN));
+                assert!(!request.shares_task());
                 let items = self
                     .0
                     .drain(..request.max_items.get().min(self.0.len()))

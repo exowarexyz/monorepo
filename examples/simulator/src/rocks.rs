@@ -602,6 +602,23 @@ impl RocksRangeScanState {
     }
 }
 
+/// Dropping a read cancels queued work. A synchronous RocksDB call that has already
+/// started can finish its page and release its resources on the blocking thread.
+async fn blocking_read<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct Pending<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for Pending<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut pending = Pending(tokio::task::spawn_blocking(read));
+    (&mut pending.0)
+        .await
+        .map_err(|error| format!("query read task failed: {error}"))?
+}
+
 pub struct RocksRangeCursor {
     /// A zero-limit range does not need an iterator.
     state: Option<RocksRangeScanState>,
@@ -629,7 +646,7 @@ impl BatchCursor for RocksRangeCursor {
                 next: None,
             });
         };
-        tokio::task::spawn_blocking(move || {
+        blocking_read(move || {
             let items = scan.next_batch(
                 request.max_items,
                 request.target_bytes.unwrap_or(usize::MAX),
@@ -643,7 +660,6 @@ impl BatchCursor for RocksRangeCursor {
             })
         })
         .await
-        .map_err(|e| format!("range scan task failed: {e}"))?
     }
 }
 
@@ -778,7 +794,7 @@ impl BatchCursor for RocksLookupCursor {
                 next: None,
             });
         }
-        tokio::task::spawn_blocking(move || {
+        blocking_read(move || {
             let items = self.state.next_batch_bounded(
                 request.max_items,
                 request.target_bytes.unwrap_or(usize::MAX),
@@ -791,7 +807,6 @@ impl BatchCursor for RocksLookupCursor {
             })
         })
         .await
-        .map_err(|e| format!("get_many scan task failed: {e}"))?
     }
 }
 
@@ -3001,20 +3016,19 @@ impl Query for RocksStore {
         // return. Closing that gap would pause commits or compactions for the tens of
         // milliseconds that thousands of iterators take, which is also why they are created on
         // the blocking pool.
-        tokio::task::spawn_blocking(move || {
+        blocking_read(move || {
             let snapshot = Arc::new(OwnedRocksSnapshot::capture(db, &frontiers));
             let sequence_number = snapshot.sequence_number;
             let scans = ranges
                 .into_iter()
                 .map(|range| RocksRangeCursor::new(snapshot.clone(), range))
                 .collect();
-            AtSequence {
+            Ok(AtSequence {
                 value: scans,
                 sequence_number,
-            }
+            })
         })
         .await
-        .map_err(|e| format!("range scan task failed: {e}"))
     }
 
     async fn get_many(&self, keys: Vec<Bytes>) -> Result<AtSequence<Self::LookupCursor>, String> {
@@ -4207,6 +4221,29 @@ mod tests {
             (1, Some(b"value".to_vec()))
         );
         task.join().expect("reader");
+    }
+
+    #[test]
+    fn dropping_a_queued_read_prevents_it_from_starting() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (started, check) = std::sync::mpsc::channel();
+        runtime.block_on(async {
+            let blocker = tokio::task::spawn_blocking(move || gate.recv().unwrap());
+            let mut read = Box::pin(blocking_read(move || {
+                started.send(()).unwrap();
+                Ok(())
+            }));
+            assert!(futures::poll!(&mut read).is_pending());
+            drop(read);
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+        });
+        drop(runtime);
+        assert!(check.recv().is_err());
     }
 
     #[test]

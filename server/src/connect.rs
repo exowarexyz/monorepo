@@ -237,6 +237,25 @@ struct RangeFrameState<S> {
     emitted: bool,
 }
 
+/// Keep only the distinct keys for the lifetime of a slow stream.
+fn lookup_keys(keys: impl Iterator<Item = Bytes>) -> (Vec<Key>, HashMap<Bytes, usize>) {
+    let (len, _) = keys.size_hint();
+    let mut unique = Vec::with_capacity(len);
+    let mut counts = HashMap::with_capacity(len);
+    for key in keys {
+        let count = counts.entry(key).or_insert_with_key(|key| {
+            unique.push(key.clone());
+            0
+        });
+        *count += 1;
+    }
+    if unique.len() < len / 2 {
+        counts.shrink_to_fit();
+        unique.shrink_to_fit();
+    }
+    (unique, counts)
+}
+
 struct GetManyFrameState<S> {
     cursor: Option<S>,
     /// Entries from the current backend batch not yet moved into `current`.
@@ -764,16 +783,8 @@ where
         // Deduplicate keys before opening the backend cursor so repeated large-value keys
         // are read once and fanned out with shared Bytes handles without buffering prior keys.
         let wire = request.bytes();
-        let mut unique_keys: Vec<Key> = Vec::with_capacity(request.keys.len());
-        let mut repeat_counts = HashMap::with_capacity(request.keys.len());
-        for key in request.keys.iter() {
-            let key = wire.slice_ref(key);
-            let count = repeat_counts.entry(key.clone()).or_insert(0);
-            if *count == 0 {
-                unique_keys.push(key);
-            }
-            *count += 1;
-        }
+        let (unique_keys, repeat_counts) =
+            lookup_keys(request.keys.iter().map(|key| wire.slice_ref(key)));
         let result = self
             .state
             .query
@@ -1724,7 +1735,7 @@ mod tests {
         range_eof_extra: QueryExtra,
         range_next_count: usize,
         range_batch_limit: Option<usize>,
-        /// Makes `range_scan_many` open one cursor fewer than asked.
+        /// Makes `range_many` open one cursor fewer than asked.
         range_many_drops_a_scan: bool,
         get_many_value: Option<Bytes>,
         last_get_many_keys: Vec<Bytes>,
@@ -4225,7 +4236,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_many_checks_the_last_nonempty_batch_before_expanding_duplicates() {
+    async fn a_slow_lookup_consumer_retains_only_distinct_keys() {
+        let key = Bytes::from_static(b"a");
+        let (keys, counts) = lookup_keys(std::iter::repeat_n(key.clone(), 65_536));
+        assert_eq!(keys.len(), 1);
+        assert!(keys.capacity() < 16 && counts.capacity() < 16);
+        assert_eq!(counts[&key], 65_536);
+        let cursor = crate::VecLookupCursor::new(vec![(key, None)], QueryExtra::new());
+        let mut frames = Box::pin(get_many_stream(
+            AtSequence {
+                value: cursor,
+                sequence_number: 7,
+            },
+            counts,
+            NonZeroUsize::MIN,
+        ));
+        for _ in 0..2 {
+            let frame = frames.next().await.unwrap().unwrap();
+            assert_eq!(frame.results.len(), 1);
+            assert!(frame.results[0].value.is_none());
+        }
+        drop(frames);
+    }
+
+    #[tokio::test]
+    async fn get_many_rejects_short_duplicate_and_unexpected_terminal_results() {
         let a = Bytes::from_static(b"a");
         let b = Bytes::from_static(b"b");
         for keys in [

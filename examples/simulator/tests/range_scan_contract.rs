@@ -397,7 +397,7 @@ fn get_many_byte_target_preserves_entries_and_snapshot_across_pages() {
     }
 }
 
-// -- range_scan_many --
+// -- range_many --
 
 fn scan_range(start: &[u8], end: &[u8], limit: usize, forward: bool) -> RangeSpec {
     RangeSpec {
@@ -425,7 +425,7 @@ fn drain<C: BatchCursor>(cursor: C, max_items: NonZeroUsize) -> Vec<C::Item> {
 }
 
 #[test]
-fn range_scan_many_honors_each_range() {
+fn range_many_honors_each_range() {
     let dir = tempdir().expect("tempdir");
     let store = RocksStore::open(dir.path(), None).expect("open db");
     seed_abc(&store);
@@ -450,7 +450,7 @@ fn range_scan_many_honors_each_range() {
 }
 
 #[test]
-fn range_scan_many_byte_target_preserves_rows_across_pages() {
+fn range_many_byte_target_preserves_rows_across_pages() {
     let dir = tempdir().unwrap();
     let store = RocksStore::open(dir.path(), None).unwrap();
     seed_abc(&store); // Each key/value pair is two bytes.
@@ -474,7 +474,7 @@ fn range_scan_many_byte_target_preserves_rows_across_pages() {
 }
 
 #[test]
-fn range_scan_many_reads_every_range_from_one_snapshot() {
+fn range_many_reads_every_range_from_one_snapshot() {
     let dir = tempdir().expect("tempdir");
     let store = RocksStore::open(dir.path(), None).expect("open db");
     seed_abc(&store);

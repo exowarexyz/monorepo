@@ -103,7 +103,7 @@ whether to pull again. On error or cancellation the cursor cannot be reused.
 RangeMany sets `request.shares_task()` when one task polls multiple cursors.
 A backend can ignore this hint. It owns any decision to move work to another
 thread, including resource limits and cleanup. ReduceMany already schedules
-whole reductions independently, so its pulls use the default request.
+whole reductions independently, so its pulls leave the hint unset.
 The hint never changes the data, sequence or limits.
 
 Custom GetMany handlers should call
@@ -174,15 +174,19 @@ no longer caps either. Change the number with
 and for a request with one range, reductions run one after another on the
 request's task.
 
-Input stays outside the pool. Each running reduction reads cursor pages and
-builds input batches of at most 16 MiB each, as one Reduce does, so a
-ReduceMany request can hold up to 16 times the input of one Reduce. A bounded
-pool lowers that: an eighth of the pool is split among the running reductions
-when that comes to less than 16 MiB each. Pages cut by bytes can batch a
-range's rows differently than Reduce does, which can change a float `SUM` or
-`AVG`. The change is usually in the last digits. It is the whole result when
-large values cancel: `1e16 + 1 - 1e16` comes to 1 or 0 depending on where a
-page ends.
+Input stays outside the pool. For raw rows, Reduce asks for at most
+32 MiB per pull, the size of one maximum value. ReduceMany targets 16 MiB
+per active cursor. Both build extracted input batches with a 16 MiB target.
+A bounded pool lowers the extracted target and the ReduceMany pull target
+to an eighth of the pool divided among the active reductions, when smaller.
+Each target allows one oversized item so reads can progress. These are
+per-batch limits. Several buffers can coexist.
+
+Page boundaries affect floating-point accumulation. Byte limits can change
+a float `SUM` or `AVG` when a backend previously returned larger pages.
+The difference is usually in the last digits. Cancellation can make it
+larger. For example, `1e16 + 1 - 1e16` can produce 0 or 1 depending on
+grouping.
 
 ReduceMany results go out in request order. A frame is sent when it holds 4096
 results or groups or about 16 MiB, or when the last range ends, so results that

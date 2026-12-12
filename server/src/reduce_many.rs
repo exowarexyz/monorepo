@@ -1,7 +1,7 @@
 //! Response frames for `store.query.v1.ReduceMany`.
 //!
 //! Each range of a request runs its own reduction over one cursor of a
-//! [`Query::range_scan_many`](crate::Query::range_scan_many) call, and results go out in
+//! [`Query::range_many`](crate::Query::range_many) call, and results go out in
 //! request order: all of range 0, then all of range 1, and so on. A client that merges
 //! ranges in a fixed order, as SQL does so that float sums come out the same every run, can
 //! then use results as they arrive without holding later ranges. As for RangeMany, a frame
