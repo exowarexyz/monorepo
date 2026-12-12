@@ -1,7 +1,7 @@
 //! Response frames for `store.query.v1.ReduceMany`.
 //!
 //! Each range of a request runs its own reduction over one cursor of a
-//! [`Query::range_scan_many`](crate::Query::range_scan_many) call, and results go out in
+//! [`Query::range_many`](crate::Query::range_many) call, and results go out in
 //! request order: all of range 0, then all of range 1, and so on. A client that merges
 //! ranges in a fixed order, as SQL does so that float sums come out the same every run, can
 //! then use results as they arrive without holding later ranges. As for RangeMany, a frame
@@ -18,7 +18,7 @@ use crate::{
     connect::reduce_error,
     frame::FrameBudget,
     reduce::{decode_group, Input, RangeError, ReducePlan, Reductions, REDUCE_BATCH_ROWS},
-    RangeScan,
+    BatchCursor, RangeRow,
 };
 use buffa::Message;
 use connectrpc::ConnectError;
@@ -241,7 +241,7 @@ fn spawn_reductions() -> bool {
 /// Frames for the reductions of one request, one per range, at `sequence_number`. Each
 /// range is reduced with the entry of `plans` it names. At most `concurrency` ranges are
 /// started and not yet sent.
-pub(crate) fn reduce_many_frames<S: RangeScan + 'static>(
+pub(crate) fn reduce_many_frames<S: BatchCursor<Item = RangeRow>>(
     plans: Vec<Arc<ReducePlan>>,
     reductions: Vec<Reduction<S>>,
     sequence_number: u64,
@@ -428,7 +428,7 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{reduce::plan_reduce, QueryExtra, RangeScanBatch};
+    use crate::{reduce::plan_reduce, Batch, BatchRequest, QueryExtra};
     use bytes::Bytes;
     use commonware_codec::Encode;
     use exoware_sdk::{
@@ -479,14 +479,13 @@ mod tests {
         started: bool,
     }
 
-    impl RangeScan for Cursor {
-        async fn next_batch_bounded(
-            &mut self,
-            max_items: NonZeroUsize,
-            target_bytes: usize,
-        ) -> Result<RangeScanBatch, String> {
+    impl BatchCursor for Cursor {
+        type Item = RangeRow;
+        async fn next_batch(mut self, request: BatchRequest) -> Result<Batch<Self>, String> {
+            assert!(!request.shares_task());
+            let max_items = request.max_items;
             self.probe.pulls.fetch_add(1, Ordering::SeqCst);
-            if target_bytes == usize::MAX {
+            if request.target_bytes.is_none() {
                 self.probe.unbounded_pulls.fetch_add(1, Ordering::SeqCst);
             }
             if !self.started {
@@ -517,7 +516,11 @@ mod tests {
                 "cursor".to_string(),
                 buffa_types::google::protobuf::Value::from(1.0),
             )]);
-            Ok(RangeScanBatch { rows, extra })
+            Ok(Batch {
+                next: (!rows.is_empty()).then_some(self),
+                items: rows,
+                extra,
+            })
         }
     }
 

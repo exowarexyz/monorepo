@@ -12,6 +12,7 @@ mod connect;
 mod engine;
 mod frame;
 pub mod ingest;
+mod query;
 mod range_many;
 mod reduce;
 mod reduce_many;
@@ -25,10 +26,7 @@ pub use connect::{
     MAX_CONNECTRPC_BODY_BYTES, MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES, MAX_CONNECTRPC_MESSAGE_BYTES,
 };
 pub use engine::{
-    FilteredBatch, GetManyScan, GetManyScanBatch, GetManyScanResult, Ingest, IngestError, Log,
-    LogBatch, Prune, Query, QueryExtra, QueryResult, RangeScan, RangeScanBatch,
-    RangeScanManyResult, RangeScanResult, Retention, ScanRange, Sequence, StoreEngine,
-    VecGetManyScan,
+    FilteredBatch, Ingest, IngestError, Log, LogBatch, Prune, Retention, Sequence, StoreEngine,
 };
 /// Types used by filtered-batch and matcher APIs, re-exported so backends can
 /// use the server API without a version-matched direct SDK dependency.
@@ -42,6 +40,10 @@ pub use ingest::{
     parser::{decode_entry_with_budget, Field, PutEntryCursor, PutParseError, UnknownBudget},
     service::{PutConfig, PutMiddleware, PutService},
     PutError, PutInput,
+};
+pub use query::{
+    AtSequence, Batch, BatchCursor, BatchRequest, Lookup, Query, QueryExtra, QueryResult,
+    RangeMode, RangeRow, RangeSpec, VecLookupCursor,
 };
 pub use reduce::RangeError;
 pub use stream::{

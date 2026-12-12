@@ -26,8 +26,8 @@ use datafusion::{
 };
 use exoware_sdk::{transport::set_tcp_nodelay, StoreClient};
 use exoware_server::{
-    Ingest, IngestState, PutError, PutInput, Query, QueryExtra, QueryResult, QueryState, RangeScan,
-    RangeScanBatch, RangeScanManyResult, RangeScanResult, ScanRange, Sequence,
+    AtSequence, Batch, BatchCursor, BatchRequest, Ingest, IngestState, PutError, PutInput, Query,
+    QueryExtra, QueryResult, QueryState, RangeRow, RangeSpec, Sequence,
 };
 use exoware_sql::{CellValue, IndexSpec, KvSchema, SqlContext, TableColumnConfig};
 use std::{
@@ -150,20 +150,20 @@ impl Ingest for MemStore {
 
 struct MemScan(std::vec::IntoIter<(Bytes, Bytes)>);
 
-impl RangeScan for MemScan {
-    async fn next_batch_bounded(
-        &mut self,
-        max_items: std::num::NonZeroUsize,
-        _target_bytes: usize,
-    ) -> Result<RangeScanBatch, String> {
-        Ok(RangeScanBatch {
-            rows: self.0.by_ref().take(max_items.get()).collect(),
+impl BatchCursor for MemScan {
+    type Item = RangeRow;
+    async fn next_batch(mut self, request: BatchRequest) -> Result<Batch<Self>, String> {
+        let max_items = request.max_items;
+        let items: Vec<_> = self.0.by_ref().take(max_items.get()).collect();
+        Ok(Batch {
+            items,
+            next: (self.0.len() != 0).then_some(self),
             extra: QueryExtra::new(),
         })
     }
 }
 
-/// Copies the rows of one range out of `kv`, with `Query::range_scan`'s bounds,
+/// Copies the rows of one range out of `kv`, with `Query::range`'s bounds,
 /// limit and direction.
 fn scan_rows(
     kv: &BTreeMap<Bytes, Bytes>,
@@ -188,8 +188,8 @@ fn scan_rows(
 }
 
 impl Query for MemStore {
-    type RangeScan = MemScan;
-    type GetManyScan = exoware_server::VecGetManyScan;
+    type RangeCursor = MemScan;
+    type LookupCursor = exoware_server::VecLookupCursor;
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         Ok(QueryResult {
             value: self.kv.lock().unwrap().get(&key).cloned(),
@@ -200,7 +200,7 @@ impl Query for MemStore {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
+    ) -> Result<exoware_server::AtSequence<Self::LookupCursor>, String> {
         let kv = self.kv.lock().unwrap();
         let entries = keys
             .into_iter()
@@ -209,33 +209,39 @@ impl Query for MemStore {
                 (key, value)
             })
             .collect();
-        Ok(exoware_server::GetManyScanResult {
-            scan: exoware_server::VecGetManyScan::new(entries, QueryExtra::new()),
+        Ok(exoware_server::AtSequence {
+            value: exoware_server::VecLookupCursor::new(entries, QueryExtra::new()),
             sequence_number: self.current_sequence(),
         })
     }
-    async fn range_scan(
-        &self,
-        start: Bytes,
-        end: Bytes,
-        limit: usize,
-        forward: bool,
-    ) -> Result<RangeScanResult<MemScan>, String> {
+    async fn range(&self, spec: RangeSpec) -> Result<AtSequence<MemScan>, String> {
+        let RangeSpec {
+            start,
+            end,
+            limit,
+            mode,
+        } = spec;
+        let forward = mode == exoware_server::RangeMode::Forward;
         let kv = self.kv.lock().unwrap();
-        Ok(RangeScanResult {
-            scan: scan_rows(&kv, &start, &end, limit, forward),
+        Ok(AtSequence {
+            value: scan_rows(&kv, &start, &end, limit, forward),
             sequence_number: self.current_sequence(),
         })
     }
-    async fn range_scan_many(
-        &self,
-        ranges: Vec<ScanRange>,
-    ) -> Result<RangeScanManyResult<MemScan>, String> {
+    async fn range_many(&self, ranges: Vec<RangeSpec>) -> Result<AtSequence<Vec<MemScan>>, String> {
         let kv = self.kv.lock().unwrap();
-        Ok(RangeScanManyResult {
-            scans: ranges
+        Ok(AtSequence {
+            value: ranges
                 .iter()
-                .map(|r| scan_rows(&kv, &r.start, &r.end, r.limit, r.forward))
+                .map(|r| {
+                    scan_rows(
+                        &kv,
+                        &r.start,
+                        &r.end,
+                        r.limit,
+                        r.mode == exoware_server::RangeMode::Forward,
+                    )
+                })
                 .collect(),
             sequence_number: self.current_sequence(),
         })

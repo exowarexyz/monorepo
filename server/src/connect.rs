@@ -4,6 +4,7 @@
 #![allow(refining_impl_trait)]
 
 use crate::{
+    query::pull,
     range_many::range_many_frames,
     reduce::{
         decode_group, execute_reduce, plan_reduce, RangeError, ReduceExecution, REDUCE_BATCH_ROWS,
@@ -11,8 +12,8 @@ use crate::{
     reduce_many::{reduce_many_frames, Reduction},
     stream::{StreamHub, StreamNotifier},
     validate::{self, IngestLimits},
-    FilteredBatch, GetManyScan, GetManyScanResult, Ingest, IngestError, Log, LogBatch, Prune,
-    Query, QueryExtra, RangeScan, RangeScanResult, Retention, ScanRange, StoreEngine,
+    AtSequence, BatchCursor, BatchRequest, FilteredBatch, Ingest, IngestError, Log, LogBatch,
+    Lookup, Prune, Query, QueryExtra, RangeRow, RangeSpec, Retention, StoreEngine,
 };
 use buffa::Message;
 use bytes::Bytes;
@@ -144,20 +145,20 @@ fn ensure_min_sequence_number(
 }
 
 fn range_stream<S>(
-    result: RangeScanResult<S>,
+    result: AtSequence<S>,
     batch_size: NonZeroUsize,
 ) -> impl Stream<Item = Result<RangeFrame, ConnectError>> + Send
 where
-    S: RangeScan + 'static,
+    S: BatchCursor<Item = RangeRow>,
 {
-    let RangeScanResult {
-        scan,
+    let AtSequence {
+        value: cursor,
         sequence_number,
     } = result;
 
     stream_util::unfold(
         Some(RangeFrameState {
-            scan,
+            cursor: Some(cursor),
             rows: Vec::new().into_iter(),
             detail: Detail::default(),
             emitted: false,
@@ -165,16 +166,14 @@ where
         move |state| async move {
             let mut state = state?;
             if state.rows.len() == 0 {
-                let batch = match state
-                    .scan
-                    .next_batch_bounded(batch_size, FRAME_TARGET_BYTES)
-                    .await
-                {
+                let request = BatchRequest::new(batch_size).with_target_bytes(FRAME_TARGET_BYTES);
+                let batch = match pull(state.cursor.take()?, request).await {
                     Ok(batch) => batch,
                     Err(e) => return Some((Err(ConnectError::internal(e)), None)),
                 };
+                state.cursor = batch.next;
                 let detail = query_detail(sequence_number, batch.extra);
-                if batch.rows.is_empty() {
+                if batch.items.is_empty() {
                     if state.emitted && detail.extra.is_empty() {
                         return None;
                     }
@@ -186,7 +185,7 @@ where
                         None,
                     ));
                 }
-                state.rows = batch.rows.into_iter();
+                state.rows = batch.items.into_iter();
                 state.detail = detail;
             }
 
@@ -230,7 +229,7 @@ where
 }
 
 struct RangeFrameState<S> {
-    scan: S,
+    cursor: Option<S>,
     /// Rows of the current backend batch not yet sent.
     rows: std::vec::IntoIter<(Bytes, Bytes)>,
     /// Detail for the current backend batch.
@@ -238,16 +237,42 @@ struct RangeFrameState<S> {
     emitted: bool,
 }
 
+/// Keep only the distinct keys for the lifetime of a slow stream.
+fn lookup_keys(keys: impl Iterator<Item = Bytes>) -> (Vec<Key>, HashMap<Bytes, usize>) {
+    let (len, _) = keys.size_hint();
+    let mut unique = Vec::with_capacity(len);
+    let mut counts = HashMap::with_capacity(len);
+    for key in keys {
+        let count = counts.entry(key).or_insert_with_key(|key| {
+            unique.push(key.clone());
+            0
+        });
+        *count += 1;
+    }
+    if unique.len() < len / 2 {
+        // Each slice pins the entire request. Detach each distinct key once and
+        // share that copy with a smaller map for the lifetime of the stream.
+        unique.shrink_to_fit();
+        counts = unique
+            .iter_mut()
+            .map(|key| {
+                let count = counts[&*key];
+                *key = Bytes::copy_from_slice(key);
+                (key.clone(), count)
+            })
+            .collect();
+    }
+    (unique, counts)
+}
+
 struct GetManyFrameState<S> {
-    scan: S,
+    cursor: Option<S>,
     /// Entries from the current backend batch not yet moved into `current`.
     entries: std::vec::IntoIter<(Bytes, Option<Bytes>)>,
     /// Front entry being emitted, paired with how many copies remain for deduplicated duplicates.
     current: Option<(Bytes, Option<Bytes>, usize)>,
-    /// Repeat counts keyed by requested key when the request had duplicate keys.
-    repeat_counts: Option<HashMap<Bytes, usize>>,
-    /// Unique entries still expected from the backend before EOF.
-    remaining_unique: usize,
+    /// Each outstanding key maps to the number of copies the client requested.
+    repeat_counts: HashMap<Bytes, usize>,
     /// Detail for the current backend batch.
     detail: Detail,
     emitted: bool,
@@ -255,49 +280,45 @@ struct GetManyFrameState<S> {
 
 /// Streams deduplicated GetMany entries lazily from a backend cursor, splitting frames by row
 /// count and encoded byte target.
-fn get_many_stream<S: GetManyScan + 'static>(
-    result: GetManyScanResult<S>,
-    expected_unique: usize,
-    repeat_counts: Option<HashMap<Bytes, usize>>,
+fn get_many_stream<S: BatchCursor<Item = Lookup>>(
+    result: AtSequence<S>,
+    repeat_counts: HashMap<Bytes, usize>,
     batch_size: NonZeroUsize,
 ) -> impl Stream<Item = Result<GetManyFrame, ConnectError>> + Send {
-    let GetManyScanResult {
-        scan,
+    let AtSequence {
+        value: cursor,
         sequence_number,
     } = result;
 
     stream_util::unfold(
         Some(GetManyFrameState {
-            scan,
+            cursor: Some(cursor),
             entries: Vec::new().into_iter(),
             current: None,
             repeat_counts,
-            remaining_unique: expected_unique,
             detail: Detail::default(),
             emitted: false,
         }),
         move |state| async move {
             let mut state = state?;
             if state.current.is_none() && state.entries.len() == 0 {
-                let batch = match state
-                    .scan
-                    .next_batch_bounded(batch_size, FRAME_TARGET_BYTES)
-                    .await
-                {
+                let request = BatchRequest::new(batch_size).with_target_bytes(FRAME_TARGET_BYTES);
+                let batch = match pull(state.cursor.take()?, request).await {
                     Ok(batch) => batch,
                     Err(e) => return Some((Err(ConnectError::internal(e)), None)),
                 };
+                state.cursor = batch.next;
                 let detail = query_detail(sequence_number, batch.extra);
-                if batch.entries.is_empty() {
-                    if state.remaining_unique != 0 {
-                        return Some((
-                            Err(ConnectError::internal(format!(
-                                "get_many backend returned fewer entries than requested ({} missing)",
-                                state.remaining_unique
-                            ))),
-                            None,
-                        ));
-                    }
+                if state.cursor.is_none() && batch.items.len() < state.repeat_counts.len() {
+                    let missing = state.repeat_counts.len() - batch.items.len();
+                    return Some((
+                        Err(ConnectError::internal(format!(
+                        "get_many backend returned fewer entries than requested ({missing} missing)"
+                    ))),
+                        None,
+                    ));
+                }
+                if batch.items.is_empty() {
                     if state.emitted && detail.extra.is_empty() {
                         return None;
                     }
@@ -309,7 +330,7 @@ fn get_many_stream<S: GetManyScan + 'static>(
                         None,
                     ));
                 }
-                state.entries = batch.entries.into_iter();
+                state.entries = batch.items.into_iter();
                 state.detail = detail;
             }
 
@@ -321,28 +342,13 @@ fn get_many_stream<S: GetManyScan + 'static>(
                     let Some((key, value)) = state.entries.next() else {
                         break;
                     };
-                    if state.remaining_unique == 0 {
+                    let Some(count) = state.repeat_counts.remove(&key) else {
                         return Some((
                             Err(ConnectError::internal(
-                                "get_many backend returned more entries than requested",
+                                "get_many backend returned unexpected or duplicate key",
                             )),
                             None,
                         ));
-                    }
-                    state.remaining_unique -= 1;
-                    let count = match &mut state.repeat_counts {
-                        Some(counts) => match counts.remove(&key) {
-                            Some(count) => count,
-                            None => {
-                                return Some((
-                                    Err(ConnectError::internal(
-                                        "get_many backend returned unexpected or duplicate key",
-                                    )),
-                                    None,
-                                ));
-                            }
-                        },
-                        None => 1,
                     };
                     state.current = Some((key, value, count));
                 }
@@ -786,31 +792,8 @@ where
         // Deduplicate keys before opening the backend cursor so repeated large-value keys
         // are read once and fanned out with shared Bytes handles without buffering prior keys.
         let wire = request.bytes();
-        let mut unique_keys: Vec<Key> = Vec::with_capacity(request.keys.len());
-        let mut counts = Vec::with_capacity(request.keys.len());
-        let mut has_duplicates = false;
-        {
-            let mut seen = HashMap::<&[u8], usize>::with_capacity(request.keys.len());
-            for key in request.keys.iter() {
-                if let Some(&idx) = seen.get(key) {
-                    counts[idx] += 1;
-                    has_duplicates = true;
-                } else {
-                    let idx = unique_keys.len();
-                    seen.insert(key, idx);
-                    unique_keys.push(wire.slice_ref(key));
-                    counts.push(1);
-                }
-            }
-        }
-        let unique_len = unique_keys.len();
-        let repeat_counts = has_duplicates.then(|| {
-            unique_keys
-                .iter()
-                .cloned()
-                .zip(counts)
-                .collect::<HashMap<Bytes, usize>>()
-        });
+        let (unique_keys, repeat_counts) =
+            lookup_keys(request.keys.iter().map(|key| wire.slice_ref(key)));
         let result = self
             .state
             .query
@@ -820,7 +803,6 @@ where
         ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
         Ok(connectrpc::Response::stream(get_many_stream(
             result,
-            unique_len,
             repeat_counts,
             batch_size,
         )))
@@ -841,11 +823,15 @@ where
         let start_key: Key = wire.slice_ref(request.start);
         let end_key: Key = wire.slice_ref(request.end);
         let limit = request.limit.map(|v| v as usize).unwrap_or(usize::MAX);
-        let forward = mode == RangeMode::Forward;
         let result = self
             .state
             .query
-            .range_scan(start_key, end_key, limit, forward)
+            .range(RangeSpec {
+                start: start_key,
+                end: end_key,
+                limit,
+                mode,
+            })
             .await
             .map_err(ConnectError::internal)?;
         ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
@@ -869,23 +855,27 @@ where
         let ranges = request
             .ranges
             .iter()
-            .map(|range| ScanRange {
+            .map(|range| RangeSpec {
                 start: wire.slice_ref(range.start),
                 end: wire.slice_ref(range.end),
                 limit: range.limit.map(|v| v as usize).unwrap_or(usize::MAX),
-                forward: range.mode == exoware_proto::query::TraversalMode::TRAVERSAL_MODE_FORWARD,
+                mode: if range.mode == exoware_proto::query::TraversalMode::TRAVERSAL_MODE_FORWARD {
+                    RangeMode::Forward
+                } else {
+                    RangeMode::Reverse
+                },
             })
             .collect();
         let result = self
             .state
             .query
-            .range_scan_many(ranges)
+            .range_many(ranges)
             .await
             .map_err(ConnectError::internal)?;
-        if result.scans.len() != request.ranges.len() {
+        if result.value.len() != request.ranges.len() {
             return Err(ConnectError::internal(format!(
                 "backend returned {} cursors for {} ranges",
-                result.scans.len(),
+                result.value.len(),
                 request.ranges.len()
             )));
         }
@@ -961,29 +951,29 @@ where
         let ranges = request
             .ranges
             .iter()
-            .map(|range| ScanRange {
+            .map(|range| RangeSpec {
                 start: wire.slice_ref(range.start),
                 end: wire.slice_ref(range.end),
                 limit: usize::MAX,
-                forward: true,
+                mode: RangeMode::Forward,
             })
             .collect();
         let result = self
             .state
             .query
-            .range_scan_many(ranges)
+            .range_many(ranges)
             .await
             .map_err(ConnectError::internal)?;
-        if result.scans.len() != request.ranges.len() {
+        if result.value.len() != request.ranges.len() {
             return Err(ConnectError::internal(format!(
                 "backend returned {} cursors for {} ranges",
-                result.scans.len(),
+                result.value.len(),
                 request.ranges.len()
             )));
         }
         ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
         let reductions = result
-            .scans
+            .value
             .into_iter()
             .zip(request.ranges.iter())
             .map(|(scan, range)| Reduction {
@@ -1690,9 +1680,8 @@ where
 mod tests {
     use super::*;
     use crate::{
-        Ingest, IngestError, Log, LogBatch, Prune, Query, QueryExtra, QueryResult, RangeScan,
-        RangeScanBatch, RangeScanManyResult, Retention, Sequence, StreamNotification,
-        StreamNotifier,
+        Batch, Ingest, IngestError, Log, LogBatch, Prune, Query, QueryExtra, QueryResult,
+        Retention, Sequence, StreamNotification, StreamNotifier,
     };
     use buffa::Message;
     use exoware_proto::{
@@ -1755,7 +1744,7 @@ mod tests {
         range_eof_extra: QueryExtra,
         range_next_count: usize,
         range_batch_limit: Option<usize>,
-        /// Makes `range_scan_many` open one cursor fewer than asked.
+        /// Makes `range_many` open one cursor fewer than asked.
         range_many_drops_a_scan: bool,
         get_many_value: Option<Bytes>,
         last_get_many_keys: Vec<Bytes>,
@@ -1773,34 +1762,37 @@ mod tests {
         state: Arc<Mutex<FakeEngineState>>,
     }
 
-    struct TrackingGetManyScan {
-        inner: crate::VecGetManyScan,
+    struct TrackingLookupCursor {
+        inner: crate::VecLookupCursor,
         state: Arc<Mutex<FakeEngineState>>,
     }
 
-    impl GetManyScan for TrackingGetManyScan {
-        async fn next_batch_bounded(
-            &mut self,
-            max_items: NonZeroUsize,
-            target_bytes: usize,
-        ) -> Result<crate::GetManyScanBatch, String> {
+    impl BatchCursor for TrackingLookupCursor {
+        type Item = Lookup;
+        async fn next_batch(self, request: BatchRequest) -> Result<Batch<Self>, String> {
             self.state.lock().expect("lock").get_many_next_count += 1;
-            self.inner.next_batch_bounded(max_items, target_bytes).await
+            let Batch { items, extra, next } = self.inner.next_batch(request).await?;
+            Ok(Batch {
+                items,
+                extra,
+                next: next.map(|inner| Self {
+                    inner,
+                    state: self.state,
+                }),
+            })
         }
     }
 
-    struct IteratorRangeScan {
+    struct IteratorRangeCursor {
         iter: Box<dyn Iterator<Item = Result<(Bytes, Bytes), String>> + Send + 'static>,
         eof_extra: Option<QueryExtra>,
         remaining_batches: Option<usize>,
     }
 
-    impl RangeScan for IteratorRangeScan {
-        async fn next_batch_bounded(
-            &mut self,
-            max_items: NonZeroUsize,
-            _target_bytes: usize,
-        ) -> Result<RangeScanBatch, String> {
+    impl BatchCursor for IteratorRangeCursor {
+        type Item = RangeRow;
+        async fn next_batch(mut self, request: BatchRequest) -> Result<Batch<Self>, String> {
+            let max_items = request.max_items;
             if let Some(remaining) = &mut self.remaining_batches {
                 if *remaining == 0 {
                     futures::future::pending::<()>().await;
@@ -1816,22 +1808,26 @@ mod tests {
             } else {
                 QueryExtra::default()
             };
-            Ok(RangeScanBatch { rows, extra })
+            Ok(Batch {
+                next: (!rows.is_empty()).then_some(self),
+                items: rows,
+                extra,
+            })
         }
     }
 
-    fn range_scan_from_iter<I>(iter: I) -> IteratorRangeScan
+    fn range_scan_from_iter<I>(iter: I) -> IteratorRangeCursor
     where
         I: Iterator<Item = Result<(Bytes, Bytes), String>> + Send + 'static,
     {
         range_scan_from_iter_with_eof_extra(iter, QueryExtra::default())
     }
 
-    fn range_scan_from_iter_with_eof_extra<I>(iter: I, eof_extra: QueryExtra) -> IteratorRangeScan
+    fn range_scan_from_iter_with_eof_extra<I>(iter: I, eof_extra: QueryExtra) -> IteratorRangeCursor
     where
         I: Iterator<Item = Result<(Bytes, Bytes), String>> + Send + 'static,
     {
-        IteratorRangeScan {
+        IteratorRangeCursor {
             iter: Box::new(iter),
             eof_extra: Some(eof_extra),
             remaining_batches: None,
@@ -1979,8 +1975,8 @@ mod tests {
     }
 
     impl Query for FakeEngine {
-        type RangeScan = IteratorRangeScan;
-        type GetManyScan = TrackingGetManyScan;
+        type RangeCursor = IteratorRangeCursor;
+        type LookupCursor = TrackingLookupCursor;
 
         async fn get(&self, _key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
             let mut state = self.state.lock().map_err(|e| e.to_string())?;
@@ -1996,7 +1992,7 @@ mod tests {
         async fn get_many(
             &self,
             mut keys: Vec<Bytes>,
-        ) -> Result<GetManyScanResult<Self::GetManyScan>, String> {
+        ) -> Result<AtSequence<Self::LookupCursor>, String> {
             let mut state = self.state.lock().map_err(|e| e.to_string())?;
             state.query_calls[1] += 1;
             state.last_get_many_keys = keys.clone();
@@ -2010,22 +2006,16 @@ mod tests {
                 .collect();
             let extra = state.query_extra.clone();
             drop(state);
-            Ok(GetManyScanResult {
-                scan: TrackingGetManyScan {
-                    inner: crate::VecGetManyScan::new(entries, extra),
+            Ok(AtSequence {
+                value: TrackingLookupCursor {
+                    inner: crate::VecLookupCursor::new(entries, extra),
                     state: Arc::clone(&self.state),
                 },
                 sequence_number,
             })
         }
 
-        async fn range_scan(
-            &self,
-            _start: Bytes,
-            _end: Bytes,
-            _limit: usize,
-            _forward: bool,
-        ) -> Result<RangeScanResult<Self::RangeScan>, String> {
+        async fn range(&self, _spec: RangeSpec) -> Result<AtSequence<Self::RangeCursor>, String> {
             let result = self
                 .state
                 .lock()
@@ -2049,18 +2039,18 @@ mod tests {
                     eof_extra,
                 );
                 cursor.remaining_batches = remaining_batches;
-                RangeScanResult {
-                    scan: cursor,
+                AtSequence {
+                    value: cursor,
                     sequence_number,
                 }
             });
             cursor
         }
 
-        async fn range_scan_many(
+        async fn range_many(
             &self,
-            ranges: Vec<ScanRange>,
-        ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
+            ranges: Vec<RangeSpec>,
+        ) -> Result<AtSequence<Vec<Self::RangeCursor>>, String> {
             let mut state = self.state.lock().map_err(|e| e.to_string())?;
             state.query_calls[3] += 1;
             let mut scans = ranges
@@ -2074,7 +2064,7 @@ mod tests {
                         })
                         .cloned()
                         .collect::<Vec<_>>();
-                    if !range.forward {
+                    if range.mode == RangeMode::Reverse {
                         rows.reverse();
                     }
                     rows.truncate(range.limit);
@@ -2084,8 +2074,8 @@ mod tests {
             if state.range_many_drops_a_scan {
                 scans.pop();
             }
-            Ok(RangeScanManyResult {
-                scans,
+            Ok(AtSequence {
+                value: scans,
                 sequence_number: state.query_sequence.unwrap_or(state.current_sequence),
             })
         }
@@ -2483,8 +2473,8 @@ mod tests {
     }
 
     impl Query for QueryOnlyEngine {
-        type RangeScan = IteratorRangeScan;
-        type GetManyScan = crate::VecGetManyScan;
+        type RangeCursor = IteratorRangeCursor;
+        type LookupCursor = crate::VecLookupCursor;
 
         async fn get(&self, _key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
             Ok(QueryResult {
@@ -2494,25 +2484,19 @@ mod tests {
             })
         }
 
-        async fn range_scan(
-            &self,
-            _start: Bytes,
-            _end: Bytes,
-            _limit: usize,
-            _forward: bool,
-        ) -> Result<RangeScanResult<Self::RangeScan>, String> {
-            Ok(RangeScanResult {
-                scan: range_scan_from_iter(std::iter::empty()),
+        async fn range(&self, _spec: RangeSpec) -> Result<AtSequence<Self::RangeCursor>, String> {
+            Ok(AtSequence {
+                value: range_scan_from_iter(std::iter::empty()),
                 sequence_number: self.sequence_number,
             })
         }
 
-        async fn range_scan_many(
+        async fn range_many(
             &self,
-            ranges: Vec<ScanRange>,
-        ) -> Result<RangeScanManyResult<Self::RangeScan>, String> {
-            Ok(RangeScanManyResult {
-                scans: ranges
+            ranges: Vec<RangeSpec>,
+        ) -> Result<AtSequence<Vec<Self::RangeCursor>>, String> {
+            Ok(AtSequence {
+                value: ranges
                     .iter()
                     .map(|_| range_scan_from_iter(std::iter::empty()))
                     .collect(),
@@ -2523,10 +2507,10 @@ mod tests {
         async fn get_many(
             &self,
             keys: Vec<Bytes>,
-        ) -> Result<GetManyScanResult<Self::GetManyScan>, String> {
+        ) -> Result<AtSequence<Self::LookupCursor>, String> {
             let entries = keys.into_iter().map(|key| (key, None)).collect();
-            Ok(GetManyScanResult {
-                scan: crate::VecGetManyScan::new(entries, QueryExtra::default()),
+            Ok(AtSequence {
+                value: crate::VecLookupCursor::new(entries, QueryExtra::default()),
                 sequence_number: self.sequence_number,
             })
         }
@@ -4258,6 +4242,57 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("0 cursors for 1 ranges"));
+    }
+
+    #[tokio::test]
+    async fn a_slow_lookup_consumer_retains_only_distinct_keys() {
+        let wire = Bytes::from(vec![b'a'; 65_536]);
+        let (keys, counts) = lookup_keys((0..wire.len()).map(|i| wire.slice(i..i + 1)));
+        assert!(wire.is_unique(), "lookup keys still pin the request");
+        assert_eq!(keys.len(), 1);
+        assert!(keys.capacity() < 16 && counts.capacity() < 16);
+        let key = keys.into_iter().next().unwrap();
+        assert_eq!(counts[&key], 65_536);
+        let cursor = crate::VecLookupCursor::new(vec![(key, None)], QueryExtra::new());
+        let mut frames = Box::pin(get_many_stream(
+            AtSequence {
+                value: cursor,
+                sequence_number: 7,
+            },
+            counts,
+            NonZeroUsize::MIN,
+        ));
+        for _ in 0..2 {
+            let frame = frames.next().await.unwrap().unwrap();
+            assert_eq!(frame.results.len(), 1);
+            assert!(frame.results[0].value.is_none());
+        }
+        drop(frames);
+    }
+
+    #[tokio::test]
+    async fn get_many_rejects_short_duplicate_and_unexpected_terminal_results() {
+        let a = Bytes::from_static(b"a");
+        let b = Bytes::from_static(b"b");
+        for keys in [
+            vec![a.clone()],
+            vec![a.clone(), a.clone()],
+            vec![a.clone(), Bytes::from_static(b"c")],
+        ] {
+            let entries = keys.into_iter().map(|key| (key, None)).collect();
+            let cursor = crate::VecLookupCursor::new(entries, QueryExtra::new());
+            let expected = HashMap::from([(a.clone(), 1), (b.clone(), 1)]);
+            let mut frames = Box::pin(get_many_stream(
+                AtSequence {
+                    value: cursor,
+                    sequence_number: 7,
+                },
+                expected,
+                NonZeroUsize::MAX,
+            ));
+            assert!(frames.next().await.unwrap().is_err());
+            assert!(frames.next().await.is_none());
+        }
     }
 
     #[tokio::test]
