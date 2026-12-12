@@ -1,7 +1,7 @@
 //! Contract tests for store capabilities (RocksDB simulator).
 
 use bytes::Bytes;
-use exoware_server::{GetManyScan, Query, RangeScan, ScanRange, Sequence};
+use exoware_server::{BatchCursor, BatchRequest, Query, RangeMode, RangeSpec, Sequence};
 use exoware_simulator::RocksStore;
 use std::{future::Future, num::NonZeroUsize};
 use tempfile::tempdir;
@@ -40,14 +40,9 @@ fn scan(
     limit: usize,
     forward: bool,
 ) -> Vec<(Bytes, Bytes)> {
-    let cursor = block_on(store.range_scan(
-        Bytes::copy_from_slice(start),
-        Bytes::copy_from_slice(end),
-        limit,
-        forward,
-    ))
-    .expect("open scan")
-    .scan;
+    let cursor = block_on(store.range(scan_range(start, end, limit, forward)))
+        .expect("open scan")
+        .value;
     drain(cursor, NonZeroUsize::MAX)
 }
 
@@ -57,25 +52,10 @@ fn get_value(store: &RocksStore, key: &[u8]) -> Option<Bytes> {
         .value
 }
 
-fn drain_get_many(
-    mut cursor: impl GetManyScan,
-    max_items: NonZeroUsize,
-) -> Vec<(Bytes, Option<Bytes>)> {
-    let mut entries = Vec::new();
-    loop {
-        let batch = block_on(cursor.next_batch(max_items)).expect("get_many page");
-        if batch.entries.is_empty() {
-            break;
-        }
-        entries.extend(batch.entries);
-    }
-    entries
-}
-
 fn get_many_values(store: &RocksStore, keys: &[&[u8]]) -> Vec<(Bytes, Option<Bytes>)> {
     let keys = keys.iter().map(|key| Bytes::copy_from_slice(key)).collect();
     let result = block_on(store.get_many(keys)).expect("get_many");
-    drain_get_many(result.scan, NonZeroUsize::MAX)
+    drain(result.value, NonZeroUsize::MAX)
 }
 
 // -- get --
@@ -268,11 +248,12 @@ fn snapshot_sequence_and_rows_survive_writes_between_pages() {
         let store = RocksStore::open(dir.path(), None).expect("open db");
         seed_abc(&store);
         let before = store.current_sequence();
-        let result = block_on(store.range_scan(Bytes::new(), Bytes::new(), usize::MAX, forward))
-            .expect("scan");
+        let result =
+            block_on(store.range(scan_range(b"", b"", usize::MAX, forward))).expect("scan");
         assert_eq!(result.sequence_number, before);
-        let mut cursor = result.scan;
-        let first = block_on(cursor.next_batch(NonZeroUsize::MIN)).expect("first page");
+        let cursor = result.value;
+        let first =
+            block_on(cursor.next_batch(BatchRequest::new(NonZeroUsize::MIN))).expect("first page");
         let later = put_batch(
             &store,
             vec![
@@ -281,10 +262,15 @@ fn snapshot_sequence_and_rows_survive_writes_between_pages() {
             ],
         );
         assert!(later > before);
-        let rest =
-            block_on(cursor.next_batch(NonZeroUsize::new(10).unwrap())).expect("remaining page");
-        let mut all = first.rows;
-        all.extend(rest.rows);
+        let rest = block_on(
+            first
+                .next
+                .unwrap()
+                .next_batch(BatchRequest::new(NonZeroUsize::new(10).unwrap())),
+        )
+        .expect("remaining page");
+        let mut all = first.items;
+        all.extend(rest.items);
         if forward {
             assert_eq!(keys(&all), vec![b"a".as_slice(), b"b", b"c"]);
             assert_eq!(all[1].1, Bytes::from_static(b"2"));
@@ -292,10 +278,7 @@ fn snapshot_sequence_and_rows_survive_writes_between_pages() {
             assert_eq!(keys(&all), vec![b"c".as_slice(), b"b", b"a"]);
             assert_eq!(all[1].1, Bytes::from_static(b"2"));
         }
-        assert!(block_on(cursor.next_batch(NonZeroUsize::new(10).unwrap()))
-            .expect("end")
-            .rows
-            .is_empty());
+        assert!(rest.next.is_none());
     }
 }
 
@@ -310,20 +293,23 @@ fn empty_queries_report_snapshot_sequence() {
         let missing = block_on(store.get(Bytes::from_static(b"missing"))).expect("missing");
         assert!(missing.value.is_none());
         assert_eq!(missing.sequence_number, expected);
-        let mut empty = block_on(store.get_many(Vec::new())).expect("empty get_many");
+        let empty = block_on(store.get_many(Vec::new())).expect("empty get_many");
         assert_eq!(empty.sequence_number, expected);
-        assert!(block_on(empty.scan.next_batch(NonZeroUsize::MIN))
-            .expect("empty get_many page")
-            .entries
-            .is_empty());
-        let result =
-            block_on(store.range_scan(Bytes::new(), Bytes::new(), 0, true)).expect("empty scan");
+        assert!(
+            block_on(empty.value.next_batch(BatchRequest::new(NonZeroUsize::MIN)))
+                .expect("empty get_many page")
+                .items
+                .is_empty()
+        );
+        let result = block_on(store.range(scan_range(b"", b"", 0, true))).expect("empty scan");
         assert_eq!(result.sequence_number, expected);
-        let mut scan = result.scan;
-        assert!(block_on(scan.next_batch(NonZeroUsize::MIN))
-            .expect("page")
-            .rows
-            .is_empty());
+        let scan = result.value;
+        assert!(
+            block_on(scan.next_batch(BatchRequest::new(NonZeroUsize::MIN)))
+                .expect("page")
+                .items
+                .is_empty()
+        );
     }
 }
 
@@ -353,7 +339,7 @@ fn get_many_values_match_their_batch_sequence_during_commits() {
                 .expect("get_many");
         let expected = (result.sequence_number != 0)
             .then(|| Bytes::copy_from_slice(&result.sequence_number.to_be_bytes()));
-        let entries = drain_get_many(result.scan, NonZeroUsize::MIN);
+        let entries = drain(result.value, NonZeroUsize::MIN);
         assert_eq!(entries[0].1, expected);
         assert_eq!(entries[1].1, expected);
     }
@@ -371,24 +357,28 @@ fn get_many_byte_target_preserves_entries_and_snapshot_across_pages() {
         (3, vec![1, 1, 1]),
         (4, vec![2, 1]),
     ] {
-        let mut cursor = block_on(store.get_many(vec![
+        let cursor = block_on(store.get_many(vec![
             Bytes::from_static(b"c"),
             Bytes::from_static(b"a"),
             Bytes::from_static(b"b"),
         ]))
         .expect("get_many")
-        .scan;
+        .value;
         // Overwriting after opening the cursor must not affect later pages.
         put_batch(
             &store,
             vec![(Bytes::from_static(b"b"), Bytes::from_static(b"changed"))],
         );
         let mut entries = Vec::new();
+        let mut next = Some(cursor);
         for size in expected {
-            let page = block_on(cursor.next_batch_bounded(NonZeroUsize::new(100).unwrap(), target))
-                .expect("page");
-            assert_eq!(page.entries.len(), size);
-            entries.extend(page.entries);
+            let page = block_on(next.take().unwrap().next_batch(
+                BatchRequest::new(NonZeroUsize::new(100).unwrap()).with_target_bytes(target),
+            ))
+            .expect("page");
+            assert_eq!(page.items.len(), size);
+            next = page.next;
+            entries.extend(page.items);
         }
         assert_eq!(
             entries,
@@ -398,12 +388,7 @@ fn get_many_byte_target_preserves_entries_and_snapshot_across_pages() {
                 (Bytes::from_static(b"b"), Some(Bytes::from_static(b"2"))),
             ]
         );
-        assert!(
-            block_on(cursor.next_batch_bounded(NonZeroUsize::new(100).unwrap(), target))
-                .expect("eof")
-                .entries
-                .is_empty()
-        );
+        assert!(next.is_none());
         // Restore b=2 for the next target iteration.
         put_batch(
             &store,
@@ -414,24 +399,27 @@ fn get_many_byte_target_preserves_entries_and_snapshot_across_pages() {
 
 // -- range_scan_many --
 
-fn scan_range(start: &[u8], end: &[u8], limit: usize, forward: bool) -> ScanRange {
-    ScanRange {
+fn scan_range(start: &[u8], end: &[u8], limit: usize, forward: bool) -> RangeSpec {
+    RangeSpec {
         start: Bytes::copy_from_slice(start),
         end: Bytes::copy_from_slice(end),
         limit,
-        forward,
+        mode: if forward {
+            RangeMode::Forward
+        } else {
+            RangeMode::Reverse
+        },
     }
 }
 
 /// Reads a cursor to its end, `max_items` rows per pull.
-fn drain(mut cursor: impl RangeScan, max_items: NonZeroUsize) -> Vec<(Bytes, Bytes)> {
+fn drain<C: BatchCursor>(cursor: C, max_items: NonZeroUsize) -> Vec<C::Item> {
     let mut rows = Vec::new();
-    loop {
-        let batch = block_on(cursor.next_batch(max_items)).expect("scan");
-        if batch.rows.is_empty() {
-            break;
-        }
-        rows.extend(batch.rows);
+    let mut next = Some(cursor);
+    while let Some(cursor) = next {
+        let batch = block_on(cursor.next_batch(BatchRequest::new(max_items))).expect("scan");
+        rows.extend(batch.items);
+        next = batch.next;
     }
     rows
 }
@@ -441,7 +429,7 @@ fn range_scan_many_honors_each_range() {
     let dir = tempdir().expect("tempdir");
     let store = RocksStore::open(dir.path(), None).expect("open db");
     seed_abc(&store);
-    let result = block_on(store.range_scan_many(vec![
+    let result = block_on(store.range_many(vec![
         scan_range(b"a", b"b", usize::MAX, true),
         scan_range(b"a", b"c", 2, false),
         scan_range(b"x", b"z", usize::MAX, true),
@@ -450,7 +438,7 @@ fn range_scan_many_honors_each_range() {
     ]))
     .expect("open scans");
     let rows = result
-        .scans
+        .value
         .into_iter()
         .map(|cursor| drain(cursor, NonZeroUsize::MIN))
         .collect::<Vec<_>>();
@@ -467,23 +455,21 @@ fn range_scan_many_byte_target_preserves_rows_across_pages() {
     let store = RocksStore::open(dir.path(), None).unwrap();
     seed_abc(&store); // Each key/value pair is two bytes.
     for (target, expected) in [(1, vec![1, 1, 1]), (3, vec![1, 1, 1]), (4, vec![2, 1])] {
-        let mut result =
-            block_on(store.range_scan_many(vec![scan_range(b"a", b"c", 3, true)])).unwrap();
-        let mut cursor = result.scans.pop().unwrap();
+        let mut result = block_on(store.range_many(vec![scan_range(b"a", b"c", 3, true)])).unwrap();
+        let cursor = result.value.pop().unwrap();
         let mut rows = Vec::new();
+        let mut next = Some(cursor);
         for size in expected {
-            let page = block_on(cursor.next_batch_bounded(NonZeroUsize::new(100).unwrap(), target))
-                .unwrap();
-            assert_eq!(page.rows.len(), size);
-            rows.extend(page.rows);
+            let page = block_on(next.take().unwrap().next_batch(
+                BatchRequest::new(NonZeroUsize::new(100).unwrap()).with_target_bytes(target),
+            ))
+            .unwrap();
+            assert_eq!(page.items.len(), size);
+            next = page.next;
+            rows.extend(page.items);
         }
         assert_eq!(keys(&rows), [b"a", b"b", b"c"]);
-        assert!(
-            block_on(cursor.next_batch_bounded(NonZeroUsize::new(100).unwrap(), target))
-                .unwrap()
-                .rows
-                .is_empty()
-        );
+        assert!(next.is_none());
     }
 }
 
@@ -493,7 +479,7 @@ fn range_scan_many_reads_every_range_from_one_snapshot() {
     let store = RocksStore::open(dir.path(), None).expect("open db");
     seed_abc(&store);
     let opened_at = store.current_sequence();
-    let result = block_on(store.range_scan_many(vec![
+    let result = block_on(store.range_many(vec![
         scan_range(b"a", b"b", usize::MAX, true),
         scan_range(b"b", b"", usize::MAX, false),
     ]))
@@ -509,7 +495,7 @@ fn range_scan_many_reads_every_range_from_one_snapshot() {
         ],
     );
     let rows = result
-        .scans
+        .value
         .into_iter()
         .map(|cursor| drain(cursor, NonZeroUsize::MIN))
         .collect::<Vec<_>>();

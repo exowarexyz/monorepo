@@ -1,6 +1,9 @@
 //! Native worker aggregation over evaluated Store expressions.
 
-use crate::{Query, QueryExtra, RangeScan, RangeScanResult};
+use crate::{
+    query::pull, AtSequence, BatchCursor, BatchRequest, Query, QueryExtra, RangeMode, RangeRow,
+    RangeSpec,
+};
 use bytes::Bytes;
 use datafusion::{
     arrow::{
@@ -445,7 +448,7 @@ pub(crate) struct Reductions {
 
 impl Reductions {
     /// Reductions of `plan` over each of `scans`, which read their cursors as `input` says.
-    pub(crate) fn new<S: RangeScan + 'static>(
+    pub(crate) fn new<S: BatchCursor<Item = RangeRow>>(
         plan: Arc<ReducePlan>,
         scans: Vec<S>,
         input: &Input,
@@ -489,11 +492,16 @@ pub(crate) async fn execute_reduce<Q: Query>(
     context: Arc<TaskContext>,
 ) -> Result<ReduceExecution, RangeError> {
     let plan = plan_reduce(params, &context)?;
-    let RangeScanResult {
-        scan,
+    let AtSequence {
+        value: scan,
         sequence_number,
     } = query
-        .range_scan(start, end, usize::MAX, true)
+        .range(RangeSpec {
+            start,
+            end,
+            limit: usize::MAX,
+            mode: RangeMode::Forward,
+        })
         .await
         .map_err(RangeError::Backend)?;
     let extra = Arc::new(Mutex::new(QueryExtra::new()));
@@ -525,13 +533,13 @@ struct InputState<S> {
     plan: Arc<ReducePlan>,
     /// How the reduction reads `scan`.
     input: Input,
-    scan: S,
+    cursor: Option<S>,
     pending: VecDeque<(Key, Bytes)>,
     extracted: Option<ExtractedReductionRow>,
     batch_bytes: usize,
 }
 
-impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
+impl<S: BatchCursor<Item = RangeRow>> PartitionStream for ReducePartition<S> {
     fn schema(&self) -> &SchemaRef {
         &self.plan.schema
     }
@@ -544,45 +552,40 @@ impl<S: RangeScan + 'static> PartitionStream for ReducePartition<S> {
         let state = InputState {
             plan: self.plan.clone(),
             input: self.input.clone(),
-            scan: self
-                .scan
-                .lock()
-                .unwrap()
-                .take()
-                .expect("partition executes once"),
+            cursor: Some(
+                self.scan
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("partition executes once"),
+            ),
             pending: VecDeque::new(),
             extracted: None,
             batch_bytes: input_batch_bytes(context.memory_pool().memory_limit(), share),
         };
         let stream = futures::stream::try_unfold(state, |mut state| async move {
             if state.pending.is_empty() && state.extracted.is_none() {
-                let batch = match &state.input {
-                    Input::Reduce(_) => {
-                        state
-                            .scan
-                            .next_batch(const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() })
-                            .await
-                    }
-                    Input::ReduceMany(_) => {
-                        state
-                            .scan
-                            .next_batch_bounded(
-                                const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() },
-                                state.batch_bytes,
-                            )
-                            .await
-                    }
+                let Some(cursor) = state.cursor.take() else {
+                    return Ok(None);
+                };
+                let mut request =
+                    BatchRequest::new(const { NonZeroUsize::new(REDUCE_BATCH_ROWS).unwrap() });
+                if matches!(state.input, Input::ReduceMany(_)) {
+                    request = request.with_target_bytes(state.batch_bytes);
                 }
-                .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
+                let batch = pull(cursor, request)
+                    .await
+                    .map_err(|e| DataFusionError::External(Box::new(RangeError::Backend(e))))?;
+                state.cursor = batch.next;
                 if let Input::Reduce(extra) = &state.input {
-                    if !batch.extra.is_empty() || !batch.rows.is_empty() {
+                    if !batch.extra.is_empty() || !batch.items.is_empty() {
                         *extra.lock().unwrap() = batch.extra;
                     }
                 }
-                if batch.rows.is_empty() {
+                if batch.items.is_empty() {
                     return Ok(None);
                 }
-                state.pending = batch.rows.into();
+                state.pending = batch.items.into();
             }
             // Input batches remain transient so their reservation cannot prevent the aggregate from spilling
             let mut rows = Vec::new();
@@ -1901,15 +1904,20 @@ mod tests {
 
         #[derive(Clone)]
         struct Rows(Vec<(Bytes, Bytes)>);
-        impl RangeScan for Rows {
-            async fn next_batch_bounded(
-                &mut self,
-                max_items: NonZeroUsize,
-                _target_bytes: usize,
-            ) -> Result<crate::RangeScanBatch, String> {
-                Ok(crate::RangeScanBatch {
-                    rows: self.0.drain(..max_items.get().min(self.0.len())).collect(),
+        impl BatchCursor for Rows {
+            type Item = RangeRow;
+            async fn next_batch(
+                mut self,
+                request: BatchRequest,
+            ) -> Result<crate::Batch<Self>, String> {
+                let items = self
+                    .0
+                    .drain(..request.max_items.get().min(self.0.len()))
+                    .collect();
+                Ok(crate::Batch {
+                    items,
                     extra: QueryExtra::new(),
+                    next: (!self.0.is_empty()).then_some(self),
                 })
             }
         }

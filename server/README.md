@@ -68,13 +68,43 @@ durable publication. The [PutInput](src/ingest/input.rs) methods
 `request_lease`, `reserve_bytes`, and `notifier` transfer that ownership through
 the [admission leases](src/ingest/admission.rs) and notifier.
 
-The [query and cursor contracts](src/engine.rs) require each query to return
-data from one consistent state, together with the sequence number of that
-state. A range cursor keeps that sequence fixed for its entire lifetime, and
-`get_many` preserves input order. `range_scan_many` returns one cursor per
-range, all at one sequence number. Those contracts also define range bounds,
-end-of-stream behavior, and what the server expects of cursors it has not
-pulled yet.
+## Implement query reads
+
+The [query interface](src/query.rs) serves six RPCs with four methods.
+
+| Method | Result | Used by |
+|---|---|---|
+| `get` | Optional value with sequence and detail | Get |
+| `get_many` | One lookup cursor | GetMany |
+| `range` | One ordered range cursor | Range, Reduce |
+| `range_many` | One cursor per input in request order | RangeMany, ReduceMany |
+
+Each open returns `AtSequence`. Pin a single snapshot when opening a group,
+even for cursors first read much later. The server checks the selected
+sequence against the requested minimum before consuming the cursors.
+The default `range` opens a group of one. Override it for a cheaper single
+open or when only single reads need metadata. The [simulator](../examples/simulator/src/rocks.rs)
+pins iterators at open and seeks on the first pull.
+
+To migrate a backend, replace the two scan traits and their borrowed and
+concurrent pull methods with `BatchCursor::next_batch(self, request)`.
+The range item is a key and value pair. A lookup pairs the requested key
+with an optional value, including a result for each miss. The server sends
+distinct keys to a lookup cursor. It restores duplicates as results arrive,
+which may be out of order.
+
+A pull owns the cursor until it returns the items, detail and an optional
+continuation. Return at most the requested item count. When a byte target is
+set, count key and value bytes and let an oversized first item through alone.
+A terminal batch can contain rows. An empty batch always ends the read and
+may carry final detail. Callers process items and detail before deciding
+whether to pull again. On error or cancellation the cursor cannot be reused.
+
+RangeMany sets `request.shares_task()` when one task polls multiple cursors.
+A backend can ignore this hint. It owns any decision to move work to another
+thread, including resource limits and cleanup. ReduceMany already schedules
+whole reductions independently, so its pulls use the default request.
+The hint never changes the data, sequence or limits.
 
 Custom GetMany handlers should call
 `validate_get_many_request(request.view())` before opening a snapshot, then

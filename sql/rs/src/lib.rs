@@ -105,8 +105,8 @@ mod tests {
         RangeMode, StoreClient, StoreWriteBatchUpload,
     };
     use exoware_server::{
-        Query, QueryExtra, QueryResult, QueryState, RangeScan, RangeScanBatch, RangeScanResult,
-        Sequence,
+        AtSequence, Batch, BatchCursor, BatchRequest, Query, QueryExtra, QueryResult, QueryState,
+        RangeRow, RangeSpec, Sequence,
     };
     use futures::{stream, TryStreamExt};
     use std::{
@@ -332,26 +332,26 @@ mod tests {
         }
     }
 
-    struct MockRangeScan {
+    struct MockRangeCursor {
         rows: std::vec::IntoIter<(Bytes, Bytes)>,
     }
 
-    impl RangeScan for MockRangeScan {
-        async fn next_batch_bounded(
-            &mut self,
-            max_items: NonZeroUsize,
-            _target_bytes: usize,
-        ) -> Result<RangeScanBatch, String> {
-            Ok(RangeScanBatch {
-                rows: self.rows.by_ref().take(max_items.get()).collect(),
+    impl BatchCursor for MockRangeCursor {
+        type Item = RangeRow;
+        async fn next_batch(mut self, request: BatchRequest) -> Result<Batch<Self>, String> {
+            let max_items = request.max_items;
+            let items: Vec<_> = self.rows.by_ref().take(max_items.get()).collect();
+            Ok(Batch {
+                items,
+                next: (self.rows.len() != 0).then_some(self),
                 extra: QueryExtra::new(),
             })
         }
     }
 
     impl Query for MockState {
-        type RangeScan = MockRangeScan;
-        type GetManyScan = exoware_server::VecGetManyScan;
+        type RangeCursor = MockRangeCursor;
+        type LookupCursor = exoware_server::VecLookupCursor;
 
         async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
             let values = self.kv.lock().unwrap();
@@ -366,7 +366,7 @@ mod tests {
         async fn get_many(
             &self,
             keys: Vec<Bytes>,
-        ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
+        ) -> Result<exoware_server::AtSequence<Self::LookupCursor>, String> {
             let values = self.kv.lock().unwrap();
             let sequence_number = self.current_sequence();
             let entries = keys
@@ -376,40 +376,37 @@ mod tests {
                     (key, value)
                 })
                 .collect();
-            Ok(exoware_server::GetManyScanResult {
-                scan: exoware_server::VecGetManyScan::new(entries, QueryExtra::new()),
+            Ok(exoware_server::AtSequence {
+                value: exoware_server::VecLookupCursor::new(entries, QueryExtra::new()),
                 sequence_number,
             })
         }
 
-        async fn range_scan_many(
+        async fn range_many(
             &self,
-            ranges: Vec<exoware_server::ScanRange>,
-        ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+            ranges: Vec<exoware_server::RangeSpec>,
+        ) -> Result<exoware_server::AtSequence<Vec<Self::RangeCursor>>, String> {
             // Test data only changes between queries, so each range's own scan reads the
             // same state. ReduceMany reaches this through the server.
             let sequence_number = self.current_sequence();
             let mut scans = Vec::with_capacity(ranges.len());
             for range in ranges {
-                scans.push(
-                    self.range_scan(range.start, range.end, range.limit, range.forward)
-                        .await?
-                        .scan,
-                );
+                scans.push(self.range(range).await?.value);
             }
-            Ok(exoware_server::RangeScanManyResult {
-                scans,
+            Ok(exoware_server::AtSequence {
+                value: scans,
                 sequence_number,
             })
         }
 
-        async fn range_scan(
-            &self,
-            start: Bytes,
-            end: Bytes,
-            limit: usize,
-            forward: bool,
-        ) -> Result<RangeScanResult<MockRangeScan>, String> {
+        async fn range(&self, spec: RangeSpec) -> Result<AtSequence<MockRangeCursor>, String> {
+            let RangeSpec {
+                start,
+                end,
+                limit,
+                mode,
+            } = spec;
+            let forward = mode == exoware_server::RangeMode::Forward;
             let values = self.kv.lock().unwrap();
             let sequence_number = self.current_sequence();
             let range = values.range((
@@ -432,8 +429,8 @@ mod tests {
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect()
             };
-            Ok(RangeScanResult {
-                scan: MockRangeScan {
+            Ok(AtSequence {
+                value: MockRangeCursor {
                     rows: rows.into_iter(),
                 },
                 sequence_number,

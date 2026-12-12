@@ -429,24 +429,28 @@ impl CountingQuery {
 
 /// Counts the update-index rows a scan hands to the server.
 pub struct CountingScan {
-    inner: <exoware_simulator::RocksStore as exoware_server::Query>::RangeScan,
+    inner: <exoware_simulator::RocksStore as exoware_server::Query>::RangeCursor,
     update_rows: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
-impl exoware_server::RangeScan for CountingScan {
-    async fn next_batch_bounded(
-        &mut self,
-        max_items: std::num::NonZeroUsize,
-        target_bytes: usize,
-    ) -> Result<exoware_server::RangeScanBatch, String> {
-        let batch = self
-            .inner
-            .next_batch_bounded(max_items, target_bytes)
-            .await?;
+impl exoware_server::BatchCursor for CountingScan {
+    type Item = exoware_server::RangeRow;
+    async fn next_batch(
+        self,
+        request: exoware_server::BatchRequest,
+    ) -> Result<exoware_server::Batch<Self>, String> {
+        let exoware_server::Batch { items, extra, next } = self.inner.next_batch(request).await?;
         if let Some(rows) = &self.update_rows {
-            rows.fetch_add(batch.rows.len(), std::sync::atomic::Ordering::Relaxed);
+            rows.fetch_add(items.len(), std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(batch)
+        Ok(exoware_server::Batch {
+            items,
+            extra,
+            next: next.map(|inner| Self {
+                inner,
+                update_rows: self.update_rows,
+            }),
+        })
     }
 }
 
@@ -457,8 +461,8 @@ impl exoware_server::Sequence for CountingQuery {
 }
 
 impl exoware_server::Query for CountingQuery {
-    type RangeScan = CountingScan;
-    type GetManyScan = <exoware_simulator::RocksStore as exoware_server::Query>::GetManyScan;
+    type RangeCursor = CountingScan;
+    type LookupCursor = <exoware_simulator::RocksStore as exoware_server::Query>::LookupCursor;
 
     async fn get(
         &self,
@@ -472,7 +476,7 @@ impl exoware_server::Query for CountingQuery {
     async fn get_many(
         &self,
         keys: Vec<bytes::Bytes>,
-    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
+    ) -> Result<exoware_server::AtSequence<Self::LookupCursor>, String> {
         self.calls.lock().unwrap().get_many += 1;
         self.apply_delay().await;
         if let Some(barrier) = self.overlap_barrier(true, None) {
@@ -481,45 +485,40 @@ impl exoware_server::Query for CountingQuery {
         exoware_server::Query::get_many(self.store.as_ref(), keys).await
     }
 
-    async fn range_scan(
+    async fn range(
         &self,
-        start: bytes::Bytes,
-        end: bytes::Bytes,
-        limit: usize,
-        forward: bool,
-    ) -> Result<exoware_server::RangeScanResult<Self::RangeScan>, String> {
+        spec: exoware_server::RangeSpec,
+    ) -> Result<exoware_server::AtSequence<Self::RangeCursor>, String> {
         self.calls.lock().unwrap().range += 1;
         self.apply_delay().await;
-        if let Some(barrier) = self.overlap_barrier(false, start.first().copied()) {
+        if let Some(barrier) = self.overlap_barrier(false, spec.start.first().copied()) {
             barrier.wait().await;
         }
-        let update_rows = self.record_scan(&start);
-        let result =
-            exoware_server::Query::range_scan(self.store.as_ref(), start, end, limit, forward)
-                .await?;
-        Ok(exoware_server::RangeScanResult {
-            scan: CountingScan {
-                inner: result.scan,
+        let update_rows = self.record_scan(&spec.start);
+        let result = exoware_server::Query::range(self.store.as_ref(), spec).await?;
+        Ok(exoware_server::AtSequence {
+            value: CountingScan {
+                inner: result.value,
                 update_rows,
             },
             sequence_number: result.sequence_number,
         })
     }
 
-    async fn range_scan_many(
+    async fn range_many(
         &self,
-        ranges: Vec<exoware_server::ScanRange>,
-    ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+        ranges: Vec<exoware_server::RangeSpec>,
+    ) -> Result<exoware_server::AtSequence<Vec<Self::RangeCursor>>, String> {
         self.calls.lock().unwrap().range_many += 1;
         self.apply_delay().await;
         let update_rows = ranges
             .iter()
             .map(|range| self.record_scan(&range.start))
             .collect::<Vec<_>>();
-        let result = exoware_server::Query::range_scan_many(self.store.as_ref(), ranges).await?;
-        Ok(exoware_server::RangeScanManyResult {
-            scans: result
-                .scans
+        let result = exoware_server::Query::range_many(self.store.as_ref(), ranges).await?;
+        Ok(exoware_server::AtSequence {
+            value: result
+                .value
                 .into_iter()
                 .zip(update_rows)
                 .map(|(inner, update_rows)| CountingScan { inner, update_rows })
@@ -533,14 +532,14 @@ impl exoware_server::Query for CountingQuery {
 #[allow(dead_code)]
 pub fn rows_in_range(
     rows: &std::collections::BTreeMap<bytes::Bytes, bytes::Bytes>,
-    range: &exoware_server::ScanRange,
+    range: &exoware_server::RangeSpec,
 ) -> Vec<(bytes::Bytes, bytes::Bytes)> {
     let mut selected = rows
         .range(range.start.clone()..)
         .take_while(|(key, _)| range.end.is_empty() || *key <= &range.end)
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Vec<_>>();
-    if !range.forward {
+    if range.mode == exoware_server::RangeMode::Reverse {
         selected.reverse();
     }
     selected.truncate(range.limit);
