@@ -38,31 +38,33 @@ pub use connectrpc::{
 };
 use connectrpc::{compression::CompressionRegistry, ConnectError, Protocol};
 use cookie_store::{Cookie, CookieDomain, CookieStore};
+use futures::future::{select, Either};
 use http::header::{ACCEPT_ENCODING, AUTHORIZATION, COOKIE, SET_COOKIE};
 pub use http::{Request, Response};
 pub use http_body::Body;
 use http_body_util::{combinators::BoxBody, BodyExt};
 use hyper::body::Incoming;
+pub use hyper::rt::{Executor, Read, Sleep, Timer, Write};
 use hyper_rustls::{HttpsConnectorBuilder, MaybeHttpsStream};
+pub use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
 use hyper_util::{
-    client::legacy::{
-        connect::HttpConnector, Builder as HyperClientBuilder, Client as HyperClient,
-    },
-    rt::{TokioExecutor, TokioIo, TokioTimer},
+    client::legacy::{Builder as HyperClientBuilder, Client as HyperClient},
+    rt::{TokioExecutor, TokioTimer},
 };
 use reqwest::Url;
 use std::{
     collections::{hash_map::Entry, BTreeSet, HashMap},
     error::Error,
     fmt,
+    future::Future,
     num::NonZeroUsize,
-    pin::Pin,
+    pin::{pin, Pin},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
 use tower::{util::BoxCloneSyncService, ServiceExt};
@@ -72,6 +74,225 @@ const DEFAULT_CONNECTIONS_PER_ORIGIN: NonZeroUsize = NonZeroUsize::new(4).unwrap
 pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a connection may take to open on a runtime other than tokio, from the first
+/// connection attempt through TLS and ALPN.
+const ESTABLISHMENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A task that a [`Runtime`] executor runs to completion.
+pub type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Spawns the connection tasks of the HTTP clients the SDK builds.
+#[derive(Clone)]
+struct SharedExecutor(Arc<dyn Executor<Task> + Send + Sync>);
+
+impl Executor<Task> for SharedExecutor {
+    fn execute(&self, task: Task) {
+        self.0.execute(task);
+    }
+}
+
+/// Times request deadlines, retry backoff, and HTTP/2 keep-alive.
+#[derive(Clone)]
+pub(crate) struct SharedTimer(Arc<dyn Timer + Send + Sync>);
+
+impl SharedTimer {
+    fn new(timer: impl Timer + Send + Sync + 'static) -> Self {
+        Self(Arc::new(timer))
+    }
+
+    /// Resolves to `None` once `duration`, counted from this call, passes before `future`
+    /// completes. A duration too long to add to the current instant never ends the wait.
+    pub(crate) async fn timeout<T>(
+        &self,
+        duration: Duration,
+        future: impl Future<Output = T>,
+    ) -> Option<T> {
+        match self.now().checked_add(duration) {
+            Some(deadline) => self.timeout_at(deadline, pin!(future)).await,
+            None => Some(future.await),
+        }
+    }
+
+    /// Resolves to `None` once `deadline` passes before `future` completes. A future that is
+    /// ready at the deadline wins.
+    ///
+    /// The caller pins `future`, so a large one is not moved again on the way here.
+    pub(crate) async fn timeout_at<T>(
+        &self,
+        deadline: Instant,
+        future: Pin<&mut impl Future<Output = T>>,
+    ) -> Option<T> {
+        match select(future, self.sleep_until(deadline)).await {
+            Either::Left((output, _)) => Some(output),
+            Either::Right(_) => None,
+        }
+    }
+}
+
+impl Timer for SharedTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
+        self.0.sleep(duration)
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
+        self.0.sleep_until(deadline)
+    }
+
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+
+    fn reset(&self, sleep: &mut Pin<Box<dyn Sleep>>, new_deadline: Instant) {
+        self.0.reset(sleep, new_deadline);
+    }
+}
+
+impl fmt::Debug for SharedTimer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedTimer").finish()
+    }
+}
+
+/// Opens the connections of a [`Runtime`]: a [`tower::Service`] that takes a URI and returns
+/// a connection hyper can drive. Every such service is a connector.
+pub trait Connector:
+    tower::Service<
+        http::Uri,
+        Response: Read + Write + Connection + Send + Unpin + 'static,
+        Future: Send + 'static,
+        Error: Into<BoxError>,
+    > + Clone
+    + Send
+    + Sync
+    + 'static
+{
+}
+
+impl<C> Connector for C
+where
+    C: tower::Service<http::Uri> + Clone + Send + Sync + 'static,
+    C::Response: Read + Write + Connection + Send + Unpin + 'static,
+    C::Future: Send + 'static,
+    C::Error: Into<BoxError>,
+{
+}
+
+/// The services a Store client takes from an async runtime: an executor for HTTP connection
+/// tasks, a timer for deadlines, backoff, and keep-alive, and a connector that opens the TCP
+/// connection for an `http` or `https` URI. The SDK layers TLS over that connection itself.
+///
+/// [`Runtime::tokio`] is the default and needs an ambient tokio runtime. Pass one built with
+/// [`Runtime::new`] to [`StoreClientBuilder::runtime`](crate::StoreClientBuilder::runtime) to
+/// run the client elsewhere.
+#[derive(Clone)]
+pub struct Runtime<C = HttpConnector> {
+    executor: SharedExecutor,
+    timer: SharedTimer,
+    connector: C,
+    tokio: bool,
+}
+
+impl Runtime {
+    /// Uses the tokio runtime that is current when the client makes a request.
+    pub fn tokio() -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        // The TLS layer hands the connector `https` URIs.
+        connector.enforce_http(false);
+        Self {
+            tokio: true,
+            ..Self::new(TokioExecutor::new(), TokioTimer::new(), connector)
+        }
+    }
+}
+
+impl<C: Connector> Runtime<C> {
+    /// Combines the three services of a runtime other than tokio.
+    ///
+    /// `executor` runs each connection's task. A connection is shared by later requests, so its
+    /// task must keep running for as long as the client or any clone of it is in use, whichever
+    /// task made the request that opened it. An executor that stops its tasks when their spawner
+    /// ends, as a supervised runtime does when a parent task exits, must spawn them under an
+    /// owner that outlives the client. Otherwise connections are cut and requests fail as
+    /// unavailable.
+    ///
+    /// `timer` must measure [`Timer::now`] on the clock its sleeps follow. `connector` must
+    /// connect to the host and port of both `http` and `https` URIs without negotiating TLS.
+    ///
+    /// A client on this runtime bounds its own calls, because connectrpc can only bound them
+    /// with tokio's timer. The server is still told each unary call's deadline. A connection
+    /// that is not open within ten seconds, TLS and ALPN included, fails.
+    pub fn new(
+        executor: impl Executor<Task> + Send + Sync + 'static,
+        timer: impl Timer + Send + Sync + 'static,
+        connector: C,
+    ) -> Self {
+        Self {
+            executor: SharedExecutor(Arc::new(executor)),
+            timer: SharedTimer::new(timer),
+            connector,
+            tokio: false,
+        }
+    }
+}
+
+impl<C> fmt::Debug for Runtime<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Runtime")
+            .field("tokio", &self.tokio)
+            .finish_non_exhaustive()
+    }
+}
+
+type BalancedFactory =
+    dyn Fn(Vec<http::Uri>, BalancedHttp2Config) -> ErasedClientTransport + Send + Sync;
+
+/// A [`Runtime`] without its connector type.
+#[derive(Clone)]
+pub(crate) struct ErasedRuntime {
+    pub(crate) timer: SharedTimer,
+    balanced: Arc<BalancedFactory>,
+    tokio: bool,
+}
+
+impl ErasedRuntime {
+    pub(crate) fn new<C: Connector>(runtime: Runtime<C>) -> Self {
+        Self {
+            timer: runtime.timer.clone(),
+            tokio: runtime.tokio,
+            balanced: Arc::new(move |uris, config| {
+                ErasedClientTransport::new(BalancedHttp2Transport::new(&runtime, uris, config))
+            }),
+        }
+    }
+
+    /// Whether this is [`Runtime::tokio`], which the default transport, the health probes, and
+    /// connectrpc's own deadlines need.
+    pub(crate) const fn is_tokio(&self) -> bool {
+        self.tokio
+    }
+
+    pub(crate) fn balanced_http2(
+        &self,
+        uris: impl IntoIterator<Item = http::Uri>,
+        config: BalancedHttp2Config,
+    ) -> ErasedClientTransport {
+        (self.balanced)(uris.into_iter().collect(), config)
+    }
+}
+
+impl Default for ErasedRuntime {
+    fn default() -> Self {
+        Self::new(Runtime::tokio())
+    }
+}
+
+impl fmt::Debug for ErasedRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ErasedRuntime").finish()
+    }
+}
 
 /// Configures an opt-in pool of independent HTTP clients per RPC origin.
 ///
@@ -322,13 +543,21 @@ fn rpc_origin(uri: &http::Uri) -> Option<RpcOrigin> {
     Some((uri.scheme().cloned()?, uri.authority().cloned()?))
 }
 
-#[derive(Clone)]
-struct BalancedConnection {
-    client: Http2Client,
+struct BalancedConnection<S> {
+    client: Http2Client<S>,
     pending: Arc<AtomicUsize>,
 }
 
-impl BalancedConnection {
+impl<S> Clone for BalancedConnection<S> {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            pending: self.pending.clone(),
+        }
+    }
+}
+
+impl<S> BalancedConnection<S> {
     fn load(&self) -> usize {
         self.pending.load(Ordering::Relaxed)
     }
@@ -339,13 +568,13 @@ impl BalancedConnection {
     }
 }
 
-struct BalancedOrigin {
-    connections: Vec<BalancedConnection>,
+struct BalancedOrigin<S> {
+    connections: Vec<BalancedConnection<S>>,
     next: AtomicUsize,
 }
 
-impl BalancedOrigin {
-    fn select(&self) -> BalancedConnection {
+impl<S> BalancedOrigin<S> {
+    fn select(&self) -> BalancedConnection<S> {
         let len = self.connections.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
         (0..len)
@@ -365,11 +594,11 @@ impl Drop for PendingRequest {
 }
 
 type BoxError = Box<dyn Error + Send + Sync>;
-type Http2Stream = MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>;
-type Http2Connector = BoxCloneSyncService<http::Uri, Http2Stream, BoxError>;
-type Http2Client = HyperClient<Http2Connector, ClientBody>;
+type Http2Stream<S> = MaybeHttpsStream<S>;
+type Http2Connector<S> = BoxCloneSyncService<http::Uri, Http2Stream<S>, BoxError>;
+type Http2Client<S> = HyperClient<Http2Connector<S>, ClientBody>;
 
-async fn require_http2_alpn(stream: Http2Stream) -> Result<Http2Stream, BoxError> {
+async fn require_http2_alpn<S>(stream: Http2Stream<S>) -> Result<Http2Stream<S>, BoxError> {
     let negotiated_h2 = match &stream {
         MaybeHttpsStream::Https(stream) => {
             stream.inner().get_ref().1.alpn_protocol() == Some(b"h2")
@@ -381,21 +610,15 @@ async fn require_http2_alpn(stream: Http2Stream) -> Result<Http2Stream, BoxError
         .ok_or_else(|| std::io::Error::other("HTTPS server did not negotiate h2 with ALPN").into())
 }
 
-fn http2_builder() -> HyperClientBuilder {
-    let mut builder = HyperClient::builder(TokioExecutor::new());
+fn http2_builder<C>(runtime: &Runtime<C>) -> HyperClientBuilder {
+    let mut builder = HyperClient::builder(runtime.executor.clone());
     builder
         .http2_only(true)
-        .timer(TokioTimer::new())
+        .timer(runtime.timer.clone())
         .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
         .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
         .http2_keep_alive_while_idle(true);
     builder
-}
-
-fn http_connector() -> HttpConnector {
-    let mut connector = HttpConnector::new();
-    connector.set_nodelay(true);
-    connector
 }
 
 fn http_error(error: impl Error + Send + Sync + 'static) -> std::io::Error {
@@ -405,17 +628,57 @@ fn http_error(error: impl Error + Send + Sync + 'static) -> std::io::Error {
     ))
 }
 
-fn plaintext_http2() -> Http2Client {
-    let connector = http_connector()
-        .map_response(MaybeHttpsStream::Http)
-        .map_err(|error| -> BoxError { Box::new(error) });
-    http2_builder().build(BoxCloneSyncService::new(connector))
+/// Erases `connector`, the whole path to an open connection. Off tokio it also fails a
+/// connection that is not open within [`ESTABLISHMENT_TIMEOUT`]. A request's deadline does not
+/// cover that: hyper can finish opening a connection after the request that wanted it ended,
+/// and nothing else bounds a handshake that stalls.
+fn establish<C, S>(runtime: &Runtime<C>, connector: S) -> Http2Connector<C::Response>
+where
+    C: Connector,
+    S: tower::Service<http::Uri, Response = Http2Stream<C::Response>, Error = BoxError>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+{
+    if runtime.tokio {
+        return BoxCloneSyncService::new(connector);
+    }
+    let timer = runtime.timer.clone();
+    BoxCloneSyncService::new(connector.map_future(move |connect| {
+        let timer = timer.clone();
+        async move {
+            let Some(deadline) = timer.now().checked_add(ESTABLISHMENT_TIMEOUT) else {
+                return connect.await;
+            };
+            timer
+                .timeout_at(deadline, pin!(connect))
+                .await
+                .unwrap_or_else(|| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connection was not established in time",
+                    )
+                    .into())
+                })
+        }
+    }))
 }
 
-fn tls_http2(tls_config: Arc<ClientConfig>) -> Http2Client {
-    let mut http = http_connector();
-    http.enforce_http(false);
+fn plaintext_http2<C: Connector>(runtime: &Runtime<C>) -> Http2Client<C::Response> {
+    let connector = runtime
+        .connector
+        .clone()
+        .map_response(MaybeHttpsStream::Http)
+        .map_err(Into::into);
+    http2_builder(runtime).build(establish(runtime, connector))
+}
 
+fn tls_http2<C: Connector>(
+    runtime: &Runtime<C>,
+    tls_config: Arc<ClientConfig>,
+) -> Http2Client<C::Response> {
     // The connector owns ALPN and rejects preconfigured values.
     let mut tls_config = (*tls_config).clone();
     tls_config.alpn_protocols.clear();
@@ -425,9 +688,9 @@ fn tls_http2(tls_config: Arc<ClientConfig>) -> Http2Client {
         .with_tls_config(tls_config)
         .https_only()
         .enable_http2()
-        .wrap_connector(http)
+        .wrap_connector(runtime.connector.clone())
         .and_then(require_http2_alpn);
-    http2_builder().build(BoxCloneSyncService::new(connector))
+    http2_builder(runtime).build(establish(runtime, connector))
 }
 
 pub(crate) struct PendingResponseBody<B> {
@@ -478,16 +741,27 @@ where
 }
 
 /// Routes requests to independent clients for each distinct RPC origin.
-#[derive(Clone)]
-pub(crate) struct BalancedHttp2Transport {
-    origins: Arc<HashMap<RpcOrigin, BalancedOrigin>>,
+pub(crate) struct BalancedHttp2Transport<S> {
+    origins: Arc<HashMap<RpcOrigin, BalancedOrigin<S>>>,
 }
 
-impl BalancedHttp2Transport {
-    pub(crate) fn new(
+impl<S> Clone for BalancedHttp2Transport<S> {
+    fn clone(&self) -> Self {
+        Self {
+            origins: self.origins.clone(),
+        }
+    }
+}
+
+impl<S> BalancedHttp2Transport<S> {
+    pub(crate) fn new<C>(
+        runtime: &Runtime<C>,
         uris: impl IntoIterator<Item = http::Uri>,
         config: BalancedHttp2Config,
-    ) -> Self {
+    ) -> Self
+    where
+        C: Connector<Response = S>,
+    {
         let mut origins = HashMap::new();
 
         for uri in uris {
@@ -501,8 +775,9 @@ impl BalancedHttp2Transport {
             let connections = (0..config.connections_per_origin.get())
                 .map(|_| {
                     let client = match scheme {
-                        Some("http") => plaintext_http2(),
+                        Some("http") => plaintext_http2(runtime),
                         Some("https") => tls_http2(
+                            runtime,
                             config
                                 .tls_config
                                 .clone()
@@ -528,7 +803,10 @@ impl BalancedHttp2Transport {
     }
 }
 
-impl ClientTransport for BalancedHttp2Transport {
+impl<S> ClientTransport for BalancedHttp2Transport<S>
+where
+    S: Read + Write + Connection + Send + Unpin + 'static,
+{
     type ResponseBody = PendingResponseBody<Incoming>;
     type Error = std::io::Error;
 
@@ -1169,6 +1447,7 @@ mod tests {
     #[test]
     fn balanced_transport_builds_one_pool_per_distinct_origin() {
         let transport = BalancedHttp2Transport::new(
+            &Runtime::tokio(),
             [
                 "http://one.internal/a".parse().unwrap(),
                 "http://one.internal/b".parse().unwrap(),
