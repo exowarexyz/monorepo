@@ -12,6 +12,7 @@ mod connect;
 mod engine;
 mod frame;
 pub mod ingest;
+mod query;
 mod range_many;
 mod reduce;
 mod reduce_many;
@@ -43,6 +44,7 @@ pub use ingest::{
     service::{PutConfig, PutMiddleware, PutService},
     PutError, PutInput,
 };
+pub use query::{AtSequence, Batch, BatchCursor, BatchRequest, Lookup, RangeRow, VecLookupCursor};
 pub use reduce::RangeError;
 pub use stream::{
     CompiledMatchers, CompiledSelector, InvalidFilter, StreamHub, StreamNotification,
