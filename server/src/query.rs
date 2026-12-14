@@ -140,6 +140,9 @@ pub struct Batch<C: BatchCursor> {
 /// A single reader of a fixed snapshot. Each pull takes ownership so a backend may
 /// transfer work to another thread without borrowing the engine or locking the cursor.
 ///
+/// The server polls each pull on an async task. Keep blocking work off the executor
+/// and bound any extra work the backend starts.
+///
 /// Respect both limits in [`BatchRequest`]. If sizes are unknown, read conservatively.
 /// Return a continuation when more items or final metadata might remain. An empty batch
 /// always ends the cursor and may carry final metadata. There is no need to read ahead

@@ -311,12 +311,10 @@ fn get_many_stream<S: BatchCursor<Item = Lookup>>(
                 let detail = query_detail(sequence_number, batch.extra);
                 if state.cursor.is_none() && batch.items.len() < state.repeat_counts.len() {
                     let missing = state.repeat_counts.len() - batch.items.len();
-                    return Some((
-                        Err(ConnectError::internal(format!(
+                    let message = format!(
                         "get_many backend returned fewer entries than requested ({missing} missing)"
-                    ))),
-                        None,
-                    ));
+                    );
+                    return Some((Err(ConnectError::internal(message)), None));
                 }
                 if batch.items.is_empty() {
                     if state.emitted && detail.extra.is_empty() {
