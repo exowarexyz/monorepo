@@ -250,14 +250,15 @@ fn lookup_keys(keys: impl ExactSizeIterator<Item = Bytes>) -> (Vec<Key>, HashMap
         *count += 1;
     }
     if unique.len() < len.div_ceil(2) {
-        // Each slice pins the entire request. Detach each distinct key once and
-        // share that copy with a smaller map for the lifetime of the stream.
+        // The original slices keep the whole request alive. Pack the distinct
+        // keys into one buffer shared by the cursor and the smaller count map.
         unique.shrink_to_fit();
+        let mut packed = Bytes::from(unique.concat());
         counts = unique
             .iter_mut()
             .map(|key| {
                 let count = counts[&*key];
-                *key = Bytes::copy_from_slice(key);
+                *key = packed.split_to(key.len());
                 (key.clone(), count)
             })
             .collect();
@@ -787,8 +788,7 @@ where
             self.state.query.current_sequence(),
         )?;
 
-        // Deduplicate keys before opening the backend cursor so repeated large-value keys
-        // are read once and fanned out with shared Bytes handles without buffering prior keys.
+        // Read each distinct key once. The stream restores duplicates as results arrive.
         let wire = request.bytes();
         let (unique_keys, repeat_counts) =
             lookup_keys(request.keys.iter().map(|key| wire.slice_ref(key)));
@@ -4259,6 +4259,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lookup_keys_share_one_buffer_after_detaching_from_the_request() {
+        let wire = Bytes::copy_from_slice(b"babab");
+        let (keys, counts) = lookup_keys((0..wire.len()).map(|i| wire.slice(i..i + 1)));
+        assert!(wire.is_unique());
+        assert_eq!(keys, [b"b".as_slice(), b"a"]);
+        assert_eq!(counts[&keys[0]], 3);
+        assert_eq!(counts[&keys[1]], 2);
+
+        // With the map gone, only the two distinct keys share the buffer.
+        drop(counts);
+        assert!(!keys[0].is_unique());
+    }
+
     #[tokio::test]
     async fn a_slow_lookup_consumer_retains_only_distinct_keys() {
         let wire = Bytes::from(vec![b'a'; 65_536]);
@@ -4439,8 +4453,7 @@ mod tests {
             }
         }
 
-        // Backend only receives unique keys once while duplicates are fanned out lazily
-        // with shared Bytes handles without retaining prior keys in memory.
+        // The backend sees each key once. Duplicates share the value across frames.
         assert_eq!(
             engine.last_get_many_keys(),
             vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]
@@ -4466,13 +4479,11 @@ mod tests {
         engine.set_get_many_reverse(true);
         let connect = QueryConnect::new(AppState::new(engine));
         let bytes = exoware_proto::query::GetManyRequest {
-            keys: vec![
-                Bytes::from_static(b"a"),
-                Bytes::from_static(b"b"),
-                Bytes::from_static(b"a"),
-                Bytes::from_static(b"a"),
-            ],
-            batch_size: 10,
+            keys: [b"ab".as_slice(), b"", b"a", b"ab", b"a", b"ab", b"ab"]
+                .into_iter()
+                .map(Bytes::from_static)
+                .collect(),
+            batch_size: 2,
             ..Default::default()
         }
         .encode_to_vec();
@@ -4494,12 +4505,7 @@ mod tests {
 
         assert_eq!(
             keys,
-            vec![
-                Bytes::from_static(b"b"),
-                Bytes::from_static(b"a"),
-                Bytes::from_static(b"a"),
-                Bytes::from_static(b"a"),
-            ]
+            [b"a".as_slice(), b"a", b"", b"ab", b"ab", b"ab", b"ab"]
         );
     }
 
