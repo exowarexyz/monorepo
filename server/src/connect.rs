@@ -387,7 +387,7 @@ fn get_many_stream<S: BatchCursor<Item = Lookup>>(
                     detail: Some(detail).into(),
                     ..Default::default()
                 }),
-                Some(state),
+                (!batch_drained || state.cursor.is_some()).then_some(state),
             ))
         },
     )
