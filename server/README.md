@@ -104,10 +104,10 @@ A terminal batch can contain rows. An empty batch always ends the read and
 may carry final detail. Callers process items and detail before deciding
 whether to pull again. On error or cancellation the cursor cannot be reused.
 
-RangeMany sets `request.shares_task()` when one task polls multiple cursors.
-A backend can ignore this hint. The backend decides whether to move work to
-another thread and manages resource limits and cleanup. ReduceMany already schedules
-whole reductions independently, so its pulls leave the hint unset.
+When one task polls several cursors, RangeMany calls `request.with_shared_polling()`.
+A backend can check `request.shares_task()` to decide whether to run the pull on
+another worker. The backend manages resource limits and cleanup. ReduceMany
+already schedules reductions independently, so it leaves the hint unset.
 The hint never changes the data, sequence or limits.
 
 Custom GetMany handlers should call

@@ -85,7 +85,7 @@ pub trait Query: Sequence {
     ) -> impl Future<Output = Result<AtSequence<Vec<Self::RangeCursor>>, String>> + Send;
 }
 
-/// Limits for one pull. The caller may change both between pulls.
+/// Limits and a scheduling hint for one pull. The caller may change them between pulls.
 #[derive(Clone, Copy, Debug)]
 pub struct BatchRequest {
     /// Hard limit on the number of items.
@@ -112,14 +112,16 @@ impl BatchRequest {
         self
     }
 
-    /// Indicate that this task also polls other cursors.
+    /// Indicate that the calling task also polls other cursors.
+    /// Backends can check this hint with [`Self::shares_task`].
     pub const fn with_shared_polling(mut self) -> Self {
         self.shared_polling = true;
         self
     }
 
-    /// Can this pull compete with other cursors on the same task? Backends can ignore
-    /// this hint or use it to run work elsewhere when they have spare capacity.
+    /// Whether this pull shares a task with other cursors. The caller indicates this
+    /// with [`Self::with_shared_polling`].
+    /// Backends can ignore the hint or run the pull on another worker.
     pub const fn shares_task(&self) -> bool {
         self.shared_polling
     }
