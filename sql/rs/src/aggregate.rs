@@ -2383,8 +2383,8 @@ mod tests {
         StoreClient,
     };
     use exoware_server::{
-        Query, QueryExtra, QueryResult, QueryState, RangeScan, RangeScanBatch, RangeScanResult,
-        Sequence,
+        AtSequence, Batch, BatchCursor, BatchRequest, Query, QueryExtra, QueryResult, QueryState,
+        RangeRow, RangeSpec, Sequence,
     };
     use std::{
         collections::BTreeMap,
@@ -2558,30 +2558,29 @@ mod tests {
 
     struct Cursor {
         rows: std::vec::IntoIter<(Bytes, Bytes)>,
-        /// For a `range_scan_many` cursor, the scan counter its rows join on the first pull,
-        /// as a real backend reads a range only when pulled.
+        /// Count a grouped range's rows on its first pull. Unused cursors cost no reads.
         uncounted: Option<Arc<AtomicUsize>>,
     }
 
-    impl RangeScan for Cursor {
-        async fn next_batch_bounded(
-            &mut self,
-            max_items: std::num::NonZeroUsize,
-            _target_bytes: usize,
-        ) -> Result<RangeScanBatch, String> {
+    impl BatchCursor for Cursor {
+        type Item = RangeRow;
+        async fn next_batch(mut self, request: BatchRequest) -> Result<Batch<Self>, String> {
+            let max_items = request.max_items;
             if let Some(scanned) = self.uncounted.take() {
                 scanned.fetch_add(self.rows.len(), AtomicOrdering::Relaxed);
             }
-            Ok(RangeScanBatch {
-                rows: self.rows.by_ref().take(max_items.get()).collect(),
+            let items: Vec<_> = self.rows.by_ref().take(max_items.get()).collect();
+            Ok(Batch {
+                items,
+                next: (self.rows.len() != 0).then_some(self),
                 extra: QueryExtra::new(),
             })
         }
     }
 
     impl Query for Rows {
-        type RangeScan = Cursor;
-        type GetManyScan = exoware_server::VecGetManyScan;
+        type RangeCursor = Cursor;
+        type LookupCursor = exoware_server::VecLookupCursor;
 
         async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
             let sequence_number = self.current_sequence();
@@ -2595,7 +2594,7 @@ mod tests {
         async fn get_many(
             &self,
             keys: Vec<Bytes>,
-        ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
+        ) -> Result<exoware_server::AtSequence<Self::LookupCursor>, String> {
             let sequence_number = self.current_sequence();
             let values = self.values.lock().unwrap();
             let entries = keys
@@ -2605,47 +2604,53 @@ mod tests {
                     (key, value)
                 })
                 .collect();
-            Ok(exoware_server::GetManyScanResult {
-                scan: exoware_server::VecGetManyScan::new(entries, QueryExtra::new()),
+            Ok(exoware_server::AtSequence {
+                value: exoware_server::VecLookupCursor::new(entries, QueryExtra::new()),
                 sequence_number,
             })
         }
 
-        async fn range_scan_many(
+        async fn range_many(
             &self,
-            ranges: Vec<exoware_server::ScanRange>,
-        ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+            ranges: Vec<exoware_server::RangeSpec>,
+        ) -> Result<exoware_server::AtSequence<Vec<Self::RangeCursor>>, String> {
             // Test data only changes between queries, so each range's own scan reads the
             // same state. ReduceMany reaches this through the server. A range counts as
             // scanned once its cursor is pulled.
             let sequence_number = self.current_sequence();
             let mut scans = Vec::with_capacity(ranges.len());
             for range in ranges {
-                let rows = self.range_rows(range.start, range.end, range.limit, range.forward);
+                let rows = self.range_rows(
+                    range.start,
+                    range.end,
+                    range.limit,
+                    range.mode == exoware_server::RangeMode::Forward,
+                );
                 scans.push(Cursor {
                     rows: rows.into_iter(),
                     uncounted: Some(self.scanned_rows.clone()),
                 });
             }
-            Ok(exoware_server::RangeScanManyResult {
-                scans,
+            Ok(exoware_server::AtSequence {
+                value: scans,
                 sequence_number,
             })
         }
 
-        async fn range_scan(
-            &self,
-            start: Bytes,
-            end: Bytes,
-            limit: usize,
-            forward: bool,
-        ) -> Result<RangeScanResult<Cursor>, String> {
+        async fn range(&self, spec: RangeSpec) -> Result<AtSequence<Cursor>, String> {
+            let RangeSpec {
+                start,
+                end,
+                limit,
+                mode,
+            } = spec;
+            let forward = mode == exoware_server::RangeMode::Forward;
             let sequence_number = self.current_sequence();
             let rows = self.range_rows(start, end, limit, forward);
             self.scanned_rows
                 .fetch_add(rows.len(), AtomicOrdering::Relaxed);
-            Ok(RangeScanResult {
-                scan: Cursor {
+            Ok(AtSequence {
+                value: Cursor {
                     rows: rows.into_iter(),
                     uncounted: None,
                 },
