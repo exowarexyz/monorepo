@@ -4267,6 +4267,10 @@ mod tests {
         assert_eq!(keys, [b"b".as_slice(), b"a"]);
         assert_eq!(counts[&keys[0]], 3);
         assert_eq!(counts[&keys[1]], 2);
+        for key in &keys {
+            let (stored, _) = counts.get_key_value(key).unwrap();
+            assert_eq!(stored.as_ptr(), key.as_ptr());
+        }
 
         // With the map gone, only the two distinct keys share the buffer.
         drop(counts);
