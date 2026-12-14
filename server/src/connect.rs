@@ -2482,13 +2482,6 @@ mod tests {
             })
         }
 
-        async fn range(&self, _spec: RangeSpec) -> Result<AtSequence<Self::RangeCursor>, String> {
-            Ok(AtSequence {
-                value: range_scan_from_iter(std::iter::empty()),
-                sequence_number: self.sequence_number,
-            })
-        }
-
         async fn range_many(
             &self,
             ranges: Vec<RangeSpec>,

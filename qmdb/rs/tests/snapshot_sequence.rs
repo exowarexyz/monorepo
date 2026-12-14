@@ -211,14 +211,6 @@ impl Query for LoadBalancedQuery {
         })
     }
 
-    async fn range(&self, spec: RangeSpec) -> Result<AtSequence<Self::RangeCursor>, String> {
-        let snapshot = self.route();
-        Ok(AtSequence {
-            value: self.cursor(snapshot, &spec),
-            sequence_number: snapshot.sequence,
-        })
-    }
-
     async fn range_many(
         &self,
         ranges: Vec<RangeSpec>,

@@ -349,14 +349,6 @@ impl Query for RoutedCurrentQuery {
         })
     }
 
-    async fn range(&self, spec: RangeSpec) -> Result<AtSequence<Self::RangeCursor>, String> {
-        let scan = self.cursor(&spec);
-        Ok(AtSequence {
-            value: scan,
-            sequence_number: self.route(),
-        })
-    }
-
     async fn range_many(
         &self,
         ranges: Vec<RangeSpec>,
