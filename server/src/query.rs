@@ -93,6 +93,7 @@ pub struct BatchRequest {
     /// Maximum total key and value bytes, except that the first item always fits.
     /// `None` removes the byte limit. A zero target still permits one item.
     pub target_bytes: Option<usize>,
+    shared_polling: bool,
 }
 
 impl BatchRequest {
@@ -101,6 +102,7 @@ impl BatchRequest {
         Self {
             max_items,
             target_bytes: None,
+            shared_polling: false,
         }
     }
 
@@ -108,6 +110,18 @@ impl BatchRequest {
     pub const fn with_target_bytes(mut self, bytes: usize) -> Self {
         self.target_bytes = Some(bytes);
         self
+    }
+
+    /// Indicate that this task also polls other cursors.
+    pub const fn with_shared_polling(mut self) -> Self {
+        self.shared_polling = true;
+        self
+    }
+
+    /// Can this pull compete with other cursors on the same task? Backends can ignore
+    /// this hint or use it to run work elsewhere when they have spare capacity.
+    pub const fn shares_task(&self) -> bool {
+        self.shared_polling
     }
 }
 

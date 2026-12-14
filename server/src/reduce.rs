@@ -1916,6 +1916,7 @@ mod tests {
             ) -> Result<crate::Batch<Self>, String> {
                 assert_eq!(request.max_items.get(), REDUCE_BATCH_ROWS);
                 assert_eq!(request.target_bytes, self.expected_target);
+                assert!(!request.shares_task());
                 let items = self
                     .items
                     .drain(..request.max_items.get().min(self.items.len()))

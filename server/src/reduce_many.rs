@@ -482,6 +482,7 @@ mod tests {
     impl BatchCursor for Cursor {
         type Item = RangeRow;
         async fn next_batch(mut self, request: BatchRequest) -> Result<Batch<Self>, String> {
+            assert!(!request.shares_task());
             let max_items = request.max_items;
             self.probe.pulls.fetch_add(1, Ordering::SeqCst);
             if request.target_bytes.is_none() {

@@ -104,6 +104,12 @@ A terminal batch can contain rows. An empty batch always ends the read and
 may carry final detail. Callers process items and detail before deciding
 whether to pull again. On error or cancellation the cursor cannot be reused.
 
+RangeMany sets `request.shares_task()` when one task polls multiple cursors.
+A backend can ignore this hint. The backend decides whether to move work to
+another thread and manages resource limits and cleanup. ReduceMany already schedules
+whole reductions independently, so its pulls leave the hint unset.
+The hint never changes the data, sequence or limits.
+
 Custom GetMany handlers should call
 `validate_get_many_request(request.view())` before opening a snapshot, then
 check its sequence against `min_sequence_number`. Use

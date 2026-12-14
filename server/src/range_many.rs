@@ -67,7 +67,10 @@ impl<S: BatchCursor<Item = RangeRow>> Pulls<S> {
     /// pull always asks for at least one row.
     fn launch(&mut self, range: u32, cursor: S, had_rows: bool, slots: usize) {
         let rows = NonZeroUsize::new(self.batch_size.get() / slots).unwrap_or(NonZeroUsize::MIN);
-        let request = BatchRequest::new(rows).with_target_bytes(self.target_bytes / slots);
+        let mut request = BatchRequest::new(rows).with_target_bytes(self.target_bytes / slots);
+        if slots > 1 {
+            request = request.with_shared_polling();
+        }
         self.active.push(
             async move {
                 let result = pull(cursor, request).await;
@@ -350,6 +353,60 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn concurrent_pulls_stop_when_only_one_cursor_remains() {
+        struct Probe(usize);
+
+        impl BatchCursor for Probe {
+            type Item = RangeRow;
+            async fn next_batch(self, request: BatchRequest) -> Result<Batch<Self>, String> {
+                let budget = (request.max_items.get(), request.target_bytes.unwrap());
+                let key = if request.shares_task() {
+                    assert_eq!(budget, (4, 512));
+                    if self.0 > 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    "a"
+                } else {
+                    assert_eq!(budget, (8, 1024));
+                    "b"
+                };
+                let items = if self.0 == 0 {
+                    vec![]
+                } else {
+                    vec![row(key, 1)]
+                };
+                Ok(Batch {
+                    items,
+                    extra: Default::default(),
+                    next: self.0.checked_sub(1).map(Self),
+                })
+            }
+        }
+
+        let frames = collect(vec![Probe(0), Probe(2)], 8, 1024);
+        let rows = rows_by_range(&frames);
+        assert!(rows[&0].is_empty());
+        assert_eq!(rows[&1], ["a", "b"]);
+
+        let frames = collect(vec![Probe(1)], 8, 1024);
+        assert_eq!(rows_by_range(&frames)[&0], ["b"]);
+
+        let result = AtSequence {
+            value: vec![Probe(1), Probe(1)],
+            sequence_number: 7,
+        };
+        let stream = range_many_frames(
+            result,
+            NonZeroUsize::new(8).unwrap(),
+            1024,
+            NonZeroUsize::MIN,
+        );
+        let rows = rows_by_range(&futures::executor::block_on(stream.collect::<Vec<_>>()));
+        assert_eq!(rows[&0], ["b"]);
+        assert_eq!(rows[&1], ["b"]);
     }
 
     #[test]
