@@ -238,8 +238,8 @@ struct RangeFrameState<S> {
 }
 
 /// Keep only the distinct keys for the lifetime of a slow stream.
-fn lookup_keys(keys: impl Iterator<Item = Bytes>) -> (Vec<Key>, HashMap<Bytes, usize>) {
-    let (len, _) = keys.size_hint();
+fn lookup_keys(keys: impl ExactSizeIterator<Item = Bytes>) -> (Vec<Key>, HashMap<Bytes, usize>) {
+    let len = keys.len();
     let mut unique = Vec::with_capacity(len);
     let mut counts = HashMap::with_capacity(len);
     for key in keys {
@@ -249,7 +249,7 @@ fn lookup_keys(keys: impl Iterator<Item = Bytes>) -> (Vec<Key>, HashMap<Bytes, u
         });
         *count += 1;
     }
-    if unique.len() < len / 2 {
+    if unique.len() < len.div_ceil(2) {
         // Each slice pins the entire request. Detach each distinct key once and
         // share that copy with a smaller map for the lifetime of the stream.
         unique.shrink_to_fit();
@@ -4242,6 +4242,23 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("0 cursors for 1 ranges"));
+    }
+
+    #[test]
+    fn lookup_keys_detach_when_fewer_than_half_are_distinct() {
+        for (input, detach) in [
+            (&b"aa"[..], false),
+            (b"aaa", true),
+            (b"aabb", false),
+            (b"aaabb", true),
+            (b"aaabc", false),
+        ] {
+            let wire = Bytes::copy_from_slice(input);
+            let (keys, counts) = lookup_keys((0..wire.len()).map(|i| wire.slice(i..i + 1)));
+            assert_eq!(wire.is_unique(), detach, "{input:?}");
+            assert_eq!(keys.len(), counts.len());
+            assert_eq!(counts.values().sum::<usize>(), input.len());
+        }
     }
 
     #[tokio::test]
