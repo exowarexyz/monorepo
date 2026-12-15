@@ -31,7 +31,7 @@ use commonware_allocator::mimalloc::{Config, MiMalloc, Purge, Reserve};
 use exoware_sdk::{common::kv::v1::Entry, log::ingest::v1::PutRequest};
 use exoware_server::{
     ingest::{box_body, BudgetConfig, IngestBudget, PutEvent, PutLimits, PutMetadata, PutObserver},
-    Ingest, PutInput,
+    Ingest, PutDeadline, PutInput, TokioClock,
 };
 use exoware_simulator::RocksStore;
 use std::{
@@ -376,7 +376,7 @@ async fn submit(store: &RocksStore, batch: Batch, fragment_bytes: usize, observe
                     ..Default::default()
                 },
                 PutLimits::default(),
-                tokio::time::Instant::now() + Duration::from_secs(300),
+                PutDeadline::after(Arc::new(TokioClock::new()), Duration::from_secs(300)),
                 admission,
             )
             .with_observer(observed.clone());
