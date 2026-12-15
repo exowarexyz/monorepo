@@ -5,6 +5,8 @@
 //! and value bytes, while body counters measure encoded Connect traffic without HTTP headers.
 //! SQL RPC cases include protobuf response decoding, but not client-side result materialization.
 
+mod support;
+
 use axum::{
     body::Body,
     extract::{Request, State},
@@ -22,8 +24,8 @@ use datafusion::{
 };
 use exoware_sdk::{transport::set_tcp_nodelay, StoreClient};
 use exoware_server::{
-    Ingest, IngestState, PutError, PutInput, Query, QueryExtra, QueryResult, QueryState, RangeScan,
-    RangeScanBatch, RangeScanResult, Sequence,
+    AtSequence, Batch, BatchCursor, BatchRequest, Ingest, IngestState, PutError, PutInput, Query,
+    QueryExtra, QueryResult, QueryState, RangeRow, RangeSpec, Sequence,
 };
 use exoware_sql::{
     proto::sql::v1::{QueryRequest, ServiceClient},
@@ -268,9 +270,9 @@ impl Ingest for Backend {
 
 struct Cursor {
     rows: std::vec::IntoIter<(Bytes, Bytes)>,
-    /// A range not read yet. `range_scan_many` cursors read on their first pull, as real
-    /// backends do, so opening many ranges costs nothing up front.
-    pending: Option<(Rows, exoware_server::ScanRange)>,
+    /// Defer copying a grouped range's rows until the first pull. This models
+    /// a backend that plans only the ranges the caller actually reads.
+    pending: Option<(Rows, exoware_server::RangeSpec)>,
     traffic: Arc<Traffic>,
 }
 
@@ -300,36 +302,35 @@ fn range_rows(
     }
 }
 
-impl RangeScan for Cursor {
-    async fn next_batch_bounded(
-        &mut self,
-        max_items: std::num::NonZeroUsize,
-        _target_bytes: usize,
-    ) -> Result<RangeScanBatch, String> {
+impl BatchCursor for Cursor {
+    type Item = RangeRow;
+    async fn next_batch(mut self, request: BatchRequest) -> Result<Batch<Self>, String> {
         if let Some((kv, range)) = self.pending.take() {
             let kv = kv.lock().unwrap();
-            self.rows =
-                range_rows(&kv, &range.start, &range.end, range.limit, range.forward).into_iter();
+            self.rows = range_rows(
+                &kv,
+                &range.start,
+                &range.end,
+                range.limit,
+                range.mode == exoware_server::RangeMode::Forward,
+            )
+            .into_iter();
         }
-        let rows = self
-            .rows
-            .by_ref()
-            .take(max_items.get())
-            .map(|(key, value)| {
-                self.traffic.returned(&key, &value);
-                (key, value)
-            })
-            .collect::<Vec<_>>();
-        Ok(RangeScanBatch {
-            rows,
+        let items = support::take_rows(&mut self.rows, request);
+        for (key, value) in &items {
+            self.traffic.returned(key, value);
+        }
+        Ok(Batch {
+            items,
+            next: (self.rows.len() != 0).then_some(self),
             extra: QueryExtra::new(),
         })
     }
 }
 
 impl Query for Backend {
-    type RangeScan = Cursor;
-    type GetManyScan = exoware_server::VecGetManyScan;
+    type RangeCursor = Cursor;
+    type LookupCursor = exoware_server::VecLookupCursor;
     async fn get(&self, key: Bytes) -> Result<QueryResult<Option<Bytes>>, String> {
         self.traffic.lookup_keys.fetch_add(1, Ordering::Relaxed);
         let kv = self.kv.lock().unwrap();
@@ -347,7 +348,7 @@ impl Query for Backend {
     async fn get_many(
         &self,
         keys: Vec<Bytes>,
-    ) -> Result<exoware_server::GetManyScanResult<Self::GetManyScan>, String> {
+    ) -> Result<exoware_server::AtSequence<Self::LookupCursor>, String> {
         self.traffic
             .lookup_keys
             .fetch_add(keys.len() as u64, Ordering::Relaxed);
@@ -363,15 +364,15 @@ impl Query for Backend {
                 (key, value)
             })
             .collect();
-        Ok(exoware_server::GetManyScanResult {
-            scan: exoware_server::VecGetManyScan::new(rows, QueryExtra::new()),
+        Ok(exoware_server::AtSequence {
+            value: exoware_server::VecLookupCursor::new(rows, QueryExtra::new()),
             sequence_number,
         })
     }
-    async fn range_scan_many(
+    async fn range_many(
         &self,
-        ranges: Vec<exoware_server::ScanRange>,
-    ) -> Result<exoware_server::RangeScanManyResult<Self::RangeScan>, String> {
+        ranges: Vec<exoware_server::RangeSpec>,
+    ) -> Result<exoware_server::AtSequence<Vec<Self::RangeCursor>>, String> {
         // Test data only changes between queries, so each cursor reads the same state when
         // it first pulls. ReduceMany reaches this through the server.
         let sequence_number = self.current_sequence();
@@ -383,24 +384,25 @@ impl Query for Backend {
                 traffic: self.traffic.clone(),
             })
             .collect();
-        Ok(exoware_server::RangeScanManyResult {
-            scans,
+        Ok(exoware_server::AtSequence {
+            value: scans,
             sequence_number,
         })
     }
 
-    async fn range_scan(
-        &self,
-        start: Bytes,
-        end: Bytes,
-        limit: usize,
-        forward: bool,
-    ) -> Result<RangeScanResult<Cursor>, String> {
+    async fn range(&self, spec: RangeSpec) -> Result<AtSequence<Cursor>, String> {
+        let RangeSpec {
+            start,
+            end,
+            limit,
+            mode,
+        } = spec;
+        let forward = mode == exoware_server::RangeMode::Forward;
         let kv = self.kv.lock().unwrap();
         let sequence_number = self.current_sequence();
         let rows = range_rows(&kv, &start, &end, limit, forward);
-        Ok(RangeScanResult {
-            scan: Cursor {
+        Ok(AtSequence {
+            value: Cursor {
                 rows: rows.into_iter(),
                 pending: None,
                 traffic: self.traffic.clone(),

@@ -15,7 +15,10 @@ use exoware_sdk::{
     retention::RetentionPolicy,
     selector::Selector,
 };
-use exoware_server::{Log, Prune, Query, RangeScan, Retention, ScanRange, Sequence};
+use exoware_server::{
+    BatchCursor, BatchRequest, Log, Prune, Query, RangeMode, RangeRow, RangeSpec, Retention,
+    Sequence,
+};
 use exoware_simulator::RocksStore;
 use std::{
     future::Future,
@@ -768,28 +771,27 @@ fn range_cursor_keeps_its_rows_across_a_pruning_compaction() {
     );
 
     let (start, end) = Prefix::from_byte(TEST_PREFIX).bounds();
-    let mut cursor = block_on(store.range_scan(start.clone(), end.clone(), usize::MAX, true))
-        .expect("open scan")
-        .scan;
-    let first = block_on(cursor.next_batch(NonZeroUsize::MIN))
-        .expect("first page")
-        .rows;
-    assert_eq!(first[0].0, keys[0]);
+    let spec = RangeSpec {
+        start,
+        end,
+        limit: usize::MAX,
+        mode: RangeMode::Forward,
+    };
+    let cursor = block_on(store.range(spec.clone())).unwrap().value;
+    let first =
+        block_on(cursor.next_batch(BatchRequest::new(NonZeroUsize::MIN))).expect("first page");
+    assert_eq!(first.items[0].0, keys[0]);
+    let cursor = first.next.unwrap();
 
     apply_prune(&store, &[version_policy(RetainPolicy::DropAll)]);
     store.compact_state();
     assert!(get_value(&store, &keys[1]).is_none());
-    let mut fresh = block_on(store.range_scan(start, end, usize::MAX, true))
-        .expect("open scan")
-        .scan;
-    assert!(block_on(fresh.next_batch(NonZeroUsize::MAX))
-        .expect("fresh scan")
-        .rows
-        .is_empty());
+    let fresh = block_on(store.range(spec)).expect("open scan").value;
+    assert!(drain(fresh).is_empty());
 
-    let rest = block_on(cursor.next_batch(NonZeroUsize::MAX))
+    let rest = block_on(cursor.next_batch(BatchRequest::new(NonZeroUsize::MAX)))
         .expect("later pages")
-        .rows;
+        .items;
     let rest: Vec<&Bytes> = rest.iter().map(|(key, _)| key).collect();
     assert_eq!(rest, [&keys[1], &keys[2]]);
 }
@@ -810,10 +812,10 @@ fn put_three_versions(store: &RocksStore) -> Vec<Bytes> {
 }
 
 /// The keys a cursor returns from here to its end.
-fn drain(cursor: &mut impl RangeScan) -> Vec<Bytes> {
-    let rows = block_on(cursor.next_batch(NonZeroUsize::MAX))
+fn drain(cursor: impl BatchCursor<Item = RangeRow>) -> Vec<Bytes> {
+    let rows = block_on(cursor.next_batch(BatchRequest::new(NonZeroUsize::MAX)))
         .expect("scan")
-        .rows;
+        .items;
     rows.into_iter().map(|(key, _)| key).collect()
 }
 
@@ -826,14 +828,19 @@ fn unread_range_cursor_keeps_its_rows_across_a_pruning_compaction() {
     let keys = put_three_versions(&store);
 
     let (start, end) = Prefix::from_byte(TEST_PREFIX).bounds();
-    let mut cursor = block_on(store.range_scan(start, end, usize::MAX, true))
-        .expect("open scan")
-        .scan;
+    let cursor = block_on(store.range(RangeSpec {
+        start,
+        end,
+        limit: usize::MAX,
+        mode: RangeMode::Forward,
+    }))
+    .expect("open scan")
+    .value;
     apply_prune(&store, &[version_policy(RetainPolicy::DropAll)]);
     store.compact_state();
     assert!(get_value(&store, &keys[0]).is_none());
 
-    assert_eq!(drain(&mut cursor), keys);
+    assert_eq!(drain(cursor), keys);
 }
 
 /// The ranges of one RangeMany read the same rows, even when a compaction prunes them after
@@ -845,22 +852,22 @@ fn range_many_cursors_keep_their_rows_across_a_pruning_compaction() {
     let keys = put_three_versions(&store);
 
     let (start, end) = Prefix::from_byte(TEST_PREFIX).bounds();
-    let range = ScanRange {
+    let range = RangeSpec {
         start,
         end,
         limit: usize::MAX,
-        forward: true,
+        mode: RangeMode::Forward,
     };
-    let mut cursors = block_on(store.range_scan_many(vec![range.clone(), range]))
+    let mut cursors = block_on(store.range_many(vec![range.clone(), range]))
         .expect("open scans")
-        .scans;
-    let mut second = cursors.pop().expect("second cursor");
-    let mut first = cursors.pop().expect("first cursor");
-    assert_eq!(drain(&mut first), keys);
+        .value;
+    let second = cursors.pop().expect("second cursor");
+    let first = cursors.pop().expect("first cursor");
+    assert_eq!(drain(first), keys);
 
     apply_prune(&store, &[version_policy(RetainPolicy::DropAll)]);
     store.compact_state();
     assert!(get_value(&store, &keys[0]).is_none());
 
-    assert_eq!(drain(&mut second), keys);
+    assert_eq!(drain(second), keys);
 }
