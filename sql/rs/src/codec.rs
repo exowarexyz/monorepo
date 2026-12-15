@@ -646,6 +646,28 @@ pub(crate) fn cell_value_from_archived_non_pk(
     Ok(Some(value))
 }
 
+pub(crate) fn zorder_bool_mask(kinds: impl Iterator<Item = ColumnKind> + Clone) -> Vec<u8> {
+    if !kinds.clone().any(|kind| kind == ColumnKind::Boolean) {
+        return Vec::new();
+    }
+    let fields = kinds
+        .map(|kind| {
+            if kind == ColumnKind::Boolean {
+                vec![0xfe]
+            } else {
+                vec![0; kind.key_width()]
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut mask = interleave_ordered_key_fields(&fields);
+    mask.truncate(
+        mask.iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |i| i + 1),
+    );
+    mask
+}
+
 #[cfg(test)]
 pub(crate) fn decode_secondary_index_key(
     table_prefix: u8,
@@ -678,11 +700,14 @@ pub(crate) fn decode_secondary_index_key_with_masks(
     let mut offset = 0;
     if spec.layout == IndexLayout::ZOrder {
         let key_fields = payload.get(..spec.key_columns_width)?;
-        if spec
-            .key_columns
+        if key_fields
             .iter()
-            .any(|&idx| selected(idx) || model.column(idx).kind == ColumnKind::Boolean)
+            .zip(&spec.zorder_bool_mask)
+            .any(|(&byte, &mask)| byte & mask != 0)
         {
+            return None;
+        }
+        if spec.key_columns.iter().any(|&idx| selected(idx)) {
             let fields = exoware_sdk::kv_codec::deinterleave_ordered_key_fields(
                 key_fields,
                 &spec
@@ -692,9 +717,8 @@ pub(crate) fn decode_secondary_index_key_with_masks(
                     .collect::<Option<Vec<_>>>()?,
             )?;
             for (&idx, field) in spec.key_columns.iter().zip(&fields) {
-                if let (Some(value), _) =
-                    decode_key_cell(field, model.column(idx).kind, selected(idx))?
-                {
+                if selected(idx) {
+                    let value = decode_cell_from_ordered_key_bytes(field, model.column(idx).kind)?;
                     decoded.values.insert(idx, value);
                 }
             }
@@ -794,6 +818,47 @@ mod tests {
             .concat(),
         );
         assert!(decode_primary_key_selected(0, &oversized, &model, &[]).is_none());
+    }
+
+    #[test]
+    fn zorder_booleans_accept_only_zero_and_one_with_any_projection() {
+        let model = TableModel::from_config(
+            &KvTableConfig::new(
+                0,
+                vec![
+                    TableColumnConfig::new("a", DataType::Boolean, false),
+                    TableColumnConfig::new("id", DataType::Int64, false),
+                    TableColumnConfig::new("b", DataType::Boolean, false),
+                ],
+                vec!["id".into()],
+                vec![],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let specs = model
+            .resolve_index_specs(&[IndexSpec::z_order(
+                "a_id_b",
+                vec!["a".into(), "id".into(), "b".into()],
+            )
+            .unwrap()])
+            .unwrap();
+        let spec = &specs[0];
+        for raw in 0..=u8::MAX {
+            for (a, b) in [(raw, 1), (1, raw)] {
+                let mut payload = interleave_ordered_key_fields(&[vec![a], vec![0xff; 8], vec![b]]);
+                payload.extend_from_slice(&[0xff; 8]); // Primary-key suffix.
+                let key = spec.prefix.encode(&payload).unwrap();
+                for mask in [None, Some(&[][..]), Some(&[true, false, false])] {
+                    assert_eq!(
+                        decode_secondary_index_key_with_masks(0, spec, &model, &key, mask, None)
+                            .is_some(),
+                        raw <= 1,
+                        "a={a}, b={b}, mask={mask:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
