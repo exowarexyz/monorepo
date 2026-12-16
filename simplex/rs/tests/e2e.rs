@@ -23,7 +23,7 @@ use commonware_utils::{
     non_empty,
     sync::Mutex,
     vec::NonEmptyVec,
-    Acknowledgement as _, NZUsize, TestRng, NZU16, NZU64,
+    Acknowledgement as _, NZUsize, TestRng, NZU16, NZU32, NZU64, NZU8,
 };
 use exoware_sdk::{
     PrefixedStoreClient, ReadSession, RetryConfig, StoreClient, StoreWriteBatch,
@@ -36,7 +36,7 @@ use std::{sync::Arc, time::Duration};
 
 const NAMESPACE: &[u8] = b"_EXOWARE_SIMPLEX_TEST";
 
-type Scheme = commonware_consensus::simplex::scheme::ed25519::Scheme;
+type Scheme = commonware_consensus::simplex::scheme::ed25519::Scheme<PublicKey>;
 type Sha256Digest = sha256::Digest;
 type PublicKey = ed25519::PublicKey;
 type Context = commonware_consensus::simplex::types::Context<Sha256Digest, PublicKey>;
@@ -504,8 +504,8 @@ async fn marshal_resolver_sinks_finalized_chain_from_simplex_api() {
                             "{partition_prefix}-finalizations-by-height-freezer-table"
                         ),
                         freezer_table_initial_size: 64,
-                        freezer_table_resize_frequency: 10,
-                        freezer_table_resize_chunk_size: 10,
+                        freezer_table_resize_frequency: NZU8!(10),
+                        freezer_table_resize_chunk_size: NZU32!(10),
                         freezer_key_partition: format!(
                             "{partition_prefix}-finalizations-by-height-freezer-key"
                         ),
@@ -519,7 +519,7 @@ async fn marshal_resolver_sinks_finalized_chain_from_simplex_api() {
                             "{partition_prefix}-finalizations-by-height-ordinal"
                         ),
                         items_per_section: NZU64!(10),
-                        codec_config: <Scheme as commonware_cryptography::certificate::Verifier>::certificate_codec_config_unbounded(),
+                        codec_config: <Scheme as commonware_cryptography::certificate::UnboundedCodec>::certificate_codec_config_unbounded(),
                         replay_buffer: config.replay_buffer,
                         freezer_key_write_buffer: config.key_write_buffer,
                         freezer_value_write_buffer: config.value_write_buffer,
@@ -538,8 +538,8 @@ async fn marshal_resolver_sinks_finalized_chain_from_simplex_api() {
                             "{partition_prefix}-finalized-blocks-freezer-table"
                         ),
                         freezer_table_initial_size: 64,
-                        freezer_table_resize_frequency: 10,
-                        freezer_table_resize_chunk_size: 10,
+                        freezer_table_resize_frequency: NZU8!(10),
+                        freezer_table_resize_chunk_size: NZU32!(10),
                         freezer_key_partition: format!(
                             "{partition_prefix}-finalized-blocks-freezer-key"
                         ),

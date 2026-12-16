@@ -9,12 +9,13 @@ use commonware_consensus::{
         },
         types::{Finalization, Notarization},
     },
-    types::coding::Commitment,
+    types::{coding::Commitment, Epoch},
     Viewable,
 };
 use commonware_cryptography::{
     blake3,
     bls12381::primitives::variant::{MinPk, MinSig, Variant},
+    certificate::{ScopeCfg, Verifier},
     ed25519, secp256r1, sha256, transcript, Digest, Digestible, PublicKey,
 };
 use commonware_parallel::Sequential;
@@ -91,7 +92,8 @@ fn read_identity<V: Variant>(bytes: &[u8]) -> Result<V::Public, commonware_codec
 
 fn verify_notarized_artifact<S, D>(scheme: S, bytes: &[u8]) -> Result<VerifiedCertificate, String>
 where
-    S: commonware_consensus::simplex::scheme::Scheme<D>,
+    S: commonware_consensus::simplex::scheme::CertificateVerifier<D>
+        + Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     D: Digest,
 {
     let mut reader = Copying(bytes);
@@ -114,7 +116,8 @@ where
 
 fn verify_finalized_artifact<S, D>(scheme: S, bytes: &[u8]) -> Result<VerifiedCertificate, String>
 where
-    S: commonware_consensus::simplex::scheme::Scheme<D>,
+    S: commonware_consensus::simplex::scheme::CertificateVerifier<D>
+        + Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     D: Digest,
 {
     let mut reader = Copying(bytes);
@@ -147,7 +150,8 @@ fn verify_artifact<S, D>(
     bytes: &[u8],
 ) -> Result<VerifiedCertificate, String>
 where
-    S: commonware_consensus::simplex::scheme::Scheme<D>,
+    S: commonware_consensus::simplex::scheme::CertificateVerifier<D>
+        + Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     D: Digest,
 {
     match artifact {
@@ -202,7 +206,7 @@ where
                 .map_err(|err| format!("failed to decode threshold identity: {err}"))?;
             verify_artifact::<_, D>(
                 artifact,
-                threshold_standard::Scheme::<P, MinPk>::certificate_verifier(namespace, identity),
+                threshold_standard::CertificateVerifier::<MinPk>::new(namespace, identity),
                 bytes,
             )
         }
@@ -211,7 +215,7 @@ where
                 .map_err(|err| format!("failed to decode threshold identity: {err}"))?;
             verify_artifact::<_, D>(
                 artifact,
-                threshold_standard::Scheme::<P, MinSig>::certificate_verifier(namespace, identity),
+                threshold_standard::CertificateVerifier::<MinSig>::new(namespace, identity),
                 bytes,
             )
         }
@@ -220,7 +224,7 @@ where
                 .map_err(|err| format!("failed to decode threshold VRF identity: {err}"))?;
             verify_artifact::<_, D>(
                 artifact,
-                threshold_vrf::Scheme::<P, MinPk>::certificate_verifier(namespace, identity),
+                threshold_vrf::CertificateVerifier::<MinPk>::new(namespace, identity),
                 bytes,
             )
         }
@@ -229,7 +233,7 @@ where
                 .map_err(|err| format!("failed to decode threshold VRF identity: {err}"))?;
             verify_artifact::<_, D>(
                 artifact,
-                threshold_vrf::Scheme::<P, MinSig>::certificate_verifier(namespace, identity),
+                threshold_vrf::CertificateVerifier::<MinSig>::new(namespace, identity),
                 bytes,
             )
         }
@@ -246,7 +250,7 @@ fn verify_for_scheme<D: Digest>(
     artifact: ArtifactKind,
 ) -> Result<VerifiedCertificate, String> {
     if scheme_name == "ed25519" {
-        // The native Ed25519 Simplex verifier is not parameterized by identity type.
+        // This wire format stores one key per validator for both identity and votes.
         if identity_name != "ed25519" {
             return Err("Simplex ed25519 scheme requires ed25519 identity".to_string());
         }
@@ -254,7 +258,7 @@ fn verify_for_scheme<D: Digest>(
             .map_err(|err| format!("failed to decode ed25519 participants: {err}"))?;
         return verify_artifact::<_, D>(
             artifact,
-            simplex_ed25519::Scheme::verifier(namespace, participants),
+            simplex_ed25519::Scheme::<ed25519::PublicKey>::verifier(namespace, participants.into()),
             bytes,
         );
     }
@@ -529,14 +533,18 @@ mod tests {
         (private_keys, participants)
     }
 
-    fn ed25519_fixture() -> (Vec<simplex_ed25519::Scheme>, Vec<u8>) {
+    fn ed25519_fixture() -> (Vec<simplex_ed25519::Scheme<ed25519::PublicKey>>, Vec<u8>) {
         let mut rng = TestRng::new(1);
         let (private_keys, participants) = identities(&mut rng);
         let schemes = private_keys
             .into_iter()
             .map(|private_key| {
-                simplex_ed25519::Scheme::signer(DEMO_NAMESPACE, participants.clone(), private_key)
-                    .unwrap()
+                simplex_ed25519::Scheme::signer(
+                    DEMO_NAMESPACE,
+                    participants.clone().into(),
+                    private_key,
+                )
+                .unwrap()
             })
             .collect();
         (schemes, participants.encode().to_vec())
