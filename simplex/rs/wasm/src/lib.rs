@@ -399,15 +399,16 @@ mod tests {
     use commonware_cryptography::{
         bls12381::primitives::{group::Private, ops::compute_public},
         certificate::mocks::Fixture,
-        Blake3, Digest, Hasher, Sha256, Signer as _,
+        Digest, Hasher, Sha256, Signer as _,
     };
+    use commonware_cryptography_blake3::Blake3;
     use commonware_math::algebra::Random;
     use commonware_utils::{non_empty, TestRng, TryCollect};
 
     const DEMO_NAMESPACE: &[u8] = b"_EXOWARE_SIMPLEX_DEMO";
 
     fn transcript_summary_payload(header: &[u8]) -> transcript::Summary {
-        transcript::Transcript::new(DEMO_NAMESPACE, transcript::Version::V0)
+        transcript::Transcript::<Blake3>::new(DEMO_NAMESPACE, transcript::Version::V0)
             .commit(header)
             .summarize()
     }

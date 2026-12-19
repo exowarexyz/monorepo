@@ -16,6 +16,7 @@ crate-type = ["cdylib"]
 buffa = { workspace = true }
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
+commonware-cryptography-blake3.workspace = true
 commonware-storage = { workspace = true }
 connectrpc = { version = "0.9.0", default-features = false }
 http-body = "1"

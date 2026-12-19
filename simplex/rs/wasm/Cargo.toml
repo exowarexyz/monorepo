@@ -26,6 +26,7 @@ wasm-bindgen = "0.2"
 [dev-dependencies]
 commonware-consensus = { workspace = true, features = ["mocks"] }
 commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-cryptography-blake3.workspace = true
 commonware-math = { workspace = true }
 rand = { workspace = true }
 

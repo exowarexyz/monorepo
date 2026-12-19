@@ -258,7 +258,6 @@ where
                 grafted_metadata_partition: "current_ordered_fixed_source-grafted-metadata"
                     .to_string(),
                 translator: TwoCap,
-                init_cache: None,
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(1),
             };
