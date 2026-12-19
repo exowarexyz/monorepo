@@ -145,7 +145,6 @@ async fn build_fixed_source() -> FixedSource {
                     replay_buffer: NZUsize!(1024),
                 },
                 translator: TwoCap,
-                init_cache: None,
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(1),
             };

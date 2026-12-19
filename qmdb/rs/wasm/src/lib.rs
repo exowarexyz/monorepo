@@ -7,7 +7,8 @@ use crate::proto::qmdb::v1::{
 };
 use buffa::{bytes::Bytes, Message};
 use commonware_codec::{Copying, Decode, DecodeExt, DecodeRangeExt, Encode, FixedSize, Read};
-use commonware_cryptography::{Blake3, Digest, Sha256};
+use commonware_cryptography::{Digest, Sha256};
+use commonware_cryptography_blake3::Blake3;
 use commonware_storage::{
     merkle::{self, Family, Location},
     mmb, mmr,

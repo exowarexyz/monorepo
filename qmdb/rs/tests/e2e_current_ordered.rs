@@ -57,7 +57,7 @@ type FixedClient<F> =
     exoware_qmdb::adapter::Ordered<F, Sha256, Digest, Digest, N, FixedEncoding<Digest>>;
 type VariableDb<F> =
     LocalQmdbDb<F, cw_tokio::Context, Vec<u8>, Vec<u8>, Sha256, TwoCap, N, Sequential>;
-type VariableBatch<F> = MerkleizedBatch<F, Digest, QmdbUpdate<Vec<u8>, Vec<u8>>, N, Sequential>;
+type VariableBatch<F> = MerkleizedBatch<F, Sha256, QmdbUpdate<Vec<u8>, Vec<u8>>, N, Sequential>;
 
 type FixedDb<F> =
     LocalFixedQmdbDb<F, cw_tokio::Context, Digest, Digest, Sha256, TwoCap, N, Sequential>;
@@ -258,7 +258,6 @@ where
                 grafted_metadata_partition: "current_ordered_fixed_source-grafted-metadata"
                     .to_string(),
                 translator: TwoCap,
-                init_cache: None,
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(1),
             };
@@ -1021,7 +1020,7 @@ where
                 .enumerate()
             {
                 let mut batch = match batches.last() {
-                    Some((parent, _, _)) => parent.new_batch::<Sha256>(),
+                    Some((parent, _, _)) => parent.new_batch(),
                     None => db.new_batch(),
                 }
                 .write(b"alpha".to_vec(), Some(value.clone()))

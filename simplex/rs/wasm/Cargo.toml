@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 commonware-codec = { workspace = true }
-commonware-coding = { workspace = true }
+commonware-coding-reed-solomon = { workspace = true }
 commonware-consensus = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-parallel = { workspace = true }
@@ -26,6 +26,7 @@ wasm-bindgen = "0.2"
 [dev-dependencies]
 commonware-consensus = { workspace = true, features = ["mocks"] }
 commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-cryptography-blake3.workspace = true
 commonware-math = { workspace = true }
 rand = { workspace = true }
 
