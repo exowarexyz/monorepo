@@ -354,10 +354,7 @@ impl KvScanExec {
             return None;
         }
         let (key_columns, constant_prefix_len) = if let Some(spec) = index {
-            // Index ordering requires a covering lexicographic scan.
-            if spec.layout != IndexLayout::Lexicographic
-                || !self.plan.access.index_covers_required_non_pk(spec)
-            {
+            if spec.layout != IndexLayout::Lexicographic {
                 return None;
             }
 
@@ -490,6 +487,7 @@ impl KvScanExec {
         self.index_specs
             .iter()
             .enumerate()
+            .filter(|(_, spec)| self.plan.access.index_covers_required_non_pk(spec))
             .find_map(|(spec_idx, spec)| {
                 let direction = self.key_order_direction(Some(spec), order)?;
                 let (start, end) = spec.prefix.bounds();
@@ -775,6 +773,25 @@ impl ExecutionPlan for KvScanExec {
             .index
             .as_ref()
             .map(|plan| &self.index_specs[plan.spec_idx]);
+
+        // A lookup accepts an order only when one range enforces the whole predicate. DataFusion
+        // adds the sort's limit after this call, and under a residual predicate that limit would
+        // turn full lookup batches into many small ones. Several ranges are always read in
+        // ascending order. An existing limit has already chosen which rows to return.
+        if let (Some(index), Some(spec)) = (&self.plan.index, chosen) {
+            if !self.plan.access.index_covers_required_non_pk(spec)
+                && (self.fetch.is_some()
+                    || index.ranges.len() != 1
+                    || !exact_index_range(
+                        &self.model,
+                        &self.plan.access,
+                        spec,
+                        self.filter.as_ref(),
+                    ))
+            {
+                return Ok(SortOrderPushdownResult::Unsupported);
+            }
+        }
         let Some((plan, direction)) = self
             .key_order_direction(chosen, &expressions)
             .map(|direction| (self.plan.clone(), direction))
@@ -795,6 +812,17 @@ impl ExecutionPlan for KvScanExec {
             }),
         })
     }
+}
+
+/// Whether the ranges read from an index admit only entries the whole predicate accepts.
+fn exact_index_range(
+    model: &TableModel,
+    access: &ScanAccessPlan,
+    spec: &ResolvedIndexSpec,
+    filter: Option<&ScanFilter>,
+) -> bool {
+    filter.is_none_or(|filter| filter.complete_ranges)
+        && access.predicate_fully_enforced_by_index_key(model, spec)
 }
 
 /// Borrowed inputs shared by the streaming paths for one scan execution.
@@ -984,8 +1012,16 @@ pub(crate) async fn stream_kv_scan(
             )
             .await;
         }
-        return stream_index_lookup_scan(tx, ctx, index_specs, plan, flush_threshold, target_rows)
-            .await;
+        return stream_index_lookup_scan(
+            tx,
+            ctx,
+            index_specs,
+            plan,
+            flush_threshold,
+            target_rows,
+            direction,
+        )
+        .await;
     }
 
     // Primary-key ranges handle scans without point keys or a selected secondary index.
@@ -1093,11 +1129,12 @@ async fn stream_point_scan(
 ///     |
 ///     | all n entries returned and the limit still unmet
 ///     v
-///   unsized   Range(no limit) after the last entry --> GetMany(full batches) --> rows
+///   unsized   Range(no limit) after the last entry --> GetMany(growing batches) --> rows
 /// ```
 ///
-/// A range that runs out before `n` entries keeps the sizing. Unsized requests skip entries that
-/// yield no row a batch at a time and not with one request each.
+/// A range that runs out before `n` entries keeps the sizing. Each unsized lookup gathers twice
+/// the keys of the one before, until it holds at least `BATCH_FLUSH_ROWS`, so a long run of
+/// entries without rows costs few requests.
 pub(crate) async fn stream_index_lookup_scan(
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
     ctx: &ScanCtx<'_>,
@@ -1105,6 +1142,7 @@ pub(crate) async fn stream_index_lookup_scan(
     plan: &IndexPlan,
     flush_threshold: NonZeroUsize,
     target_rows: usize,
+    direction: RangeMode,
 ) -> DataFusionResult<()> {
     let spec = &index_specs[plan.spec_idx];
     let key_predicate_plan = ctx
@@ -1113,12 +1151,14 @@ pub(crate) async fn stream_index_lookup_scan(
     if key_predicate_plan.is_impossible() {
         return Ok(());
     }
-    let mut exact = ctx.filter.is_none_or(|filter| filter.complete_ranges)
-        && ctx
-            .access_plan
-            .predicate_fully_enforced_by_index_key(ctx.model, spec);
+    let mut exact = exact_index_range(ctx.model, ctx.access_plan, spec, ctx.filter);
     let mut remaining = target_rows;
     let mut batch_builder = ProjectedBatchBuilder::from_access_plan(ctx.model, ctx.access_plan);
+    let fetch_batch = flush_threshold.max(MIN_FETCH_BATCH_ROWS);
+
+    // Keys to gather before each unsized lookup. `None` looks up every frame as it arrives.
+    let mut lookup_batch = None;
+    let mut pk_batch: Vec<Key> = Vec::new();
 
     'ranges: for range in &plan.ranges {
         let mut range = range.clone();
@@ -1128,29 +1168,26 @@ pub(crate) async fn stream_index_lookup_scan(
             } else {
                 usize::MAX
             };
-            let mut stream = range_stream_with_direction(
-                ctx,
-                &range,
-                raw_limit,
-                flush_threshold.max(MIN_FETCH_BATCH_ROWS),
-                RangeMode::Forward,
-            )
-            .await?;
+            let mut stream =
+                range_stream_with_direction(ctx, &range, raw_limit, fetch_batch, direction).await?;
             let mut scanned = 0;
             let mut last_key = None;
-            while let Some(chunk) = stream
-                .next_chunk()
-                .await
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-            {
-                scanned += chunk.rows.len();
-                if let Some((key, _)) = chunk.rows.last() {
+            let mut ended = false;
+            while !ended {
+                let chunk = stream
+                    .next_chunk()
+                    .await
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                ended = chunk.is_none();
+                let entries = chunk.map_or_else(Vec::new, |chunk| chunk.rows);
+                scanned += entries.len();
+                if let Some((key, _)) = entries.last() {
                     last_key = Some(key.clone());
                 }
-                let mut pk_batch: Vec<Key> = Vec::new();
+                let mut frame_keys: Vec<Key> = Vec::new();
                 let mut cover_rows = Vec::new();
                 let cover_filter = ctx.cover_filter;
-                for (key, index_value) in &chunk.rows {
+                for (key, index_value) in &entries {
                     if !key_predicate_plan.matches_key(key) {
                         continue;
                     }
@@ -1174,18 +1211,22 @@ pub(crate) async fn stream_index_lookup_scan(
                         };
                         cover_rows.push(row);
                     }
-                    pk_batch.push(decoded.primary_key);
+                    frame_keys.push(decoded.primary_key);
                 }
 
                 if let Some(filter) = cover_filter {
-                    pk_batch = filter
+                    frame_keys = filter
                         .select(ctx.model, &cover_rows)?
                         .into_iter()
-                        .map(|i| pk_batch[i].clone())
+                        .map(|i| frame_keys[i].clone())
                         .collect();
                 }
-                if !pk_batch.is_empty() {
+                pk_batch.append(&mut frame_keys);
+                let gather = if ended { 1 } else { lookup_batch.unwrap_or(1) };
+                if pk_batch.len() >= gather {
                     let rows = get_rows(ctx, &pk_batch).await?;
+                    pk_batch.clear();
+                    lookup_batch = lookup_batch.map(|keys| (keys * 2).min(BATCH_FLUSH_ROWS));
 
                     ctx.append_rows(&rows, &mut batch_builder, &mut remaining)?;
                     if remaining == 0 {
@@ -1205,18 +1246,15 @@ pub(crate) async fn stream_index_lookup_scan(
             // The request returned every entry the limit needed, yet the limit is not met. Some
             // entry yielded no row, so the rest of the range is read without sizing by demand.
             exact = false;
+            lookup_batch = Some(fetch_batch.get());
             let Some(last_key) = last_key else { break };
-            let Some(next) = ctx
-                .key_prefix
-                .next_key(&last_key)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-            else {
+            let Some(rest) = rest_of_range(ctx, range, &last_key, direction)? else {
                 break;
             };
-            if next > range.end {
+            if rest.start > rest.end {
                 break;
             }
-            range.start = next;
+            range = rest;
         }
     }
     let _ = flush_projected_batch(tx, ctx, &mut batch_builder).await?;
@@ -3727,6 +3765,81 @@ mod tests {
         .await
     }
 
+    /// An index lookup serves an order its key holds, and reads only the rows the limit needs.
+    #[tokio::test]
+    async fn ordered_index_lookup_reads_only_the_requested_prefix() {
+        let fixture = Fixture::new(
+            vec![
+                column("id", DataType::Int64, false),
+                column("tag", DataType::Int64, false),
+                column("height", DataType::Int64, false),
+                column("amount", DataType::Int64, false),
+            ],
+            &["id"],
+            vec![index("tag_height", &["tag", "height"], &[])],
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])),
+                Arc::new(Int64Array::from(vec![7, 7, 7, 7, 7, 8])),
+                Arc::new(Int64Array::from(vec![30, 10, 30, 10, 20, 99])),
+                Arc::new(Int64Array::from(vec![11, 22, 33, 44, 55, 66])),
+            ],
+        )
+        .await;
+
+        // The index breaks height ties by id. The test Store returns GetMany entries backwards,
+        // so the lookup must restore index order.
+        for (order, forward, offset) in
+            [("height, id", true, 1), ("height DESC, id DESC", false, 0)]
+        {
+            let sql = format!(
+                "SELECT amount, height, id FROM orders WHERE tag = 7 ORDER BY {order} LIMIT 2 OFFSET {offset}"
+            );
+            let requests = fixture.check(&sql).await;
+            let count = 2 + offset;
+            assert_eq!(shape(&requests), [("Range", count), ("GetMany", count)]);
+            assert!(
+                matches!(&requests[0], Request::Range { start, forward: actual, .. }
+                if *actual == forward && fixture.index_matches(0, start))
+            );
+        }
+
+        // Without a limit the scan reads what it would read under a sort, already in order.
+        let sql = "SELECT * FROM orders WHERE tag = 7 ORDER BY height DESC, id DESC";
+        let requests = fixture.check(sql).await;
+        assert_eq!(shape(&requests), [("Range", usize::MAX), ("GetMany", 5)]);
+        let (_, plan) = fixture.scan(sql).await;
+        assert!(!plan.contains("SortExec"), "{plan}");
+
+        // Mixed directions, a residual predicate, and several ranges keep the sort and the
+        // unlimited reads. A lookup reads several ranges in ascending order, so without the
+        // sort the last query would return tag 7 before tag 8.
+        for (predicate, order, reads) in [
+            ("tag = 7", "height DESC, id", vec![5]),
+            ("tag = 7 AND amount > 22", "height DESC, id DESC", vec![5]),
+            (
+                "tag IN (7, 8)",
+                "tag DESC, height DESC, id DESC",
+                vec![5, 1],
+            ),
+        ] {
+            let sql = format!("SELECT * FROM orders WHERE {predicate} ORDER BY {order} LIMIT 2");
+            let requests = fixture.check(&sql).await;
+            let expected = reads
+                .into_iter()
+                .flat_map(|keys| [("Range", usize::MAX), ("GetMany", keys)])
+                .collect::<Vec<_>>();
+            assert_eq!(shape(&requests), expected, "{sql}");
+            let (_, plan) = fixture.scan(&sql).await;
+            assert!(plan.contains("SortExec"), "{sql}\n{plan}");
+        }
+
+        // An inner limit has already chosen its rows, so the outer sort stays.
+        let (_, plan) = fixture
+            .scan("SELECT * FROM (SELECT * FROM orders WHERE tag = 7 LIMIT 3) t ORDER BY height DESC LIMIT 2")
+            .await;
+        assert!(plan.contains("SortExec"), "{plan}");
+    }
+
     /// An index lookup whose key enforces the predicate asks the Store for the entries and
     /// base rows the limit needs.
     #[tokio::test]
@@ -3772,15 +3885,15 @@ mod tests {
     /// Index entries that yield no row cost a bounded number of requests under a limit.
     #[tokio::test]
     async fn limit_through_an_index_stays_bounded_when_entries_yield_no_rows() {
-        // One hundred index entries sort before every stored row and have no base row.
+        // Missing entries precede the stored rows and one follows them.
         let fixture = tagged_orders(200).await;
-        let stale = 100;
+        let stale = 5000;
         let missing = RecordBatch::try_new(
             fixture.table.model.schema.clone(),
             vec![
-                Arc::new(Int64Array::from_iter_values(-stale..0)),
-                Arc::new(Int64Array::from(vec![7; stale as usize])),
-                Arc::new(Int64Array::from(vec![0; stale as usize])),
+                Arc::new(Int64Array::from_iter_values((-stale..0).chain([200]))),
+                Arc::new(Int64Array::from(vec![7; stale as usize + 1])),
+                Arc::new(Int64Array::from(vec![0; stale as usize + 1])),
             ],
         )
         .unwrap();
@@ -3798,21 +3911,36 @@ mod tests {
         );
 
         // The first entry disproves that each entry yields a row. The lookup must then read
-        // the rest of the range in full batches and still return the first stored row.
+        // the rest of the range in doubling batches and still return the first stored row.
         let requests = fixture
             .check("SELECT * FROM orders WHERE tag = 7 LIMIT 1")
+            .await;
+        let mut expected = vec![("Range", 1), ("GetMany", 1), ("Range", usize::MAX)];
+        expected.extend([64, 128, 256, 512, 1024, 2048, 1168].map(|keys| ("GetMany", keys)));
+        assert_eq!(
+            shape(&requests),
+            expected,
+            "a long run of entries without rows must cost few requests"
+        );
+
+        // In reverse the missing entry uses one of the two requested slots. The scan must
+        // resume below the last key it read, or it would return id 199 twice.
+        let requests = fixture
+            .check("SELECT * FROM orders WHERE tag = 7 ORDER BY id DESC LIMIT 2")
             .await;
         assert_eq!(
             shape(&requests),
             [
-                ("Range", 1),
-                ("GetMany", 1),
+                ("Range", 2),
+                ("GetMany", 2),
                 ("Range", usize::MAX),
                 ("GetMany", super::MIN_FETCH_BATCH_ROWS.get()),
-                ("GetMany", super::MIN_FETCH_BATCH_ROWS.get()),
-            ],
-            "entries without rows must not each cost a request"
+            ]
         );
+        assert!(matches!(
+            &requests[2],
+            Request::Range { forward: false, .. }
+        ));
     }
 
     /// An index range that runs out before the limit leaves its requests sized, so the next

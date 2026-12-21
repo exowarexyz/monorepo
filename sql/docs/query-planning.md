@@ -27,11 +27,22 @@ applies the predicates it can check from the index entry, then fetches the survi
 base rows in bounded batches and checks the complete predicate against each one. When
 the index key ranges enforce the whole predicate, a `LIMIT` sizes each request for index
 entries and base rows by the rows still needed. A request that returns its full limit
-without meeting the `LIMIT` ends that sizing, and the scan reads the rest of the range
-without a limit and in full lookup batches. Compatible lexicographic covering indexes
-also serve DataFusion's sort and `LIMIT` pushdown, including reverse traversal after a
-fixed equality prefix. A scan with no filter also moves to such an index when the index
-key order matches a requested order that the primary key cannot serve, so
+without meeting the `LIMIT` ends that sizing. The scan then reads the rest of the range
+without a limit, and each lookup fetches twice as many base rows as the one before until
+a lookup holds at least 2048.
+
+A non-covering lexicographic index also serves a sort when one key range enforces the
+whole predicate and the requested order follows the index key after any fixed equality
+prefix. For example, an index on `(account, height)` with primary key `id` serves
+`SELECT * FROM orders WHERE account = 7 ORDER BY height DESC, id DESC LIMIT 10` by reading
+the last ten index entries of the account and fetching their base rows. A filter on a
+column outside the index keeps the sort and reads every match. A computed output column,
+such as `amount + 1`, keeps the `LIMIT` from sizing requests.
+
+Compatible lexicographic covering indexes also serve DataFusion's sort and `LIMIT`
+pushdown, including reverse traversal after a fixed equality prefix. A scan with no
+filter also moves to such an index when the index key order matches a requested order
+that the primary key cannot serve, so
 `ORDER BY s LIMIT 7` over an index on `s` reads seven index entries. Equality on a
 `Float64` zero matches both signed zeros, so it does not fix a prefix.
 
