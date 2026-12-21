@@ -102,11 +102,7 @@ struct FixedSource<F: Graftable> {
     values: std::collections::BTreeMap<Vec<u8>, Option<Digest>>,
 }
 
-async fn build_variable_source<F>() -> VariableSource<F>
-where
-    F: Graftable,
-    BatchOperation<F>: commonware_codec::Codec + Clone,
-{
+async fn build_variable_source<F: Graftable>() -> VariableSource<F> {
     tokio::task::spawn_blocking(|| {
         cw_tokio::Runner::default().start(|context| async move {
             use commonware_runtime::{buffer::paged::CacheRef, Supervisor as _};
@@ -167,14 +163,10 @@ where
     .expect("join")
 }
 
-async fn build_variable_source_with_write_count<F, const M: usize>(
+async fn build_variable_source_with_write_count<F: Graftable, const M: usize>(
     partition_prefix: &'static str,
     write_count: usize,
-) -> ChunkSizedVariableSource<F, M>
-where
-    F: Graftable,
-    BatchOperation<F>: commonware_codec::Codec + Clone,
-{
+) -> ChunkSizedVariableSource<F, M> {
     tokio::task::spawn_blocking(move || {
         cw_tokio::Runner::default().start(|context| async move {
             use commonware_runtime::{buffer::paged::CacheRef, Supervisor as _};
@@ -474,12 +466,9 @@ async fn test_ordered_mmb_multi_peak_grafted_chunk_round_trip() {
 /// After 80 batches are uploaded one publication at a time, key proofs at the last tip match the
 /// source root for the last batch's first fresh key and for a sample of active keys. A range read
 /// returns the first 10 active keys of its interval in order.
-async fn assert_incremental_seed_batches_keep_current_proofs_verifiable<F>(
+async fn assert_incremental_seed_batches_keep_current_proofs_verifiable<F: Graftable>(
     partition_prefix: &'static str,
-) where
-    F: Graftable + Send + Sync + 'static,
-    BatchOperation<F>: commonware_codec::Codec + Clone,
-{
+) {
     let store_client = common::local_store_client().await;
 
     // Build 80 batches that write, rewrite, and delete keys. Track the expected active keys, and
@@ -976,11 +965,7 @@ async fn test_ordered_mmr_exclusion_proof_reads_one_update_page() {
 /// either batch is applied. After they are uploaded without a watermark, root reads at both batch
 /// tips fail. One watermark at the last tip then exposes the initial root and both batch roots, and
 /// each batch tip proves its own value of `alpha`.
-async fn assert_current_boundaries_survive_coalesced_publication<F>()
-where
-    F: Graftable,
-    BatchOperation<F>: commonware_codec::Codec + Clone,
-{
+async fn assert_current_boundaries_survive_coalesced_publication<F: Graftable>() {
     use exoware_sdk::StoreWriteBatch;
 
     let (initial_root, prepared_initial, prepared) = tokio::task::spawn_blocking(|| {
