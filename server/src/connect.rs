@@ -58,13 +58,14 @@ use exoware_sdk::{
     selector::Selector,
 };
 use futures::{stream as stream_util, Stream, StreamExt};
-#[cfg(test)]
-use std::sync::atomic::Ordering;
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{atomic::AtomicBool, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 use tokio::sync::Notify;
 
@@ -516,6 +517,29 @@ impl<E> From<AppState<E>> for IngestState<E> {
     }
 }
 
+/// The number of keys in a GetMany request or ranges in a RangeMany request.
+///
+/// Middleware can insert a fresh instance into the HTTP request extensions and
+/// keep a clone to read after dispatch. Repeated keys and empty ranges count
+/// once per input. The count is available when the handler returns a stream,
+/// even if that stream later fails.
+#[derive(Clone, Default)]
+pub struct QueryInputCount(Arc<AtomicUsize>);
+
+impl QueryInputCount {
+    /// Returns `None` if the handler rejected the request or the RPC does not report a count.
+    pub fn get(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Custom batch handlers can report the input count when they accept a request.
+    pub fn record(ctx: &Context, count: usize) {
+        if let Some(inputs) = ctx.extensions().get::<Self>() {
+            inputs.0.store(count, Ordering::Relaxed);
+        }
+    }
+}
+
 /// State for a query-only service.
 pub struct QueryState<Q> {
     /// Backend used for point and range reads.
@@ -778,7 +802,7 @@ where
 
     async fn get_many(
         &self,
-        _ctx: Context,
+        ctx: Context,
         request: ServiceRequest<'_, exoware_proto::store::query::v1::GetManyRequest>,
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<GetManyFrame>> {
         let batch_size =
@@ -799,6 +823,7 @@ where
             .await
             .map_err(ConnectError::internal)?;
         ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
+        QueryInputCount::record(&ctx, request.keys.len());
         Ok(connectrpc::Response::stream(get_many_stream(
             result,
             repeat_counts,
@@ -840,7 +865,7 @@ where
 
     async fn range_many(
         &self,
-        _ctx: Context,
+        ctx: Context,
         request: ServiceRequest<'_, exoware_proto::store::query::v1::RangeManyRequest>,
     ) -> connectrpc::ServiceResult<connectrpc::ServiceStream<RangeManyFrame>> {
         let batch_size =
@@ -878,6 +903,7 @@ where
             )));
         }
         ensure_min_sequence_number(request.min_sequence_number, result.sequence_number)?;
+        QueryInputCount::record(&ctx, request.ranges.len());
         Ok(connectrpc::Response::stream(range_many_frames(
             result,
             batch_size,
@@ -4029,6 +4055,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn range_many_counts_requested_ranges_only_when_it_opens_the_stream() {
+        let engine = Arc::new(FakeEngine::default());
+        engine.set_current_sequence(9);
+        let connect = QueryConnect::new(QueryState::new(engine));
+        for minimum in [9, 10] {
+            let inputs = QueryInputCount::default();
+            let mut ctx = Context::default();
+            ctx.extensions_mut().insert(inputs.clone());
+            let bytes = exoware_proto::query::RangeManyRequest {
+                ranges: vec![Default::default(); 3],
+                batch_size: 1,
+                min_sequence_number: Some(minimum),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let request = buffa::view::OwnedView::<
+                exoware_proto::query::RangeManyRequestView<'static>,
+            >::decode(bytes.into())
+            .unwrap();
+            let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
+            let result = QueryApi::range_many(&connect, ctx, request).await;
+            assert_eq!(result.is_ok(), minimum == 9);
+            assert_eq!(
+                inputs.get().map(NonZeroUsize::get),
+                (minimum == 9).then_some(3)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn range_many_reads_every_range_at_one_sequence() {
         let engine = Arc::new(FakeEngine::default());
         engine.set_current_sequence(9);
@@ -4433,10 +4489,14 @@ mod tests {
         .expect("decode get_many request");
 
         let request = ServiceRequest::from_parts(request.reborrow(), request.bytes());
-        let mut stream = QueryApi::get_many(&connect, Context::default(), request)
+        let inputs = QueryInputCount::default();
+        let mut ctx = Context::default();
+        ctx.extensions_mut().insert(inputs.clone());
+        let mut stream = QueryApi::get_many(&connect, ctx, request)
             .await
             .expect("get_many")
             .body;
+        assert_eq!(inputs.get(), NonZeroUsize::new(4));
         let mut frame_sizes = Vec::new();
         let mut keys = Vec::new();
         let mut value_ptrs = Vec::new();
