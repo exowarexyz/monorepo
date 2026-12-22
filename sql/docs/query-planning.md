@@ -27,9 +27,8 @@ applies the predicates it can check from the index entry, then fetches the survi
 base rows in bounded batches and checks the complete predicate against each one. When
 the index key ranges enforce the whole predicate, a `LIMIT` sizes each request for index
 entries and base rows by the rows still needed. A request that returns its full limit
-without meeting the `LIMIT` ends that sizing. The scan then reads the rest of the range
-without a limit, and each lookup fetches twice as many base rows as the one before until
-a lookup holds at least 2048.
+without meeting the `LIMIT` ends that sizing, and the scan reads the rest of the range
+without a limit and in full lookup batches.
 
 A non-covering lexicographic index also serves a sort when one key range enforces the
 whole predicate and the requested order follows the index key after any fixed equality

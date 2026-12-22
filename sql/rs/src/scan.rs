@@ -1129,12 +1129,11 @@ async fn stream_point_scan(
 ///     |
 ///     | all n entries returned and the limit still unmet
 ///     v
-///   unsized   Range(no limit) after the last entry --> GetMany(growing batches) --> rows
+///   unsized   Range(no limit) after the last entry --> GetMany(full batches) --> rows
 /// ```
 ///
-/// A range that runs out before `n` entries keeps the sizing. Each unsized lookup gathers twice
-/// the keys of the one before, until it holds at least `BATCH_FLUSH_ROWS`, so a long run of
-/// entries without rows costs few requests.
+/// A range that runs out before `n` entries keeps the sizing. Unsized requests skip entries that
+/// yield no row a batch at a time and not with one request each.
 pub(crate) async fn stream_index_lookup_scan(
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
     ctx: &ScanCtx<'_>,
@@ -1156,10 +1155,6 @@ pub(crate) async fn stream_index_lookup_scan(
     let mut batch_builder = ProjectedBatchBuilder::from_access_plan(ctx.model, ctx.access_plan);
     let fetch_batch = flush_threshold.max(MIN_FETCH_BATCH_ROWS);
 
-    // Keys to gather before each unsized lookup. `None` looks up every frame as it arrives.
-    let mut lookup_batch = None;
-    let mut pk_batch: Vec<Key> = Vec::new();
-
     'ranges: for range in &plan.ranges {
         let mut range = range.clone();
         loop {
@@ -1172,22 +1167,19 @@ pub(crate) async fn stream_index_lookup_scan(
                 range_stream_with_direction(ctx, &range, raw_limit, fetch_batch, direction).await?;
             let mut scanned = 0;
             let mut last_key = None;
-            let mut ended = false;
-            while !ended {
-                let chunk = stream
-                    .next_chunk()
-                    .await
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                ended = chunk.is_none();
-                let entries = chunk.map_or_else(Vec::new, |chunk| chunk.rows);
-                scanned += entries.len();
-                if let Some((key, _)) = entries.last() {
+            while let Some(chunk) = stream
+                .next_chunk()
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+            {
+                scanned += chunk.rows.len();
+                if let Some((key, _)) = chunk.rows.last() {
                     last_key = Some(key.clone());
                 }
-                let mut frame_keys: Vec<Key> = Vec::new();
+                let mut pk_batch: Vec<Key> = Vec::new();
                 let mut cover_rows = Vec::new();
                 let cover_filter = ctx.cover_filter;
-                for (key, index_value) in &entries {
+                for (key, index_value) in &chunk.rows {
                     if !key_predicate_plan.matches_key(key) {
                         continue;
                     }
@@ -1211,22 +1203,18 @@ pub(crate) async fn stream_index_lookup_scan(
                         };
                         cover_rows.push(row);
                     }
-                    frame_keys.push(decoded.primary_key);
+                    pk_batch.push(decoded.primary_key);
                 }
 
                 if let Some(filter) = cover_filter {
-                    frame_keys = filter
+                    pk_batch = filter
                         .select(ctx.model, &cover_rows)?
                         .into_iter()
-                        .map(|i| frame_keys[i].clone())
+                        .map(|i| pk_batch[i].clone())
                         .collect();
                 }
-                pk_batch.append(&mut frame_keys);
-                let gather = if ended { 1 } else { lookup_batch.unwrap_or(1) };
-                if pk_batch.len() >= gather {
+                if !pk_batch.is_empty() {
                     let rows = get_rows(ctx, &pk_batch).await?;
-                    pk_batch.clear();
-                    lookup_batch = lookup_batch.map(|keys| (keys * 2).min(BATCH_FLUSH_ROWS));
 
                     ctx.append_rows(&rows, &mut batch_builder, &mut remaining)?;
                     if remaining == 0 {
@@ -1246,7 +1234,6 @@ pub(crate) async fn stream_index_lookup_scan(
             // The request returned every entry the limit needed, yet the limit is not met. Some
             // entry yielded no row, so the rest of the range is read without sizing by demand.
             exact = false;
-            lookup_batch = Some(fetch_batch.get());
             let Some(last_key) = last_key else { break };
             let Some(rest) = rest_of_range(ctx, range, &last_key, direction)? else {
                 break;
@@ -3887,7 +3874,7 @@ mod tests {
     async fn limit_through_an_index_stays_bounded_when_entries_yield_no_rows() {
         // Missing entries precede the stored rows and one follows them.
         let fixture = tagged_orders(200).await;
-        let stale = 7000;
+        let stale = 100;
         let missing = RecordBatch::try_new(
             fixture.table.model.schema.clone(),
             vec![
@@ -3911,17 +3898,20 @@ mod tests {
         );
 
         // The first entry disproves that each entry yields a row. The lookup must then read
-        // the rest of the range in batches that double up to 2048 keys, and still return the
-        // first stored row.
+        // the rest of the range in full batches and still return the first stored row.
         let requests = fixture
             .check("SELECT * FROM orders WHERE tag = 7 LIMIT 1")
             .await;
-        let mut expected = vec![("Range", 1), ("GetMany", 1), ("Range", usize::MAX)];
-        expected.extend([64, 128, 256, 512, 1024, 2048, 2048, 1120].map(|keys| ("GetMany", keys)));
         assert_eq!(
             shape(&requests),
-            expected,
-            "a long run of entries without rows must cost few requests"
+            [
+                ("Range", 1),
+                ("GetMany", 1),
+                ("Range", usize::MAX),
+                ("GetMany", super::MIN_FETCH_BATCH_ROWS.get()),
+                ("GetMany", super::MIN_FETCH_BATCH_ROWS.get()),
+            ],
+            "entries without rows must not each cost a request"
         );
 
         // In reverse the missing entry uses one of the two requested slots. The scan must
@@ -5237,5 +5227,76 @@ mod tests {
             let clone = clone.downcast_ref::<KvScanExec>().unwrap();
             assert!(Arc::ptr_eq(&scan.plan, &clone.plan));
         }
+    }
+
+    /// Runs a query whose first index entries have no base row, and returns the number of base
+    /// rows its lookups fetched. One entry of each of `missing_tags` has no row. `live` rows with
+    /// tag 7 follow, and every row has a body of `body_size` bytes.
+    async fn rows_fetched_after_missing(
+        missing_tags: &[i64],
+        live: usize,
+        body_size: usize,
+        cover: &[&str],
+        sql: &str,
+    ) -> usize {
+        let missing = missing_tags.len();
+        let count = missing + live;
+        let tags = missing_tags.iter().copied().chain(vec![7; live]);
+        let body = "p".repeat(body_size);
+        let fixture = Fixture::new(
+            vec![
+                column("id", DataType::Int64, false),
+                column("tag", DataType::Int64, false),
+                column("amount", DataType::Int64, false),
+                column("body", DataType::Utf8, false),
+            ],
+            &["id"],
+            vec![index("tag", &["tag"], cover)],
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..count as i64)),
+                Arc::new(Int64Array::from_iter_values(tags)),
+                Arc::new(Int64Array::from_iter_values(0..count as i64)),
+                Arc::new(StringArray::from(vec![body.as_str(); count])),
+            ],
+        )
+        .await;
+
+        // Base rows sort before index entries, so the lowest keys are the rows to remove.
+        for _ in 0..missing {
+            let (key, _) = fixture.rows.values.lock().unwrap().pop_first().unwrap();
+            let key = fixture.prefix.decode_key(&key).unwrap();
+            assert!(fixture.table.model.primary_key_prefix.matches(&key));
+        }
+
+        let answer = values(fixture.context.datafusion(), sql).await.unwrap();
+        assert_eq!(answer, [[ScalarValue::Int64(Some(missing as i64))]]);
+        let requests = fixture.rows.requests.lock().unwrap();
+        let stored = fixture.rows.values.lock().unwrap();
+        requests
+            .iter()
+            .filter_map(|request| match request {
+                Request::GetMany(keys) => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .filter(|key| stored.contains_key(*key))
+            .count()
+    }
+
+    /// Ranges that end after one entry without a row do not enlarge the lookups of later ranges.
+    #[tokio::test]
+    async fn short_ranges_without_rows_do_not_enlarge_later_lookups() {
+        let sql = "SELECT amount FROM orders WHERE tag IN (1, 2, 3, 4, 5, 6, 7) LIMIT 1";
+        let rows = rows_fetched_after_missing(&[1, 2, 3, 4, 5, 6], 2048, 16, &[], sql).await;
+        assert_eq!(rows, super::MIN_FETCH_BATCH_ROWS.get());
+    }
+
+    /// The server splits wide index entries into frames by size. Each frame gets its own lookup,
+    /// so a small limit fetches the base rows of one frame and not of a full batch.
+    #[tokio::test]
+    async fn a_lookup_covers_no_more_than_one_index_frame() {
+        let sql = "SELECT amount FROM orders WHERE tag = 7 LIMIT 1";
+        let rows = rows_fetched_after_missing(&[7], 64, 1024 * 1024, &["body"], sql).await;
+        assert!((1..=16).contains(&rows), "{rows}");
     }
 }
