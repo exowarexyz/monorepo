@@ -5,7 +5,7 @@
 //! receipts, and the block's [`StateDiff`] (used to index historical state).
 
 use alloy_consensus::{Header, ReceiptEnvelope, TxEnvelope};
-use alloy_eips::eip2718::Decodable2718 as _;
+use alloy_eips::{eip2718::Decodable2718 as _, eip4895::Withdrawal};
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_rlp::{Encodable as _, RlpDecodable, RlpEncodable};
 use std::collections::BTreeMap;
@@ -162,6 +162,9 @@ pub struct StateDiff {
     pub storage: Vec<StorageDiff>,
     /// New contract bytecodes deployed in this block.
     pub code: Vec<CodeDiff>,
+    /// Accounts whose pre-existing storage was cleared during this block (for example via
+    /// `SELFDESTRUCT` before same-block recreation) even if the account exists at block end.
+    pub cleared_storage: Vec<Address>,
 }
 
 /// A finalized EVM block together with its recovered senders, receipts, and state diff.
@@ -182,6 +185,9 @@ pub struct BlockRecord {
     pub receipts: Vec<ReceiptEnvelope>,
     /// State changes applied by this block (including system calls and transactions).
     pub diff: StateDiff,
+    /// Post-Shanghai EIP-4895 validator withdrawals included in this block (empty when none or
+    /// pre-Shanghai).
+    pub withdrawals: Vec<Withdrawal>,
 }
 
 impl BlockRecord {
@@ -201,7 +207,15 @@ impl BlockRecord {
             senders,
             receipts,
             diff,
+            withdrawals: Vec::new(),
         }
+    }
+
+    /// Attaches post-Shanghai EIP-4895 `withdrawals` to this block record.
+    #[must_use]
+    pub fn with_withdrawals(mut self, withdrawals: Vec<Withdrawal>) -> Self {
+        self.withdrawals = withdrawals;
+        self
     }
 
     /// Block height (`header.number`).
@@ -301,8 +315,15 @@ mod tests {
                 }],
                 storage: vec![],
                 code: vec![],
+                cleared_storage: vec![],
             },
-        );
+        )
+        .with_withdrawals(vec![Withdrawal {
+            index: 1,
+            validator_index: 2,
+            address: Address::repeat_byte(4),
+            amount: 500,
+        }]);
         let encoded = block.encode_rlp();
         assert_eq!(encoded.len(), block.encoded_len());
         assert_eq!(BlockRecord::decode_rlp(&encoded).unwrap(), block);

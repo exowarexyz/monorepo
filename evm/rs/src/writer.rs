@@ -242,14 +242,29 @@ impl Writer {
             }
         }
 
+        let mut final_exists: BTreeMap<Address, bool> = BTreeMap::new();
+        let mut saw_clear: BTreeMap<Address, ()> = BTreeMap::new();
         for account in &block.diff.accounts {
             entries.push((
                 schema::account(account.address, number),
                 schema::account_value(account),
             ));
             if !account.exists {
-                entries.push((schema::account_clear(account.address, number), Bytes::new()));
+                saw_clear.insert(account.address, ());
             }
+            final_exists.insert(account.address, account.exists);
+        }
+        for &address in &block.diff.cleared_storage {
+            saw_clear.insert(address, ());
+        }
+        for address in saw_clear.into_keys() {
+            // If the account exists at block end, clear only slots from prior blocks (`< number`)
+            // so newly written storage in this block remains visible.
+            let strict_before = final_exists.get(&address).copied().unwrap_or(true);
+            entries.push((
+                schema::account_clear(address, number),
+                schema::account_clear_value(strict_before),
+            ));
         }
         for slot in &block.diff.storage {
             entries.push((
@@ -347,6 +362,14 @@ impl Writer {
 /// Validates that `block`'s parallel lists line up and its recorded hash matches its header.
 pub(crate) fn validate_block(block: &BlockRecord) -> Result<(), WriteError> {
     check_lists(block)?;
+    if !block.withdrawals.is_empty() && block.header.withdrawals_root.is_none() {
+        return Err(Malformed(format!(
+            "block {} contains {} withdrawals but header.withdrawals_root is None",
+            block.number(),
+            block.withdrawals.len()
+        ))
+        .into());
+    }
     let computed = block.header.hash_slow();
     if computed != block.hash {
         return Err(WriteError::HashMismatch {

@@ -16,7 +16,7 @@
 //! | `ACCOUNT` (`0x08`) | address (20) ‖ number (8) | nonce (8) ‖ code hash (32) ‖ balance; empty if deleted |
 //! | `STORAGE` (`0x09`) | address (20) ‖ slot (32) ‖ number (8) | value; empty if zero |
 //! | `CODE` (`0x0a`) | code hash (32) | bytecode |
-//! | `ACCOUNT_CLEAR` (`0x0b`) | address (20) ‖ number (8) | empty; marks storage cleared on account deletion |
+//! | `ACCOUNT_CLEAR` (`0x0b`) | address (20) ‖ number (8) | empty (`<= number`) or `0x01` (`< number`, same-block recreation) |
 //!
 //! Balances and storage values are stored in minimal big-endian (zero is empty). Deleted
 //! accounts and cleared storage slots are written as empty tombstones so a reverse range read
@@ -147,6 +147,32 @@ pub(crate) fn account_clear(address: Address, number: u64) -> Key {
     row(&[&[ACCOUNT_CLEAR], address.as_slice(), &number.to_be_bytes()])
 }
 
+/// Encodes an `ACCOUNT_CLEAR` value:
+/// - `false` (`b""`): account deleted at end of `number`; hides storage written at `<= number`.
+/// - `true` (`b"\x01"`): storage cleared before same-block writes at `number`; hides `< number`.
+pub(crate) const fn account_clear_value(strict_before: bool) -> Bytes {
+    if strict_before {
+        Bytes::from_static(&[1])
+    } else {
+        Bytes::new()
+    }
+}
+
+pub(crate) fn decode_account_clear(key: &[u8], value: &[u8]) -> Result<(u64, bool), Malformed> {
+    let height = decode_height_suffix(key, 1 + 20 + 8, ACCOUNT_CLEAR, "account clear")?;
+    let strict_before = match value {
+        [] => false,
+        [1] => true,
+        _ => {
+            return Err(Malformed(format!(
+                "invalid account clear marker value ({} bytes)",
+                value.len()
+            )));
+        }
+    };
+    Ok((height, strict_before))
+}
+
 fn decode_height_suffix(
     key: &[u8],
     expected_len: usize,
@@ -163,10 +189,6 @@ fn decode_height_suffix(
         .try_into()
         .map_err(|_| Malformed(format!("{what} key is missing height")))?;
     Ok(u64::from_be_bytes(bytes))
-}
-
-pub(crate) fn decode_account_clear_height(key: &[u8]) -> Result<u64, Malformed> {
-    decode_height_suffix(key, 1 + 20 + 8, ACCOUNT_CLEAR, "account clear")
 }
 
 pub(crate) fn decode_storage_height(key: &[u8]) -> Result<u64, Malformed> {
@@ -441,7 +463,8 @@ pub(crate) fn account_fields(nonce: u64, code_hash: B256, balance: &U256) -> Byt
     row(&[&nonce.to_be_bytes(), code_hash.as_slice(), trimmed])
 }
 
-/// Decodes an account row. Returns `None` for a deletion tombstone or an EIP-161 empty account.
+/// Decodes an account row. Returns `None` only for an empty deletion tombstone; non-empty rows
+/// (including live zero-nonce/zero-balance/empty-code accounts with storage) decode as `Some`.
 pub(crate) fn decode_account(value: &[u8]) -> Result<Option<AccountInfo>, Malformed> {
     if value.is_empty() {
         return Ok(None);
@@ -453,10 +476,6 @@ pub(crate) fn decode_account(value: &[u8]) -> Result<Option<AccountInfo>, Malfor
     let nonce = fields.u64()?;
     let code_hash = fields.b256()?;
     let balance = u256(fields.rest, "balance")?;
-    let no_code = code_hash.is_zero() || code_hash == KECCAK256_EMPTY;
-    if balance.is_zero() && nonce == 0 && no_code {
-        return Ok(None);
-    }
     let code_hash = if code_hash.is_zero() {
         KECCAK256_EMPTY
     } else {
@@ -547,8 +566,16 @@ mod tests {
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(keys.iter().all(|key| key.len() <= 61));
         assert_eq!(
-            decode_account_clear_height(&account_clear(Address::repeat_byte(1), 99)).unwrap(),
-            99
+            decode_account_clear(&account_clear(Address::repeat_byte(1), 99), &[]).unwrap(),
+            (99, false)
+        );
+        assert_eq!(
+            decode_account_clear(
+                &account_clear(Address::repeat_byte(1), 99),
+                &account_clear_value(true)
+            )
+            .unwrap(),
+            (99, true)
         );
         assert_eq!(
             decode_storage_height(&storage(Address::repeat_byte(1), U256::from(2), 77)).unwrap(),
@@ -619,10 +646,12 @@ mod tests {
         };
         assert!(account_value(&gone).is_empty());
         assert!(decode_account(&[]).unwrap().is_none());
-        assert!(
-            decode_account(&account_fields(0, KECCAK256_EMPTY, &U256::ZERO))
-                .unwrap()
-                .is_none()
+        let empty_live = decode_account(&account_fields(0, KECCAK256_EMPTY, &U256::ZERO))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (empty_live.balance, empty_live.nonce, empty_live.code_hash),
+            (U256::ZERO, 0, KECCAK256_EMPTY)
         );
 
         assert!(storage_value(&U256::ZERO).is_empty());

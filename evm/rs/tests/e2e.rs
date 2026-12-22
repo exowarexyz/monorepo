@@ -379,7 +379,9 @@ fn execute_block_directly<R: ExecutionRules>(
             accounts: accounts_diff,
             storage: storage_diff,
             code: code_diff,
+            cleared_storage: Vec::new(),
         },
+        withdrawals: Vec::new(),
     };
     (block, direct_geth_traces, parity_localized)
 }
@@ -519,6 +521,7 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
                 value: U256::from(123),
             }],
             code: vec![],
+            cleared_storage: vec![],
         },
     );
 
@@ -590,6 +593,7 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
                 value: U256::ZERO,
             }],
             code: vec![],
+            cleared_storage: vec![],
         },
     );
     let tx2_hash = keccak256(&b2.transactions[0]);
@@ -792,6 +796,7 @@ async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
                 value: U256::from(111),
             }],
             code: vec![],
+            cleared_storage: vec![],
         },
     );
     let mut batch = StoreWriteBatch::new();
@@ -827,6 +832,7 @@ async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
                 value: U256::from(222),
             }],
             code: vec![],
+            cleared_storage: vec![],
         },
     );
     let mut batch2 = StoreWriteBatch::new();
@@ -2332,6 +2338,7 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
             }],
             storage: vec![],
             code: vec![],
+            cleared_storage: vec![],
         },
     );
     let mut batch = StoreWriteBatch::new();
@@ -2582,6 +2589,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
             }],
             storage: vec![],
             code: vec![],
+            cleared_storage: vec![],
         },
     );
     // Block 2 recreates `account` and sets only slot 2 = 999 (old slot 1 must stay 0!).
@@ -2614,6 +2622,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
                 value: U256::from(999),
             }],
             code: vec![],
+            cleared_storage: vec![],
         },
     );
     // Block 3 for atomic range publication.
@@ -2662,6 +2671,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
                 hash: B256::repeat_byte(0xaa), // does not match keccak256(bytes!("00"))
                 code: bytes!("00"),
             }],
+            cleared_storage: vec![],
         },
     );
     assert!(writer.stage_block(&bad_block, &mut bad_batch).is_err());
@@ -2990,4 +3000,203 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
 
 async fn b5_hash_for_chain(reader: &Reader) -> B256 {
     reader.block_hash(5).await.unwrap().unwrap()
+}
+
+/// 12. Post-Shanghai block withdrawals round-trip through RPC and `debug_getRawBlock`,
+///     same-block account clear+recreate preserves new writes while hiding old slots,
+///     and empty live accounts with storage preserve their slots.
+#[tokio::test(flavor = "multi_thread")]
+async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let client = StoreClient::new(&url);
+    let space = client.prefixed(StoreKeyPrefix::identity());
+
+    let same_block_acct = Address::repeat_byte(0x61);
+    let empty_live_acct = Address::repeat_byte(0x62);
+    let withdrawal_recipient = Address::repeat_byte(0x63);
+
+    let mut alloc = BTreeMap::new();
+    // Account that will be cleared and recreated inside block 1.
+    alloc.insert(
+        same_block_acct,
+        GenesisAccount {
+            nonce: 1,
+            balance: U256::from(100u64),
+            code: Bytes::new(),
+            storage: BTreeMap::from([(U256::from(1), U256::from(555))]),
+        },
+    );
+    // Live account with zero nonce, zero balance, empty code, and non-zero storage.
+    alloc.insert(
+        empty_live_acct,
+        GenesisAccount {
+            nonce: 0,
+            balance: U256::ZERO,
+            code: Bytes::new(),
+            storage: BTreeMap::from([(U256::from(7), U256::from(123))]),
+        },
+    );
+
+    let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
+    let writer = Writer::new(space.clone(), chain);
+    let reader = Reader::from_store(space, chain);
+
+    let b0 = BlockRecord::new(
+        Header {
+            number: 0,
+            base_fee_per_gas: Some(1_000_000_000),
+            withdrawals_root: Some(B256::ZERO),
+            ..Header::default()
+        },
+        vec![],
+        vec![],
+        vec![],
+        StateDiff::default(),
+    );
+    let withdrawal = alloy_eips::eip4895::Withdrawal {
+        index: 42,
+        validator_index: 7,
+        address: withdrawal_recipient,
+        amount: 1_000_000,
+    };
+    // Block 1 clears `same_block_acct` storage and recreates it in the SAME block with slot 2 = 888,
+    // and carries a post-Shanghai withdrawal.
+    let b1 = BlockRecord::new(
+        Header {
+            number: 1,
+            parent_hash: b0.hash,
+            base_fee_per_gas: Some(1_000_000_000),
+            withdrawals_root: Some(B256::repeat_byte(0x77)),
+            ..Header::default()
+        },
+        vec![],
+        vec![],
+        vec![],
+        StateDiff {
+            accounts: vec![AccountDiff {
+                address: same_block_acct,
+                exists: true,
+                balance: U256::from(200u64),
+                nonce: 1,
+                code_hash: KECCAK256_EMPTY,
+            }],
+            storage: vec![StorageDiff {
+                address: same_block_acct,
+                slot: U256::from(2),
+                value: U256::from(888),
+            }],
+            code: vec![],
+            cleared_storage: vec![same_block_acct],
+        },
+    )
+    .with_withdrawals(vec![withdrawal]);
+
+    // Pre-Shanghai header (withdrawals_root = None) with non-empty withdrawals is rejected.
+    let invalid_w = BlockRecord::new(
+        Header {
+            number: 1,
+            parent_hash: b0.hash,
+            withdrawals_root: None,
+            ..Header::default()
+        },
+        vec![],
+        vec![],
+        vec![],
+        StateDiff::default(),
+    )
+    .with_withdrawals(vec![withdrawal]);
+    let mut bad = StoreWriteBatch::new();
+    assert!(writer.stage_block(&invalid_w, &mut bad).is_err());
+
+    let mut batch = StoreWriteBatch::new();
+    writer.stage_genesis(&alloc, &mut batch).unwrap();
+    writer.stage_block_atomic(&b0, &mut batch).unwrap();
+    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    reader.advance_min_sequence(batch.commit(&client).await.unwrap());
+
+    // Empty live account preserves its storage on both storage_at and storage_many_at.
+    assert_eq!(
+        reader
+            .storage_at(empty_live_acct, U256::from(7), 0)
+            .await
+            .unwrap(),
+        U256::from(123)
+    );
+    assert_eq!(
+        reader
+            .storage_many_at(empty_live_acct, &[U256::from(7)], 1)
+            .await
+            .unwrap(),
+        vec![U256::from(123)]
+    );
+
+    // Same-block clear+recreate hides pre-existing slot 1 (0) while keeping new slot 2 (888).
+    assert_eq!(
+        reader
+            .storage_at(same_block_acct, U256::from(1), 0)
+            .await
+            .unwrap(),
+        U256::from(555)
+    );
+    assert_eq!(
+        reader
+            .storage_at(same_block_acct, U256::from(1), 1)
+            .await
+            .unwrap(),
+        U256::ZERO
+    );
+    assert_eq!(
+        reader
+            .storage_at(same_block_acct, U256::from(2), 1)
+            .await
+            .unwrap(),
+        U256::from(888)
+    );
+    assert_eq!(
+        reader
+            .storage_many_at(same_block_acct, &[U256::from(1), U256::from(2)], 1)
+            .await
+            .unwrap(),
+        vec![U256::ZERO, U256::from(888)]
+    );
+
+    // RPC eth_getBlockByNumber, debug_getRawBlock, and block size faithfully preserve withdrawals.
+    let server = RpcServer::new(
+        reader,
+        StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka()),
+        RpcConfig {
+            namespaces: NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
+            ..RpcConfig::default()
+        },
+    );
+    let blk: Value = serde_json::from_str(
+        &server
+            .handle(
+                br#"{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x1",false]}"#,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ws = blk["result"]["withdrawals"].as_array().unwrap();
+    assert_eq!(ws.len(), 1);
+    assert_eq!(ws[0]["index"], "0x2a");
+    assert_eq!(ws[0]["validatorIndex"], "0x7");
+    assert_eq!(ws[0]["address"], format!("{withdrawal_recipient:#x}"));
+    assert_eq!(ws[0]["amount"], "0xf4240");
+
+    let raw_blk: Value = serde_json::from_str(
+        &server
+            .handle(br#"{"jsonrpc":"2.0","id":2,"method":"debug_getRawBlock","params":["0x1"]}"#)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let raw_hex = raw_blk["result"].as_str().unwrap();
+    let raw_bytes = hex::decode(raw_hex.trim_start_matches("0x")).unwrap();
+    let decoded: alloy_consensus::Block<SignedEnvelope> =
+        alloy_rlp::Decodable::decode(&mut raw_bytes.as_slice()).unwrap();
+    assert_eq!(decoded.body.withdrawals.unwrap().to_vec(), vec![withdrawal]);
+    // Reported RPC block size matches the exact RLP byte length of the consensus block.
+    assert_eq!(blk["result"]["size"], format!("{:#x}", raw_bytes.len()));
 }

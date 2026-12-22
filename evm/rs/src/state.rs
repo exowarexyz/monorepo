@@ -123,16 +123,22 @@ impl HistoricalDatabase {
         if !exists {
             return Ok(U256::ZERO);
         }
-        let clear_height = iter
+        let clear_mark = iter
             .next()
             .and_then(|r| r.into_iter().next())
-            .map(|(key, _)| schema::decode_account_clear_height(&key))
+            .map(|(key, value)| schema::decode_account_clear(&key, &value))
             .transpose()?;
         let Some((slot_key, value)) = iter.next().and_then(|r| r.into_iter().next()) else {
             return Ok(U256::ZERO);
         };
-        if let Some(cleared) = clear_height {
-            if schema::decode_storage_height(&slot_key)? <= cleared {
+        if let Some((cleared, strict_before)) = clear_mark {
+            let slot_height = schema::decode_storage_height(&slot_key)?;
+            let hidden = if strict_before {
+                slot_height < cleared
+            } else {
+                slot_height <= cleared
+            };
+            if hidden {
                 return Ok(U256::ZERO);
             }
         }
@@ -195,10 +201,10 @@ impl HistoricalDatabase {
         if !exists {
             return Ok(vec![U256::ZERO; slots.len()]);
         }
-        let clear_height = iter
+        let clear_mark = iter
             .next()
             .and_then(|r| r.into_iter().next())
-            .map(|(key, _)| schema::decode_account_clear_height(&key))
+            .map(|(key, value)| schema::decode_account_clear(&key, &value))
             .transpose()?;
         drop(iter);
         rows.into_iter()
@@ -206,8 +212,14 @@ impl HistoricalDatabase {
                 let Some((slot_key, value)) = range.into_iter().next() else {
                     return Ok(U256::ZERO);
                 };
-                if let Some(cleared) = clear_height {
-                    if schema::decode_storage_height(&slot_key)? <= cleared {
+                if let Some((cleared, strict_before)) = clear_mark {
+                    let slot_height = schema::decode_storage_height(&slot_key)?;
+                    let hidden = if strict_before {
+                        slot_height < cleared
+                    } else {
+                        slot_height <= cleared
+                    };
+                    if hidden {
                         return Ok(U256::ZERO);
                     }
                 }

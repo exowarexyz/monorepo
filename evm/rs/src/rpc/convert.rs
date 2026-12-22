@@ -27,7 +27,12 @@ fn block_size(block: &BlockRecord) -> usize {
         })
         .fold(0usize, usize::saturating_add);
     let withdrawals_bytes = if block.header.withdrawals_root.is_some() {
-        1
+        let items = block
+            .withdrawals
+            .iter()
+            .map(alloy_rlp::Encodable::length)
+            .fold(0usize, usize::saturating_add);
+        list(items)
     } else {
         0
     };
@@ -52,7 +57,7 @@ pub(crate) fn block<R: ExecutionRules>(block: &BlockRecord, rules: &R, full: boo
     let withdrawals = block
         .header
         .withdrawals_root
-        .map(|_| Withdrawals::default());
+        .map(|_| Withdrawals::new(block.withdrawals.clone()));
     Block {
         header: header(block),
         uncles: Vec::new(),
@@ -69,7 +74,7 @@ pub(crate) fn consensus_block(block: &BlockRecord) -> Option<alloy_consensus::Bl
     let withdrawals = block
         .header
         .withdrawals_root
-        .map(|_| Withdrawals::default());
+        .map(|_| Withdrawals::new(block.withdrawals.clone()));
     Some(alloy_consensus::Block {
         header: block.header.clone(),
         body: alloy_consensus::BlockBody {

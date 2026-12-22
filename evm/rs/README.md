@@ -127,7 +127,7 @@ family tag (`0x00`..`0x0b`):
 | `0x08` | `ACCOUNT` | `0x08 \|\| address (20) \|\| height (8)` | Packed account state, or empty deletion tombstone |
 | `0x09` | `STORAGE` | `0x09 \|\| address (20) \|\| slot (32) \|\| height (8)` | Minimal big-endian value (empty = zero) |
 | `0x0a` | `CODE` | `0x0a \|\| code_hash (32)` | Raw contract bytecode |
-| `0x0b` | `ACCOUNT_CLEAR` | `0x0b \|\| address (20) \|\| height (8)` | Empty (storage reset watermark written on account deletion) |
+| `0x0b` | `ACCOUNT_CLEAR` | `0x0b \|\| address (20) \|\| height (8)` | Empty (`<= height`) or `0x01` (`< height`, same-block recreation) |
 
 ### Reader and `latest` consistency
 
