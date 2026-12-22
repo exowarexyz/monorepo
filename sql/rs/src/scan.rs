@@ -3887,7 +3887,7 @@ mod tests {
     async fn limit_through_an_index_stays_bounded_when_entries_yield_no_rows() {
         // Missing entries precede the stored rows and one follows them.
         let fixture = tagged_orders(200).await;
-        let stale = 5000;
+        let stale = 7000;
         let missing = RecordBatch::try_new(
             fixture.table.model.schema.clone(),
             vec![
@@ -3911,12 +3911,13 @@ mod tests {
         );
 
         // The first entry disproves that each entry yields a row. The lookup must then read
-        // the rest of the range in doubling batches and still return the first stored row.
+        // the rest of the range in batches that double up to 2048 keys, and still return the
+        // first stored row.
         let requests = fixture
             .check("SELECT * FROM orders WHERE tag = 7 LIMIT 1")
             .await;
         let mut expected = vec![("Range", 1), ("GetMany", 1), ("Range", usize::MAX)];
-        expected.extend([64, 128, 256, 512, 1024, 2048, 1168].map(|keys| ("GetMany", keys)));
+        expected.extend([64, 128, 256, 512, 1024, 2048, 2048, 1120].map(|keys| ("GetMany", keys)));
         assert_eq!(
             shape(&requests),
             expected,
