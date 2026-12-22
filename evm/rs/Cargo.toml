@@ -1,0 +1,61 @@
+[package]
+name = "exoware-evm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "EVM history writer, reader, execution engine, and Ethereum JSON-RPC server backed by the Exoware Store."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/exowarexyz/monorepo/tree/main/evm/rs"
+documentation = "https://docs.rs/exoware-evm"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "evm-rpc"
+path = "src/bin/evm_rpc.rs"
+
+[dependencies]
+alloy-consensus = { version = "2.7", features = ["k256", "secp256k1", "serde"] }
+alloy-eips = { version = "2.7", features = ["serde"] }
+alloy-genesis = "2.7"
+alloy-primitives = { version = "1.7", features = ["serde", "rlp", "k256"] }
+alloy-rlp = { version = "0.3.17", features = ["derive"] }
+alloy-rpc-types-eth = { version = "2.7", features = ["serde"] }
+alloy-rpc-types-trace = "2.7"
+alloy-rpc-types-txpool = "2.7"
+alloy-serde = "2.7"
+alloy-sol-types = "1.7"
+axum = { workspace = true, features = ["ws"] }
+bytes = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
+evm2 = { version = "1.0.0", default-features = false, features = [
+    "std", "map-foldhash", "asm-keccak", "secp256k1", "bn", "blst",
+    "portable", "p256-aws-lc-rs", "parse", "block", "async", "serde",
+] }
+evm2-inspectors = "1.0.0"
+exoware-sdk = { workspace = true }
+foldhash = "0.2"
+futures = { workspace = true }
+http = { workspace = true }
+http-body = "1"
+lru = "0.18"
+parking_lot = { workspace = true }
+rand = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tower-http = { workspace = true, features = ["cors"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+url = "2"
+
+[dev-dependencies]
+alloy-signer = "2.7"
+alloy-signer-local = "2.7"
+exoware-simulator = { path = "../../examples/simulator" }
+reqwest = { workspace = true }
+tokio-tungstenite = "0.29"

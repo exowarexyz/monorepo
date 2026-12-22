@@ -1,0 +1,1046 @@
+//! Standalone Ethereum JSON-RPC server (HTTP + WebSocket) backed by an Exoware Store.
+//!
+//! A read-only deployment needs only a [`Reader`], chain [`ExecutionRules`], and [`RpcConfig`].
+//! Chains can plug in transaction submission, pending state, txpool inspection, and
+//! Ethereum-compatible state proofs (`eth_getProof`) via [`RpcExtensions`]. Unsupported methods
+//! return JSON-RPC `-32601`.
+
+mod convert;
+mod debug;
+pub mod error;
+mod eth;
+mod filters;
+mod limits;
+mod listener;
+mod params;
+mod server;
+mod subscriptions;
+
+use crate::{
+    execution::{
+        sim::{Runner, SimContext},
+        simpool::{Cancel, SimPool},
+        ExecutionRules,
+    },
+    reader::Reader,
+    rpc::{
+        error::{
+            revert_message, revert_reason_min_bytes, EXECUTION_REVERTED, REVERT_RESPONSE_OVERHEAD,
+        },
+        filters::Filters,
+        limits::{
+            Budget, ClientKey, ClientSemaphores, Exhausted, LogBudget, PerClient, RateLimiter,
+        },
+        subscriptions::Notifications,
+    },
+    state::HistoricalDatabase,
+    types::BlockRecord,
+};
+use alloy_consensus::{transaction::Recovered, TxEnvelope};
+use alloy_eips::{BlockId, BlockNumberOrTag};
+use alloy_primitives::{Address, Bytes, B256};
+use alloy_rpc_types_eth::{EIP1186AccountProofResponse, Filter, SyncStatus};
+use alloy_serde::JsonStorageKey;
+pub use error::{RpcError, RpcResult};
+use futures::future::BoxFuture;
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::{
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    runtime::Handle,
+    sync::{broadcast, Notify},
+    task::AbortHandle,
+};
+
+/// All standard JSON-RPC namespaces supported by the server.
+pub const NAMESPACES: [&str; 6] = ["eth", "net", "web3", "txpool", "debug", "trace"];
+/// Namespaces recommended for public read-only endpoints (excludes `debug`, `trace`, `txpool`).
+pub const PUBLIC_NAMESPACES: [&str; 3] = ["eth", "net", "web3"];
+
+const BLOCK_FEED_CAPACITY: usize = 256;
+pub(crate) const FALLBACK_ERROR_OVERHEAD: usize = 153;
+
+/// Pending and queued transactions returned by a plugged-in txpool provider.
+#[derive(Clone, Debug, Default)]
+pub struct PoolContent {
+    /// Executable pending transactions.
+    pub pending: Vec<Recovered<TxEnvelope>>,
+    /// Future/queued transactions.
+    pub queued: Vec<Recovered<TxEnvelope>>,
+}
+
+/// Errors returned by optional [`RpcExtensions`] hooks.
+#[derive(Debug, thiserror::Error)]
+pub enum ExtensionError {
+    /// The extension does not support this method (maps to JSON-RPC `-32601`).
+    #[error("method not supported")]
+    Unsupported,
+    /// Client-visible rejection (for example, invalid nonce or insufficient funds; maps to `-32000`).
+    #[error("{0}")]
+    Rejected(String),
+    /// Upstream backend temporarily unavailable (detail is logged, generic message returned).
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+/// Optional hooks allowing an application to plug transaction submission, pending state, txpool,
+/// and Ethereum-compatible proofs into [`RpcServer`].
+///
+/// The default implementation ([`ReadOnlyExtensions`]) leaves every write/proof/txpool hook
+/// unsupported so those methods return JSON-RPC `-32601`.
+pub trait RpcExtensions: Send + Sync + 'static {
+    /// Whether `eth_sendRawTransaction` / `eth_sendRawTransactionSync` are supported.
+    fn supports_submit(&self) -> bool {
+        false
+    }
+
+    /// Submits a raw signed EIP-2718 transaction (for example, to a private submission service).
+    fn submit_raw_transaction(&self, _raw: Bytes) -> BoxFuture<'_, Result<B256, ExtensionError>> {
+        Box::pin(async { Err(ExtensionError::Unsupported) })
+    }
+
+    /// Next pending nonce for `address`, used by `eth_getTransactionCount(addr, "pending")`.
+    fn pending_nonce(&self, _address: Address) -> Option<u64> {
+        None
+    }
+
+    /// Looks up a pending (unmined) transaction by hash.
+    fn pending_transaction(&self, _hash: B256) -> Option<Recovered<TxEnvelope>> {
+        None
+    }
+
+    /// Broadcast channel of newly admitted pending transaction hashes (for
+    /// `eth_newPendingTransactionFilter` and `eth_subscribe("newPendingTransactions")`).
+    fn subscribe_pending(&self) -> Option<broadcast::Receiver<B256>> {
+        None
+    }
+
+    /// `(pending, queued)` counts for `txpool_status`. `None` disables `txpool_status` (`-32601`).
+    fn pool_status(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Full pool content for `txpool_content` / `txpool_inspect`. `None` disables them (`-32601`).
+    fn pool_content(&self) -> Option<PoolContent> {
+        None
+    }
+
+    /// Per-sender pool content for `txpool_contentFrom`. `None` disables it (`-32601`).
+    fn pool_content_from(&self, _address: Address) -> Option<PoolContent> {
+        None
+    }
+
+    /// Whether `eth_getProof` is supported. Defaults to `false` (returns `-32601` immediately
+    /// without parsing params or resolving blocks).
+    fn supports_proof(&self) -> bool {
+        false
+    }
+
+    /// Produces an EIP-1186 Ethereum-compatible account/storage proof at `block`.
+    ///
+    /// Return [`ExtensionError::Unsupported`] (the default) unless the chain produces
+    /// Ethereum-compatible Merkle-Patricia trie proofs; the server responds with `-32601`.
+    fn get_proof(
+        &self,
+        _address: Address,
+        _keys: Vec<JsonStorageKey>,
+        _block: u64,
+    ) -> BoxFuture<'_, Result<EIP1186AccountProofResponse, ExtensionError>> {
+        Box::pin(async { Err(ExtensionError::Unsupported) })
+    }
+
+    /// Value returned by `eth_syncing` and `eth_subscribe("syncing")`.
+    fn sync_status(&self) -> SyncStatus {
+        SyncStatus::None
+    }
+
+    /// Value returned by `net_peerCount`.
+    fn peer_count(&self) -> u64 {
+        0
+    }
+
+    /// Value returned by `eth_coinbase`. Defaults to the latest block's `beneficiary`.
+    fn coinbase(&self, head: &BlockRecord) -> Address {
+        head.header.beneficiary
+    }
+}
+
+/// Default read-only [`RpcExtensions`]: no submission, no txpool, no `eth_getProof`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReadOnlyExtensions;
+
+impl RpcExtensions for ReadOnlyExtensions {}
+
+/// Configuration and operational limits for [`RpcServer`].
+#[derive(Clone, Debug)]
+pub struct RpcConfig {
+    /// Maximum accepted HTTP/WS request body size in bytes.
+    pub max_request_bytes: usize,
+    /// Maximum serialized JSON-RPC response size in bytes (shared across a batch).
+    pub max_response_bytes: usize,
+    /// Maximum request and response bytes held in memory across all clients (per client:
+    /// `max(max_inflight_bytes / 32, max_response_bytes + 2 * max_request_bytes)`).
+    pub max_inflight_bytes: usize,
+    /// Maximum calls per JSON-RPC batch.
+    pub max_batch: usize,
+    /// Per-client weighted rate limit (cost units/sec); `0` disables rate limiting.
+    pub rate_limit_per_sec: u32,
+    /// Trust the rightmost `X-Forwarded-For` header entry for client IP attribution.
+    pub trust_forwarded_for: bool,
+    /// Allowed browser origins for HTTP CORS and WebSocket `Origin` checks (empty or `"*"`
+    /// allows any origin; non-browser WebSocket clients without an `Origin` header are allowed).
+    pub cors_origins: Vec<String>,
+    /// Enabled JSON-RPC namespaces. See [`NAMESPACES`] and [`PUBLIC_NAMESPACES`].
+    pub namespaces: BTreeSet<String>,
+    /// Per-request deadline (enforced on simulations and reads).
+    pub request_timeout: Duration,
+    /// Gas cap for `eth_call` / `eth_estimateGas` (further bounded by EIP-7825 per-tx cap).
+    pub gas_cap: u64,
+    /// Maximum block span for `eth_getLogs` (`0` means unlimited, bounded only by log candidate/result caps).
+    pub max_log_blocks: u64,
+    /// Maximum logs returned by one `eth_getLogs` call.
+    pub max_log_results: usize,
+    /// Maximum addresses in one log filter.
+    pub max_filter_addresses: usize,
+    /// Maximum alternatives per topic slot in one log filter.
+    pub max_filter_topics: usize,
+    /// Maximum blocks spanned by one `trace_filter` call.
+    pub max_trace_blocks: u64,
+    /// Idle expiration for installed filters (Geth default: 5 minutes).
+    pub filter_timeout: Duration,
+    /// Maximum installed filters across all clients.
+    pub max_filters: usize,
+    /// Maximum installed filters per client.
+    pub max_filters_per_client: usize,
+    /// Maximum concurrent subscriptions per WebSocket connection.
+    pub max_subscriptions: usize,
+    /// Maximum concurrent TCP connections (HTTP + WebSocket).
+    pub max_connections: usize,
+    /// Maximum concurrent TCP connections per client IP.
+    pub max_connections_per_client: usize,
+    /// Maximum concurrent WebSocket connections.
+    pub max_websockets: usize,
+    /// Maximum concurrent WebSocket connections per client IP.
+    pub max_websockets_per_client: usize,
+    /// Per-WebSocket byte cap applied independently to queued notifications and queued replies.
+    pub ws_buffer_bytes: usize,
+    /// WebSocket server ping interval.
+    pub ws_ping_interval: Duration,
+    /// Idle connection timeout.
+    pub idle_timeout: Duration,
+    /// Maximum concurrent simulation worker threads.
+    pub max_simulations: usize,
+    /// Maximum queued simulations waiting for a worker thread.
+    pub max_simulation_queue: usize,
+    /// Maximum simulations one client may run or queue concurrently.
+    pub max_simulations_per_client: usize,
+    /// Default wait duration for `eth_sendRawTransactionSync` (EIP-7966).
+    pub send_sync_timeout: Duration,
+    /// Maximum allowed wait duration for `eth_sendRawTransactionSync`.
+    pub send_sync_max_timeout: Duration,
+    /// Floor for `eth_maxPriorityFeePerGas`.
+    pub min_priority_fee: u128,
+    /// How frequently the Store head poller checks for newly published blocks for WebSocket
+    /// `newHeads` / `logs` subscriptions.
+    pub head_poll_interval: Duration,
+    /// Value returned by `web3_clientVersion`.
+    pub client_version: String,
+}
+
+impl Default for RpcConfig {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let max_simulations = (cores / 2).clamp(2, 32);
+        Self {
+            max_request_bytes: 5 * 1024 * 1024,
+            max_response_bytes: 25 * 1024 * 1024,
+            max_inflight_bytes: 512 * 1024 * 1024,
+            max_batch: 100,
+            rate_limit_per_sec: 500,
+            trust_forwarded_for: false,
+            cors_origins: Vec::new(),
+            namespaces: PUBLIC_NAMESPACES
+                .iter()
+                .map(|ns| (*ns).to_owned())
+                .collect(),
+            request_timeout: Duration::from_secs(30),
+            gas_cap: 50_000_000,
+            max_log_blocks: 10_000,
+            max_log_results: 10_000,
+            max_filter_addresses: 256,
+            max_filter_topics: 32,
+            max_trace_blocks: 100,
+            filter_timeout: Duration::from_secs(300),
+            max_filters: 10_000,
+            max_filters_per_client: 100,
+            max_subscriptions: 128,
+            max_connections: 4_096,
+            max_connections_per_client: 128,
+            max_websockets: 2_048,
+            max_websockets_per_client: 32,
+            ws_buffer_bytes: 1024 * 1024,
+            ws_ping_interval: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(120),
+            max_simulations,
+            max_simulation_queue: max_simulations,
+            max_simulations_per_client: (max_simulations / 4).max(1),
+            send_sync_timeout: Duration::from_secs(5),
+            send_sync_max_timeout: Duration::from_secs(20),
+            min_priority_fee: 0,
+            head_poll_interval: Duration::from_millis(250),
+            client_version: format!("exoware-evm/v{}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+}
+
+/// Standalone Ethereum JSON-RPC server backed by an Exoware Store [`Reader`].
+///
+/// Cheap to clone; all clones share limits, filters, simulation pool, and subscription feeds.
+pub struct RpcServer<R: ExecutionRules, X: RpcExtensions = ReadOnlyExtensions> {
+    pub(crate) inner: Arc<Inner<R, X>>,
+}
+
+impl<R: ExecutionRules, X: RpcExtensions> Clone for RpcServer<R, X> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<R: ExecutionRules, X: RpcExtensions> std::fmt::Debug for RpcServer<R, X> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcServer")
+            .field("chain_id", &self.inner.rules.chain_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: ExecutionRules> RpcServer<R, ReadOnlyExtensions> {
+    /// Creates a read-only JSON-RPC server over `reader`, `rules`, and `config`.
+    pub fn new(reader: Reader, rules: R, config: RpcConfig) -> Self {
+        Self::with_extensions(reader, rules, ReadOnlyExtensions, config)
+    }
+}
+
+impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
+    /// Creates a JSON-RPC server with custom [`RpcExtensions`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reader.chain().chain_id != rules.chain_id()`.
+    pub fn with_extensions(reader: Reader, rules: R, extensions: X, config: RpcConfig) -> Self {
+        assert_eq!(
+            reader.chain().chain_id,
+            rules.chain_id(),
+            "Reader chain_id ({}) does not match ExecutionRules chain_id ({})",
+            reader.chain().chain_id,
+            rules.chain_id()
+        );
+        let reader = reader.with_log_limits(config.max_log_results, config.max_response_bytes);
+        let inner = Inner::new(reader, rules, extensions, config);
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// Underlying [`Reader`].
+    pub fn reader(&self) -> &Reader {
+        &self.inner.reader
+    }
+
+    /// Pushes a newly published block directly into the server's WebSocket subscription broadcast
+    /// feed (optional optimization for embedded deployments; standalone servers also poll the Store).
+    pub fn notify_block(&self, block: Arc<BlockRecord>) {
+        self.inner.publish_block(block);
+    }
+
+    /// Starts the background Store head poller for WebSocket `newHeads`/`logs` subscriptions.
+    /// Idempotent; automatically called by [`Self::bind`].
+    pub fn start_head_poller(&self) {
+        let mut slot = self.inner.poller.lock();
+        if slot.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let notify = Arc::clone(&self.inner.head_notify);
+        let interval = self
+            .inner
+            .config
+            .head_poll_interval
+            .max(Duration::from_millis(20));
+        let task = tokio::spawn(async move {
+            if let Some(inner) = weak.upgrade() {
+                if let Ok(Some(tip)) = inner.reader.cursor().await {
+                    let mut last = inner.last_broadcast.lock();
+                    if last.is_none() {
+                        *last = Some(tip);
+                    }
+                }
+            } else {
+                return;
+            }
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = notify.notified() => {}
+                }
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let Ok(Some(tip)) = inner.reader.cursor().await else {
+                    continue;
+                };
+                let start = match *inner.last_broadcast.lock() {
+                    Some(prev) if tip > prev => prev.saturating_add(1),
+                    None => 0,
+                    _ => continue,
+                };
+                for number in start..=tip {
+                    match inner.reader.block_by_number(number).await {
+                        Ok(Some(block)) => {
+                            inner.publish_block(Arc::new(block));
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            tracing::debug!(%err, number, "head poller read failed; will retry");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        *slot = Some(task.abort_handle());
+    }
+}
+
+pub(crate) struct Inner<R: ExecutionRules, X: RpcExtensions> {
+    pub(crate) reader: Reader,
+    pub(crate) rules: Arc<R>,
+    pub(crate) extensions: Arc<X>,
+    pub(crate) config: RpcConfig,
+    pub(crate) filters: Filters,
+    pub(crate) limiter: RateLimiter,
+    pub(crate) in_flight: Arc<PerClient>,
+    pub(crate) connections: Arc<PerClient>,
+    pub(crate) websockets: Arc<PerClient>,
+    pub(crate) ws_queued: Arc<AtomicUsize>,
+    pub(crate) notifications: Notifications,
+    pub(crate) tip: Mutex<Option<(u64, u128)>>,
+    pub(crate) health_cache: Mutex<Option<(Instant, Option<u64>)>>,
+    simulations: SimPool,
+    simulating: Arc<ClientSemaphores>,
+    block_feed: broadcast::Sender<Arc<BlockRecord>>,
+    last_broadcast: Mutex<Option<u64>>,
+    head_notify: Arc<Notify>,
+    poller: Mutex<Option<AbortHandle>>,
+}
+
+impl<R: ExecutionRules, X: RpcExtensions> Drop for Inner<R, X> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.poller.get_mut().take() {
+            handle.abort();
+        }
+    }
+}
+
+pub(crate) const fn fallback_bytes(id_len: usize) -> usize {
+    FALLBACK_ERROR_OVERHEAD.saturating_add(id_len)
+}
+
+pub(crate) fn error_response(id: &str, error: &RpcError) -> String {
+    let error = serde_json::to_string(error)
+        .unwrap_or_else(|_| r#"{"code":-32603,"message":"internal error"}"#.into());
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{error}}}"#)
+}
+
+#[derive(Debug)]
+pub(crate) struct Slot {
+    budget: Arc<Budget>,
+    reserved: Arc<AtomicUsize>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let leftover = self.reserved.swap(0, Ordering::AcqRel);
+        if leftover > 0 {
+            self.budget.give_back(leftover);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Request {
+    pub(crate) client: Option<ClientKey>,
+    pub(crate) deadline: Instant,
+    pub(crate) budget: Arc<Budget>,
+    id: Option<Arc<str>>,
+    fallback: usize,
+    reserved: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Payload(pub(crate) String);
+
+impl Request {
+    pub(crate) fn new(client: Option<ClientKey>, deadline: Instant, budget: Arc<Budget>) -> Self {
+        Self {
+            client,
+            deadline,
+            budget,
+            id: None,
+            fallback: 0,
+            reserved: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn reserve(&self, id: Option<Arc<str>>) -> Result<(Self, Slot), Exhausted> {
+        let fallback = id.as_deref().map_or(0, |id| fallback_bytes(id.len()));
+        if fallback > 0 {
+            self.budget.take(fallback)?;
+        }
+        let reserved = Arc::new(AtomicUsize::new(fallback));
+        let slot = Slot {
+            budget: Arc::clone(&self.budget),
+            reserved: Arc::clone(&reserved),
+        };
+        let req = Self {
+            id,
+            fallback,
+            reserved,
+            ..self.clone()
+        };
+        Ok((req, slot))
+    }
+
+    fn id_str(&self) -> &str {
+        self.id.as_deref().unwrap_or("null")
+    }
+
+    pub(crate) const fn is_notification(&self) -> bool {
+        self.id.is_none()
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.budget
+            .remaining()
+            .saturating_add(self.reserved.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn reverted(&self, output: &Bytes) -> RpcError {
+        if self.is_notification() {
+            return RpcError::new(EXECUTION_REVERTED, "execution reverted");
+        }
+        let min_reason = revert_reason_min_bytes(output);
+        let reason_extra = if min_reason > 0 {
+            min_reason.saturating_add(2)
+        } else {
+            0
+        };
+        let needed = REVERT_RESPONSE_OVERHEAD
+            .saturating_add(self.id_str().len())
+            .saturating_add(output.len().saturating_mul(2))
+            .saturating_add(reason_extra);
+        if let Err(err) = self.reserve_total(needed) {
+            return err;
+        }
+        RpcError::reverted(output)
+    }
+
+    pub(crate) fn revert_message(&self, output: &Bytes) -> RpcResult<String> {
+        if self.is_notification() {
+            return Ok("execution reverted".to_owned());
+        }
+        let min_reason = revert_reason_min_bytes(output);
+        if min_reason > 0 {
+            let needed = self
+                .prefix()
+                .len()
+                .saturating_add(min_reason)
+                .saturating_add(20);
+            self.reserve_total(needed)?;
+        }
+        Ok(revert_message(output))
+    }
+
+    fn prefix(&self) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{},"result":"#, self.id_str())
+    }
+
+    pub(crate) fn reserve_for_result(&self, result_bytes: usize) -> RpcResult<()> {
+        if self.is_notification() {
+            return Ok(());
+        }
+        let needed = self
+            .prefix()
+            .len()
+            .saturating_add(result_bytes)
+            .saturating_add(1);
+        self.reserve_total(needed)
+    }
+
+    pub(crate) fn reserve_for_error(&self, error: &RpcError) -> RpcResult<()> {
+        if self.is_notification() {
+            return Ok(());
+        }
+        let prefix_len = format!(r#"{{"jsonrpc":"2.0","id":{},"error":"#, self.id_str()).len();
+        let error_len = serde_json::to_vec(error).map_err(RpcError::internal)?.len();
+        let needed = prefix_len.saturating_add(error_len).saturating_add(1);
+        self.reserve_total(needed)
+    }
+
+    pub(crate) fn error_fits_reserved(&self, error: &RpcError) -> bool {
+        if self.is_notification() {
+            return true;
+        }
+        let Ok(error_len) = serde_json::to_vec(error).map(|v| v.len()) else {
+            return false;
+        };
+        let prefix_len = format!(r#"{{"jsonrpc":"2.0","id":{},"error":"#, self.id_str()).len();
+        let needed = prefix_len.saturating_add(error_len).saturating_add(1);
+        needed <= self.reserved.load(Ordering::Acquire)
+    }
+
+    fn reserve_total(&self, needed: usize) -> RpcResult<()> {
+        let current = self.reserved.load(Ordering::Acquire);
+        let extra = needed.saturating_sub(current);
+        if extra > 0 {
+            self.budget.take(extra)?;
+            self.reserved.fetch_add(extra, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn result<T: Serialize + ?Sized>(&self, value: &T) -> RpcResult<Payload> {
+        let credit = self.reserved.swap(0, Ordering::AcqRel);
+        match self
+            .budget
+            .encode_with_credit(&self.prefix(), value, "}", credit)
+        {
+            Ok((text, leftover)) => {
+                if leftover > 0 {
+                    self.reserved.fetch_add(leftover, Ordering::AcqRel);
+                }
+                Ok(Payload(text))
+            }
+            Err(err) => {
+                if credit > 0 {
+                    self.reserved.fetch_add(credit, Ordering::AcqRel);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn error(&self, error: &RpcError) -> String {
+        let credit = self.reserved.swap(0, Ordering::AcqRel);
+        let prefix = format!(r#"{{"jsonrpc":"2.0","id":{},"error":"#, self.id_str());
+        match self.budget.encode_with_credit(&prefix, error, "}", credit) {
+            Ok((text, leftover)) => {
+                if leftover > 0 {
+                    self.reserved.fetch_add(leftover, Ordering::AcqRel);
+                }
+                text
+            }
+            Err(fallback_err) => {
+                let text = error_response(self.id_str(), &fallback_err);
+                if let Some(shortfall) = text.len().checked_sub(credit) {
+                    if shortfall > 0 {
+                        let _ = self.budget.take(shortfall);
+                    }
+                } else {
+                    let leftover = credit.saturating_sub(text.len());
+                    if leftover > 0 {
+                        self.reserved.fetch_add(leftover, Ordering::AcqRel);
+                    }
+                }
+                text
+            }
+        }
+    }
+
+    pub(crate) fn discard_payload(&self, len: usize) {
+        let current = self.reserved.load(Ordering::Acquire);
+        let restore = self.fallback.saturating_sub(current).min(len);
+        if restore > 0 {
+            self.reserved.fetch_add(restore, Ordering::AcqRel);
+        }
+        let excess = len.saturating_sub(restore);
+        if excess > 0 {
+            self.budget.give_back(excess);
+        }
+    }
+
+    pub(crate) fn elements(&self) -> RpcResult<Elements> {
+        let credit = self.reserved.swap(0, Ordering::AcqRel);
+        let mut out = self.prefix();
+        out.push('[');
+        let extra = out.len().saturating_sub(credit);
+        if extra > 0 {
+            if let Err(cause) = self.budget.take(extra) {
+                if credit > 0 {
+                    self.reserved.fetch_add(credit, Ordering::AcqRel);
+                }
+                return Err(cause.into());
+            }
+        }
+        Ok(Elements {
+            budget: Arc::clone(&self.budget),
+            reserved: Arc::clone(&self.reserved),
+            credit,
+            out,
+            empty: true,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Elements {
+    budget: Arc<Budget>,
+    reserved: Arc<AtomicUsize>,
+    credit: usize,
+    out: String,
+    empty: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Mark {
+    len: usize,
+    empty: bool,
+}
+
+impl Elements {
+    pub(crate) fn lend_log_budget(&mut self) -> LogBudget {
+        let keep = self.out.len().saturating_add(2);
+        let loan = self.credit.saturating_sub(keep);
+        self.credit = self.credit.saturating_sub(loan);
+        LogBudget::with_credit_loan(&self.budget, loan, Arc::clone(&self.reserved))
+    }
+
+    pub(crate) fn reclaim_log_budget(&mut self, log_budget: &LogBudget) {
+        let loan = log_budget.reclaim_loan();
+        self.credit = self.credit.saturating_add(loan);
+    }
+
+    pub(crate) fn push<T: Serialize + ?Sized>(&mut self, value: &T) -> RpcResult<()> {
+        self.push_with_granted(value, 0)
+    }
+
+    pub(crate) fn push_with_granted<T: Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+        granted: usize,
+    ) -> RpcResult<()> {
+        let separator = if self.empty { "" } else { "," };
+        let unused_credit = self.credit.saturating_sub(self.out.len());
+        let (encoded, _) = self.budget.encode_with_credit_and_granted(
+            separator,
+            value,
+            "",
+            unused_credit,
+            granted,
+        )?;
+        self.out.push_str(&encoded);
+        self.empty = false;
+        Ok(())
+    }
+
+    pub(crate) const fn mark(&self) -> Mark {
+        Mark {
+            len: self.out.len(),
+            empty: self.empty,
+        }
+    }
+
+    pub(crate) fn rollback(&mut self, mark: Mark) {
+        let before = self.out.len().max(self.credit);
+        self.out.truncate(mark.len);
+        self.empty = mark.empty;
+        let after = self.out.len().max(self.credit);
+        let removed = before.saturating_sub(after);
+        if removed > 0 {
+            self.budget.give_back(removed);
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.budget
+            .remaining()
+            .saturating_add(self.credit.saturating_sub(self.out.len()))
+    }
+
+    pub(crate) fn finish(mut self) -> RpcResult<Payload> {
+        let unused_credit = self.credit.saturating_sub(self.out.len());
+        let extra = 2usize.saturating_sub(unused_credit);
+        if extra > 0 {
+            self.budget.take(extra)?;
+        }
+        let mut out = std::mem::take(&mut self.out);
+        out.push_str("]}");
+        let leftover = self.credit.saturating_sub(out.len());
+        self.credit = 0;
+        if leftover > 0 {
+            self.reserved.fetch_add(leftover, Ordering::AcqRel);
+        }
+        Ok(Payload(out))
+    }
+}
+
+impl Drop for Elements {
+    fn drop(&mut self) {
+        let excess = self.out.len().saturating_sub(self.credit);
+        if excess > 0 {
+            self.budget.give_back(excess);
+        }
+        if self.credit > 0 {
+            self.reserved.fetch_add(self.credit, Ordering::AcqRel);
+        }
+    }
+}
+
+impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
+    fn new(reader: Reader, rules: R, extensions: X, mut config: RpcConfig) -> Self {
+        config.max_request_bytes = config.max_request_bytes.max(1024);
+        config.max_response_bytes = config.max_response_bytes.max(1024);
+        let min_per_client_inflight = config
+            .max_response_bytes
+            .saturating_add(config.max_request_bytes.saturating_mul(2));
+        config.max_inflight_bytes = config.max_inflight_bytes.max(min_per_client_inflight);
+        config.max_batch = config.max_batch.max(1);
+        config.max_connections = config.max_connections.max(1);
+        config.max_connections_per_client = config.max_connections_per_client.max(1);
+        config.max_websockets = config.max_websockets.max(1);
+        config.max_websockets_per_client = config.max_websockets_per_client.max(1);
+        config.ws_buffer_bytes = config.ws_buffer_bytes.max(1024);
+        config.max_simulations = config.max_simulations.max(1);
+        config.max_simulation_queue = config.max_simulation_queue.max(1);
+        config.max_simulations_per_client = config.max_simulations_per_client.max(1);
+        config.max_filters = config.max_filters.max(1);
+        config.max_filters_per_client = config.max_filters_per_client.max(1);
+        config.max_subscriptions = config.max_subscriptions.max(1);
+        config.max_trace_blocks = config.max_trace_blocks.max(1);
+        if config.request_timeout.is_zero() {
+            config.request_timeout = Duration::from_secs(1);
+        }
+        if config.idle_timeout.is_zero() {
+            config.idle_timeout = Duration::from_secs(1);
+        }
+        if config.filter_timeout.is_zero() {
+            config.filter_timeout = Duration::from_secs(1);
+        }
+        let reader = reader.with_read_timeout(config.request_timeout);
+        let (block_feed, _) = broadcast::channel(BLOCK_FEED_CAPACITY);
+        Self {
+            reader,
+            rules: Arc::new(rules),
+            extensions: Arc::new(extensions),
+            filters: Filters::new(
+                config.max_filters,
+                config.max_filters_per_client,
+                config.filter_timeout,
+            ),
+            limiter: RateLimiter::new(config.rate_limit_per_sec),
+            in_flight: PerClient::in_flight(config.max_inflight_bytes, min_per_client_inflight),
+            connections: PerClient::new(
+                if config.trust_forwarded_for {
+                    usize::MAX
+                } else {
+                    config.max_connections_per_client
+                },
+                config.max_connections,
+            ),
+            websockets: PerClient::new(config.max_websockets_per_client, config.max_websockets),
+            ws_queued: Arc::new(AtomicUsize::new(0)),
+            notifications: Notifications::default(),
+            tip: Mutex::new(None),
+            health_cache: Mutex::new(None),
+            simulations: SimPool::new(config.max_simulations, config.max_simulation_queue),
+            simulating: ClientSemaphores::new(config.max_simulations_per_client),
+            block_feed,
+            last_broadcast: Mutex::new(None),
+            head_notify: Arc::new(Notify::new()),
+            poller: Mutex::new(None),
+            config,
+        }
+    }
+
+    pub(crate) fn subscribe_blocks(&self) -> broadcast::Receiver<Arc<BlockRecord>> {
+        self.block_feed.subscribe()
+    }
+
+    pub(crate) fn publish_block(&self, block: Arc<BlockRecord>) {
+        let mut last = self.last_broadcast.lock();
+        match *last {
+            Some(prev) if block.number() <= prev => {}
+            Some(prev) if block.number() > prev.saturating_add(1) => {
+                // Gap detected: let the ordered poller backfill missing heights in sequence.
+                drop(last);
+                self.head_notify.notify_one();
+            }
+            _ => {
+                *last = Some(block.number());
+                let _ = self.block_feed.send(block);
+            }
+        }
+    }
+
+    pub(crate) fn serves(&self, method: &str) -> bool {
+        let namespace = method.split_once('_').map_or(method, |(ns, _)| ns);
+        !NAMESPACES.contains(&namespace) || self.config.namespaces.contains(namespace)
+    }
+
+    pub(crate) fn check_filter(&self, filter: &Filter) -> RpcResult<()> {
+        filters::check_size(
+            filter,
+            self.config.max_filter_addresses,
+            self.config.max_filter_topics,
+        )
+    }
+
+    /// Resolves the Store's published head height once.
+    pub(crate) async fn published_head(&self) -> RpcResult<Option<u64>> {
+        Ok(self.reader.cursor().await?)
+    }
+
+    /// Resolves a block tag against a previously fetched `head`.
+    pub(crate) const fn resolve_tag(
+        &self,
+        tag: BlockNumberOrTag,
+        head: Option<u64>,
+    ) -> Option<u64> {
+        match tag {
+            BlockNumberOrTag::Number(number) => Some(number),
+            BlockNumberOrTag::Earliest => match head {
+                Some(_) => Some(0),
+                None => None,
+            },
+            BlockNumberOrTag::Latest
+            | BlockNumberOrTag::Safe
+            | BlockNumberOrTag::Finalized
+            | BlockNumberOrTag::Pending => head,
+        }
+    }
+
+    pub(crate) async fn block_by_id(&self, id: BlockId) -> RpcResult<Option<Arc<BlockRecord>>> {
+        match id {
+            BlockId::Hash(hash) => Ok(self
+                .reader
+                .block_by_hash(hash.block_hash)
+                .await?
+                .map(Arc::new)),
+            BlockId::Number(tag) => {
+                let head = self.published_head().await?;
+                let Some(number) = self.resolve_tag(tag, head) else {
+                    return Ok(None);
+                };
+                if head.is_some_and(|h| number > h) {
+                    return Ok(None);
+                }
+                Ok(self.reader.block_by_number(number).await?.map(Arc::new))
+            }
+        }
+    }
+
+    /// Resolves `id` to its published height and pinned [`HistoricalDatabase`] using only
+    /// lightweight marker/index keys (`CANONICAL` / `BLOCK_HASH`), without downloading the full
+    /// block body.
+    pub(crate) async fn state_at(&self, id: BlockId) -> RpcResult<(u64, HistoricalDatabase)> {
+        let number = match id {
+            BlockId::Hash(hash) => self
+                .reader
+                .block_number_by_hash(hash.block_hash)
+                .await?
+                .ok_or_else(|| RpcError::server(format!("block {} not found", hash.block_hash)))?,
+            BlockId::Number(tag) => {
+                let head = self.published_head().await?;
+                let Some(number) = self.resolve_tag(tag, head) else {
+                    return Err(RpcError::server("block not found"));
+                };
+                if head.is_some_and(|h| number > h) {
+                    return Err(RpcError::server(format!("block {number} not found")));
+                }
+                if self.reader.block_hash(number).await?.is_none() {
+                    return Err(RpcError::server(format!("block {number} not found")));
+                }
+                number
+            }
+        };
+        let state = self.reader.at_verified(number);
+        Ok((number, state))
+    }
+
+    /// Resolves `id` ONCE and returns both its [`BlockRecord`] and a [`HistoricalDatabase`]
+    /// pinned to that exact height.
+    pub(crate) async fn at(
+        &self,
+        id: BlockId,
+    ) -> RpcResult<(Arc<BlockRecord>, HistoricalDatabase)> {
+        let block = match id {
+            BlockId::Hash(hash) => self
+                .reader
+                .block_by_hash(hash.block_hash)
+                .await?
+                .map(Arc::new)
+                .ok_or_else(|| RpcError::server(format!("block {} not found", hash.block_hash)))?,
+            BlockId::Number(tag) => {
+                let head = self.published_head().await?;
+                let Some(number) = self.resolve_tag(tag, head) else {
+                    return Err(RpcError::server("block not found"));
+                };
+                if head.is_some_and(|h| number > h) {
+                    return Err(RpcError::server(format!("block {number} not found")));
+                }
+                self.reader
+                    .block_by_number(number)
+                    .await?
+                    .map(Arc::new)
+                    .ok_or_else(|| RpcError::server(format!("block {number} not found")))?
+            }
+        };
+        let state = self.reader.at_verified(block.number());
+        Ok((block, state))
+    }
+
+    pub(crate) async fn simulate<T, F>(
+        &self,
+        request: &Request,
+        context: SimContext<HistoricalDatabase, R>,
+        f: F,
+    ) -> RpcResult<T>
+    where
+        F: FnOnce(&Request, Runner<R>) -> RpcResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let slot = tokio::time::timeout_at(
+            request.deadline.into(),
+            self.simulating.acquire(request.client),
+        )
+        .await
+        .map_err(|_| RpcError::timed_out())??;
+        let cancel = Cancel::new(request.deadline);
+        let abandoned = cancel.on_drop();
+        let (request, handle) = (request.clone(), Handle::current());
+        let (done, result) = tokio::sync::oneshot::channel();
+        self.simulations.submit(Box::new(move || {
+            let _slot = slot;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _ = done.send(f(&request, Runner::new(context, handle, cancel)));
+        }))?;
+        let result = result
+            .await
+            .map_err(|_| RpcError::internal("a simulation ended without a result"))?;
+        abandoned.disarm();
+        result
+    }
+}
