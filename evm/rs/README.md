@@ -1,0 +1,475 @@
+# exoware-evm
+
+`exoware-evm` stores finalized EVM blocks, receipts, logs, and versioned account
+and storage state in Exoware Store, and serves standard Ethereum JSON-RPC over
+HTTP and WebSocket. A chain can stage EVM rows alongside its existing Exoware
+writes (such as SQL tables or QMDB ranges) and scale read-only RPC replicas
+horizontally without adding consensus peers. For supported methods, Foundry,
+viem, ethers, and alloy clients only need to point at the endpoint.
+
+```text
+exoware-evm
+├── Writer      Stage deterministic EVM rows into a caller-owned StoreWriteBatch
+├── Reader      Query blocks, txs, receipts, logs, and versioned state at a block
+├── Execution   Run calls, estimate gas, build access lists, and replay traces
+└── Server      Serve Ethereum JSON-RPC over HTTP and WebSocket (+ evm-rpc CLI)
+```
+
+## Getting started
+
+Add `exoware-evm` and `exoware-sdk` to your crate:
+
+```sh
+cargo add exoware-evm exoware-sdk
+```
+
+To try a live Ethereum JSON-RPC server immediately against an in-process
+[simulator](../../examples/simulator/README.md):
+
+```sh
+cargo run -p exoware-evm --example local_rpc -- --port 8545
+```
+
+Then query it with Foundry `cast` (or any Ethereum JSON-RPC client):
+
+```sh
+cast chain-id --rpc-url http://127.0.0.1:8545
+cast block-number --rpc-url http://127.0.0.1:8545
+cast call 0x1000000000000000000000000000000000000001 0x02 --rpc-url http://127.0.0.1:8545
+cast rpc debug_traceBlockByNumber 0x1 '{"tracer":"callTracer"}' --rpc-url http://127.0.0.1:8545
+cast rpc trace_block 0x1 --rpc-url http://127.0.0.1:8545
+```
+
+## Architecture
+
+### Writer
+
+`Writer` follows a composable batching pattern: it encodes deterministic EVM
+rows into a caller-owned `exoware_sdk::StoreWriteBatch` and never commits on its
+own. The application owns batching, retries, commit ordering, and any co-staged
+application rows (such as SQL metadata or QMDB proofs under disjoint
+`StoreKeyPrefix` namespaces).
+
+```rust,no_run
+use exoware_evm::{BlockRecord, ChainIdentity, GenesisAccount, Writer};
+use exoware_sdk::{StoreClient, StoreKeyPrefix, StoreWriteBatch};
+use std::{collections::BTreeMap, num::NonZeroUsize};
+
+async fn publish_blocks(
+    client: &StoreClient,
+    chain: ChainIdentity,
+    alloc: &BTreeMap<alloy_primitives::Address, GenesisAccount>,
+    genesis_block: &BlockRecord,
+    block: &BlockRecord,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let evm_space = client.prefixed(StoreKeyPrefix::new(b"evm/".to_vec())?);
+    let writer = Writer::new(evm_space, chain);
+
+    // 1. Genesis allocation, chain identity marker, and block 0.
+    let mut genesis_batch = StoreWriteBatch::new();
+    writer.stage_genesis(alloc, &mut genesis_batch)?;
+    writer.stage_block_atomic(genesis_block, &mut genesis_batch)?;
+    genesis_batch.commit(client).await?;
+
+    // 2. For large blocks spanning multiple Store writes, stage data and split into chunks...
+    let mut data_batch = StoreWriteBatch::new();
+    writer.stage_block(block, &mut data_batch)?;
+    let max_entries = NonZeroUsize::new(10_000).unwrap();
+    let max_bytes = NonZeroUsize::new(16 * 1024 * 1024).unwrap();
+    for chunk in data_batch.split(max_entries, max_bytes)? {
+        chunk.commit(client).await?;
+    }
+
+    // ...and advance the canonical publication marker only after all data
+    // through this height has committed.
+    let mut pub_batch = StoreWriteBatch::new();
+    writer.stage_canonical(block.number(), block.hash, &mut pub_batch)?;
+    pub_batch.commit(client).await?;
+
+    // When a block fits in one atomic Store write, stage both together:
+    // writer.stage_block_atomic(block, &mut batch)?;
+    Ok(())
+}
+```
+
+Every key is deterministic from `(height, tx_index, log_index, address, slot)`.
+If a split write is interrupted before `stage_canonical` commits, readers still
+only see the previous complete block; retrying the **same** (byte-identical)
+finalized block overwrites the exact same keys and produces zero duplicate logs
+or rows. (Note: if a producer discards an unpublished block and replaces it with
+a *different* block at the same height, it must use a fresh Store prefix so no
+orphaned state or index keys from the discarded block remain.)
+
+Every published height `0..=H` must have a `CANONICAL(height)` marker; use
+`Writer::stage_canonical_range` when publishing several staged heights in one
+atomic commit. `Writer::stage_block` validates standard mined EIP-2718
+transaction envelopes (rejecting pooled EIP-4844 sidecar encodings and
+non-standard transaction types) and verifies `CodeDiff.hash == keccak256(code)`
+before mutating the caller's batch. Header and receipt `logs_bloom` fields may
+either be accurately populated or left all-zero (`Bloom::ZERO`, which bypasses
+bloom pre-filtering); non-zero blooms must cover every emitted log.
+
+### Store keyspace
+
+All keys live under the caller's `StoreKeyPrefix` and begin with a single-byte
+family tag (`0x00`..`0x0b`):
+
+| Tag | Family | Key layout (big-endian integers) | Value |
+| --- | --- | --- | --- |
+| `0x00` | `META` | `0x00 \|\| "chain"` | `chain_id (8) \|\| genesis_hash (32)` |
+| `0x01` | `CANONICAL` | `0x01 \|\| height (8)` | `block_hash (32)` (publication marker) |
+| `0x02` | `BLOCK` | `0x02 \|\| height (8) \|\| part (2)` | RLP-encoded `BlockRecord` slice (≤ 8 MiB per part) |
+| `0x03` | `BLOCK_HASH` | `0x03 \|\| block_hash (32)` | `height (8)` |
+| `0x04` | `TX` | `0x04 \|\| tx_hash (32)` | `height (8) \|\| tx_index (4)` |
+| `0x05` | `LOG` | `0x05 \|\| height (8) \|\| log_index (4)` | Packed binary log record |
+| `0x06` | `LOG_ADDRESS` | `0x06 \|\| address (20) \|\| height (8) \|\| log_index (4)` | Empty (points to `LOG` row) |
+| `0x07` | `LOG_TOPIC` | `0x07 \|\| pos (1) \|\| topic (32) \|\| height (8) \|\| log_index (4)` | Empty (points to `LOG` row) |
+| `0x08` | `ACCOUNT` | `0x08 \|\| address (20) \|\| height (8)` | Packed account state, or empty deletion tombstone |
+| `0x09` | `STORAGE` | `0x09 \|\| address (20) \|\| slot (32) \|\| height (8)` | Minimal big-endian value (empty = zero) |
+| `0x0a` | `CODE` | `0x0a \|\| code_hash (32)` | Raw contract bytecode |
+| `0x0b` | `ACCOUNT_CLEAR` | `0x0b \|\| address (20) \|\| height (8)` | Empty (storage reset watermark written on account deletion) |
+
+### Reader and `latest` consistency
+
+`Reader` enforces two invariants on every read path:
+
+1. **Chain identity verification**: Every uncached Store read checks `META/chain`
+   against the configured `ChainIdentity`, rejecting cross-chain misconfigurations
+   with `ReadError::ChainMismatch`.
+2. **Publication gating**: Blocks, hash lookups (`BLOCK_HASH`), transaction
+   lookups (`TX`), log queries (`LOG*`), and historical state (`ACCOUNT`,
+   `STORAGE`, `ACCOUNT_CLEAR`) only expose heights at or below the latest
+   `CANONICAL` marker. Data staged by an in-progress split write is invisible
+   until its `CANONICAL` row commits. Account deletions write an `ACCOUNT_CLEAR`
+   watermark so recreating an address in a later block never resurrects prior
+   storage slots even without per-slot zero diffs.
+
+State queries resolve `latest` **once per request** via `Reader::at_latest()` or
+`Reader::at(height)`, returning a `HistoricalDatabase` implementing
+`evm2::evm::r#async::AsyncDatabase`. Even if newer blocks commit mid-request,
+every account, storage, code, and `BLOCKHASH` read in that call remains pinned
+to the resolved block height.
+
+Log queries use a multi-index planner that probes `LOG_ADDRESS`, `LOG_TOPIC`,
+and `LOG` ranges, chooses the narrowest index or intersects selective indexes,
+filters zero-copy on raw Store frames, and streams results under strict memory
+and result caps.
+
+```rust,no_run
+use alloy_primitives::Address;
+use alloy_rpc_types_eth::{Filter, TransactionRequest};
+use exoware_evm::{Executor, ForkSchedule, Reader, StandardEvmRules};
+
+async fn direct_rust_queries(
+    reader: Reader,
+    chain_id: u64,
+    contract: Address,
+    tx_request: TransactionRequest,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Multi-index log queries directly against Exoware Store:
+    let logs = reader
+        .get_logs(&Filter::new().address(contract), 0, 1_000)
+        .await?;
+
+    // 2. Pinned historical state snapshot (implements evm2 AsyncDatabase):
+    let state = reader.at_latest().await?;
+    let _account = state.account(contract).await?;
+
+    // 3. Direct in-process simulation & tracing without HTTP overhead:
+    let executor = Executor::new(reader, StandardEvmRules::new(chain_id, ForkSchedule::osaka()));
+    let _outcome = executor.call(tx_request, state.block(), None, None).await?;
+    let _ = logs;
+    Ok(())
+}
+```
+
+### Execution and custom chain rules
+
+`Executor` and `RpcServer` execute calls (`eth_call`, `eth_estimateGas`,
+`eth_createAccessList`) and replay blocks for tracing on a bounded, panic-safe
+simulation thread pool (`SimPool`) with warm thread-local `evm2` instances and
+cooperative request cancellation.
+
+To trace transaction `i` in block `N`, the engine opens `HistoricalDatabase` at
+block `N - 1`, applies block `N`'s system calls (e.g. EIP-4788 beacon roots and
+EIP-2935 block hashes), replays transactions `0..i`, and traces transaction `i`.
+
+Chains customize execution by implementing `ExecutionRules`:
+
+- `Types` — custom `evm2::EvmTypes` (defaults to `BaseEvmTypes` in `StandardEvmRules`)
+- `spec_at(number, timestamp)` — fork schedule (`ForkSchedule` supports block and timestamp activations through Osaka)
+- `block_env(header)` — block environment construction (e.g. custom `prevrandao`)
+- `next_base_fee(parent)` — next-block base fee rule (standard EIP-1559 by default)
+- `system_calls(header, spec)` — pre-block system transactions (EIP-4788 / EIP-2935 by default)
+- `build_evm` / `configure_evm` — custom transaction handlers, fee/sponsorship `TxHandlerHooks`, and precompiles
+
+### Server and pluggable extensions
+
+`RpcServer` serves Ethereum JSON-RPC over HTTP (single and batch requests) and
+WebSocket (requests + `newHeads`, `logs`, and `syncing` subscriptions fed by a
+Store head poller).
+
+By default, `RpcServer::new(reader, rules, config)` uses `ReadOnlyExtensions`:
+it requires only a Store connection, chain identity, and execution rules, and
+returns `-32601` for write/mempool/proof methods. Applications that want to add
+transaction submission, pending state, txpool views, or chain-specific proofs
+implement `RpcExtensions` and pass it to `RpcServer::with_extensions(...)`:
+
+- `submit_raw_transaction` / `supports_submit` (`eth_sendRawTransaction`, `eth_sendRawTransactionSync`)
+- `pending_nonce`, `pending_transaction`, `subscribe_pending` (`eth_newPendingTransactionFilter`, `eth_subscribe("newPendingTransactions")`)
+- `pool_status`, `pool_content`, `pool_content_from` (`txpool_status`, `txpool_content`, `txpool_contentFrom`, `txpool_inspect`)
+- `supports_proof` / `get_proof` (`eth_getProof` — advertised only when implemented; returns `-32601` by default)
+- `sync_status`, `peer_count`, `coinbase`
+
+### Integrating with a Commonware node
+
+Because `Writer` never commits on its own and every subsystem uses a disjoint
+`StoreKeyPrefix`, a Commonware node (for example running Simplex consensus with
+`exoware-simplex` and/or `exoware-qmdb`) can stage EVM history alongside
+consensus certificates and state proofs in the same `StoreWriteBatch`, while
+either embedding `RpcServer` in-process or scaling read-only `evm-rpc` replicas:
+
+```rust,no_run
+use exoware_evm::{
+    BlockRecord, ChainIdentity, ForkSchedule, Reader, RpcConfig, RpcExtensions, RpcServer,
+    StandardEvmRules, Writer, PUBLIC_NAMESPACES,
+};
+use exoware_sdk::{StoreClient, StoreKeyPrefix, StoreWriteBatch};
+use std::{net::SocketAddr, sync::Arc};
+
+async fn setup_embedded_node<X: RpcExtensions>(
+    store_url: &str,
+    chain: ChainIdentity,
+    extensions: X,
+) -> Result<(Writer, Reader, RpcServer<StandardEvmRules, X>), Box<dyn std::error::Error>> {
+    let client = StoreClient::new(store_url);
+    let evm_space = client.prefixed(StoreKeyPrefix::new(b"evm/".to_vec())?);
+
+    let writer = Writer::new(evm_space.clone(), chain);
+    let reader = Reader::from_store(evm_space, chain);
+
+    let rules = StandardEvmRules::new(chain.chain_id, ForkSchedule::osaka());
+    let config = RpcConfig {
+        namespaces: PUBLIC_NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
+        ..RpcConfig::default()
+    };
+    let rpc = RpcServer::with_extensions(reader.clone(), rules, extensions, config);
+
+    // Serve directly (HTTP POST /, WS GET /, GET /health) — or mount `rpc.router()`
+    // inside an existing Axum server with TLS/auth middleware.
+    let addr: SocketAddr = "0.0.0.0:8545".parse()?;
+    tokio::spawn(rpc.clone().serve(addr));
+    Ok((writer, reader, rpc))
+}
+
+async fn commit_finalized_block<X: RpcExtensions>(
+    client: &StoreClient,
+    writer: &Writer,
+    reader: &Reader,
+    rpc: &RpcServer<StandardEvmRules, X>,
+    record: BlockRecord,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut batch = StoreWriteBatch::new();
+    // Stage EVM rows alongside Simplex / QMDB / application rows in `batch`:
+    writer.stage_block_atomic(&record, &mut batch)?;
+    let seq = batch.commit(client).await?;
+    reader.advance_min_sequence(seq);
+    // Optional zero-latency push for embedded WS subscribers (standalone replicas poll CANONICAL):
+    rpc.notify_block(Arc::new(record));
+    Ok(())
+}
+```
+
+### Standalone `evm-rpc` binary
+
+Run a read-only RPC replica directly against any Exoware Store (exposes `eth,net,web3`
+by default; add `--namespaces eth,net,web3,debug,trace` to enable tracing):
+
+```sh
+cargo run -p exoware-evm --bin evm-rpc -- \
+  --store-url http://127.0.0.1:8080 \
+  --chain-id 1 \
+  --genesis-hash 0x... \
+  --host 127.0.0.1 \
+  --port 8545
+```
+
+Optional flags include `--prefix` (for shared Stores), `--spec` (`osaka`, `prague`,
+`cancun`, etc. — note that `evm-rpc` uses a single fixed spec; chains with
+historical hardfork transitions should wire a `ForkSchedule` in Rust),
+`--namespaces`, `--trust-forwarded-for`, `--cors-origin`,
+`--rate-limit-per-sec`, `--max-log-blocks`, `--max-log-results`,
+`--max-trace-blocks`, `--gas-cap`, and `--head-poll-ms` (every flag also supports
+an `EVM_RPC_*` environment variable; run `evm-rpc --help` for the full list).
+On startup, `evm-rpc` verifies the Store's `META/chain` marker before binding.
+
+## Ethereum JSON-RPC compatibility matrix
+
+Checked against the [Infura](https://docs.infura.io/get-started/pricing/credit-cost/#ethereum)
+and [Alchemy](https://www.alchemy.com/docs/ethereum/ethereum-api-overview)
+Ethereum JSON-RPC method lists.
+
+### Supported methods
+
+#### `eth` — Chain, blocks, transactions, receipts, state, and fees
+
+| Method | Status | Notes |
+| --- | --- | --- |
+| `eth_chainId` | Supported | |
+| `eth_blockNumber` | Supported | Latest published `CANONICAL` height |
+| `eth_syncing` | Supported | `false` by default; customizable via `RpcExtensions::sync_status` |
+| `eth_protocolVersion` | Supported | Returns `0x45` (69) |
+| `eth_gasPrice` | Supported | Next base fee + suggested priority fee |
+| `eth_maxPriorityFeePerGas` | Supported | 60th-percentile tip over last 20 blocks (floored by `min_priority_fee`) |
+| `eth_feeHistory` | Supported | Up to 1,024 blocks and 100 reward percentiles |
+| `eth_blobBaseFee` | Supported | Computed from the latest block header via `ExecutionRules::blob_base_fee` (`0x0` when pre-Cancun) |
+| `eth_coinbase` | Supported | Beneficiary of the latest published block |
+| `eth_accounts` | Supported | Returns `[]` (no managed keys) |
+| `eth_mining` | Supported | Returns `false` |
+| `eth_hashrate` | Supported | Returns `0x0` |
+| `eth_getBalance` | Supported | Accepts block number, tag, or EIP-1898 block hash |
+| `eth_getTransactionCount` | Supported | Uses `RpcExtensions::pending_nonce` for `"pending"` when plugged in |
+| `eth_getCode` | Supported | |
+| `eth_getStorageAt` | Supported | |
+| `eth_getBlockByNumber` | Supported | Full transactions or hashes |
+| `eth_getBlockByHash` | Supported | Publication-gated |
+| `eth_getHeaderByNumber` | Supported | |
+| `eth_getHeaderByHash` | Supported | Publication-gated |
+| `eth_getBlockReceipts` | Supported | Accepts block number, tag, or EIP-1898 block hash |
+| `eth_getBlockTransactionCountByNumber` | Supported | |
+| `eth_getBlockTransactionCountByHash` | Supported | |
+| `eth_getTransactionByHash` | Supported | Published blocks + `RpcExtensions::pending_transaction` fallback |
+| `eth_getRawTransactionByHash` | Supported | |
+| `eth_getTransactionByBlockHashAndIndex` | Supported | |
+| `eth_getTransactionByBlockNumberAndIndex` | Supported | |
+| `eth_getTransactionReceipt` | Supported | |
+| `eth_getUncleCountByBlockNumber` | Supported | Returns `0x0` for published blocks, `null` otherwise |
+| `eth_getUncleCountByBlockHash` | Supported | Returns `0x0` for published blocks, `null` otherwise |
+| `eth_getUncleByBlockNumberAndIndex` | Supported | Returns `null` |
+| `eth_getUncleByBlockHashAndIndex` | Supported | Returns `null` |
+
+#### `eth` — Execution, logs, filters, and subscriptions
+
+| Method | Status | Notes |
+| --- | --- | --- |
+| `eth_call` | Supported | Supports `StateOverride` and `BlockOverrides`; returns code `3` with decoded revert reason + raw bytes |
+| `eth_estimateGas` | Supported | Supports `StateOverride` and `BlockOverrides` |
+| `eth_createAccessList` | Supported | Supports `StateOverride` |
+| `eth_getLogs` | Supported | Multi-index planner (`LOG`, `LOG_ADDRESS`, `LOG_TOPIC`), `blockHash` or range |
+| `eth_newFilter` | Supported | Polled log filter with idle timeout |
+| `eth_newBlockFilter` | Supported | Polled new-block hash filter |
+| `eth_uninstallFilter` | Supported | |
+| `eth_getFilterChanges` | Supported | |
+| `eth_getFilterLogs` | Supported | |
+| `eth_subscribe` | Supported (WS) | `newHeads`, `logs` (with address/topic filter), `syncing`; `newPendingTransactions` when plugged in |
+| `eth_unsubscribe` | Supported (WS) | |
+
+#### `debug` and `trace` — Raw encodings, Geth tracers, and Parity traces
+
+| Method | Status | Notes |
+| --- | --- | --- |
+| `debug_getRawHeader` | Supported | RLP-encoded block header |
+| `debug_getRawBlock` | Supported | RLP-encoded block |
+| `debug_getRawReceipts` | Supported | RLP-encoded receipts |
+| `debug_getRawTransaction` | Supported | EIP-2718 raw transaction bytes |
+| `debug_traceTransaction` | Supported | Replays block from parent state + system calls + preceding txs |
+| `debug_traceCall` | Supported | Supports `StateOverride` and `BlockOverrides` |
+| `debug_traceBlockByNumber` | Supported | |
+| `debug_traceBlockByHash` | Supported | |
+| `trace_block` | Supported | Parity localized traces for every transaction in the block |
+| `trace_transaction` | Supported | Parity localized traces for one transaction |
+| `trace_filter` | Supported | Filters by block range, `fromAddress`, `toAddress`, with `after` and `count` pagination |
+
+#### `web3` and `net`
+
+| Method | Status | Notes |
+| --- | --- | --- |
+| `web3_clientVersion` | Supported | Configurable via `RpcConfig::client_version` |
+| `web3_sha3` | Supported | Keccak-256 of hex-encoded bytes |
+| `net_version` | Supported | Decimal chain ID |
+| `net_listening` | Supported | Returns `true` |
+| `net_peerCount` | Supported | `0x0` by default; customizable via `RpcExtensions::peer_count` |
+
+#### Extension-provided methods (return `-32601` in read-only mode)
+
+| Method | Extension hook |
+| --- | --- |
+| `eth_sendRawTransaction` | `RpcExtensions::submit_raw_transaction` |
+| `eth_sendRawTransactionSync` (EIP-7966) | `RpcExtensions::submit_raw_transaction` (waits for receipt up to `send_sync_max_timeout`) |
+| `eth_getProof` | `RpcExtensions::supports_proof` / `get_proof` |
+| `eth_newPendingTransactionFilter` | `RpcExtensions::subscribe_pending` |
+| `eth_subscribe` (`newPendingTransactions`) | `RpcExtensions::subscribe_pending` |
+| `txpool_status` | `RpcExtensions::pool_status` |
+| `txpool_content` | `RpcExtensions::pool_content` |
+| `txpool_contentFrom` | `RpcExtensions::pool_content_from` |
+| `txpool_inspect` | `RpcExtensions::pool_content` |
+
+#### Unsupported methods (always return `-32601`)
+
+- `eth_simulateV1` (use `eth_call` with state/block overrides)
+- Key-management and signing methods (`eth_sendTransaction`, `eth_sign`, `eth_signTransaction`, `eth_signTypedData*`, `personal_*`)
+- Legacy PoW/mining/filter methods (`eth_getWork`, `eth_submitWork`, `eth_submitHashrate`, `eth_compile*`, `shh_*`)
+- `trace_call`, `trace_callMany`, `trace_rawTransaction`, `trace_replayTransaction`, `trace_replayBlockTransactions`, `trace_get`
+- Any method in a namespace omitted from `RpcConfig::namespaces`
+
+### Tracers and options
+
+Geth tracing (`debug_trace*`) is powered by `evm2-inspectors::DebugInspector`:
+
+- **Built-in tracers**:
+  - Default struct/opcode logger (`GethDefaultTracingOptions`: `enableMemory`, `disableStack`, `disableStorage`, `enableReturnData`, `limit`)
+  - `callTracer` (`onlyTopCall`, `withLog`)
+  - `prestateTracer` (`diffMode`, `disableCode`, `disableStorage`)
+  - `4byteTracer`
+  - `flatCallTracer` (`convertParityErrors`, `includePrecompiles`)
+  - `noopTracer`
+  - `muxTracer` (combining multiple built-in tracers)
+- **Not supported**: custom JavaScript tracers (rejected with `-32602`).
+- **Call trace options**: `stateOverrides` and `blockOverrides` on `debug_traceCall`.
+- **Parity tracing** (`trace_block`, `trace_transaction`, `trace_filter`): powered by `evm2-inspectors::TracingInspector` in default Parity mode (`call`, `create`, `suicide` traces with `traceAddress` and `subtraces`).
+
+## JSON-RPC error codes
+
+| Code | Meaning |
+| --- | --- |
+| `-32700` | Parse error (invalid JSON) |
+| `-32600` | Invalid JSON-RPC 2.0 request (missing/invalid `jsonrpc`, `method`, or empty batch) |
+| `-32601` | Method not found, disabled namespace, or unsupported extension method |
+| `-32602` | Invalid method parameters or unsupported tracer |
+| `-32603` | Internal error (Store/transport error, malformed record, chain mismatch) |
+| `-32000` | Server error (block/state not found, request timeout, invalid transaction) |
+| `-32005` | Limit exceeded (rate limit, response/in-flight byte cap, log/trace range or result cap, filter/subscription cap, busy simulation pool) |
+| `3` | Execution reverted (`message` includes decoded `Error(string)` / `Panic(uint256)` when present; `data` holds raw `0x`-prefixed revert bytes) |
+| `4` | `eth_sendRawTransactionSync` timed out waiting for receipt (EIP-7966) |
+
+## Default operational limits
+
+All limits are configurable through `RpcConfig`:
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `max_request_bytes` | `5 MiB` | Maximum HTTP or WebSocket request body |
+| `max_response_bytes` | `25 MiB` | Maximum serialized JSON-RPC response (shared across a batch) |
+| `max_inflight_bytes` | `512 MiB` | Global in-flight request/response memory cap (per-client share: `max(1/32, max_response_bytes + 2 × max_request_bytes)`, 35 MiB default) |
+| `max_batch` | `100` | Maximum calls per JSON-RPC batch |
+| `rate_limit_per_sec` | `500` | Per-client weighted cost units/sec (`0` disables) |
+| `request_timeout` | `30s` | Per-request execution and Store read deadline |
+| `gas_cap` | `50,000,000` | Gas cap for `eth_call` and `eth_estimateGas` (further bounded by EIP-7825) |
+| `max_log_blocks` | `10,000` | Maximum block span for `eth_getLogs` (`0` = unlimited) |
+| `max_log_results` | `10,000` | Maximum logs returned by one `eth_getLogs` call |
+| `max_filter_addresses` | `256` | Maximum addresses per log filter |
+| `max_filter_topics` | `32` | Maximum alternatives per topic slot |
+| `max_trace_blocks` | `100` | Maximum blocks spanned by one `trace_filter` call |
+| `filter_timeout` | `300s` | Idle expiration for installed filters |
+| `max_filters` / `max_filters_per_client` | `10,000` / `100` | Installed filter caps |
+| `max_subscriptions` | `128` | Concurrent subscriptions per WebSocket |
+| `max_connections` / `max_connections_per_client` | `4,096` / `128` | Concurrent TCP connections |
+| `max_websockets` / `max_websockets_per_client` | `2,048` / `32` | Concurrent WebSocket connections |
+| `ws_buffer_bytes` | `1 MiB` | Queued notification/reply byte cap per WebSocket |
+| `max_simulations` | `(cores / 2).clamp(2, 32)` | Concurrent simulation worker threads (`max_simulation_queue` equals `max_simulations`) |
+| `head_poll_interval` | `250ms` | Store `CANONICAL` polling cadence for WebSocket subscriptions |
+
+## Status
+
+`exoware-evm` is **ALPHA** software and is not yet recommended for production use.
+Developers should expect breaking changes and occasional instability.
