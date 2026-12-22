@@ -1,7 +1,10 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{Buf, Decode, EncodeSize, Error, Read, Write};
-use commonware_consensus::{simplex::types, Block};
-use commonware_cryptography::{certificate, Digest};
+use commonware_consensus::{simplex::types, types::Epoch, Block};
+use commonware_cryptography::{
+    certificate::{ScopeCfg, Verifier},
+    Digest,
+};
 
 const HEADER_LENGTH_BYTES: usize = 4;
 
@@ -98,7 +101,7 @@ where
 
 /// A Simplex notarization plus the header bytes for its payload digest.
 #[derive(Clone, Debug)]
-pub struct Notarized<B, S: certificate::Scheme, D: Digest> {
+pub struct Notarized<B, S: Verifier, D: Digest> {
     pub notarization: types::Notarization<S, D>,
     pub header: B,
 }
@@ -106,7 +109,7 @@ pub struct Notarized<B, S: certificate::Scheme, D: Digest> {
 impl<B, S, D> PartialEq for Notarized<B, S, D>
 where
     B: PartialEq,
-    S: certificate::Scheme,
+    S: Verifier,
     D: Digest,
 {
     fn eq(&self, other: &Self) -> bool {
@@ -117,7 +120,7 @@ where
 impl<B, S, D> Eq for Notarized<B, S, D>
 where
     B: Eq,
-    S: certificate::Scheme,
+    S: Verifier,
     D: Digest,
 {
 }
@@ -125,7 +128,7 @@ where
 impl<B, S, D> Notarized<B, S, D>
 where
     B: Block<Digest = D>,
-    S: certificate::Scheme,
+    S: Verifier,
     D: Digest,
 {
     pub fn new(notarization: types::Notarization<S, D>, header: B) -> Result<Self, Error> {
@@ -145,7 +148,7 @@ where
 impl<B, S, D> Write for Notarized<B, S, D>
 where
     B: Block<Digest = D>,
-    S: certificate::Scheme,
+    S: Verifier,
     D: Digest,
 {
     fn write(&self, buf: &mut impl BufMut) {
@@ -157,7 +160,7 @@ where
 impl<B, S, D> Read for Notarized<B, S, D>
 where
     B: Block<Digest = D> + Read,
-    S: certificate::Scheme,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     D: Digest,
 {
     type Cfg = (<S::Certificate as Read>::Cfg, <B as Read>::Cfg);
@@ -171,7 +174,7 @@ where
 impl<B, S, D> EncodeSize for Notarized<B, S, D>
 where
     B: Block<Digest = D>,
-    S: certificate::Scheme,
+    S: Verifier,
     D: Digest,
 {
     fn encode_size(&self) -> usize {
@@ -181,7 +184,7 @@ where
 
 /// A Simplex finalization plus the header bytes for its payload digest.
 #[derive(Clone, Debug)]
-pub struct Finalized<B, S: certificate::Scheme, D: Digest> {
+pub struct Finalized<B, S: Verifier, D: Digest> {
     pub finalization: types::Finalization<S, D>,
     pub header: B,
 }
@@ -189,7 +192,7 @@ pub struct Finalized<B, S: certificate::Scheme, D: Digest> {
 impl<B, S, D> PartialEq for Finalized<B, S, D>
 where
     B: PartialEq,
-    S: certificate::Scheme,
+    S: Verifier,
     D: Digest,
 {
     fn eq(&self, other: &Self) -> bool {
@@ -200,7 +203,7 @@ where
 impl<B, S, D> Eq for Finalized<B, S, D>
 where
     B: Eq,
-    S: certificate::Scheme,
+    S: Verifier,
     D: Digest,
 {
 }
@@ -208,7 +211,7 @@ where
 impl<B, S, D> Finalized<B, S, D>
 where
     B: Block<Digest = D>,
-    S: certificate::Scheme,
+    S: Verifier,
     D: Digest,
 {
     pub fn new(finalization: types::Finalization<S, D>, header: B) -> Result<Self, Error> {
@@ -228,7 +231,7 @@ where
 impl<B, S, D> Write for Finalized<B, S, D>
 where
     B: Block<Digest = D>,
-    S: certificate::Scheme,
+    S: Verifier,
     D: Digest,
 {
     fn write(&self, buf: &mut impl BufMut) {
@@ -240,7 +243,7 @@ where
 impl<B, S, D> Read for Finalized<B, S, D>
 where
     B: Block<Digest = D> + Read,
-    S: certificate::Scheme,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     D: Digest,
 {
     type Cfg = (<S::Certificate as Read>::Cfg, <B as Read>::Cfg);
@@ -254,7 +257,7 @@ where
 impl<B, S, D> EncodeSize for Finalized<B, S, D>
 where
     B: Block<Digest = D>,
-    S: certificate::Scheme,
+    S: Verifier,
     D: Digest,
 {
     fn encode_size(&self) -> usize {

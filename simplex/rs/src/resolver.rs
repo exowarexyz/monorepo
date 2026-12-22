@@ -64,7 +64,7 @@ where
         },
         handler,
         mailbox_size,
-        RETRY_DELAY,
+        commonware_utils::NZDuration!(RETRY_DELAY),
     );
     (receiver, resolver)
 }
