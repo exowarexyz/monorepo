@@ -37,6 +37,13 @@ pub(crate) struct RegisteredMethod<R: ExecutionRules, X: RpcExtensions> {
 /// Gives handlers access to the server-configured [`Reader`] (including read timeouts and log
 /// limits), concrete chain [`ExecutionRules`], [`RpcExtensions`], consistent block/state
 /// resolution, and the server's shared simulation pool.
+///
+/// A request has one head. The first method here that reads the chain fixes it, and the others
+/// answer at it, as does the built-in method that [`Override::Continue`] or [`Override::Rewrite`]
+/// delegates to. A block published meanwhile is not visible. Only [`Self::reader`] is outside of
+/// this, and `eth_sendRawTransactionSync`, which waits for a later block. Each call of a batch has a
+/// head of its own. A context that is kept after its request keeps that head in memory, and the head
+/// task of the server running.
 pub struct MethodContext<R: ExecutionRules, X: RpcExtensions> {
     inner: Arc<Inner<R, X>>,
     request: Request,
@@ -66,6 +73,10 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
     }
 
     /// Server-configured [`Reader`] (carrying the server's read timeout and log limits).
+    ///
+    /// Each of its calls finds a head of its own, which may be newer than that of the request. To
+    /// read more at the block of the request, use [`Self::state_at`], or pass the reader a number
+    /// from [`Self::head`].
     pub fn reader(&self) -> &Reader {
         &self.inner.reader
     }
@@ -90,21 +101,29 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
         self.request.deadline
     }
 
-    /// Header of the latest published block, or `-32000` if no blocks have been published yet.
+    /// Header of the request's head, the latest published block, or `-32000` if no blocks have been
+    /// published yet.
     pub async fn head(&self) -> RpcResult<HeaderRecord> {
-        let head = self.inner.head_header().await?;
-        head.ok_or_else(eth::no_blocks)
+        let snapshot = self.inner.snapshot(&self.request).await?;
+        let snapshot = snapshot.ok_or_else(eth::no_blocks)?;
+        Ok(snapshot.head_header().await?)
     }
 
     /// Resolves `id` (number, tag, or hash) to its published [`BlockRecord`], if present.
     pub async fn block(&self, id: impl Into<BlockId>) -> RpcResult<Option<Arc<BlockRecord>>> {
-        self.inner.block_by_id(id.into()).await
+        let Some(snapshot) = self.inner.snapshot(&self.request).await? else {
+            return Ok(None);
+        };
+        let Some(at) = self.inner.locate(&snapshot, id.into()).await? else {
+            return Ok(None);
+        };
+        Ok(snapshot.block(at).await?.map(Arc::new))
     }
 
     /// Resolves `id` to `(height, HistoricalDatabase)` using lightweight marker/index lookups
     /// without downloading the full block body.
     pub async fn state_at(&self, id: impl Into<BlockId>) -> RpcResult<(u64, HistoricalDatabase)> {
-        self.inner.state_at(id.into()).await
+        self.inner.state_at(&self.request, id.into()).await
     }
 
     /// Executes a simulated `eth_call` on the server's shared simulation pool, respecting
@@ -116,7 +135,13 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
         state: Option<StateOverride>,
         overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Outcome> {
-        let context = eth::call_context(&self.inner, block.into(), overrides.as_deref()).await?;
+        let context = eth::call_context(
+            &self.inner,
+            &self.request,
+            block.into(),
+            overrides.as_deref(),
+        )
+        .await?;
         let gas_cap = self
             .inner
             .config
@@ -149,7 +174,13 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
         F: FnOnce(&mut Runner<R>) -> RpcResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        let context = eth::call_context(&self.inner, block.into(), overrides.as_deref()).await?;
+        let context = eth::call_context(
+            &self.inner,
+            &self.request,
+            block.into(),
+            overrides.as_deref(),
+        )
+        .await?;
         self.inner
             .simulate(&self.request, context, move |_req, mut runner| {
                 if let Some(overrides) = &overrides {
