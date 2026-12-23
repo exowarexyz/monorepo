@@ -422,6 +422,10 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
     /// requests answer at the block, and WebSocket clients are being told. Safe to call for a block
     /// that the server already has.
     ///
+    /// A block becomes the head in memory only once the server knows the first available block, from
+    /// the Store or from block 0. Until then requests look the head up in the Store, and WebSocket
+    /// clients may hear of the block only when the Store reports it.
+    ///
     /// Without the head task, WebSocket clients hear only of blocks notified in order without gaps.
     pub fn notify_block(&self, block: &PreparedBlock, sequence: u64) {
         let inner = &self.inner;
@@ -952,7 +956,8 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
     }
 
     /// Finds the block `id` names at `snapshot`, without reading it. A number above the head finds
-    /// nothing. A hash may turn out not to be that of the published block.
+    /// nothing. One before the first available block fails when the block or its state is read. A hash
+    /// may turn out not to be that of the published block.
     pub(crate) async fn locate(
         &self,
         snapshot: &Snapshot,
@@ -1024,11 +1029,11 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
 }
 
 /// Number of the block that `tag` names at `snapshot`. A number names itself, and may be above the
-/// head.
+/// head or before the first available block.
 pub(crate) fn height(snapshot: &Snapshot, tag: BlockNumberOrTag) -> u64 {
     match tag {
         BlockNumberOrTag::Number(number) => number,
-        BlockNumberOrTag::Earliest => 0,
+        BlockNumberOrTag::Earliest => snapshot.head().first,
         BlockNumberOrTag::Latest
         | BlockNumberOrTag::Safe
         | BlockNumberOrTag::Finalized

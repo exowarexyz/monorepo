@@ -437,6 +437,8 @@ pub struct Chain {
     pub alloc: BTreeMap<Address, GenesisAccount>,
     pub blocks: Vec<BlockRecord>,
     pub prepared: Vec<PreparedBlock>,
+    /// What each block changed.
+    diffs: Vec<StateDiff>,
 }
 
 impl Chain {
@@ -560,12 +562,15 @@ impl Chain {
         });
         last.code.push(CodeDiff { hash, code });
 
+        let prepared = blocks.iter().map(|(b, diff)| prepare(b, diff)).collect();
+        let (blocks, diffs) = blocks.into_iter().unzip();
         Self {
             id: ChainIdentity::from_alloc(CHAIN_ID, &alloc),
             alice,
             alloc,
-            prepared: blocks.iter().map(|(b, diff)| prepare(b, diff)).collect(),
-            blocks: blocks.into_iter().map(|(block, _)| block).collect(),
+            blocks,
+            prepared,
+            diffs,
         }
     }
 
@@ -581,9 +586,23 @@ impl Chain {
         count: usize,
         batch: &mut StoreWriteBatch,
     ) -> Writer {
+        self.stage_from(space, 0, count, batch).await
+    }
+
+    /// Stages blocks `first..count` under `space`, over the state before them: the allocation, or a
+    /// snapshot if `first` is not 0.
+    pub async fn stage_from(
+        &self,
+        space: &PrefixedStoreClient,
+        first: usize,
+        count: usize,
+        batch: &mut StoreWriteBatch,
+    ) -> Writer {
         let writer = Writer::create(space.clone(), self.id, batch).await.unwrap();
-        writer.stage_genesis(&self.alloc, batch).unwrap();
-        for block in &self.prepared[..count] {
+        let snapshot = first.checked_sub(1).map(|before| self.state_after(before));
+        let state = snapshot.as_ref().unwrap_or(&self.alloc);
+        writer.stage_genesis(state, batch).unwrap();
+        for block in &self.prepared[first..count] {
             writer.stage_block_atomic(block, batch).unwrap();
         }
         writer
@@ -595,6 +614,43 @@ impl Chain {
         let writer = self.stage(space, count, &mut batch).await;
         batch.commit(space.client()).await.unwrap();
         writer
+    }
+
+    /// The whole state after block `number`.
+    fn state_after(&self, number: usize) -> BTreeMap<Address, GenesisAccount> {
+        let diffs = &self.diffs[..=number];
+        let of_alloc = self.alloc.values().map(|account| account.code.clone());
+        let of_blocks = diffs.iter().flat_map(|diff| &diff.code);
+        let codes = of_alloc.chain(of_blocks.map(|code| code.code.clone()));
+        let codes: BTreeMap<_, _> = codes.map(|code| (keccak256(&code), code)).collect();
+        let mut state = self.alloc.clone();
+        for diff in diffs {
+            for address in &diff.cleared_storage {
+                state.entry(*address).or_default().storage.clear();
+            }
+            for account in &diff.accounts {
+                if !account.exists {
+                    state.remove(&account.address);
+                    continue;
+                }
+                let after = state.entry(account.address).or_default();
+                (after.nonce, after.balance) = (account.nonce, account.balance);
+                after.code = codes.get(&account.code_hash).cloned().unwrap_or_default();
+            }
+            for slot in &diff.storage {
+                let account = state.get_mut(&slot.address).unwrap();
+                account.storage.insert(slot.slot, slot.value);
+            }
+        }
+        state
+    }
+
+    /// Writes blocks `first..count` under `space` at once, over the state before them. Returns the
+    /// sequence of the write.
+    pub async fn write_from(&self, space: &PrefixedStoreClient, first: usize, count: usize) -> u64 {
+        let mut batch = StoreWriteBatch::new();
+        self.stage_from(space, first, count, &mut batch).await;
+        batch.commit(space.client()).await.unwrap()
     }
 }
 

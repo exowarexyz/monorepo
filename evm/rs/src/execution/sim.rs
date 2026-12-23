@@ -7,6 +7,7 @@ use crate::{
         simpool::{Blocking, Cancel, Seat},
         ExecutionError, ExecutionRules,
     },
+    reader::ReadError,
     types::BlockRecord,
 };
 use alloy_consensus::{
@@ -477,7 +478,13 @@ pub fn halt_reason(stop: InstrStop) -> String {
 
 pub(crate) fn map_handler_error(err: HandlerError) -> ExecutionError {
     match err {
-        HandlerError::Database(detail) => ExecutionError::Internal(detail.to_string()),
+        HandlerError::Database(detail) => match detail.downcast_ref() {
+            // The EVM gives back the error of the read. This one is the fault of the request.
+            Some(&ReadError::BeforeFirst { block, first }) => {
+                ReadError::BeforeFirst { block, first }.into()
+            }
+            _ => ExecutionError::Internal(detail.to_string()),
+        },
         HandlerError::Fatal(detail) => ExecutionError::Internal(detail.to_string()),
         other => ExecutionError::Execution(other.to_string()),
     }

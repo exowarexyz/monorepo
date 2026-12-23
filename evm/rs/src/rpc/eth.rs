@@ -541,12 +541,17 @@ async fn blocks<R: ExecutionRules, X: RpcExtensions>(
             let FilterBlockOption::Range { from_block, .. } = filter.block_option else {
                 return Err(RpcError::invalid_params("filters cannot use blockHash"));
             };
-            let next = match (node.snapshot(req).await?, from_block) {
+            let snapshot = node.snapshot(req).await?;
+            let next = match (&snapshot, from_block) {
                 (_, Some(BlockNumberOrTag::Number(number))) => number,
-                (Some(snapshot), Some(tag)) => height(&snapshot, tag),
+                (Some(snapshot), Some(tag)) => height(snapshot, tag),
                 (Some(snapshot), None) => snapshot.head().number.saturating_add(1),
                 (None, _) => 0,
             };
+            if let Some(snapshot) = &snapshot {
+                // A block after the head may still come.
+                snapshot.has(next)?;
+            }
             req.reserve_for_result(68)?;
             req.result(&node.filters.install(
                 req.client,
@@ -642,6 +647,7 @@ async fn suggested_tip<R: ExecutionRules, X: RpcExtensions>(
 ) -> RpcResult<(HeaderRecord, u128)> {
     let head = snapshot.head().number;
     let oldest = head.saturating_sub(TIP_SAMPLE_BLOCKS - 1);
+    let oldest = oldest.max(snapshot.head().first);
     let fees = snapshot.fees(oldest, head).await?;
     let (header, execs) = fees.ok_or_else(no_blocks)?;
     let mut tips: Vec<u128> = Vec::new();
@@ -688,7 +694,9 @@ async fn fee_history<R: ExecutionRules, X: RpcExtensions>(
         return req.result(&history);
     };
     let newest = height(&snapshot, newest_tag).min(snapshot.head().number);
+    snapshot.require(newest)?;
     let oldest = newest.saturating_add(1).saturating_sub(count);
+    let oldest = oldest.max(snapshot.head().first);
     let Some((header, execs)) = snapshot.fees(oldest, newest).await? else {
         return req.result(&history);
     };
@@ -867,7 +875,7 @@ async fn get_logs<R: ExecutionRules, X: RpcExtensions>(
             if from > to {
                 return Err(RpcError::invalid_params("invalid block range params"));
             }
-            if from > head {
+            if !snapshot.has(from)? {
                 return req.result(&Vec::<Log>::new());
             }
             let end = to.min(head);
@@ -926,6 +934,8 @@ async fn new_blocks<R: ExecutionRules, X: RpcExtensions>(
     snapshot: &Snapshot,
 ) -> RpcResult<Payload> {
     let head = snapshot.head().number;
+    // The filter may be older than the first block.
+    let next = next.max(snapshot.head().first);
     if next > head {
         let changes: FilterChanges = FilterChanges::Hashes(Vec::new());
         return req.result(&changes);
@@ -978,6 +988,11 @@ async fn new_logs<R: ExecutionRules, X: RpcExtensions>(
     snapshot: &Snapshot,
 ) -> RpcResult<Payload> {
     let head = snapshot.head().number;
+    let next = match filter.block_option.get_from_block() {
+        Some(BlockNumberOrTag::Number(_)) => next,
+        // The filter may be older than the first block, which its tag then names.
+        _ => next.max(snapshot.head().first),
+    };
     let to = filter.block_option.get_to_block();
     let to = to.map_or(head, |tag| height(snapshot, *tag).min(head));
     if next > to {
