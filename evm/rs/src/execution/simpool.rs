@@ -193,6 +193,7 @@ pub(crate) struct Place {
 #[derive(Clone)]
 pub struct SimPool {
     owner: Arc<PoolOwner>,
+    cpus: usize,
     cpu: Arc<Semaphore>,
     /// One for each thread and each queue slot.
     places: Arc<Semaphore>,
@@ -221,11 +222,18 @@ impl SimPool {
             max_threads: threads,
         });
         let places = threads.saturating_add(queue).min(Semaphore::MAX_PERMITS);
+        let cpus = cpus.clamp(1, Semaphore::MAX_PERMITS);
         Self {
             owner: Arc::new(PoolOwner { shared }),
-            cpu: Arc::new(Semaphore::new(cpus.clamp(1, Semaphore::MAX_PERMITS))),
+            cpus,
+            cpu: Arc::new(Semaphore::new(cpus)),
             places: Arc::new(Semaphore::new(places)),
         }
+    }
+
+    /// Simulations that have a CPU slot now.
+    pub(crate) fn running(&self) -> usize {
+        self.cpus - self.cpu.available_permits()
     }
 
     /// Runs `job` on a thread once it has a CPU slot, within the `share` of a client if there is one.

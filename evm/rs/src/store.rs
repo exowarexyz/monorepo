@@ -1,6 +1,11 @@
 //! Exoware Store connection wrapper for bounded EVM reads that name the oldest state they accept.
 
-use crate::{blocks::Rows, reader::ReadError, schema::Key};
+use crate::{
+    blocks::Rows,
+    metrics::{Latency, Timer},
+    reader::ReadError,
+    schema::Key,
+};
 use bytes::Bytes;
 use exoware_sdk::{
     ClientBuildError, ClientError, ConnectError as SdkConnectError, ErrorCode, PrefixedStoreClient,
@@ -128,6 +133,50 @@ pub enum ConnectError {
     Prefix(#[from] exoware_sdk::StoreKeyPrefixError),
 }
 
+/// Requests of one kind.
+#[derive(Debug, Default)]
+pub(crate) struct Requests {
+    /// From when a request may be made until it is over, with all its tries.
+    pub(crate) latency: Latency,
+    pub(crate) failed: AtomicU64,
+}
+
+/// Requests of a [`Store`] and its clones, by kind.
+#[derive(Debug, Default)]
+pub(crate) struct Stats {
+    get: Requests,
+    get_many: Requests,
+    range_many: Requests,
+}
+
+impl Stats {
+    /// The requests of each kind, with its name.
+    pub(crate) const fn kinds(&self) -> [(&'static str, &Requests); 3] {
+        [
+            ("get", &self.get),
+            ("get_many", &self.get_many),
+            ("range_many", &self.range_many),
+        ]
+    }
+}
+
+/// A read that has its permit. It is over when this is dropped.
+struct Read<'a> {
+    session: ReadSession,
+    requests: &'a Requests,
+    _timer: Timer<'a>,
+    _turn: SemaphorePermit<'a>,
+}
+
+impl Read<'_> {
+    /// Counts the read as failed if it did. One that is given up does not count.
+    fn end(&self, failed: bool) {
+        if failed {
+            self.requests.failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Reads of one key prefix.
 ///
 /// Every request names the lowest sequence a replica may answer at. A pinned handle always names
@@ -148,8 +197,10 @@ pub(crate) struct Store {
     read_timeout: Duration,
     /// Whether to make failed reads again. Not for a client that does it itself.
     retries: bool,
-    /// Requests made through this handle and its clones. A pinned handle has its own count.
+    /// Requests made through this handle, and through its clones that count in the same place. See
+    /// [`Self::count_in`].
     requests: Arc<AtomicU64>,
+    stats: Arc<Stats>,
 }
 
 fn deadline_exceeded(message: &'static str) -> ClientError {
@@ -187,16 +238,22 @@ impl Store {
             read_timeout: DEFAULT_READ_TIMEOUT,
             retries: false,
             requests: Arc::default(),
+            stats: Arc::default(),
         }
     }
 
-    /// A handle whose every read requires a replica at `sequence` or later.
-    pub(crate) fn pinned(&self, sequence: u64) -> Self {
-        Self {
-            pin: Some(sequence),
-            requests: Arc::default(),
-            ..self.clone()
-        }
+    /// From now on, every read of this handle requires a replica at `sequence` or later.
+    pub(crate) const fn pin(&mut self, sequence: u64) {
+        self.pin = Some(sequence);
+    }
+
+    /// From now on, counts the requests of this handle in `requests`.
+    pub(crate) fn count_in(&mut self, requests: Arc<AtomicU64>) {
+        self.requests = requests;
+    }
+
+    pub(crate) fn stats(&self) -> &Stats {
+        &self.stats
     }
 
     pub(crate) const fn prefixed(&self) -> &PrefixedStoreClient {
@@ -227,11 +284,12 @@ impl Store {
         self.requests.load(Ordering::Relaxed)
     }
 
-    /// Waits for a permit to read. The read is over when the permit is dropped.
-    async fn reader(
-        &self,
+    /// Waits for a permit to read.
+    async fn read<'a>(
+        &'a self,
+        kind: &'a Requests,
         deadline: Instant,
-    ) -> Result<(SemaphorePermit<'_>, ReadSession), ClientError> {
+    ) -> Result<Read<'a>, ClientError> {
         let turn = tokio::time::timeout_at(deadline, self.reads.acquire())
             .await
             .map_err(|_| deadline_exceeded("store read timed out waiting for a read permit"))?
@@ -243,7 +301,12 @@ impl Store {
         let floor = || Some(self.floor.load(Ordering::Acquire)).filter(|floor| *floor > 0);
         let session = ReadSession::fixed(self.space.clone(), self.pin.or_else(floor));
         self.requests.fetch_add(1, Ordering::Relaxed);
-        Ok((turn, session))
+        Ok(Read {
+            session,
+            requests: kind,
+            _timer: kind.latency.start(),
+            _turn: turn,
+        })
     }
 
     /// Runs `open`, which reads up to the first frame, until it succeeds or there are no more tries.
@@ -274,10 +337,13 @@ impl Store {
         key: &Key,
         deadline: Instant,
     ) -> Result<Option<Bytes>, ClientError> {
-        let (_turn, session) = self.reader(deadline).await?;
-        tokio::time::timeout_at(deadline, self.open(|| session.get(key)))
+        let read = self.read(&self.stats.get, deadline).await?;
+        let get = self.open(|| read.session.get(key));
+        let value = tokio::time::timeout_at(deadline, get)
             .await
-            .map_err(|_| deadline_exceeded("store get timed out"))?
+            .unwrap_or_else(|_| Err(deadline_exceeded("store get timed out")));
+        read.end(value.is_err());
+        value
     }
 
     pub(crate) async fn get_many(&self, keys: &[Key]) -> Result<HashMap<Key, Bytes>, ClientError> {
@@ -292,15 +358,17 @@ impl Store {
         if keys.is_empty() {
             return Ok(HashMap::new());
         }
-        let (_turn, session) = self.reader(deadline).await?;
+        let read = self.read(&self.stats.get_many, deadline).await?;
         let refs: Vec<&Key> = keys.iter().collect();
         let frame = non_zero(keys.len().min(FRAME_ROWS));
-        tokio::time::timeout_at(deadline, async {
-            let stream = self.open(|| session.get_many(&refs, frame)).await?;
+        let rows = tokio::time::timeout_at(deadline, async {
+            let stream = self.open(|| read.session.get_many(&refs, frame)).await?;
             stream.collect().await
         })
         .await
-        .map_err(|_| deadline_exceeded("store get_many timed out"))?
+        .unwrap_or_else(|_| Err(deadline_exceeded("store get_many timed out")));
+        read.end(rows.is_err());
+        rows
     }
 
     /// Reads `keys` in one request. Passes the value of each to `take` as it arrives, in any order.
@@ -311,10 +379,10 @@ impl Store {
         deadline: Instant,
         mut take: impl FnMut(Key, Option<Bytes>) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
-        let (_turn, session) = self.reader(deadline).await?;
+        let read = self.read(&self.stats.get_many, deadline).await?;
         let refs: Vec<&Key> = keys.iter().collect();
-        tokio::time::timeout_at(deadline, async {
-            let open = || session.get_many(&refs, STREAM_ROWS);
+        let result = tokio::time::timeout_at(deadline, async {
+            let open = || read.session.get_many(&refs, STREAM_ROWS);
             let mut stream = self.open(open).await?;
             while let Some(chunk) = stream.next_chunk().await? {
                 for (key, value) in chunk.entries {
@@ -324,7 +392,9 @@ impl Store {
             Ok(())
         })
         .await
-        .map_err(|_| deadline_exceeded("store get_many timed out"))?
+        .unwrap_or_else(|_| Err(deadline_exceeded("store get_many timed out").into()));
+        read.end(matches!(result, Err(ReadError::Store(_))));
+        result
     }
 
     /// Reads `ranges` in one request. Also returns the sequence they were read at.
@@ -333,21 +403,22 @@ impl Store {
         ranges: &[RangeManyRange],
         deadline: Instant,
     ) -> Result<(u64, Vec<Vec<(Key, Bytes)>>), ClientError> {
-        let (_turn, session) = self.reader(deadline).await?;
+        let read = self.read(&self.stats.range_many, deadline).await?;
         let rows = ranges
             .iter()
             .map(|range| range.limit.max(1))
             .fold(0usize, usize::saturating_add);
         let frame = non_zero(rows.min(FRAME_ROWS));
         let rows = tokio::time::timeout_at(deadline, async {
-            let stream = self.open(|| session.range_many(ranges, frame)).await?;
+            let stream = self.open(|| read.session.range_many(ranges, frame)).await?;
             stream.collect().await
         })
         .await
-        .map_err(|_| deadline_exceeded("store range_many timed out"))??;
+        .unwrap_or_else(|_| Err(deadline_exceeded("store range_many timed out")));
+        read.end(rows.is_err());
         // Every frame carries a sequence, and this session made no other read.
-        let sequence = session.evaluated_sequence().unwrap_or_default();
-        Ok((sequence, rows))
+        let sequence = read.session.evaluated_sequence().unwrap_or_default();
+        Ok((sequence, rows?))
     }
 
     /// Reads `ranges` in one request. Passes rows to `take` as they arrive, with the index of their
@@ -360,9 +431,9 @@ impl Store {
         deadline: Instant,
         mut take: impl FnMut(usize, Rows) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
-        let (_turn, session) = self.reader(deadline).await?;
-        tokio::time::timeout_at(deadline, async {
-            let open = || session.range_many(ranges, STREAM_ROWS);
+        let read = self.read(&self.stats.range_many, deadline).await?;
+        let result = tokio::time::timeout_at(deadline, async {
+            let open = || read.session.range_many(ranges, STREAM_ROWS);
             let mut stream = self.open(open).await?;
             while let Some(chunk) = stream.next_chunk().await? {
                 for (range, rows) in chunk.results {
@@ -372,7 +443,9 @@ impl Store {
             Ok(())
         })
         .await
-        .map_err(|_| deadline_exceeded("store range_many timed out"))?
+        .unwrap_or_else(|_| Err(deadline_exceeded("store range_many timed out").into()));
+        read.end(matches!(result, Err(ReadError::Store(_))));
+        result
     }
 }
 

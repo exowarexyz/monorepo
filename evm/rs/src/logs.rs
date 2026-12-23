@@ -574,7 +574,9 @@ impl Query<'_> {
 
     async fn run(&mut self) -> Result<Plan, ReadError> {
         let mut parts = self.parts();
-        if let Some(blocks) = self.recent(parts.is_empty()) {
+        let held = self.recent(parts.is_empty());
+        self.snapshot.count_lookup(held.is_some());
+        if let Some(blocks) = held {
             for block in blocks {
                 // Decoding many blocks in a row would hold up other requests.
                 tokio::task::yield_now().await;

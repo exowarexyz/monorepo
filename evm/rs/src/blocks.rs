@@ -467,6 +467,19 @@ impl Snapshot {
         self.reader().memory().blocks(from, to)
     }
 
+    /// Counts a read of a request for the rows of published blocks, which memory answers or not.
+    pub(crate) fn count_lookup(&self, held: bool) {
+        self.reader().memory().lookups().count(held);
+    }
+
+    /// [`Self::recent`] for a request, which counts as a lookup unless `number` is above the head.
+    fn look_up(&self, number: u64) -> Option<Arc<Block>> {
+        self.require(number).ok()?;
+        let held = self.reader().memory().block(number);
+        self.count_lookup(held.is_some());
+        held
+    }
+
     /// Finds `ranges` in memory, or else in the Store. All of them must lie within the block `at`.
     /// Returns the block's hash and the rows of each range, or `None` if `at` is not published.
     async fn rows_of<const N: usize>(
@@ -474,7 +487,17 @@ impl Snapshot {
         at: BlockRef,
         ranges: [RangeManyRange; N],
     ) -> Result<Option<(B256, [Rows; N])>, ReadError> {
-        if let Some(block) = self.recent(at.number) {
+        self.rows_in(self.look_up(at.number), at, ranges).await
+    }
+
+    /// [`Self::rows_of`] with the block `at` if it is in memory.
+    async fn rows_in<const N: usize>(
+        &self,
+        held: Option<Arc<Block>>,
+        at: BlockRef,
+        ranges: [RangeManyRange; N],
+    ) -> Result<Option<(B256, [Rows; N])>, ReadError> {
+        if let Some(block) = held {
             let rows = || ranges.map(|range| block.range(&range));
             return Ok(at.is(block.hash()).then(|| (block.hash(), rows())));
         }
@@ -536,7 +559,8 @@ impl Snapshot {
             point_range(schema::withdrawals(number)),
             point_range(schema::exec(number)),
         ];
-        let Some((hash, rows)) = self.rows_of(at, ranges).await? else {
+        let held = self.recent(number);
+        let Some((hash, rows)) = self.rows_in(held, at, ranges).await? else {
             return Err(Malformed(format!("published block {number} has no matching head")).into());
         };
         if rows.iter().any(|rows| rows.len() > most) {
@@ -620,7 +644,7 @@ impl Snapshot {
         let head = self.head();
         let held = match &head.header {
             Some(header) if at.number == head.number => Some(header.clone()),
-            _ => self.recent(at.number).map(|block| block.header().clone()),
+            _ => self.look_up(at.number).map(|block| block.header().clone()),
         };
         if let Some(header) = held {
             if !at.is(header.hash) {
@@ -784,7 +808,9 @@ impl Snapshot {
         to: u64,
     ) -> Result<Option<(HeaderRecord, impl Iterator<Item = Result<Exec, Malformed>>)>, ReadError>
     {
-        if let Some(blocks) = self.recent_blocks(from, to) {
+        let held = self.recent_blocks(from, to);
+        self.count_lookup(held.is_some());
+        if let Some(blocks) = held {
             let rows = blocks.iter().flat_map(|block| {
                 let number = block.number();
                 block.range(&point_range(schema::exec(number)))

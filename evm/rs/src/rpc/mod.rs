@@ -14,6 +14,7 @@ mod filters;
 pub(crate) mod limits;
 mod listener;
 pub mod methods;
+pub(crate) mod metrics;
 mod params;
 mod server;
 mod subscriptions;
@@ -37,6 +38,7 @@ use crate::{
         limits::{
             weight, Budget, ClientCalls, ClientKey, ClientPermit, Exhausted, PerClient, RateLimiter,
         },
+        metrics::{CallGuard, Metrics},
         subscriptions::Notifications,
     },
     state::HistoricalDatabase,
@@ -57,7 +59,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -477,6 +479,7 @@ pub(crate) struct Inner<R: ExecutionRules, X: RpcExtensions> {
     pub(crate) custom_methods: HashMap<&'static str, RegisteredMethod<R, X>>,
     simulations: SimPool,
     simulating: Arc<ClientCalls>,
+    pub(crate) metrics: Arc<Metrics>,
     pub(crate) feed: Arc<Feed>,
     head_task: Mutex<Option<AbortHandle>>,
 }
@@ -519,6 +522,8 @@ pub(crate) struct Request {
     pub(crate) client: Option<ClientKey>,
     pub(crate) deadline: Instant,
     pub(crate) budget: Arc<Budget>,
+    /// Store requests made for this request so far.
+    pub(crate) store_requests: Arc<AtomicU64>,
     id: Option<Arc<str>>,
     fallback: usize,
     reserved: Arc<AtomicUsize>,
@@ -535,6 +540,7 @@ impl Request {
             client,
             deadline,
             budget,
+            store_requests: Arc::default(),
             id: None,
             fallback: 0,
             reserved: Arc::new(AtomicUsize::new(0)),
@@ -557,6 +563,7 @@ impl Request {
             fallback,
             reserved,
             snapshot: Arc::default(),
+            store_requests: Arc::default(),
             ..self.clone()
         };
         Ok((req, slot))
@@ -681,7 +688,9 @@ impl Request {
         }
     }
 
-    pub(crate) fn error(&self, error: &RpcError) -> String {
+    /// Encodes the answer `error`. If the budget has no room for it, the answer is the error for
+    /// that, which is returned too.
+    pub(crate) fn error(&self, error: &RpcError) -> (String, Option<RpcError>) {
         let credit = self.reserved.swap(0, Ordering::AcqRel);
         let prefix = format!(r#"{{"jsonrpc":"2.0","id":{},"error":"#, self.id_str());
         match self.budget.encode_with_credit(&prefix, error, "}", credit) {
@@ -689,7 +698,7 @@ impl Request {
                 if leftover > 0 {
                     self.reserved.fetch_add(leftover, Ordering::AcqRel);
                 }
-                text
+                (text, None)
             }
             Err(fallback_err) => {
                 let text = error_response(self.id_str(), &fallback_err);
@@ -703,7 +712,7 @@ impl Request {
                         self.reserved.fetch_add(leftover, Ordering::AcqRel);
                     }
                 }
-                text
+                (text, Some(fallback_err))
             }
         }
     }
@@ -865,6 +874,7 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
             .with_log_limits(config.max_log_results, log_bytes)
             .with_read_timeout(config.request_timeout)
             .with_memory(config.recent_block_bytes);
+        let metrics = Arc::new(Metrics::new(custom_methods.keys().copied()));
         Self {
             reader,
             rules: Arc::new(rules),
@@ -899,6 +909,7 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
                 config.client_share(config.max_simulation_queue),
                 config.client_share(config.max_simulations),
             ),
+            metrics,
             feed: Arc::default(),
             head_task: Mutex::new(None),
             config,
@@ -927,8 +938,17 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
     /// The snapshot that all reads of `request` go through. The first call fixes its head. `None` if
     /// no block was published then.
     pub(crate) async fn snapshot(&self, request: &Request) -> RpcResult<Option<Snapshot>> {
-        let snapshot = request.snapshot.get_or_try_init(|| self.reader.snapshot());
+        let snapshot = request
+            .snapshot
+            .get_or_try_init(|| self.new_snapshot(request));
         Ok(snapshot.await?.clone())
+    }
+
+    /// A snapshot at the newest head. Counts its Store requests for `request`, but does not fix the
+    /// head of it.
+    pub(crate) async fn new_snapshot(&self, request: &Request) -> RpcResult<Option<Snapshot>> {
+        let requests = Arc::clone(&request.store_requests);
+        Ok(self.reader.snapshot_counted(requests).await?)
     }
 
     /// Finds the block `id` names at `snapshot`, without reading it. A number above the head finds
@@ -963,15 +983,17 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
     }
 
     /// Waits until the client of `request` may make another call, and reads what `prepare` does. The
-    /// permit has to be held until the simulation has ended, and no thread runs it any more.
+    /// permit and the guard have to be held until the simulation has ended, and no thread runs it any
+    /// more.
     async fn admit<C>(
         &self,
         request: &Request,
         prepare: impl Future<Output = RpcResult<C>>,
-    ) -> RpcResult<(Option<ClientPermit>, C)> {
+    ) -> RpcResult<(Option<ClientPermit>, CallGuard, C)> {
+        let counted = self.metrics.call();
         let ready = async {
             let permit = self.simulating.acquire(request.client).await?;
-            Ok((permit, prepare.await?))
+            Ok((permit, counted, prepare.await?))
         };
         tokio::time::timeout_at(request.deadline.into(), ready)
             .await
@@ -989,12 +1011,12 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         C: Send + 'static,
         T: Send + 'static,
     {
-        let (permit, ready) = self.admit(request, prepare).await?;
+        let (permit, counted, ready) = self.admit(request, prepare).await?;
         let share = permit.as_ref().map(ClientPermit::share);
         let (deadline, request) = (request.deadline, request.clone());
         let job = move |seat| {
             // Held until the thread is done, even if nobody waits for the result any more.
-            let _permit = permit;
+            let _held = (permit, counted);
             job(&request, ready, seat)
         };
         self.simulations.run(None, share, deadline, job).await

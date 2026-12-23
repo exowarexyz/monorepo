@@ -41,6 +41,7 @@ foldhash = "0.2"
 futures = { workspace = true }
 lru = "0.18"
 parking_lot = { workspace = true }
+prometheus-client = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = "1"

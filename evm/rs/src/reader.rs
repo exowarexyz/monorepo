@@ -22,6 +22,7 @@ use crate::{
     execution::call::{CallMemory, CallReads},
     head::{Head, Memory},
     logs::{self, LogMemory, DEFAULT_LOG_MEMORY_BYTES},
+    metrics::Lookups,
     schema::{self, Key, Malformed, FORMAT_VERSION},
     state::HistoricalDatabase,
     store::{ConnectError, Store, StoreConfig},
@@ -36,7 +37,12 @@ use exoware_sdk::{
 use foldhash::{HashMap, HashMapExt as _};
 use lru::LruCache;
 use parking_lot::Mutex;
-use std::{net::IpAddr, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    net::IpAddr,
+    num::NonZeroUsize,
+    sync::{atomic::AtomicU64, Arc},
+    time::Duration,
+};
 use tokio::time::Instant;
 
 /// Default bytes of contract code that one [`Reader`] keeps in memory.
@@ -197,6 +203,8 @@ struct Caches {
     code: Mutex<CodeCache>,
     block_hashes: Mutex<LruCache<u64, B256>>,
     calls: CallMemory,
+    code_lookups: Lookups,
+    state_lookups: Lookups,
 }
 
 impl Caches {
@@ -205,6 +213,8 @@ impl Caches {
             code: Mutex::new(CodeCache::new(code_bytes)),
             block_hashes: Mutex::new(LruCache::new(HASH_CACHE_CAP)),
             calls: CallMemory::default(),
+            code_lookups: Lookups::default(),
+            state_lookups: Lookups::default(),
         }
     }
 }
@@ -359,6 +369,16 @@ impl Reader {
         &self.caches.calls
     }
 
+    /// Uses of contract code.
+    pub(crate) fn code_lookups(&self) -> &Lookups {
+        &self.caches.code_lookups
+    }
+
+    /// Uses of accounts and slots at the head.
+    pub(crate) fn state_lookups(&self) -> &Lookups {
+        &self.caches.state_lookups
+    }
+
     pub(crate) const fn store(&self) -> &Store {
         &self.store
     }
@@ -426,14 +446,25 @@ impl Reader {
     ///
     /// A request calls this once, and makes every read through the snapshot.
     pub(crate) async fn snapshot(&self) -> Result<Option<Snapshot>, ReadError> {
+        self.snapshot_counted(Arc::default()).await
+    }
+
+    /// Like [`Self::snapshot`]. Counts the Store requests that this makes, and those made through the
+    /// snapshot, in `requests`.
+    pub(crate) async fn snapshot_counted(
+        &self,
+        requests: Arc<AtomicU64>,
+    ) -> Result<Option<Snapshot>, ReadError> {
+        let mut reader = self.clone();
+        reader.store.count_in(requests);
         let head = match self.memory.head() {
             Some(head) => Some(head),
             None => {
-                let (_, found) = self.look_up_head().await?;
+                let (_, found) = reader.look_up_head().await?;
                 self.memory.settle(found)
             }
         };
-        Ok(head.map(|head| Snapshot::new(self, head)))
+        Ok(head.map(|head| Snapshot::pin(reader, head)))
     }
 
     /// Like [`Self::snapshot`], but fails unless `block` is published.
@@ -621,9 +652,15 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    /// Counts its requests from zero.
     pub(crate) fn new(reader: &Reader, head: Arc<Head>) -> Self {
         let mut reader = reader.clone();
-        reader.store = reader.store.pinned(head.sequence);
+        reader.store.count_in(Arc::default());
+        Self::pin(reader, head)
+    }
+
+    fn pin(mut reader: Reader, head: Arc<Head>) -> Self {
+        reader.store.pin(head.sequence);
         Self { reader, head }
     }
 
@@ -636,7 +673,8 @@ impl Snapshot {
         &self.head
     }
 
-    /// Number of Store requests made through this snapshot and its clones.
+    /// Number of Store requests made through this snapshot and its clones, and of those counted with
+    /// them. See [`Reader::snapshot_counted`].
     pub(crate) fn requests(&self) -> u64 {
         self.reader.store.requests()
     }

@@ -43,6 +43,7 @@ use futures::{SinkExt as _, StreamExt as _};
 use http::{header::CONTENT_TYPE, HeaderValue};
 use http_body::{Body, Frame};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt as _, Full, StreamBody};
+use prometheus_client::{encoding::text, registry::Registry};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -734,6 +735,63 @@ pub async fn call(server: &RpcServer<StandardEvmRules>, method: &str, params: Va
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     let reply = server.handle(request.to_string().as_bytes()).await;
     serde_json::from_str(&reply.unwrap()).unwrap()
+}
+
+/// Samples by name and labels.
+pub type Samples = BTreeMap<String, f64>;
+
+pub fn samples(exposition: &str) -> Samples {
+    let lines = exposition.lines().filter(|line| !line.starts_with('#'));
+    let samples = lines.map(|line| line.rsplit_once(' ').unwrap());
+    samples
+        .map(|(name, value)| (name.to_owned(), value.parse().unwrap()))
+        .collect()
+}
+
+/// Watches the metrics of one server.
+pub struct Scraper {
+    registry: Registry,
+    last: Samples,
+}
+
+impl Scraper {
+    pub fn new(server: &RpcServer<StandardEvmRules>) -> Self {
+        let mut registry = Registry::default();
+        server.register_metrics(&mut registry);
+        let mut scraper = Self {
+            registry,
+            last: Samples::new(),
+        };
+        scraper.last = scraper.scrape();
+        scraper
+    }
+
+    pub fn scrape(&self) -> Samples {
+        let mut text = String::new();
+        text::encode(&mut text, &self.registry).unwrap();
+        samples(&text)
+    }
+
+    /// Fails unless exactly `expected` was added since the last call, among the samples whose names
+    /// start with one of `prefixes`. Leaves out buckets and times.
+    #[track_caller]
+    pub fn moved(&mut self, prefixes: &[&str], expected: &[(&str, f64)], what: &str) {
+        let now = self.scrape();
+        let watched = |name: &str| {
+            prefixes.iter().any(|prefix| name.starts_with(prefix))
+                && !name.contains("_bucket{")
+                && !name.contains("_seconds_sum{")
+        };
+        let moved = now.iter().filter(|(name, _)| watched(name));
+        let moved = moved.map(|(name, value)| {
+            let before = self.last.get(name).copied().unwrap_or_default();
+            (name.as_str(), value - before)
+        });
+        let moved: BTreeMap<_, _> = moved.filter(|(_, by)| *by != 0.0).collect();
+        let expected: BTreeMap<_, _> = expected.iter().copied().collect();
+        assert_eq!(moved, expected, "{what}");
+        self.last = now;
+    }
 }
 
 /// One Store request.
