@@ -488,12 +488,26 @@ impl Snapshot {
         at: BlockRef,
         ranges: [RangeManyRange; N],
     ) -> Result<Option<(B256, [Rows; N])>, ReadError> {
+        let Some((hash, found)) = self.stored(at, ranges.into()).await? else {
+            return Ok(None);
+        };
+        let rows = found.try_into().map_err(|found: Vec<Rows>| {
+            Malformed(format!("{} ranges answered {N} requested", found.len()))
+        })?;
+        Ok(Some((hash, rows)))
+    }
+
+    /// [`Self::stored_rows`] for any number of ranges.
+    async fn stored(
+        &self,
+        at: BlockRef,
+        ranges: Vec<RangeManyRange>,
+    ) -> Result<Option<(B256, Vec<Rows>)>, ReadError> {
         let number = at.number;
         if number > self.head().number {
             return Ok(None);
         }
-        let mut all = Vec::with_capacity(N + 1);
-        all.push(point_range(schema::head(number)));
+        let mut all = vec![point_range(schema::head(number))];
         all.extend(ranges);
         let mut found = self.ranges(&all).await?;
         let Some((_, hash)) = found.remove(0).into_iter().next() else {
@@ -501,13 +515,7 @@ impl Snapshot {
         };
         let hash = schema::decode_hash(&hash, "block hash")?;
         self.reader().cache_hash(number, hash);
-        if !at.is(hash) {
-            return Ok(None);
-        }
-        let rows = found.try_into().map_err(|found: Vec<Rows>| {
-            Malformed(format!("{} ranges answered {N} requested", found.len()))
-        })?;
-        Ok(Some((hash, rows)))
+        Ok(at.is(hash).then_some((hash, found)))
     }
 
     /// Reads every row of a block that must be published, and checks them. If the block has more
@@ -595,16 +603,37 @@ impl Snapshot {
 
     /// Reads a block's header.
     pub(crate) async fn header(&self, at: BlockRef) -> Result<Option<HeaderRecord>, ReadError> {
+        let found = self.header_with(at, Vec::new()).await?;
+        Ok(found.map(|(header, _)| header))
+    }
+
+    /// Reads a block's header, and the rows of `ranges` from the Store. This takes one request, or none
+    /// if the header is in memory and there are no ranges. The caller must bound them by the block.
+    ///
+    /// The rows have a result of their own. If the header is in memory, their request may fail alone.
+    pub(crate) async fn header_with(
+        &self,
+        at: BlockRef,
+        mut ranges: Vec<RangeManyRange>,
+    ) -> Result<Option<(HeaderRecord, Result<Vec<Rows>, ReadError>)>, ReadError> {
         // The head has its header even if its block is not in memory.
         let head = self.head();
-        if let Some(header) = head.header.as_ref().filter(|_| at.number == head.number) {
-            return Ok(at.is(head.hash).then(|| header.clone()));
+        let held = match &head.header {
+            Some(header) if at.number == head.number => Some(header.clone()),
+            _ => self.recent(at.number).map(|block| block.header().clone()),
+        };
+        if let Some(header) = held {
+            if !at.is(header.hash) {
+                return Ok(None);
+            }
+            return Ok(Some((header, self.ranges(&ranges).await)));
         }
-        let ranges = [header_range(at.number)];
-        let Some((hash, [header])) = self.rows_of(at, ranges).await? else {
+        ranges.insert(0, header_range(at.number));
+        let Some((hash, mut rows)) = self.stored(at, ranges).await? else {
             return Ok(None);
         };
-        Ok(Some(decode_header(at.number, hash, header)?))
+        let header = decode_header(at.number, hash, rows.remove(0))?;
+        Ok(Some((header, Ok(rows))))
     }
 
     /// Reads the header of the head.

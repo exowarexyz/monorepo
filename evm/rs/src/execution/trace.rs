@@ -3,14 +3,15 @@
 
 use crate::{
     execution::{
+        call::{self, Call},
         sim::{
             compute_access_list, decode_mined_tx, estimate_gas, verify_replay_receipt, CallTx,
-            Outcome, Runner, SimContext, SimMode,
+            Outcome, Runner,
         },
-        simpool::{Cancel, SimPool},
+        simpool::{default_cpus, default_threads, SimPool},
         ExecutionError, ExecutionRules,
     },
-    reader::{ReadError, Reader},
+    reader::{ReadError, Reader, Snapshot},
     types::BlockRecord,
 };
 use alloy_primitives::{keccak256, B256};
@@ -26,10 +27,10 @@ use evm2_inspectors::tracing::{
     TransactionContext,
 };
 use std::{
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::runtime::Handle;
 
 const DEFAULT_MAX_TRACE_BYTES: usize = 25 * 1024 * 1024;
 
@@ -80,12 +81,11 @@ impl<R: ExecutionRules> Executor<R> {
             reader.chain().chain_id,
             rules.chain_id()
         );
-        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-        let threads = (cores / 2).clamp(2, 32);
+        let cpus = default_cpus();
         Self {
             reader,
             rules: Arc::new(rules),
-            pool: SimPool::new(threads, threads),
+            pool: SimPool::new(cpus, default_threads(cpus), cpus),
             gas_cap: 50_000_000,
             max_trace_bytes: DEFAULT_MAX_TRACE_BYTES,
             timeout: Duration::from_secs(30),
@@ -130,75 +130,63 @@ impl<R: ExecutionRules> Executor<R> {
         &self.rules
     }
 
-    async fn run_sim<T, F>(
-        &self,
-        context: SimContext<crate::HistoricalDatabase, R>,
-        f: F,
-    ) -> Result<T, ExecutionError>
-    where
-        F: FnOnce(Runner<R>) -> Result<T, ExecutionError> + Send + 'static,
-        T: Send + 'static,
-    {
+    /// When a simulation that starts now has to end. That covers what it reads before it runs.
+    fn deadline(&self) -> Instant {
         let now = Instant::now();
-        let deadline = now
-            .checked_add(self.timeout)
+        now.checked_add(self.timeout)
             .or_else(|| now.checked_add(Duration::from_secs(86_400)))
-            .unwrap_or(now);
-        let cancel = Cancel::new(deadline);
-        let guard = cancel.on_drop();
-        let handle = Handle::current();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pool.submit(Box::new(move || {
-            if cancel.is_cancelled() {
-                return;
-            }
-            let _ = tx.send(f(Runner::new(context, handle, cancel)));
-        }))?;
-        let res = rx
-            .await
-            .map_err(|_| ExecutionError::Internal("simulation ended without a result".into()))?;
-        guard.disarm();
-        res
+            .unwrap_or(now)
     }
 
-    async fn call_context(
+    /// Waits for what a simulation reads before it runs, until `deadline`.
+    async fn first<T>(
+        deadline: Instant,
+        read: impl Future<Output = Result<T, ExecutionError>>,
+    ) -> Result<T, ExecutionError> {
+        let read = tokio::time::timeout_at(deadline.into(), read).await;
+        read.map_err(|_| ExecutionError::TimedOut)?
+    }
+
+    /// Runs `run` with a call on the state after `block`.
+    async fn simulate<T: Send + 'static>(
         &self,
-        block_number: u64,
-        block_overrides: Option<&BlockOverrides>,
-    ) -> Result<(SimContext<crate::HistoricalDatabase, R>, u64), ExecutionError> {
-        let snapshot = self.reader.snapshot_with(block_number).await?;
-        let block = snapshot.header(block_number.into()).await?;
-        let block = block.ok_or_else(|| ReadError::NotAvailable {
-            block: block_number,
+        request: TransactionRequest,
+        block: u64,
+        state_overrides: Option<StateOverride>,
+        block_overrides: Option<BlockOverrides>,
+        run: impl FnOnce(&mut Runner<R>, CallTx) -> Result<T, ExecutionError> + Send + 'static,
+    ) -> Result<T, ExecutionError> {
+        let snapshot = self.reader.snapshot_with(block).await?;
+        let call = Call {
+            request,
+            state_overrides,
+            block_overrides: block_overrides.map(Box::new),
+            pending: false,
+            gas_cap: self.gas_cap,
+        };
+        let deadline = self.deadline();
+        let ready = Box::pin(call.prepare(&snapshot, block.into(), &self.rules));
+        let ready = Self::first(deadline, ready).await?;
+        let ready = ready.ok_or_else(|| ReadError::NotAvailable {
+            block,
             published: Some(snapshot.head().number),
         })?;
-        let state = snapshot.at(block_number)?;
-        let env = self.rules.block_env(&block.header);
-        let spec_number = block_overrides
-            .and_then(|o| o.number)
-            .map(|n| {
-                u64::try_from(n).map_err(|_| {
-                    ExecutionError::InvalidParams("block number override exceeds u64".into())
-                })
-            })
-            .transpose()?
-            .unwrap_or(block.number());
-        let spec_time = block_overrides
-            .and_then(|o| o.time)
-            .unwrap_or(block.header.timestamp);
-        let spec = self.rules.spec_at(spec_number, spec_time)?;
-        let gas_cap = self.gas_cap.min(self.rules.tx_gas_limit_cap(spec));
-        Ok((
-            SimContext {
-                state,
-                rules: Arc::clone(&self.rules),
-                spec,
-                env,
-                mode: SimMode::Call,
-                cached_block_hash: None,
-            },
-            gas_cap,
-        ))
+        let job = move |seat| ready.run(seat, run);
+        self.pool.run(None, deadline, job).await
+    }
+
+    /// Runs `job` on the state before `block`. It may replay the first `txs` transactions.
+    async fn replay<T: Send + 'static>(
+        &self,
+        snapshot: &Snapshot,
+        (block, txs): (BlockRecord, usize),
+        job: impl FnOnce(BlockRecord, Runner<R>) -> Result<T, ExecutionError> + Send + 'static,
+    ) -> Result<T, ExecutionError> {
+        let deadline = self.deadline();
+        let context = Box::pin(call::replay(snapshot, &self.rules, &block, txs));
+        let context = Self::first(deadline, context).await?;
+        let job = move |seat| job(block, Runner::new(context, seat));
+        self.pool.run(None, deadline, job).await
     }
 
     /// Simulates `request` at published `block_number` (`eth_call`).
@@ -209,21 +197,9 @@ impl<R: ExecutionRules> Executor<R> {
         state_overrides: Option<StateOverride>,
         block_overrides: Option<BlockOverrides>,
     ) -> Result<Outcome, ExecutionError> {
-        let (context, gas_cap) = self
-            .call_context(block_number, block_overrides.as_ref())
-            .await?;
-        self.run_sim(context, move |mut runner| {
-            if let Some(overrides) = &state_overrides {
-                runner.apply_state_overrides(overrides)?;
-            }
-            if let Some(overrides) = &block_overrides {
-                runner.apply_block_overrides(overrides)?;
-            }
-            let call = CallTx::new(request, runner.chain_id(), gas_cap, runner.db_mut()?)?
-                .with_spec(runner.spec());
-            runner.call(&call.build(call.gas())?)
-        })
-        .await
+        let run = |runner: &mut Runner<R>, call: CallTx| runner.call(&call.build(call.gas())?);
+        self.simulate(request, block_number, state_overrides, block_overrides, run)
+            .await
     }
 
     /// Estimates gas for `request` at published `block_number` (`eth_estimateGas`).
@@ -234,21 +210,9 @@ impl<R: ExecutionRules> Executor<R> {
         state_overrides: Option<StateOverride>,
         block_overrides: Option<BlockOverrides>,
     ) -> Result<u64, ExecutionError> {
-        let (context, gas_cap) = self
-            .call_context(block_number, block_overrides.as_ref())
-            .await?;
-        self.run_sim(context, move |mut runner| {
-            if let Some(overrides) = &state_overrides {
-                runner.apply_state_overrides(overrides)?;
-            }
-            if let Some(overrides) = &block_overrides {
-                runner.apply_block_overrides(overrides)?;
-            }
-            let call = CallTx::new(request, runner.chain_id(), gas_cap, runner.db_mut()?)?
-                .with_spec(runner.spec());
-            estimate_gas(&mut runner, &call)
-        })
-        .await
+        let run = |runner: &mut Runner<R>, call: CallTx| estimate_gas(runner, &call);
+        self.simulate(request, block_number, state_overrides, block_overrides, run)
+            .await
     }
 
     /// Generates an EIP-2930 access list for `request` at published `block_number`.
@@ -258,14 +222,8 @@ impl<R: ExecutionRules> Executor<R> {
         block_number: u64,
         state_overrides: Option<StateOverride>,
     ) -> Result<AccessListResult, ExecutionError> {
-        let (context, gas_cap) = self.call_context(block_number, None).await?;
-        self.run_sim(context, move |mut runner| {
-            if let Some(overrides) = &state_overrides {
-                runner.apply_state_overrides(overrides)?;
-            }
-            let mut call = CallTx::new(request, runner.chain_id(), gas_cap, runner.db_mut()?)?
-                .with_spec(runner.spec());
-            let (access_list, outcome) = compute_access_list(&mut runner, &mut call)?;
+        let run = |runner: &mut Runner<R>, mut call: CallTx| {
+            let (access_list, outcome) = compute_access_list(runner, &mut call)?;
             let error = match &outcome {
                 Outcome::Success { .. } => None,
                 Outcome::Revert { output, .. } => {
@@ -293,8 +251,9 @@ impl<R: ExecutionRules> Executor<R> {
                 gas_used: alloy_primitives::U256::from(outcome.gas_used()),
                 error,
             })
-        })
-        .await
+        };
+        self.simulate(request, block_number, state_overrides, None, run)
+            .await
     }
 
     /// Traces a simulated call (`debug_traceCall`).
@@ -312,21 +271,8 @@ impl<R: ExecutionRules> Executor<R> {
         let tracing = options.tracing_options;
         DebugInspector::new(tracing.clone())
             .map_err(|err| ExecutionError::InvalidParams(err.to_string()))?;
-        let (context, gas_cap) = self
-            .call_context(block_number, options.block_overrides.as_ref())
-            .await?;
-        let state_overrides = options.state_overrides;
-        let block_overrides = options.block_overrides;
         let max_trace_bytes = self.max_trace_bytes;
-        self.run_sim(context, move |mut runner| {
-            if let Some(overrides) = &state_overrides {
-                runner.apply_state_overrides(overrides)?;
-            }
-            if let Some(overrides) = &block_overrides {
-                runner.apply_block_overrides(overrides)?;
-            }
-            let call = CallTx::new(request, runner.chain_id(), gas_cap, runner.db_mut()?)?
-                .with_spec(runner.spec());
+        let run = move |runner: &mut Runner<R>, call: CallTx| {
             let tx = call.build(call.gas())?;
             let mut inspector = bounded_geth_inspector(tracing, max_trace_bytes)?;
             let result = runner.run(&tx, Some(&mut inspector))?;
@@ -334,8 +280,10 @@ impl<R: ExecutionRules> Executor<R> {
             inspector
                 .get_result::<R::Types>(None, &tx, &env, &result, runner.db_mut()?)
                 .map_err(|err| ExecutionError::Execution(err.to_string()))
-        })
-        .await
+        };
+        let (state, block) = (options.state_overrides, options.block_overrides);
+        self.simulate(request, block_number, state, block, run)
+            .await
     }
 
     /// Traces transaction `tx_hash` with a Geth tracer by replaying its block over the parent's
@@ -351,22 +299,8 @@ impl<R: ExecutionRules> Executor<R> {
         let snapshot = self.reader.snapshot().await?.ok_or_else(not_found)?;
         let found = snapshot.block_of(tx_hash).await?;
         let (block, index) = found.ok_or_else(not_found)?;
-        let parent = block
-            .number()
-            .checked_sub(1)
-            .ok_or_else(|| ExecutionError::Internal("transaction in genesis block".into()))?;
-        let state = snapshot.at(parent)?;
-        let spec = self.rules.spec_at(block.number(), block.header.timestamp)?;
-        let context = SimContext {
-            state,
-            rules: Arc::clone(&self.rules),
-            spec,
-            env: self.rules.block_env(&block.header),
-            mode: SimMode::Block,
-            cached_block_hash: None,
-        };
         let max_trace_bytes = self.max_trace_bytes;
-        self.run_sim(context, move |mut runner| {
+        self.replay(&snapshot, (block, index + 1), move |block, mut runner| {
             runner.system_calls(&block.header)?;
             for prior in 0..index {
                 let raw = block
@@ -422,18 +356,9 @@ impl<R: ExecutionRules> Executor<R> {
         let Some(parent) = block.number().checked_sub(1) else {
             return Ok(Vec::new());
         };
-        let state = self.reader.at(parent).await?;
-        let spec = self.rules.spec_at(block.number(), block.header.timestamp)?;
-        let context = SimContext {
-            state,
-            rules: Arc::clone(&self.rules),
-            spec,
-            env: self.rules.block_env(&block.header),
-            mode: SimMode::Block,
-            cached_block_hash: None,
-        };
+        let snapshot = self.reader.snapshot_with(parent).await?;
         let max_trace_bytes = self.max_trace_bytes;
-        self.run_sim(context, move |mut runner| {
+        self.replay(&snapshot, (block, usize::MAX), move |block, mut runner| {
             runner.system_calls(&block.header)?;
             let mut results = Vec::with_capacity(block.transactions.len());
             for index in 0..block.transactions.len() {
@@ -492,18 +417,9 @@ impl<R: ExecutionRules> Executor<R> {
         let Some(parent) = block.number().checked_sub(1) else {
             return Ok(Vec::new());
         };
-        let state = self.reader.at(parent).await?;
-        let spec = self.rules.spec_at(block.number(), block.header.timestamp)?;
-        let context = SimContext {
-            state,
-            rules: Arc::clone(&self.rules),
-            spec,
-            env: self.rules.block_env(&block.header),
-            mode: SimMode::Block,
-            cached_block_hash: None,
-        };
+        let snapshot = self.reader.snapshot_with(parent).await?;
         let max_trace_bytes = self.max_trace_bytes;
-        self.run_sim(context, move |mut runner| {
+        self.replay(&snapshot, (block, usize::MAX), move |block, mut runner| {
             runner.system_calls(&block.header)?;
             let mut out = Vec::new();
             for index in 0..block.transactions.len() {

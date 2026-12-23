@@ -28,16 +28,17 @@ pub mod types;
 pub mod writer;
 
 pub use execution::{
+    call::CallReads,
     parse_spec_id,
     sim::{CallTx, Outcome, Runner, SimContext, SimMode},
-    simpool::{Blocking, Cancel, CancelOnDrop, DbError, PoolError, SimPool},
+    simpool::{Blocking, Cancel, CancelOnDrop, DbError, PoolError, Seat, SimPool},
     standard_next_base_fee,
     trace::Executor,
     ExecutionError, ExecutionRules, ForkActivation, ForkSchedule, StandardEvmRules,
 };
 pub use logs::{DEFAULT_LOG_MEMORY_BYTES, MAX_LOG_BYTES, MAX_LOG_CANDIDATES, MAX_LOG_RESULTS};
 pub use prepared::{PrepareError, PreparedBlock};
-pub use reader::{ChainMatch, ReadError, Reader};
+pub use reader::{ChainMatch, ReadError, Reader, DEFAULT_CODE_CACHE_BYTES};
 pub use rpc::{
     Builtin, ExtensionError, MethodContext, MethodSpec, Override, PoolContent, ReadOnlyExtensions,
     RpcBuilder, RpcConfig, RpcError, RpcExtensions, RpcMethod, RpcModule, RpcParams, RpcResult,
@@ -45,7 +46,7 @@ pub use rpc::{
 };
 pub use schema::{Malformed, FORMAT_VERSION};
 pub use state::HistoricalDatabase;
-pub use store::{ConnectError, StoreConfig};
+pub use store::{ConnectError, StoreConfig, DEFAULT_READ_CONCURRENCY};
 pub use types::{
     alloc_from_alloy_genesis, log_json_bytes, log_json_bytes_parts, AccountDiff, BlockRecord,
     ChainIdentity, CodeDiff, GenesisAccount, HeaderRecord, StateDiff, StorageDiff, TxLocation,

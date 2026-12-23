@@ -5,6 +5,7 @@
 //! `evm2` type family, transaction hooks, custom precompiles, system calls, and base-fee rule.
 //! [`StandardEvmRules`] provides standard Ethereum execution out of the box.
 
+pub(crate) mod call;
 pub mod sim;
 pub mod simpool;
 pub mod trace;

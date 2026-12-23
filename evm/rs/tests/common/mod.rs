@@ -53,7 +53,10 @@ use std::{
 };
 use tokio::{
     net::TcpStream,
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::{
+        mpsc::{self, UnboundedReceiver, UnboundedSender},
+        Semaphore,
+    },
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
@@ -774,6 +777,8 @@ struct Rules {
     refuse: Option<Pick>,
     /// Reads to leave without an answer.
     stall: Option<Pick>,
+    /// Reads to leave without an answer until the semaphore is closed.
+    hold: Option<(Pick, Arc<Semaphore>)>,
     /// Reads to answer without the chain marker.
     unmark: Option<Pick>,
     /// Where to hand subscriptions, instead of to the Store.
@@ -916,6 +921,19 @@ impl Recorder {
     pub fn stall(&self, prefix: &str, pick: impl FnMut(&StoreRequest) -> bool + Send + 'static) {
         let mut rules = self.transport.rules.lock().unwrap();
         rules.entry(prefix.to_owned()).or_default().stall = Some(Box::new(pick));
+    }
+
+    /// Answers the reads under `prefix` that `pick` returns true for only once the returned semaphore
+    /// is closed.
+    pub fn hold(
+        &self,
+        prefix: &str,
+        pick: impl FnMut(&StoreRequest) -> bool + Send + 'static,
+    ) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        let mut rules = self.transport.rules.lock().unwrap();
+        rules.entry(prefix.to_owned()).or_default().hold = Some((Box::new(pick), gate.clone()));
+        gate
     }
 
     /// Answers the reads under `prefix` that `pick` returns true for as if there were no chain
@@ -1075,6 +1093,13 @@ impl Transport {
         let mut rules = self.rules.lock().unwrap();
         let stall = rules.get_mut(prefix).and_then(|rules| rules.stall.as_mut());
         stall.is_some_and(|pick| pick(request))
+    }
+
+    /// What an answer to `request` has to wait for by the rules of `prefix`.
+    fn held(&self, prefix: &str, request: &StoreRequest) -> Option<Arc<Semaphore>> {
+        let mut rules = self.rules.lock().unwrap();
+        let (pick, gate) = rules.get_mut(prefix)?.hold.as_mut()?;
+        pick(request).then(|| gate.clone())
     }
 
     /// Changes `body`, which holds `request`, by the rules of `prefix`.
@@ -1257,6 +1282,10 @@ impl ClientTransport for Transport {
             }
             if transport.stalls(&prefix, &request) {
                 return std::future::pending().await;
+            }
+            if let Some(gate) = transport.held(&prefix, &request) {
+                // Fails once the gate is closed.
+                let _ = gate.acquire().await;
             }
             transport.change(&prefix, &path, &request, &mut body);
             let body = Full::new(body).map_err(|never| match never {}).boxed();

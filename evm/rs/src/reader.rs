@@ -19,6 +19,7 @@
 
 use crate::{
     blocks::Rows,
+    execution::call::{CallMemory, CallReads},
     head::{Head, Memory},
     logs::{self, LogMemory, DEFAULT_LOG_MEMORY_BYTES},
     schema::{self, Key, Malformed, FORMAT_VERSION},
@@ -38,7 +39,8 @@ use parking_lot::Mutex;
 use std::{net::IpAddr, num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-const CODE_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2_047);
+/// Default bytes of contract code that one [`Reader`] keeps in memory.
+pub const DEFAULT_CODE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const HASH_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(16_383);
 
 /// Result of checking the Store's `META/chain` marker against the expected [`ChainIdentity`].
@@ -147,17 +149,62 @@ pub(crate) struct LogLimits {
     pub(crate) bytes: usize,
 }
 
+/// Contract code by hash, up to a number of bytes. What was not used for longest leaves first.
 #[derive(Debug)]
-struct Caches {
-    code: Mutex<LruCache<B256, Bytes>>,
-    block_hashes: Mutex<LruCache<u64, B256>>,
+struct CodeCache {
+    codes: LruCache<B256, Bytes>,
+    used: usize,
+    limit: usize,
 }
 
-impl Default for Caches {
-    fn default() -> Self {
+impl CodeCache {
+    /// About what an entry takes besides its code.
+    const ENTRY: usize = 128;
+
+    fn new(limit: usize) -> Self {
         Self {
-            code: Mutex::new(LruCache::new(CODE_CACHE_CAP)),
+            codes: LruCache::unbounded(),
+            used: 0,
+            limit,
+        }
+    }
+
+    fn size(code: &Bytes) -> usize {
+        Self::ENTRY + code.len()
+    }
+
+    /// Adds code, unless it alone is over the limit. `code` must not be part of a larger buffer.
+    fn put(&mut self, hash: B256, code: Bytes) {
+        let size = Self::size(&code);
+        if size > self.limit {
+            return;
+        }
+        self.used += size;
+        if let Some(old) = self.codes.put(hash, code) {
+            self.used -= Self::size(&old);
+        }
+        while self.used > self.limit {
+            let Some((_, oldest)) = self.codes.pop_lru() else {
+                return;
+            };
+            self.used -= Self::size(&oldest);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Caches {
+    code: Mutex<CodeCache>,
+    block_hashes: Mutex<LruCache<u64, B256>>,
+    calls: CallMemory,
+}
+
+impl Caches {
+    fn new(code_bytes: usize) -> Self {
+        Self {
+            code: Mutex::new(CodeCache::new(code_bytes)),
             block_hashes: Mutex::new(LruCache::new(HASH_CACHE_CAP)),
+            calls: CallMemory::default(),
         }
     }
 }
@@ -165,7 +212,8 @@ impl Default for Caches {
 /// Read handle over an Exoware Store containing EVM history.
 ///
 /// Cheap to clone. Clones share the read concurrency semaphore, the log memory budget, the caches
-/// of bytecode and block hashes, and the lowest sequence at which they look up the head.
+/// of bytecode and block hashes, what simulated calls learned, and the lowest sequence at which
+/// they look up the head.
 ///
 /// Each call answers from one snapshot at the head it finds first, which costs one Store request.
 /// Two calls may see two heads. Use [`Self::at_latest`] or [`Self::at`] to read more state at one.
@@ -184,8 +232,10 @@ impl Reader {
     ///
     /// Nothing is sent on the network until the first read.
     ///
-    /// A replica that has not caught up with the head refuses to answer, and is asked again every
-    /// 20 ms, for up to 180 ms. The Store client is tuned for that, so write with another one.
+    /// A read that fails before its first answer is made again. A replica that has not caught up with
+    /// the head is asked within milliseconds, for up to 235 ms. After any other failure that may pass,
+    /// the read is made up to twice more, 100 and 200 ms later, or when the Store asks for it. The
+    /// Store client itself never tries again, so write with another one.
     pub fn connect(config: &StoreConfig, chain: ChainIdentity) -> Result<Self, ConnectError> {
         Ok(Self::from_internal_store(Store::connect(config)?, chain))
     }
@@ -213,7 +263,7 @@ impl Reader {
             chain,
             log_limits,
             log_memory: LogMemory::new(DEFAULT_LOG_MEMORY_BYTES),
-            caches: Arc::new(Caches::default()),
+            caches: Arc::new(Caches::new(DEFAULT_CODE_CACHE_BYTES)),
             memory: Arc::new(Memory::new(0)),
         }
     }
@@ -275,6 +325,17 @@ impl Reader {
         self
     }
 
+    /// Sets how many bytes of contract code this handle and later clones keep in memory, apart from
+    /// other handles. Code is kept by its hash, so contracts with the same code share it. `0` keeps
+    /// none. The default is [`DEFAULT_CODE_CACHE_BYTES`].
+    ///
+    /// Starts with empty caches, so call it before the first read.
+    #[must_use]
+    pub fn with_code_cache(mut self, bytes: usize) -> Self {
+        self.caches = Arc::new(Caches::new(bytes));
+        self
+    }
+
     /// Caps the result count and estimated JSON byte size of a single [`Self::get_logs`] call.
     #[must_use]
     pub const fn with_log_limits(mut self, results: usize, bytes: usize) -> Self {
@@ -286,6 +347,16 @@ impl Reader {
     #[must_use]
     pub fn log_memory_used(&self) -> usize {
         self.log_memory.used()
+    }
+
+    /// How the simulated calls and replays of this handle and its clones got their state so far.
+    #[must_use]
+    pub fn call_reads(&self) -> CallReads {
+        self.caches.calls.reads()
+    }
+
+    pub(crate) fn calls(&self) -> &CallMemory {
+        &self.caches.calls
     }
 
     pub(crate) const fn store(&self) -> &Store {
@@ -345,6 +416,7 @@ impl Reader {
             hash: schema::decode_hash(&value, "block hash")?,
             sequence,
             header: None,
+            state: Arc::default(),
         };
         self.cache_hash(head.number, head.hash);
         Ok((sequence, Some(head)))
@@ -380,9 +452,10 @@ impl Reader {
     }
 
     pub(crate) fn cached_code(&self, hash: &B256) -> Option<Bytes> {
-        self.caches.code.lock().get(hash).cloned()
+        self.caches.code.lock().codes.get(hash).cloned()
     }
 
+    /// Keeps code, which must not be part of a larger buffer.
     pub(crate) fn cache_code(&self, hash: B256, code: Bytes) {
         self.caches.code.lock().put(hash, code);
     }
@@ -563,6 +636,11 @@ impl Snapshot {
         &self.head
     }
 
+    /// Number of Store requests made through this snapshot and its clones.
+    pub(crate) fn requests(&self) -> u64 {
+        self.reader.store.requests()
+    }
+
     /// Fails unless `block` is at or below the head.
     pub(crate) fn require(&self, block: u64) -> Result<(), ReadError> {
         if block <= self.head.number {
@@ -589,8 +667,8 @@ impl Snapshot {
         }
     }
 
-    /// Reads `ranges` in one request, and returns the rows of each. The caller must bound them by
-    /// the head.
+    /// Reads `ranges` in one request, or none if there are none, and returns the rows of each. The
+    /// caller must bound them by the head.
     pub(crate) async fn ranges(&self, ranges: &[RangeManyRange]) -> Result<Vec<Rows>, ReadError> {
         let (_, rows) = self.reader.ranges(ranges).await?;
         rows.ok_or_else(|| self.unmarked())
@@ -810,4 +888,36 @@ async fn check_url(url: &str, allow_insecure: bool) -> Result<(), ReadError> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_code_cache_is_bounded_by_bytes() {
+        let code = |len: usize| Bytes::from(vec![0; len]);
+        let hash = B256::repeat_byte;
+        // Room for two codes of 1,000 bytes.
+        let mut cache = CodeCache::new(2 * (1_000 + CodeCache::ENTRY));
+        cache.put(hash(1), code(1_000));
+        cache.put(hash(2), code(1_000));
+        cache.put(hash(2), code(1_000));
+        assert!(cache.codes.get(&hash(1)).is_some());
+        cache.put(hash(3), code(1_000));
+        assert_eq!(cache.used, cache.limit);
+        let held = [1, 2, 3].map(|n| cache.codes.contains(&hash(n)));
+        assert_eq!(held, [true, false, true]);
+
+        // One that does not fit pushes nothing out. One that just fits pushes out the rest.
+        cache.put(hash(4), code(2_000 + CodeCache::ENTRY + 1));
+        assert_eq!(cache.codes.len(), 2);
+        cache.put(hash(5), code(2_000 + CodeCache::ENTRY));
+        assert_eq!(cache.codes.len(), 1);
+        assert_eq!(cache.used, cache.limit);
+
+        let mut none = CodeCache::new(0);
+        none.put(hash(1), code(0));
+        assert!(none.codes.is_empty());
+    }
 }

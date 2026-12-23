@@ -1121,16 +1121,18 @@ async fn store_requests_of_every_method() {
         assert_eq!(found.reads(), expected, "{filter}");
     }
 
-    // Calls read a header, then one request for each piece of state: the sender, the contract, its
-    // code, each slot, and the hash of an older block. A pending call has the hash of the head.
+    // Calls read the header with the sender and the contract, then the contract's code. Then they take
+    // one request for each slot, and for the hash of an older block. A pending call has the hash of
+    // the head.
     let read = json!({"to": RECREATED});
     let add = json!({"to": CONTRACT_ADDR, "data": add_calldata(1)});
-    let reads = ["ACCOUNT", "ACCOUNT", "CODE", slot, slot, "HEAD"];
-    let latest = &["TIP", header][..];
-    let named = &["TIP", "BLOCK_HASH", header][..];
+    let reads = ["CODE", slot, slot, "HEAD"];
+    let known = "HEAD HEADER ACCOUNT";
+    let latest = &["TIP", known][..];
+    let named = &["TIP", "BLOCK_HASH", known][..];
     for (method, params, block, state) in [
         ("eth_call", json!([read, "latest"]), latest, &reads[..]),
-        ("eth_call", json!([read, "pending"]), latest, &reads[..5]),
+        ("eth_call", json!([read, "pending"]), latest, &reads[..3]),
         (
             "eth_call",
             json!([read, { "blockHash": hash }]),
@@ -1141,7 +1143,7 @@ async fn store_requests_of_every_method() {
             "eth_estimateGas",
             json!([add, "latest"]),
             latest,
-            &reads[..4],
+            &reads[..2],
         ),
         (
             "eth_createAccessList",
@@ -1158,7 +1160,7 @@ async fn store_requests_of_every_method() {
         assert_eq!(rest, state, "{method} {params}");
     }
 
-    // Replays read the whole block once, then only state.
+    // Replays read the whole block once, then only state: first what the block names, with its code.
     for (method, params, block) in [
         (
             "debug_traceTransaction",
@@ -1188,6 +1190,7 @@ async fn store_requests_of_every_method() {
         let found = found.reads();
         let (first, state) = found.split_at(block.len());
         assert_eq!(first, block, "{method} {params}");
+        assert_eq!(state[..2], ["ACCOUNT", "CODE"], "{method} {params}");
         let is_state = |read: &&str| ["ACCOUNT", "CODE", slot].contains(read);
         assert!(state.iter().all(is_state), "{method} {params}: {state:?}");
     }

@@ -6,6 +6,7 @@ mod common;
 use axum::{
     body::{Body, Bytes},
     extract::Request,
+    http::StatusCode,
     response::Response,
     Router,
 };
@@ -185,7 +186,7 @@ async fn requests_with_a_held_head() {
         ("eth_getLogs", filtered, vec!["LOG_ADDRESS LOG_TOPIC"]),
         ("eth_getLogs", absent, vec!["LOG_ADDRESS"]),
     ];
-    // Neither server has state in memory.
+    // Neither server has read any state yet.
     let state: Vec<(&str, Value, Vec<&str>)> = vec![
         ("eth_getBalance", json!([BOB, "latest"]), vec!["ACCOUNT"]),
         ("eth_getBalance", json!([BOB, "0x1"]), vec!["ACCOUNT"]),
@@ -207,12 +208,12 @@ async fn requests_with_a_held_head() {
         (
             "eth_call",
             json!([read, "latest"]),
-            vec!["ACCOUNT", "ACCOUNT", "CODE", slot, slot],
+            vec!["ACCOUNT", "CODE", slot, slot],
         ),
         (
             "eth_estimateGas",
             json!([add, "latest"]),
-            vec!["ACCOUNT", "ACCOUNT", "CODE", slot],
+            vec!["ACCOUNT", "CODE", slot],
         ),
     ];
 
@@ -943,7 +944,7 @@ async fn a_missing_marker_does_not_weaken_other_requests() {
 }
 
 /// `Reader::connect` asks a lagging replica again within milliseconds, though it asks for a second,
-/// and gives up after a while.
+/// and gives up after a while. It asks a Store that fails less often.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connected_reader_waits_briefly_for_a_replica() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -952,12 +953,20 @@ async fn a_connected_reader_waits_briefly_for_a_replica() {
 
     // A proxy that sends the first `lags` reads on for a write that does not exist yet.
     let (lags, asked) = (Arc::new(AtomicUsize::new(3)), Arc::new(AtomicUsize::new(0)));
+    let down = Arc::new(AtomicBool::new(false));
     let proxy = {
         let (lags, asked, http) = (lags.clone(), asked.clone(), reqwest::Client::new());
+        let down = down.clone();
         let forward = move |request: Request| {
             let (url, http) = (format!("{url}{}", request.uri()), http.clone());
             let lags = asked.fetch_add(1, Ordering::SeqCst) < lags.load(Ordering::SeqCst);
+            let down = down.load(Ordering::SeqCst);
             async move {
+                if down {
+                    let mut response = Response::new(Body::empty());
+                    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                    return response;
+                }
                 let (parts, body) = request.into_parts();
                 let mut body: Bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
                 if lags {
@@ -1001,7 +1010,13 @@ async fn a_connected_reader_waits_briefly_for_a_replica() {
 
     lags.store(usize::MAX, Ordering::SeqCst);
     assert!(reader.cursor().await.is_err());
-    assert_eq!(asked.load(Ordering::SeqCst), 10);
+    assert_eq!(asked.swap(0, Ordering::SeqCst), 7);
+
+    down.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    assert!(reader.cursor().await.is_err());
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+    assert!(started.elapsed() >= Duration::from_millis(300));
 }
 
 /// `/health` fails once the head has neither moved nor been confirmed for a while, and recovers
