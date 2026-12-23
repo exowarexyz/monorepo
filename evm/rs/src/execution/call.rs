@@ -1,38 +1,94 @@
-//! Calls and replays on the state after a published block, and what they read first.
+//! Calls and replays on the state after a published block, and how they read it.
 //!
 //! The EVM asks for one value at a time, and each one that is not in memory costs a Store request.
-//! So whatever is known to be needed is read together, before a call takes a thread:
+//! So a call first reads together what it is known to need. What nobody knew, it finds by running with
+//! placeholders: an account that does not exist, empty code, and zero.
 //!
 //! ```text
-//! request 1    the block's header, if it is not in memory
+//! request      the block's header, if it is not in memory
 //!              sender | target
 //!              what the last call of this target and function read
 //!              access list, until there are [`MAX_CALL_KEYS`] accounts and slots in all
-//! request 2    the code of those that need it, if it is not cached
-//! run          anything else, one request each
+//! request      the code of those that need it, if it is not cached
+//!
+//! run 1        gives a placeholder for each value that is not in memory, and notes its key
+//!              nothing noted: this is the answer
+//! request      the accounts, slots, and block hashes that were noted
+//! request      the code that was noted, and that of these accounts, if it is not cached
+//! run 2        the same from a clean start, and so on
+//!
+//! run 9        if run 8 noted something too: waits for each further value, one request each
 //! ```
 //!
-//! A replay first reads the senders, recipients, access lists, and code that its block names.
+//! A replay first reads the senders, recipients, access lists, and code that its block names. Then it
+//! runs once, and waits for each further value. A placeholder in one of its transactions would change
+//! all those after it.
 //!
-//! This changes only when a value is read. The EVM still asks for every value it needs, in the same
-//! order, and it alone decides which addresses and slots are warm. A value that it does not ask for
-//! has no effect, and neither does one that cannot be decoded, or whose request fails. If the EVM
-//! asks for a value of a request that failed, the run fails with that failure, as if it had made
-//! the request itself. So the result, the gas, and the errors are those of a call that reads one
-//! value at a time.
+//! # Why the answer is that of a call that reads one value at a time
+//!
+//! What a run does depends only on the call, the block, and the values it is given. All values are
+//! those at one block, where nothing changes. So a run that got no placeholder is the same run that
+//! gets each of its values by a request of its own, up to its output, its gas, and its error. Only
+//! such a run is returned. One that got a placeholder is dropped, whatever follows its first `?`:
+//! output, revert, halt, error, or panic.
+//!
+//! ```text
+//! run 1   real real ? .......              dropped
+//! run 2   real real real real ? ..         dropped
+//! run 3   real real real real real real    returned
+//! ```
+//!
+//! - Each run has an empty EVM overlay, the overrides applied again, and the call built again. The
+//!   overlay keeps every value it is given, and an override or a nonce may come from a placeholder.
+//! - [`Runner`] fails instead of returning a result after a placeholder, so nobody can use one. An
+//!   inspector gets a run only after one without it has missed nothing, or in a run that waits.
+//! - Placeholders are made here, above the shared memory, and go nowhere but to the EVM. What a run
+//!   read is counted and remembered only if it got no placeholder.
+//! - A value that the EVM does not ask for has no effect, even if it cannot be decoded, or its request
+//!   fails. If the EVM asks for a value of a request that failed, and nobody has read it since, the
+//!   run fails with that failure, as if it had made the request itself. Such a run is dropped too if
+//!   it got a placeholder before.
+//! - Reading early changes no gas. The EVM alone decides which addresses and slots are warm.
+//!
+//! # Why every round gets further
+//!
+//! Up to its first placeholder, a run is the same as the one that is returned in the end. So the first
+//! key it notes is one that the call needs. Every request for noted keys has room for that key, and
+//! what is read stays with the call. So each round reads at least one key that the call needs and that
+//! no earlier round read. In a chain, where each value names the next key, it is exactly one:
+//!
+//! ```text
+//! slot 0 = 7, slot 7 = 19, slot 19 = 3      run 1 notes slot 0, run 2 slot 7, run 3 slot 19
+//! 100 balances of 100 tokens                run 1 notes 100 accounts, run 2 notes 100 slots
+//! ```
+//!
+//! If the request for the first noted key failed, the next run fails with that failure. If the key
+//! still has no value after its request, because its row is malformed or its code is not there, the
+//! call cannot succeed either. The next run then waits, and fails as it should.
+//!
+//! # What it costs
+//!
+//! A call gets at most [`MAX_ROUNDS`] runs with placeholders and one that waits, each up to its gas
+//! limit. With an inspector, a run with placeholders that misses nothing executes the call twice. A
+//! placeholder can make a loop endless, and only gas ends it. All runs share the deadline of the
+//! request, which each of them checks when it asks for a value, and no run starts after it. A run
+//! that has noted [`MAX_ROUND_KEYS`] keys stops at the next value that is missing. Between two runs,
+//! a call holds no thread, CPU slot, or place in the queue. It keeps its place in the pool, which
+//! has no more calls between runs than places.
 //!
 //! What a call read is remembered for the next call of the same function, which may take another
 //! path. A hostile call can leave a useless list behind. That costs the next call the rows of at most
-//! [`MAX_HINTED_KEYS`] keys and their code, in these two requests, and then it leaves its own list.
+//! [`MAX_HINTED_KEYS`] keys and their code, in its first two requests, and then it leaves its own list.
 
 use crate::{
     blocks::{BlockRef, Rows},
     execution::{
         sim::{CallTx, Runner, SimContext, SimMode},
-        simpool::Seat,
+        simpool::{DbError, Seat, Share, SimPool},
         ExecutionError, ExecutionRules,
     },
-    reader::{ReadError, Snapshot},
+    reader::{point_range, ReadError, Snapshot},
+    schema,
     state::{HistoricalDatabase, StateKey, Values},
     types::{BlockRecord, HeaderRecord},
 };
@@ -42,12 +98,15 @@ use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
 use alloy_rpc_types_eth::{state::StateOverride, BlockOverrides, TransactionRequest};
 use evm2::{
     bytecode::Bytecode,
+    env::BlockEnv,
     evm::{r#async::AsyncDatabase, AccountInfo},
     interpreter::Word,
+    SpecId,
 };
-use foldhash::HashMap;
+use exoware_sdk::limits::MAX_RANGE_MANY_RANGES;
+use foldhash::{HashMap, HashSet};
 use lru::LruCache;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use std::{
     collections::BTreeSet,
     num::NonZeroUsize,
@@ -55,20 +114,32 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::Instant,
 };
 
 /// Most accounts and slots remembered for one function of a contract.
 const MAX_HINTED_KEYS: usize = 64;
 /// Most functions remembered. With full lists they take about 20 MiB.
 const MAX_HINTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4_095);
-/// Most accounts and slots read before a call. A longer access list costs its sender one request for
-/// each further value that the call uses.
+/// Most accounts and slots read before a call. The rest of a longer access list is read when a run
+/// asks for it.
 const MAX_CALL_KEYS: usize = 256;
 /// Most contracts whose code is read before a call, about 1.5 MiB.
 const MAX_CALL_CODES: usize = 64;
 /// The same for a replay, whose block has paid gas for what it names.
 const MAX_REPLAY_KEYS: usize = 16_384;
 const MAX_REPLAY_CODES: usize = 1_024;
+
+/// Most runs with placeholders. If another contract asks for it, a balance of a token behind a proxy
+/// takes four: the proxy, its slot with the address of the token, the token, and the balance. Some
+/// tokens ask further contracts, and each step takes one or two more.
+const MAX_ROUNDS: usize = 8;
+/// Most keys that a run notes. They fit one request, even if each is a slot of another contract, which
+/// takes two ranges. Four times as many cold slots cost more gas than a transaction may use since
+/// Osaka.
+const MAX_ROUND_KEYS: usize = (MAX_RANGE_MANY_RANGES - 1) / 2;
+/// Most contracts whose code is read in a round, about 6 MiB.
+const MAX_ROUND_CODES: usize = 256;
 
 /// The contract a call goes to, and the first four bytes of its input.
 type Function = (Address, [u8; 4]);
@@ -95,9 +166,15 @@ pub struct CallReads {
     /// One that is made again after a failure counts once. Those that the handler of one request makes
     /// at once count each other's too.
     pub requests: u64,
-    /// Values used that were in memory: read at the same head before, or cached code.
+    /// Runs of calls, each from a clean start. A call runs again if values were missing. A replay
+    /// runs once, which does not count here.
+    pub runs: u64,
+    /// Times that a call read all values that a run had missed.
+    pub rounds: u64,
+    /// Values used that were in memory: read at the same head before, or cached code. Only the last
+    /// run of a call counts, here and below, and only if it got no placeholder.
     pub held: u64,
-    /// Values used that were read before the call ran.
+    /// Values used that were read together with others before the run.
     pub first: u64,
     /// Values used that were read one at a time.
     pub single: u64,
@@ -109,6 +186,8 @@ pub(crate) struct CallMemory {
     hints: Mutex<LruCache<Function, Arc<Hint>>>,
     calls: AtomicU64,
     requests: AtomicU64,
+    runs: AtomicU64,
+    rounds: AtomicU64,
     held: AtomicU64,
     first: AtomicU64,
     single: AtomicU64,
@@ -120,6 +199,8 @@ impl Default for CallMemory {
             hints: Mutex::new(LruCache::new(MAX_HINTS)),
             calls: AtomicU64::new(0),
             requests: AtomicU64::new(0),
+            runs: AtomicU64::new(0),
+            rounds: AtomicU64::new(0),
             held: AtomicU64::new(0),
             first: AtomicU64::new(0),
             single: AtomicU64::new(0),
@@ -133,6 +214,8 @@ impl CallMemory {
         CallReads {
             calls: read(&self.calls),
             requests: read(&self.requests),
+            runs: read(&self.runs),
+            rounds: read(&self.rounds),
             held: read(&self.held),
             first: read(&self.first),
             single: read(&self.single),
@@ -143,6 +226,8 @@ impl CallMemory {
         for (total, new) in [
             (&self.calls, reads.calls),
             (&self.requests, reads.requests),
+            (&self.runs, reads.runs),
+            (&self.rounds, reads.rounds),
             (&self.held, reads.held),
             (&self.first, reads.first),
             (&self.single, reads.single),
@@ -202,7 +287,7 @@ impl Known {
     }
 }
 
-/// What a run has read so far.
+/// The real values that a run was given so far.
 #[derive(Debug, Default)]
 struct Reads {
     counts: CallReads,
@@ -253,31 +338,74 @@ impl Reads {
     }
 }
 
-/// What a request before the run was for, and what it failed with, if it did.
-type Failed<K> = Option<(Vec<K>, Arc<ReadError>)>;
+/// Something that a run asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    State(StateKey),
+    Code(B256),
+    BlockHash(u64),
+}
 
-/// Fails like the request for `key` before the run, if that failed.
-fn failed<K: PartialEq>(failed: &Failed<K>, key: &K) -> Result<(), Arc<ReadError>> {
-    match failed {
-        Some((keys, err)) if keys.contains(key) => Err(Arc::clone(err)),
-        _ => Ok(()),
+/// What was read for the runs of one call. Kept here too, because shared memory may be full.
+#[derive(Debug, Default)]
+struct Loaded {
+    values: Values,
+    codes: HashMap<B256, Bytes>,
+    hashes: HashMap<u64, B256>,
+    /// Keys of requests that failed. They are not read again.
+    failed: HashMap<Key, Arc<ReadError>>,
+}
+
+impl Loaded {
+    fn fail(&mut self, keys: impl IntoIterator<Item = Key>, err: ReadError) {
+        let err = Arc::new(err);
+        let failed = keys.into_iter().map(|key| (key, Arc::clone(&err)));
+        self.failed.extend(failed);
+    }
+
+    /// Whether a run that asks for `key` gets its value, or the failure of its request.
+    fn answers(&self, key: &Key) -> bool {
+        self.failed.contains_key(key)
+            || match key {
+                Key::State(StateKey::Account(address)) => self.values.account(*address).is_some(),
+                Key::State(StateKey::Slot(address, slot)) => {
+                    self.values.slot(*address, *slot).is_some()
+                }
+                Key::Code(hash) => self.codes.contains_key(hash),
+                Key::BlockHash(number) => self.hashes.contains_key(number),
+            }
     }
 }
 
-/// The state that one call or replay runs on. It counts what the EVM asks for.
-#[derive(Debug)]
-pub(crate) struct CallState {
-    state: HistoricalDatabase,
-    /// Read before the run. Kept here too, because shared memory may be full.
-    first: Values,
-    codes: HashMap<B256, Bytes>,
-    /// Requests before the run that failed. They are not made again.
-    no_state: Failed<StateKey>,
-    no_code: Failed<B256>,
-    reads: Arc<Mutex<Reads>>,
-    /// Requests of the snapshot before the first one for this run.
-    requests: u64,
+/// One run of a call or a replay.
+#[derive(Debug, Default)]
+struct Run {
+    /// Answers with a placeholder instead of waiting for the Store.
+    guesses: bool,
+    /// The keys of the placeholders that it gave, in order.
+    noted: Vec<Key>,
+    reads: Reads,
 }
+
+#[derive(Debug, Default)]
+struct Progress {
+    loaded: Loaded,
+    run: Run,
+    runs: u64,
+    rounds: u64,
+}
+
+#[derive(Debug)]
+struct Shared {
+    state: HistoricalDatabase,
+    /// Requests of the snapshot before the first one for this call.
+    requests: u64,
+    progress: Mutex<Progress>,
+}
+
+/// The state that the runs of one call, or a replay, are given. It counts what the EVM asks for.
+#[derive(Clone, Debug)]
+pub(crate) struct CallState(Arc<Shared>);
 
 impl CallState {
     /// Keeps `rows`, which were read for `keys`, and reads the code of the accounts in `code` in one
@@ -289,61 +417,185 @@ impl CallState {
         code: &[Address],
         most_codes: usize,
     ) -> Self {
-        let (first, no_state) = match rows {
-            // The run may not need a malformed row. If it does, it reads the row again and fails.
-            Ok(rows) => (state.keep(&keys, rows).0, None),
+        let call = Self(Arc::new(Shared {
+            state,
+            requests,
+            progress: Mutex::default(),
+        }));
+        call.keep(&keys, rows);
+        let hashes = code
+            .iter()
+            .filter_map(|address| call.missing_code(*address));
+        call.load_codes(hashes.collect(), most_codes).await;
+        call
+    }
+
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        self.0.progress.lock()
+    }
+
+    fn keep(&self, keys: &[StateKey], rows: Result<Vec<Rows>, ReadError>) {
+        match rows {
+            // The call may not need a malformed row. If it does, it reads the row again and fails.
+            Ok(rows) => {
+                let (values, _) = self.0.state.keep(keys, rows);
+                self.progress().loaded.values.extend(values);
+            }
             // Nor may it need any row of a request that failed. If it does, it fails like the request.
-            Err(err) => (Values::default(), Some((keys, Arc::new(err)))),
-        };
-        let mut hashes = Vec::new();
-        for address in code {
-            let account = first.account(*address);
-            let account = account.or_else(|| state.held_account(*address)).flatten();
-            let hash = account.map(|account| account.code_hash);
-            let missing = hash.filter(|hash| state.held_code(*hash).is_none());
-            if let Some(hash) = missing.filter(|hash| !hashes.contains(hash)) {
-                hashes.push(hash);
-                if hashes.len() == most_codes {
-                    break;
-                }
+            Err(err) => {
+                let keys = keys.iter().copied().map(Key::State);
+                self.progress().loaded.fail(keys, err);
             }
         }
-        let codes = if hashes.is_empty() {
-            Ok(Vec::new())
-        } else {
-            state.load_codes(&hashes).await
-        };
-        let (codes, no_code) = match codes {
-            Ok(codes) => (codes, None),
-            Err(err) => (Vec::new(), Some((hashes, Arc::new(err)))),
-        };
-        // The same goes for code that is missing or wrong.
-        let codes = codes
-            .into_iter()
-            .filter_map(|(hash, code)| Some((hash, code.ok()?)))
-            .collect();
-        Self {
-            state,
-            first,
-            codes,
-            no_state,
-            no_code,
-            reads: Arc::default(),
-            requests,
+    }
+
+    /// Hash of the code of an account that was read, if the code still has to be.
+    fn missing_code(&self, address: Address) -> Option<B256> {
+        let state = &self.0.state;
+        let account = self.progress().loaded.values.account(address);
+        let account = account.or_else(|| state.held_account(address)).flatten();
+        let hash = account?.code_hash;
+        let answered = self.progress().loaded.answers(&Key::Code(hash));
+        (!answered && state.held_code(hash).is_none()).then_some(hash)
+    }
+
+    /// Reads the first `most` codes of `hashes` in one request, or none if there are none.
+    async fn load_codes(&self, mut hashes: Vec<B256>, most: usize) {
+        let mut seen = HashSet::default();
+        hashes.retain(|hash| seen.insert(*hash));
+        hashes.truncate(most);
+        if hashes.is_empty() {
+            return;
         }
+        let codes = self.0.state.load_codes(&hashes).await;
+        let loaded = &mut self.progress().loaded;
+        match codes {
+            // Code that is missing or wrong is left out, like a malformed row in [`Self::keep`].
+            Ok(codes) => {
+                let codes = codes.into_iter();
+                let codes = codes.filter_map(|(hash, code)| Some((hash, code.ok()?)));
+                loaded.codes.extend(codes);
+            }
+            Err(err) => loaded.fail(hashes.into_iter().map(Key::Code), err),
+        }
+    }
+
+    /// Reads what a run has `noted` in one request, and in one more the code that it noted and that of
+    /// the accounts it noted, since most accounts are asked for to call them.
+    ///
+    /// Returns whether a later run gets past the first of `noted`. If not, only a run that waits can
+    /// tell what is wrong with it.
+    async fn load(&self, noted: &[Key]) -> bool {
+        self.progress().rounds += 1;
+        let state = &self.0.state;
+        let snapshot = state.snapshot();
+        let (mut keys, mut codes, mut numbers) = (Vec::new(), Vec::new(), Vec::new());
+        for key in noted {
+            match *key {
+                Key::State(key) => keys.push(key),
+                Key::Code(hash) => codes.push(hash),
+                Key::BlockHash(number) => numbers.push(number),
+            }
+        }
+
+        // The slots of one contract follow each other, so that its clear is read once.
+        keys.sort_unstable();
+        let mut ranges = state.ranges(&keys);
+        let of_state = ranges.len();
+        let heads = numbers.iter().map(|&number| schema::head(number));
+        ranges.extend(heads.map(point_range));
+        match snapshot.ranges(&ranges).await {
+            Ok(mut rows) => {
+                let heads = rows.split_off(of_state);
+                self.keep(&keys, Ok(rows));
+                let hashes = numbers.iter().zip(heads).filter_map(|(&number, head)| {
+                    let Some(row) = head.first() else {
+                        return Some((number, B256::ZERO));
+                    };
+                    // A malformed row is left out, as in [`Self::keep`].
+                    snapshot.keep_hash(row).ok()
+                });
+                self.progress().loaded.hashes.extend(hashes);
+            }
+            Err(err) => {
+                let keys = keys.into_iter().map(Key::State);
+                let numbers = numbers.into_iter().map(Key::BlockHash);
+                self.progress().loaded.fail(keys.chain(numbers), err);
+            }
+        }
+
+        // Code that the run asked for comes first, and is read even if it is cached by now, because it
+        // may leave the cache again.
+        let accounts = noted.iter().filter_map(|key| match key {
+            Key::State(StateKey::Account(address)) => self.missing_code(*address),
+            _ => None,
+        });
+        codes.extend(accounts);
+        self.load_codes(codes, MAX_ROUND_CODES).await;
+
+        let first = noted.first();
+        first.is_some_and(|key| self.progress().loaded.answers(key))
+    }
+
+    /// Starts a run, which gives placeholders if `guesses`.
+    fn start(&self, guesses: bool) {
+        self.progress().run = Run {
+            guesses,
+            ..Run::default()
+        };
+    }
+
+    /// Whether the run was given a placeholder, so that nothing it does means anything.
+    pub(crate) fn guessed(&self) -> bool {
+        !self.progress().run.noted.is_empty()
+    }
+
+    /// From now on, the run waits for what is not in memory.
+    pub(crate) fn wait(&self) {
+        self.progress().run.guesses = false;
+    }
+
+    /// Whether to answer with a placeholder for `key`, which is not in memory. If not, it has to be
+    /// read now. Fails if a request for it has failed, and if the run has noted enough.
+    fn guess(&self, key: Key) -> Result<bool, DbError> {
+        let mut progress = self.progress();
+        let Progress { loaded, run, .. } = &mut *progress;
+        if let Some(err) = loaded.failed.get(&key) {
+            return Err(DbError(err.to_string()));
+        }
+        if run.guesses {
+            if run.noted.len() == MAX_ROUND_KEYS {
+                return Err(DbError("too many values are missing".into()));
+            }
+            run.noted.push(key);
+        }
+        Ok(run.guesses)
     }
 }
 
-impl Drop for CallState {
+impl Drop for Shared {
     fn drop(&mut self) {
         let snapshot = self.state.snapshot();
+        let Progress {
+            run, runs, rounds, ..
+        } = self.progress.get_mut();
+        // A run that got a placeholder was dropped, and so is what it read.
+        let counts = if run.noted.is_empty() {
+            run.reads.counts
+        } else {
+            CallReads::default()
+        };
         let reads = CallReads {
             calls: 1,
             requests: snapshot.requests() - self.requests,
-            ..self.reads.lock().counts
+            runs: *runs,
+            rounds: *rounds,
+            ..counts
         };
         tracing::debug!(
             requests = reads.requests,
+            runs = reads.runs,
+            rounds = reads.rounds,
             held = reads.held,
             first = reads.first,
             single = reads.single,
@@ -353,55 +605,77 @@ impl Drop for CallState {
     }
 }
 
-impl AsyncDatabase for CallState {
-    type Error = Arc<ReadError>;
+fn failed(err: ReadError) -> DbError {
+    DbError(err.to_string())
+}
 
-    async fn get_account(
-        &mut self,
-        address: Address,
-    ) -> Result<Option<AccountInfo>, Arc<ReadError>> {
-        let (account, source) = if let Some(account) = self.first.account(address) {
+impl AsyncDatabase for CallState {
+    type Error = DbError;
+
+    async fn get_account(&mut self, address: Address) -> Result<Option<AccountInfo>, DbError> {
+        let state = &self.0.state;
+        let loaded = self.progress().loaded.values.account(address);
+        let (account, source) = if let Some(account) = loaded {
             (account, Source::First)
-        } else if let Some(account) = self.state.held_account(address) {
+        } else if let Some(account) = state.held_account(address) {
             (account, Source::Held)
+        } else if self.guess(Key::State(StateKey::Account(address)))? {
+            return Ok(None);
         } else {
-            failed(&self.no_state, &StateKey::Account(address))?;
-            (self.state.account(address).await?, Source::Single)
+            let account = state.account(address).await.map_err(failed)?;
+            (account, Source::Single)
         };
-        let mut reads = self.reads.lock();
+        let reads = &mut self.progress().run.reads;
         reads.account(address, account.as_ref(), source);
         Ok(account)
     }
 
-    async fn get_code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Arc<ReadError>> {
-        let (code, source) = if let Some(code) = self.codes.get(&code_hash) {
-            (code.clone(), Source::First)
-        } else if let Some(code) = self.state.held_code(code_hash) {
+    async fn get_code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, DbError> {
+        let state = &self.0.state;
+        let loaded = self.progress().loaded.codes.get(&code_hash).cloned();
+        let (code, source) = if let Some(code) = loaded {
+            (code, Source::First)
+        } else if let Some(code) = state.held_code(code_hash) {
             (code, Source::Held)
+        } else if self.guess(Key::Code(code_hash))? {
+            return Ok(Bytecode::default());
         } else {
-            failed(&self.no_code, &code_hash)?;
-            (self.state.code_by_hash(code_hash).await?, Source::Single)
+            let code = state.code_by_hash(code_hash).await.map_err(failed)?;
+            (code, Source::Single)
         };
-        self.reads.lock().code(code_hash, source);
+        self.progress().run.reads.code(code_hash, source);
         Ok(Bytecode::from_stored(code))
     }
 
-    async fn get_storage(&mut self, address: Address, slot: Word) -> Result<Word, Arc<ReadError>> {
+    async fn get_storage(&mut self, address: Address, slot: Word) -> Result<Word, DbError> {
+        let state = &self.0.state;
         let key = StateKey::Slot(address, slot);
-        let (value, source) = if let Some(value) = self.first.slot(address, slot) {
+        let loaded = self.progress().loaded.values.slot(address, slot);
+        let (value, source) = if let Some(value) = loaded {
             (value, Source::First)
-        } else if let Some(value) = self.state.held_slot(address, slot) {
+        } else if let Some(value) = state.held_slot(address, slot) {
             (value, Source::Held)
+        } else if self.guess(Key::State(key))? {
+            return Ok(Word::ZERO);
         } else {
-            failed(&self.no_state, &key)?;
-            (self.state.storage(address, slot).await?, Source::Single)
+            let value = state.storage(address, slot).await.map_err(failed)?;
+            (value, Source::Single)
         };
-        self.reads.lock().key(key, source);
+        self.progress().run.reads.key(key, source);
         Ok(value)
     }
 
-    async fn get_block_hash(&mut self, number: Word) -> Result<B256, Arc<ReadError>> {
-        Ok(self.state.get_block_hash(number).await?)
+    async fn get_block_hash(&mut self, number: Word) -> Result<B256, DbError> {
+        let state = &self.0.state;
+        let number = number.saturating_to();
+        let loaded = self.progress().loaded.hashes.get(&number).copied();
+        if let Some(hash) = loaded.or_else(|| state.held_block_hash(number)) {
+            return Ok(hash);
+        }
+        if self.guess(Key::BlockHash(number))? {
+            return Ok(B256::ZERO);
+        }
+        state.block_hash(number).await.map_err(failed)
     }
 }
 
@@ -416,10 +690,15 @@ pub(crate) struct Call {
     pub(crate) gas_cap: u64,
 }
 
-/// A [`Call`] with everything it needs to run on a simulation thread.
+/// A [`Call`] with everything it needs to run on a simulation thread, more than once.
 pub(crate) struct ReadyCall<R: ExecutionRules> {
     call: Call,
-    context: SimContext<CallState, R>,
+    state: CallState,
+    rules: Arc<R>,
+    spec: SpecId,
+    env: BlockEnv<R::Types>,
+    /// The head, which is the parent of the pending block.
+    parent: Option<(u64, B256)>,
     /// What to remember its reads for.
     function: Option<Function>,
 }
@@ -477,32 +756,95 @@ impl Call {
 
         let overrides = self.block_overrides.as_deref();
         let context = context(state, &block, self.pending, overrides, rules)?;
+        let SimContext {
+            state,
+            spec,
+            env,
+            cached_block_hash: parent,
+            ..
+        } = context;
         // With overrides, a call can make any contract read anything.
         let plain = self.state_overrides.is_none() && self.block_overrides.is_none();
         Ok(Some(ReadyCall {
+            state,
+            rules: Arc::clone(rules),
+            spec,
+            env,
+            parent,
             function: function.filter(|_| plain),
             call: self,
-            context,
         }))
     }
 }
 
 impl<R: ExecutionRules> ReadyCall<R> {
-    /// Applies the overrides, and passes the transaction to `run`, on the thread that has `seat`.
-    pub(crate) fn run<T, E: From<ExecutionError>>(
+    /// Passes the call to `run` on a thread of `pool`, until a run gets no placeholder, and returns
+    /// what that one returned. Reads what is missing in between, without a thread.
+    ///
+    /// `run` gets an error instead of the result of any transaction that got a placeholder. It must
+    /// have no effect besides its return value before its first transaction has a result.
+    pub(crate) async fn run<T, E>(
         self,
+        pool: &SimPool,
+        share: Option<Share>,
+        deadline: Instant,
+        run: impl Fn(&mut Runner<R>, CallTx) -> Result<T, E> + Send + Sync + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<ExecutionError> + Send + 'static,
+    {
+        let state = self.state.clone();
+        let call = Arc::new((self, run));
+        // Its place in the pool, from the first run on.
+        let mut place = None;
+        let (mut rounds, mut guesses) = (0, true);
+        loop {
+            guesses &= rounds < MAX_ROUNDS;
+            state.start(guesses);
+            let job = {
+                let call = Arc::clone(&call);
+                move |seat| call.0.execute(seat, guesses, &call.1)
+            };
+            let run = pool.run(Some(&mut place), share.clone(), deadline, job);
+            let result = run.await;
+            // A copy, because a thread that is late may still ask whether it was given a placeholder.
+            let noted = state.progress().run.noted.clone();
+            if noted.is_empty() {
+                return result;
+            }
+            if Instant::now() >= deadline {
+                return Err(ExecutionError::TimedOut.into());
+            }
+            let load = Box::pin(state.load(&noted));
+            let load = tokio::time::timeout_at(deadline.into(), load).await;
+            guesses = load.map_err(|_| ExecutionError::TimedOut)?;
+            rounds += 1;
+        }
+    }
+
+    /// Runs the call once from a clean start: over an empty overlay, with the overrides applied and the
+    /// transaction built from what this run is given. That may be placeholders if it `guesses`.
+    fn execute<T, E: From<ExecutionError>>(
+        &self,
         seat: Seat,
-        run: impl FnOnce(&mut Runner<R>, CallTx) -> Result<T, E>,
+        guesses: bool,
+        run: &impl Fn(&mut Runner<R>, CallTx) -> Result<T, E>,
     ) -> Result<T, E> {
-        let Self {
-            call,
-            context,
-            function,
-        } = self;
-        let memory = context.state.state.snapshot().reader().clone();
-        let reads = Arc::clone(&context.state.reads);
-        let sender = call.request.from.unwrap_or_default();
+        self.state.progress().runs += 1;
+        let context = SimContext {
+            state: self.state.clone(),
+            rules: Arc::clone(&self.rules),
+            spec: self.spec,
+            env: self.env,
+            mode: SimMode::Call,
+            cached_block_hash: self.parent,
+        };
         let mut runner = Runner::new(context, seat);
+        if guesses {
+            runner = runner.with_guesses(self.state.clone());
+        }
+        let call = &self.call;
         if let Some(state) = &call.state_overrides {
             runner.apply_state_overrides(state)?;
         }
@@ -512,15 +854,18 @@ impl<R: ExecutionRules> ReadyCall<R> {
         let gas_cap = call
             .gas_cap
             .min(runner.rules().tx_gas_limit_cap(runner.spec()));
-        let tx = CallTx::new(call.request, runner.chain_id(), gas_cap, runner.db_mut()?)?
+        let request = call.request.clone();
+        let tx = CallTx::new(request, runner.chain_id(), gas_cap, runner.db_mut()?)?
             .with_spec(runner.spec());
         let result = run(&mut runner, tx);
-        if let Some(function) = function.filter(|_| runner.finished()) {
-            let mut hint = std::mem::take(&mut reads.lock().hint);
+        if let Some(function) = self.function.filter(|_| runner.finished()) {
+            let mut hint = std::mem::take(&mut self.state.progress().run.reads.hint);
             // Every call reads its own sender and target.
+            let sender = call.request.from.unwrap_or_default();
             let own = [sender, function.0].map(StateKey::Account);
             hint.keys.retain(|key| !own.contains(key));
-            memory.calls().learn(function, hint);
+            let memory = self.state.0.state.snapshot().reader().calls();
+            memory.learn(function, hint);
         }
         result
     }
@@ -567,7 +912,8 @@ fn context<R: ExecutionRules>(
 }
 
 /// Prepares a simulation of which nothing is known, on the state after block `at`. Reads only the
-/// block's header. `None` if the block is not published at `snapshot`.
+/// block's header. Its one run gets no placeholders. `None` if the block is not published at
+/// `snapshot`.
 pub(crate) async fn open<R: ExecutionRules>(
     snapshot: &Snapshot,
     at: BlockRef,
@@ -634,29 +980,23 @@ pub(crate) async fn replay<R: ExecutionRules>(
 mod tests {
     use super::*;
     use crate::{
-        execution::{simpool::SimPool, ForkSchedule, StandardEvmRules},
+        execution::{ForkSchedule, StandardEvmRules},
         head::Head,
         state::StateMap,
-        ChainIdentity, GenesisAccount, PreparedBlock, Reader, StateDiff, Writer,
+        ChainIdentity, GenesisAccount, Outcome, PreparedBlock, Reader, StateDiff, Writer,
     };
     use alloy_consensus::Header;
     use alloy_eips::eip2930::AccessListItem;
     use alloy_primitives::bytes;
+    use evm2::{interpreter::Interpreter, BaseEvmTypes, Inspector};
     use exoware_sdk::{StoreClient, StoreWriteBatch};
-    use std::{
-        collections::BTreeMap,
-        time::{Duration, Instant},
-    };
+    use std::{collections::BTreeMap, time::Duration};
 
     const CONTRACT: Address = Address::repeat_byte(1);
 
-    /// What is read first is used even if the shared map and the code cache have no room for it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn full_memory_does_not_waste_the_first_read() {
-        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
-        let client = StoreClient::new(&url);
-        let rules = Arc::new(StandardEvmRules::new(1, ForkSchedule::osaka()));
-        // Returns slot 0.
+    /// Publishes a block with one contract, which returns slot 0. That is 5.
+    async fn publish(url: &str, rules: &StandardEvmRules) -> Reader {
+        let client = StoreClient::new(url);
         let account = GenesisAccount {
             code: bytes!("5f545f5260205ff3"),
             storage: BTreeMap::from([(U256::ZERO, U256::from(5))]),
@@ -669,49 +1009,143 @@ mod tests {
         let writer = writer.await.unwrap();
         writer.stage_genesis(&alloc, &mut batch).unwrap();
         let block = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
-        let block = PreparedBlock::ethereum(&block, &StateDiff::default(), &*rules).unwrap();
+        let block = PreparedBlock::ethereum(&block, &StateDiff::default(), rules).unwrap();
         writer.stage_block_atomic(&block, &mut batch).unwrap();
         batch.commit(&client).await.unwrap();
+        Reader::from_store(client.unprefixed(), chain).with_code_cache(0)
+    }
 
-        let reader = Reader::from_store(client.unprefixed(), chain).with_code_cache(0);
+    /// Prepares a call of the contract, at a head with `room` for that many values.
+    async fn prepare(
+        reader: &Reader,
+        rules: &Arc<StandardEvmRules>,
+        room: usize,
+        list: Vec<AccessListItem>,
+    ) -> (Snapshot, ReadyCall<StandardEvmRules>) {
+        let (_, head) = reader.look_up_head().await.unwrap();
+        let head = Head {
+            state: Arc::new(StateMap::new(room)),
+            ..head.unwrap()
+        };
+        let snapshot = Snapshot::new(reader, Arc::new(head));
+        let call = Call {
+            request: TransactionRequest::default()
+                .to(CONTRACT)
+                .access_list(AccessList(list)),
+            state_overrides: None,
+            block_overrides: None,
+            pending: false,
+            gas_cap: 100_000,
+        };
+        let ready = call.prepare(&snapshot, 0.into(), rules).await.unwrap();
+        (snapshot, ready.unwrap())
+    }
+
+    fn is_five(outcome: &Outcome) -> bool {
+        let expected = Bytes::from(U256::from(5).to_be_bytes::<32>());
+        matches!(outcome, Outcome::Success { output, .. } if *output == expected)
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// What is read before a run is used even if the shared map and the code cache have no room for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_memory_does_not_waste_a_read() {
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        let rules = Arc::new(StandardEvmRules::new(1, ForkSchedule::osaka()));
+        let reader = publish(&url, &rules).await;
         let pool = SimPool::new(1, 1, 1);
-        for (room, requests) in [(0, 2), (100, 2), (0, 2)] {
-            let (_, head) = reader.look_up_head().await.unwrap();
-            let head = Head {
-                state: Arc::new(StateMap::new(room)),
-                ..head.unwrap()
-            };
-            let snapshot = Snapshot::new(&reader, Arc::new(head));
-            let item = AccessListItem {
-                address: CONTRACT,
-                storage_keys: vec![B256::ZERO],
-            };
-            let call = Call {
-                request: TransactionRequest::default()
-                    .to(CONTRACT)
-                    .access_list(AccessList(vec![item])),
-                state_overrides: None,
-                block_overrides: None,
-                pending: false,
-                gas_cap: 100_000,
-            };
-            let ready = call.prepare(&snapshot, 0.into(), &rules).await.unwrap();
-            let ready = ready.unwrap();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let run = pool.run(None, deadline, move |seat| {
-                ready.run(seat, |runner, tx| runner.call(&tx.build(tx.gas())?))
+        let item = AccessListItem {
+            address: CONTRACT,
+            storage_keys: vec![B256::ZERO],
+        };
+        // The slot is read first, or after a run.
+        for (room, list, requests) in [
+            (0, vec![item.clone()], 2),
+            (100, vec![item], 2),
+            (0, vec![], 3),
+        ] {
+            // Without what the call before has left behind.
+            let reader = reader.clone().with_code_cache(0);
+            let (snapshot, ready) = prepare(&reader, &rules, room, list).await;
+            let deadline = Instant::now() + MINUTE;
+            let run = ready.run(&pool, None, deadline, |runner, tx| {
+                runner.call(&tx.build(tx.gas())?)
             });
             let outcome = run.await.unwrap();
-            let expected = Bytes::from(U256::from(5).to_be_bytes::<32>());
-            assert!(
-                matches!(&outcome, crate::Outcome::Success { output, .. } if *output == expected),
-                "{outcome:?}"
-            );
+            assert!(is_five(&outcome), "{outcome:?}");
             assert_eq!(snapshot.requests(), requests, "room for {room}");
+            // The sender, the contract, its code, and its slot.
+            let reads = reader.call_reads();
+            assert_eq!((reads.first, reads.held, reads.single), (4, 0, 0));
         }
-        // The sender, the contract, its code, and its slot, each time.
-        let reads = reader.call_reads();
-        assert_eq!((reads.first, reads.held, reads.single), (12, 0, 0));
+    }
+
+    /// Counts the instructions that it sees.
+    struct Steps(Arc<AtomicU64>);
+
+    impl Inspector<BaseEvmTypes> for Steps {
+        fn step(&mut self, _: &mut Interpreter<'_, '_, BaseEvmTypes>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Nobody gets a result that depends on a guess, and an inspector gets no such run. If the caller
+    /// panics because of that, it does not count either. A panic in the last run ends the call, and
+    /// the thread is free for the next one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_last_run_counts() {
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        let rules = Arc::new(StandardEvmRules::new(1, ForkSchedule::osaka()));
+        let reader = publish(&url, &rules).await;
+        let pool = SimPool::new(1, 1, 0);
+        for panics in [true, false] {
+            let reader = reader.clone().with_code_cache(0);
+            let (_, ready) = prepare(&reader, &rules, 0, vec![]).await;
+            let steps = Arc::new(AtomicU64::new(0));
+            let seen = Arc::clone(&steps);
+            let run = ready.run(&pool, None, Instant::now() + MINUTE, move |runner, tx| {
+                let mut inspector = Steps(Arc::clone(&seen));
+                let tx = tx.build(tx.gas())?;
+                let result = runner.run(&tx, Some(&mut inspector));
+                let result = result.expect("the first run has no slot");
+                assert!(!panics, "the last run panics too");
+                Ok::<_, ExecutionError>(Outcome::from_result::<BaseEvmTypes>(&result.result))
+            });
+            let outcome = run.await;
+            // The contract has seven instructions.
+            assert_eq!(steps.load(Ordering::Relaxed), 7);
+            assert_eq!(reader.call_reads().runs, 2);
+            if panics {
+                assert!(matches!(outcome, Err(ExecutionError::Internal(_))));
+            } else {
+                assert!(is_five(&outcome.unwrap()));
+            }
+        }
+    }
+
+    /// If the time is up when a run ends that has missed something, nothing is read or run after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_round_starts_after_the_deadline() {
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        let rules = Arc::new(StandardEvmRules::new(1, ForkSchedule::osaka()));
+        let reader = publish(&url, &rules).await;
+        let (snapshot, ready) = prepare(&reader, &rules, 0, vec![]).await;
+        let pool = SimPool::new(1, 1, 0);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let run = ready.run(&pool, None, deadline, |runner, tx| {
+            let outcome = runner.call(&tx.build(tx.gas())?);
+            while !runner.cancel().is_cancelled() {
+                std::thread::yield_now();
+            }
+            outcome
+        });
+        let outcome = run.await;
+        assert!(
+            matches!(outcome, Err(ExecutionError::TimedOut)),
+            "{outcome:?}"
+        );
+        assert_eq!(snapshot.requests(), 2);
     }
 
     #[test]

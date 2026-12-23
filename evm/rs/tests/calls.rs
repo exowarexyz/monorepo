@@ -4,14 +4,20 @@
 mod common;
 
 use alloy_consensus::Header;
-use alloy_eips::BlockId;
+use alloy_eips::{eip7702::Authorization, BlockId};
 use alloy_primitives::{bytes, keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use alloy_rpc_types_eth::{
     state::{AccountOverride, StateOverride},
     BlockOverrides, TransactionRequest,
 };
-use alloy_rpc_types_trace::geth::{GethDebugTracingCallOptions, GethDebugTracingOptions};
-use common::{builder, call, config, prepare, rules, space, until, Chain, Recorder, CHAIN_ID};
+use alloy_rpc_types_trace::geth::{
+    GethDebugTracingCallOptions, GethDebugTracingOptions, PreStateConfig,
+};
+use alloy_signer::SignerSync as _;
+use alloy_signer_local::PrivateKeySigner;
+use common::{
+    builder, call, config, prepare, rules, space, until, Chain, Recorder, StoreRequest, CHAIN_ID,
+};
 use evm2::{
     bytecode::Bytecode,
     evm::{r#async::AsyncDatabase, AccountInfo, DynDatabase, InMemoryDB},
@@ -33,7 +39,10 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     net::IpAddr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, task::spawn_blocking};
@@ -215,6 +224,23 @@ fn word(value: u64) -> Value {
     json!(B256::from(U256::from(value)))
 }
 
+/// Picks the `k`-th of the requests that `read` what is given, or of all if that is empty. Also returns
+/// whether it was picked.
+fn nth(
+    k: usize,
+    read: &'static str,
+) -> (
+    impl FnMut(&StoreRequest) -> bool + Send,
+    impl AsyncFnMut() -> bool,
+) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let pick = move |request: &StoreRequest| {
+        (read.is_empty() || request.reads == read) && seen.fetch_add(1, Ordering::SeqCst) + 1 == k
+    };
+    (pick, async move || count.load(Ordering::SeqCst) >= k)
+}
+
 /// Requests of calls that follow each other on one server. Each step is a method, its parameters, its
 /// result, and its requests.
 #[tokio::test(flavor = "multi_thread")]
@@ -291,13 +317,14 @@ async fn calls_share_what_they_read_at_one_head() {
         check("eth_call", json!([ask(TOKEN, 3), "latest"]), third, &[SLOT]).await;
         check("eth_call", json!([first, "0x1"]), at(1), &[old, SLOT]).await;
 
-        // A proxy needs a chain of reads once. The token's account and code are known.
+        // A proxy needs a chain of reads once. The token's account and code are known. The account at
+        // zero is read too, because the proxy seems to call it until its slot is read.
         let proxied = json!([ask(PROXY, 1), "latest"]);
         check(
             "eth_call",
             proxied.clone(),
             at(2),
-            &[ACCOUNT, CODE, SLOT, SLOT],
+            &[ACCOUNT, CODE, STATE, SLOT],
         )
         .await;
         states.publish(&writer, &client, 3, &server).await;
@@ -318,12 +345,14 @@ async fn known_keys_are_read_first() {
     let server = |reader| RpcServer::new(reader, rules(), config());
     let known = "HEAD HEADER ACCOUNT";
     let known_state = "HEAD HEADER ACCOUNT ACCOUNT_CLEAR STORAGE";
-    let reads = |requests, held, first, single| CallReads {
+    let reads = |requests, runs, first| CallReads {
         calls: 1,
         requests,
-        held,
+        runs,
+        rounds: runs - 1,
+        held: 0,
         first,
-        single,
+        single: 0,
     };
 
     // The sender, the proxy with its code and a slot, the token with its code, and a slot.
@@ -339,18 +368,19 @@ async fn known_keys_are_read_first() {
         (
             ask(TOKEN, 1),
             vec!["TIP", known, CODE, SLOT],
-            reads(3, 0, 3, 1),
+            reads(3, 2, 4),
         ),
         (
             ask(PROXY, 1),
-            vec!["TIP", known, CODE, SLOT, ACCOUNT, CODE, SLOT],
-            reads(6, 0, 3, 4),
+            // The proxy also seems to call the account at zero, until its slot is read.
+            vec!["TIP", known, CODE, STATE, ACCOUNT, CODE, SLOT],
+            reads(6, 4, 7),
         ),
-        (with_list, vec!["TIP", known_state, CODE], reads(2, 0, 7, 0)),
+        (with_list, vec!["TIP", known_state, CODE], reads(2, 1, 7)),
         (
             useless,
             vec!["TIP", known_state, CODE, SLOT],
-            reads(3, 0, 3, 1),
+            reads(3, 2, 4),
         ),
     ] {
         for block in ["latest", "0x1", "0x0"] {
@@ -374,7 +404,7 @@ async fn known_keys_are_read_first() {
         }
     }
     let total = server.reader().call_reads();
-    assert_eq!((total.calls, total.first, total.single), (2, 3 + 7, 4));
+    assert_eq!((total.calls, total.runs, total.first), (2, 5, 7 + 7));
 }
 
 fn output(outcome: Outcome) -> Result<Bytes, RpcError> {
@@ -572,57 +602,512 @@ async fn calls_end_with_the_smallest_limits() {
     assert_eq!(all.await.expect("calls wait for each other").len(), 60);
 }
 
-/// A call that is given up or runs out of time while it waits leaves nothing behind.
+/// Follows slot 0 to the slot that it names, and so on. Returns what the tenth slot has.
+const CHAIN: Address = Address::repeat_byte(0xcc);
+/// Counts down from slot 0 to zero, then returns slot 1. It never ends if slot 0 is zero.
+const COUNTDOWN: Address = Address::repeat_byte(0xcd);
+/// Returns the sum of its first slots, as many as its argument says.
+const SUM: Address = Address::repeat_byte(0xce);
+/// Calls contracts with one argument each. Its input is a list of both. Returns a word from each.
+const MULTICALL: Address = Address::repeat_byte(0xca);
+/// Returns slot 1, the balance of the token, the size and the first word of its code, and the hash of
+/// block 0.
+const MIX: Address = Address::repeat_byte(0xcb);
+
+/// Contracts that nobody can call without a chain of reads, with the same state after blocks 0 and 1.
+fn puzzles() -> States {
+    let mut state = tokens().alloc;
+    let link = |slot| (slot, U256::from(if slot == 9 { 77 } else { slot + 1 }));
+    let links: Vec<_> = (0..10).map(link).collect();
+    let chain = contract(bytes!("5f545454545454545454545f5260205ff3"), &links);
+    state.insert(CHAIN, chain);
+    let countdown = bytes!("5f545b60019003806002576001545f5260205ff3");
+    let slots = [(0, U256::from(5)), (1, U256::from(8))];
+    state.insert(COUNTDOWN, contract(countdown, &slots));
+    let sum = bytes!("5f6004355b8015601757600190038054820191506004565b505f5260205ff3");
+    let slots: Vec<_> = (0..3_000)
+        .map(|slot| (slot, U256::from(slot + 1)))
+        .collect();
+    state.insert(SUM, contract(sum, &slots));
+    let multicall = bytes!(
+        "5f5b80361460275780602001356004526020816001"
+        "1c60400160245f84355afa506040016001565b3660011c6040f3"
+    );
+    state.insert(MULTICALL, contract(multicall, &[]));
+    let token = TOKEN.as_slice();
+    let mix = [
+        &bytes!("6001545f52")[..],
+        &[&[0x73], token, &bytes!("31602052")[..]].concat(),
+        &[&[0x73], token, &bytes!("3b604052")[..]].concat(),
+        &[&bytes!("60205f606073")[..], token, &[0x3c]].concat(),
+        &bytes!("5f4060805260a05ff3"),
+    ];
+    state.insert(MIX, contract(mix.concat().into(), &[(1, U256::from(6))]));
+    States::new(&[state.clone(), state])
+}
+
+/// The input of [`MULTICALL`] for `calls`.
+fn many(calls: impl IntoIterator<Item = (Address, u64)>) -> Value {
+    let words = calls
+        .into_iter()
+        .flat_map(|(contract, argument)| [contract.into_word(), B256::from(U256::from(argument))]);
+    let data: Vec<_> = words.flat_map(|word| word.0).collect();
+    json!({"from": SENDER, "to": MULTICALL, "data": Bytes::from(data)})
+}
+
+/// Wherever a call waits when it is given up, runs out of time, or a request fails, it leaves nothing
+/// behind. Between its runs, others can use its thread.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_that_ends_early_frees_its_thread() {
+async fn a_call_that_ends_early_frees_everything() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let states = puzzles();
+    states
+        .write(&space(&StoreClient::new(&url), PREFIX), 2)
+        .await;
+    let recorder = Recorder::new(&url);
+    let clients = [1, 2].map(|n| IpAddr::from([10, 0, 0, n]));
+    let proxied = ask(PROXY, 1);
+    let ask = |server: &RpcServer<StandardEvmRules>, client, request| {
+        let params = json!([request, "latest"]);
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": params});
+        let server = server.clone();
+        async move {
+            let request = request.to_string();
+            let reply = server.handle_from(request.as_bytes(), client).await;
+            serde_json::from_str::<Value>(&reply.unwrap()).unwrap()
+        }
+    };
+    let stuck = json!({"from": SENDER, "to": CHAIN});
+    let small = json!({"from": SENDER, "to": TOKEN, "data": "0x00000000"});
+
+    // The head, the first request, the code, a request after each of eight runs, and one for each of
+    // the other two slots. The proxy has a request for code after a run.
+    let reader = Reader::from_store(recorder.space(PREFIX), states.id);
+    let server = RpcServer::new(reader, rules(), config());
+    assert_eq!(
+        ask(&server, clients[0], stuck.clone()).await["result"],
+        word(77)
+    );
+    let first = ["TIP", "HEAD HEADER ACCOUNT", CODE];
+    let expected = [&first[..], &[SLOT; 10]].concat();
+    assert_eq!(recorder.take(PREFIX).reads(), expected);
+    let reads = server.reader().call_reads();
+    assert_eq!(
+        (reads.runs, reads.rounds, reads.first, reads.single),
+        (9, 8, 11, 2)
+    );
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Dropped,
+        Late,
+        Failed,
+    }
+    // The twelfth request is the first of the two that the last run waits for.
+    let phases = (2..=12).map(|k| (stuck.clone(), k));
+    for (request, k) in phases.chain([(proxied, 6)]) {
+        for end in [End::Dropped, End::Late, End::Failed] {
+            let what = format!("{request}, request {k}, {end:?}");
+            let limits = RpcConfig {
+                request_timeout: Duration::from_millis(if end == End::Late { 300 } else { 60_000 }),
+                max_simulation_queue: 1,
+                ..config().with_simulations(1, Some(1))
+            };
+            let reader = Reader::from_store(recorder.space(PREFIX), states.id);
+            let server = RpcServer::new(reader, rules(), limits);
+            let (kth, reached) = nth(k, "");
+            if end == End::Failed {
+                recorder.refuse(PREFIX, kth);
+                let reply = ask(&server, clients[0], request.clone()).await;
+                assert_eq!(reply["error"]["code"], -32603, "{what}: {reply}");
+                assert_eq!(recorder.take(PREFIX).requests.len(), k, "{what}");
+            } else {
+                recorder.stall(PREFIX, kth);
+                let call = tokio::spawn(ask(&server, clients[0], request.clone()));
+                if end == End::Dropped {
+                    until("the call waits", reached).await;
+                    // Only a run that waits holds the thread.
+                    if k <= 7 {
+                        let other = ask(&server, clients[1], small.clone()).await;
+                        assert_eq!(other["result"], word(1_000), "{what}: {other}");
+                    }
+                    call.abort();
+                } else {
+                    let reply = call.await.unwrap();
+                    let message = &reply["error"]["message"];
+                    assert_eq!(message, "request timed out", "{what}");
+                    // The call waited for what a run had missed. What that run read does not count.
+                    if (4..8).contains(&k) {
+                        let reads = server.reader().call_reads();
+                        assert_eq!((reads.calls, reads.held, reads.first), (1, 0, 0), "{what}");
+                    }
+                }
+            }
+            recorder.stall(PREFIX, |_| false);
+            recorder.refuse(PREFIX, |_| false);
+            // The only thread, slot, and place of the client are free again.
+            let next = async || {
+                let reply = ask(&server, clients[0], small.clone()).await;
+                reply["result"] == word(1_000)
+            };
+            until("a later call runs", next).await;
+            recorder.take(PREFIX);
+        }
+    }
+}
+
+/// Every kind of value that a run may have to guess decides the result, and no guess is left in memory
+/// for the next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_has_only_real_values() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let states = puzzles();
+    states
+        .write(&space(&StoreClient::new(&url), PREFIX), 2)
+        .await;
+    let recorder = Recorder::new(&url);
+
+    let code = &states.alloc[&TOKEN].code;
+    let mut expected = [U256::from(6), U256::from(3), U256::from(code.len())]
+        .map(|word| word.to_be_bytes::<32>())
+        .concat();
+    expected.extend(&code[..]);
+    expected.resize(4 * 32, 0);
+    expected.extend(states.blocks[0].0.hash);
+    let expected = json!(Bytes::from(expected));
+    let request = json!([{"from": SENDER, "to": MIX}, "latest"]);
+
+    // Without a head task, the hash of block 0 has to be read too. The code of the token is read
+    // before a run asks for it, because its account was among what the first run noted.
+    let first = ["TIP", "HEAD HEADER ACCOUNT", CODE];
+    let round = ["ACCOUNT ACCOUNT_CLEAR STORAGE HEAD", CODE];
+    let server = common::server(recorder.space(PREFIX), states.id);
+    let reply = call(&server, "eth_call", request.clone()).await;
+    assert_eq!(reply["result"], expected, "{reply}");
+    assert_eq!(recorder.take(PREFIX).reads(), [&first[..], &round].concat());
+    let reads = server.reader().call_reads();
+    assert_eq!((reads.calls, reads.runs, reads.rounds), (1, 2, 1));
+
+    // With one, all that the call read is in memory after it.
+    let (server, _streams, _stream) = recorder.follow(PREFIX, states.id, 1, MEMORY).await;
+    let reply = call(&server, "eth_call", request.clone()).await;
+    assert_eq!(reply["result"], expected, "{reply}");
+    assert_eq!(recorder.take(PREFIX).reads(), [ACCOUNT, CODE, STATE, CODE]);
+    for (method, params, expected) in [
+        ("eth_getStorageAt", json!([MIX, "0x1", "latest"]), word(6)),
+        ("eth_getBalance", json!([TOKEN, "latest"]), json!("0x3")),
+        ("eth_getCode", json!([TOKEN, "latest"]), json!(code)),
+        ("eth_call", request, expected),
+    ] {
+        let reply = call(&server, method, params).await;
+        assert_eq!(reply["result"], expected, "{method}");
+    }
+    assert!(recorder.take(PREFIX).requests.is_empty());
+}
+
+/// While one call waits for a value that it has guessed, another one that needs it reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_do_not_see_the_guesses_of_others() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let states = tokens();
     states
         .write(&space(&StoreClient::new(&url), PREFIX), 2)
         .await;
     let recorder = Recorder::new(&url);
-    let client = IpAddr::from([10, 0, 0, 1]);
-    let request = |user| {
-        let params = json!([ask(TOKEN, user), "latest"]);
-        json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": params}).to_string()
+    let (server, _streams, _stream) = recorder.follow(PREFIX, states.id, 1, MEMORY).await;
+    let (pick, held) = nth(1, SLOT);
+    let gate = recorder.hold(PREFIX, pick);
+    let params = json!([ask(TOKEN, 1), "latest"]);
+    let first = tokio::spawn({
+        let (server, params) = (server.clone(), params.clone());
+        async move { call(&server, "eth_call", params).await }
+    });
+    until("the first call waits", held).await;
+
+    let expected = word(balance(1, 1));
+    let second = call(&server, "eth_call", params).await;
+    assert_eq!(second["result"], expected);
+    let slot = call(&server, "eth_getStorageAt", json!([TOKEN, "0x1", "latest"])).await;
+    assert_eq!(slot["result"], expected);
+    assert!(!first.is_finished());
+    gate.close();
+    assert_eq!(first.await.unwrap()["result"], expected);
+}
+
+/// A call keeps its place in the pool between its runs. So others are refused as if it had a thread,
+/// and it is not when it runs again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_keeps_its_place_between_its_runs() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let states = puzzles();
+    states
+        .write(&space(&StoreClient::new(&url), PREFIX), 2)
+        .await;
+    let recorder = Recorder::new(&url);
+    let limits = RpcConfig {
+        max_simulation_queue: 1,
+        ..config().with_simulations(1, Some(1))
     };
-    let ask = async |server: RpcServer<StandardEvmRules>, user| {
-        let reply = server.handle_from(request(user).as_bytes(), client).await;
-        serde_json::from_str::<Value>(&reply.unwrap()).unwrap()
+    let follow = recorder.follow_with(PREFIX, states.id, 1, limits);
+    let (server, _streams, _stream) = follow.await;
+    call(&server, "eth_call", json!([ask(TOKEN, 0), "latest"])).await;
+    recorder.take(PREFIX);
+    let start = |request: Value| {
+        let server = server.clone();
+        tokio::spawn(async move { call(&server, "eth_call", json!([request, "latest"])).await })
     };
-    // While the first request waits, or a later read of the call.
-    for (index, waits) in ["ACCOUNT", SLOT].into_iter().enumerate() {
-        for timeout in [Duration::from_secs(60), Duration::from_millis(300)] {
-            let prefix = PREFIX;
-            let limits = RpcConfig {
-                request_timeout: timeout,
-                max_simulation_queue: 1,
-                ..config().with_simulations(1, Some(1))
-            };
-            let reader = Reader::from_store(recorder.space(prefix), states.id);
-            let server = RpcServer::new(reader, rules(), limits);
-            recorder.stall(prefix, move |request| request.reads.ends_with(waits));
-            let stuck = tokio::spawn({
-                let (server, request) = (server.clone(), request(1));
-                async move { server.handle_from(request.as_bytes(), client).await }
-            });
-            if timeout.as_secs() > 0 {
-                let reached = |log: &common::Log| {
-                    log.reads().last().is_some_and(|read| read.ends_with(waits))
-                };
-                recorder.until(prefix, "the call waits", reached).await;
-                stuck.abort();
-            } else {
-                let reply = stuck.await.unwrap().unwrap();
-                assert!(reply.contains("request timed out"), "{index}: {reply}");
-            }
-            recorder.stall(prefix, |_| false);
-            // The only thread, slot, and place of the client are free again.
-            let next = async || ask(server.clone(), 2).await["result"] == word(balance(1, 2));
-            until("a later call runs", next).await;
-            recorder.take(prefix);
-        }
+
+    // The first call waits between its runs. The second reads eight slots in the same way, and then
+    // waits for the ninth on the only thread. They have the two places of the pool.
+    let (pick, held) = nth(1, SLOT);
+    let gate = recorder.hold(PREFIX, pick);
+    let (pick, stalled) = nth(1 + 9, SLOT);
+    recorder.stall(PREFIX, pick);
+    let first = start(ask(TOKEN, 1));
+    until("the first call waits", held).await;
+    let second = start(json!({"from": SENDER, "to": CHAIN}));
+    until("the second call waits", stalled).await;
+
+    for user in [2, 3] {
+        let reply = start(ask(TOKEN, user)).await.unwrap();
+        assert_eq!(reply["error"]["code"], -32005, "{reply}");
     }
+
+    // The first call waits for the thread again, and gets it when the second one gives it up.
+    gate.close();
+    for _ in 0..20 {
+        let balance = call(&server, "eth_getBalance", json!([PROXY, "0x0"])).await;
+        assert_eq!(balance["result"], "0x3");
+    }
+    assert!(!first.is_finished());
+    second.abort();
+    assert_eq!(first.await.unwrap()["result"], word(balance(0, 1)));
+    // The pool takes calls again, once the thread is done with the second one.
+    let later = async || {
+        let reply = call(&server, "eth_call", json!([ask(TOKEN, 2), "latest"])).await;
+        reply["result"] == word(balance(0, 2))
+    };
+    until("a later call runs", later).await;
+}
+
+/// A call that ends while it reads what a run missed, or because that read fails, gives back its
+/// place in the pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_ends_between_its_runs_frees_its_place() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let states = puzzles();
+    states
+        .write(&space(&StoreClient::new(&url), PREFIX), 2)
+        .await;
+    let recorder = Recorder::new(&url);
+    let request = json!({"from": SENDER, "to": CHAIN});
+    let request: TransactionRequest = serde_json::from_value(request).unwrap();
+
+    for end in ["dropped", "late", "failed"] {
+        // The pool has one place. The first request for slots is for what a run missed.
+        let reader = Reader::from_store(recorder.space(PREFIX), states.id);
+        let within = Duration::from_secs(if end == "late" { 1 } else { 60 });
+        let executor = Executor::new(reader, rules()).with_timeout(within);
+        let executor = executor.with_pool(SimPool::new(1, 1, 0));
+        let (pick, mut reached) = nth(1, SLOT);
+        if end == "failed" {
+            recorder.refuse(PREFIX, pick);
+        } else {
+            recorder.stall(PREFIX, pick);
+        }
+        let call = tokio::spawn({
+            let (executor, request) = (executor.clone(), request.clone());
+            async move { executor.call(request, 1, None, None).await }
+        });
+        if end == "dropped" {
+            until("the call waits", &mut reached).await;
+            call.abort();
+            assert!(call.await.unwrap_err().is_cancelled());
+        } else {
+            let outcome = call.await.unwrap();
+            let expected = match end {
+                "late" => matches!(outcome, Err(ExecutionError::TimedOut)),
+                _ => matches!(outcome, Err(ExecutionError::Internal(_))),
+            };
+            assert!(expected, "{end}: {outcome:?}");
+            assert!(reached().await, "{end}: the call ended before it read");
+        }
+        recorder.stall(PREFIX, |_| false);
+        recorder.refuse(PREFIX, |_| false);
+        // No thread was left with the call. So only a place that is not free can refuse the next one.
+        let outcome = executor.call(request.clone(), 1, None, None).await;
+        assert!(
+            matches!(outcome, Ok(Outcome::Success { .. })),
+            "{end}: {outcome:?}"
+        );
+    }
+}
+
+/// The numbers of the table in the README.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_multicall_reads_its_balances_together() {
+    const TOKENS: u8 = 100;
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let mut state = puzzles().alloc;
+    // Each token has two users, and code of its own. So has each proxy.
+    let token = |n: u8| Address::left_padding_from(&[0xa0, n]);
+    let proxy = |n: u8| Address::left_padding_from(&[0xb0, n]);
+    for n in 0..TOKENS {
+        let user = u64::from(n);
+        let mut slots = vec![
+            (user, U256::from(1_000 + user)),
+            (user + 1, U256::from(2_000 + user)),
+        ];
+        let own = |like: Address| Bytes::from([&state[&like].code[..], &[n]].concat());
+        let (token_code, proxy_code) = (own(TOKEN), own(PROXY));
+        state.insert(token(n), contract(token_code, &slots));
+        slots.push((0xffff, U256::from_be_bytes(token(n).into_word().0)));
+        state.insert(proxy(n), contract(proxy_code, &slots));
+    }
+    let states = States::new(&[state]);
+    states
+        .write(&space(&StoreClient::new(&url), PREFIX), 1)
+        .await;
+    let recorder = Recorder::new(&url);
+
+    let cold = [
+        (0xa0, &[ACCOUNT, CODE, ACCOUNT, CODE, SLOT][..]),
+        (
+            0xb0,
+            &[ACCOUNT, CODE, ACCOUNT, CODE, STATE, ACCOUNT, CODE, SLOT],
+        ),
+    ];
+    // With nothing in memory, or after any other call of the multicall contract.
+    for ((family, cold), known) in cold.into_iter().flat_map(|of| [(of, 0), (of, 2)]) {
+        let (server, _streams, _stream) = recorder.follow(PREFIX, states.id, 0, MEMORY).await;
+        if known > 0 {
+            call(&server, "eth_call", json!([many([]), "latest"])).await;
+            assert_eq!(recorder.take(PREFIX).reads(), cold[..known]);
+        }
+        // Then for the other users.
+        for (next, expected) in [(0, &cold[known..]), (1, &[SLOT][..])] {
+            let users = (0..TOKENS).map(|n| {
+                let contract = Address::left_padding_from(&[family, n]);
+                (contract, u64::from(n) + next)
+            });
+            let reply = call(&server, "eth_call", json!([many(users), "latest"])).await;
+            let balances = (0..u64::from(TOKENS)).map(|n| 1_000 * (next + 1) + n);
+            let words = balances.flat_map(|balance| U256::from(balance).to_be_bytes::<32>());
+            let words = json!(Bytes::from(words.collect::<Vec<_>>()));
+            assert_eq!(reply["result"], words, "{reply}");
+            assert_eq!(recorder.take(PREFIX).reads(), expected);
+        }
+        assert_eq!(server.reader().call_reads().single, 0);
+    }
+}
+
+/// A run that misses more than one request can read stops, and the next one goes on from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_is_one_request() {
+    const CONTRACTS: u64 = 2_100;
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let mut state = puzzles().alloc;
+    let token = |n: u64| Address::left_padding_from(&(0xaa_0000 + n).to_be_bytes());
+    let copy = state[&TOKEN].clone();
+    for n in 0..CONTRACTS {
+        let slots = BTreeMap::from([(U256::ONE, U256::from(n))]);
+        let account = GenesisAccount {
+            storage: slots,
+            ..copy.clone()
+        };
+        state.insert(token(n), account);
+    }
+    let states = States::new(&[state]);
+    states
+        .write(&space(&StoreClient::new(&url), PREFIX), 1)
+        .await;
+    let recorder = Recorder::new(&url);
+
+    // 2,047 slots of one contract, and then the other 953.
+    let (server, _streams, _stream) = recorder.follow(PREFIX, states.id, 0, MEMORY).await;
+    let reply = call(&server, "eth_call", json!([ask(SUM, 3_000), "latest"])).await;
+    assert_eq!(reply["result"], word(3_000 * 3_001 / 2), "{reply}");
+    assert_eq!(recorder.take(PREFIX).reads(), [ACCOUNT, CODE, SLOT, SLOT]);
+    let reads = server.reader().call_reads();
+    assert_eq!((reads.runs, reads.rounds, reads.single), (3, 2, 0));
+
+    // 2,047 contracts, their slots, the other contracts, and their slots. That is four rounds, and
+    // the last run misses nothing.
+    let (server, _streams, _stream) = recorder.follow(PREFIX, states.id, 0, MEMORY).await;
+    let calls = many((0..CONTRACTS).map(|n| (token(n), 1)));
+    let reply = call(&server, "eth_call", json!([calls, "latest"])).await;
+    let words = (0..CONTRACTS).flat_map(|n| U256::from(n).to_be_bytes::<32>());
+    let expected = json!(Bytes::from(words.collect::<Vec<_>>()));
+    assert_eq!(reply["result"], expected);
+    let reads = recorder.take(PREFIX);
+    let expected = [ACCOUNT, CODE, ACCOUNT, CODE, SLOT, ACCOUNT, SLOT];
+    assert_eq!(reads.reads(), expected);
+    let reads = server.reader().call_reads();
+    assert_eq!((reads.runs, reads.rounds, reads.single), (5, 4, 0));
+}
+
+/// A guess can make a loop endless. The run that made it ends without gas, but not the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endless_run_does_not_end_the_call() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let states = puzzles();
+    states
+        .write(&space(&StoreClient::new(&url), PREFIX), 2)
+        .await;
+    let recorder = Recorder::new(&url);
+    let request = json!({"from": SENDER, "to": COUNTDOWN});
+    let server = common::server(recorder.space(PREFIX), states.id);
+    let reply = call(&server, "eth_call", json!([request, "latest"])).await;
+    assert_eq!(reply["result"], word(8), "{reply}");
+    let expected = ["TIP", "HEAD HEADER ACCOUNT", CODE, SLOT, SLOT];
+    assert_eq!(recorder.take(PREFIX).reads(), expected);
+    assert_eq!(server.reader().call_reads().runs, 3);
+}
+
+/// A traced call that has to wait for a value asks for it once, and fails if that request does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_reads_each_value_once() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let states = puzzles();
+    states
+        .write(&space(&StoreClient::new(&url), PREFIX), 2)
+        .await;
+    let recorder = Recorder::new(&url);
+    let request = json!({"from": SENDER, "to": CHAIN});
+    let params = json!([request, "latest", {"tracer": "callTracer"}]);
+
+    // The head, the first request, the code, a request after each of eight runs, and one for each of
+    // the two slots that the last run waits for.
+    let server = common::server(recorder.space(PREFIX), states.id);
+    let reply = call(&server, "debug_traceCall", params.clone()).await;
+    assert_eq!(reply["result"]["output"], word(77), "{reply}");
+    assert_eq!(recorder.take(PREFIX).requests.len(), 13);
+
+    // The first of the two fails.
+    let server = common::server(recorder.space(PREFIX), states.id);
+    recorder.refuse(PREFIX, nth(12, "").0);
+    let reply = call(&server, "debug_traceCall", params).await;
+    assert_eq!(reply["error"]["code"], -32603, "{reply}");
+    assert_eq!(recorder.take(PREFIX).requests.len(), 12);
+}
+
+/// An account that is missing when the overrides are applied is read with what the call misses.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_override_takes_no_run_of_its_own() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let states = tokens();
+    states
+        .write(&space(&StoreClient::new(&url), PREFIX), 2)
+        .await;
+    let recorder = Recorder::new(&url);
+    let server = common::server(recorder.space(PREFIX), states.id);
+    let overrides = json!({ Address::repeat_byte(0x99).to_string(): {"balance": "0x9"} });
+    let params = json!([ask(TOKEN, 1), "latest", overrides]);
+    let reply = call(&server, "eth_call", params).await;
+    assert_eq!(reply["result"], word(balance(1, 1)), "{reply}");
+    let expected = ["TIP", "HEAD HEADER ACCOUNT", CODE, STATE];
+    assert_eq!(recorder.take(PREFIX).reads(), expected);
+    assert_eq!(server.reader().call_reads().runs, 2);
 }
 
 /// What a call overrides or writes stays in that call.
@@ -787,6 +1272,20 @@ async fn only_a_request_that_a_call_needs_can_break_it() {
     let reply = call(&server, "eth_call", json!([ask(PROXY, 1), "latest"])).await;
     assert_eq!(reply["error"]["code"], -32603, "{reply}");
     assert_eq!(recorder.take(PREFIX).reads(), [ACCOUNT]);
+    recorder.unmark(PREFIX, |_| false);
+
+    // A run misses the token, whose balance it returns. The request for the code of the token fails,
+    // which nobody needs.
+    let server = common::server(recorder.space(PREFIX), states.id);
+    recorder.refuse(PREFIX, |request| request.reads == CODE);
+    let code = [&[0x73], TOKEN.as_slice(), &bytes!("315f5260205ff3")[..]].concat();
+    let target = Address::repeat_byte(0x99);
+    let overrides = json!({ target.to_string(): {"code": Bytes::from(code)} });
+    let request = json!({"from": SENDER, "to": target});
+    let reply = call(&server, "eth_call", json!([request, "latest", overrides])).await;
+    assert_eq!(reply["result"], word(3), "{reply}");
+    let expected = ["TIP", "HEAD HEADER ACCOUNT", ACCOUNT, CODE];
+    assert_eq!(recorder.take(PREFIX).reads(), expected);
 }
 
 /// The time that an `Executor` allows a simulation covers what it reads before it runs.
@@ -872,11 +1371,16 @@ const CONTRACTS: [Address; 5] = [
     Address::repeat_byte(0xc4),
 ];
 
-/// An address that a random program or call names: a contract, an account without code, one that does
-/// not exist, or a precompile.
+/// Accounts that delegate to a contract.
+const DELEGATED: [Address; 2] = [Address::repeat_byte(0xd0), Address::repeat_byte(0xd1)];
+
+/// An address that a random program or call names: a contract, an account that delegates to one or has
+/// no code, one that does not exist, or a precompile.
 fn any_address(rng: &mut StdRng) -> Address {
     let others = [
         SENDER,
+        DELEGATED[0],
+        DELEGATED[1],
         Address::repeat_byte(0xde),
         Address::with_last_byte(2),
     ];
@@ -895,7 +1399,18 @@ fn program(rng: &mut StdRng) -> Bytes {
             code.push(0x73);
             code.extend(address);
         };
-        match rng.random_range(0..13) {
+        // Appends two bytes for the address of a later instruction. Returns where they are.
+        let push_label = |code: &mut Vec<u8>| {
+            code.extend([0x61, 0, 0]);
+            code.len() - 2
+        };
+        // Lets the two bytes at the given place name the next instruction, where jumps may go.
+        let land = |code: &mut Vec<u8>, label: usize| {
+            let here = u16::try_from(code.len()).unwrap();
+            code[label..label + 2].copy_from_slice(&here.to_be_bytes());
+            code.push(0x5b);
+        };
+        match rng.random_range(0..17) {
             // SLOAD of a fixed slot, and of one that the input picks.
             0 | 1 => code.extend([0x60, slot, 0x54]),
             2..=4 => code.extend([0x60, 7, 0x60, 4, 0x35, 0x60, slot, 0x01, 0x16, 0x54]),
@@ -942,6 +1457,46 @@ fn program(rng: &mut StdRng) -> Bytes {
                     0xf0,
                 ]);
             }
+            // A chain of slots, each named by the one before it.
+            12 | 13 => {
+                code.extend([0x60, slot, 0x54]);
+                for _ in 0..rng.random_range(1..8) {
+                    code.extend([0x60, 7, 0x16, 0x54]);
+                }
+            }
+            // The end with REVERT if a slot is zero.
+            14 => {
+                code.extend([0x60, slot, 0x54]);
+                let go_on = push_label(&mut code);
+                code.extend([0x57, 0x5f, 0x5f, 0xfd]);
+                land(&mut code, go_on);
+                code.push(0x5f);
+            }
+            // The sum of as many slots as a slot says, counting down. If it says zero, the second kind
+            // runs until there is no gas left.
+            15 => {
+                code.extend([0x5f, 0x60, slot, 0x54, 0x60, 7, 0x16]);
+                let start = code.len();
+                code.push(0x5b);
+                let end = rng.random_bool(0.7).then(|| {
+                    code.extend([0x80, 0x15]);
+                    let end = push_label(&mut code);
+                    code.push(0x57);
+                    end
+                });
+                code.extend([0x80, 0x54, 0x82, 0x01, 0x91, 0x50, 0x60, 1, 0x90, 0x03]);
+                if end.is_none() {
+                    code.push(0x80);
+                }
+                let again = push_label(&mut code);
+                let start = u16::try_from(start).unwrap();
+                code[again..].copy_from_slice(&start.to_be_bytes());
+                code.push(if end.is_none() { 0x57 } else { 0x56 });
+                if let Some(end) = end {
+                    land(&mut code, end);
+                }
+                code.push(0x50);
+            }
             // BLOCKHASH of block 0, or the end with SELFDESTRUCT.
             _ => {
                 if rng.random_bool(0.7) {
@@ -978,6 +1533,16 @@ fn any_state(rng: &mut StdRng) -> Alloc {
             state.insert(address, contract(program(rng), &slots));
         }
     }
+    for address in DELEGATED {
+        if rng.random_bool(0.9) {
+            let to = CONTRACTS.choose(rng).unwrap();
+            let code = Bytes::from([&[0xef, 0x01, 0x00], to.as_slice()].concat());
+            state.insert(
+                address,
+                contract(code, &[(0, U256::from(3)), (3, U256::from(5))]),
+            );
+        }
+    }
     let sender = GenesisAccount {
         nonce: rng.random_range(0..5),
         balance: U256::from(1_000_000),
@@ -993,12 +1558,27 @@ type AnyCall = (
     Option<BlockOverrides>,
 );
 
+/// A tracer that records what is given to the EVM, or one that reads state after it.
+fn any_tracer(rng: &mut StdRng) -> GethDebugTracingOptions {
+    if rng.random_bool(0.5) {
+        return GethDebugTracingOptions::default();
+    }
+    GethDebugTracingOptions::prestate_tracer(PreStateConfig {
+        diff_mode: Some(rng.random_bool(0.5)),
+        ..PreStateConfig::default()
+    })
+}
+
 fn any_call(rng: &mut StdRng) -> AnyCall {
     // Few functions, so that calls find what others of the same function with other input read.
     let mut data = vec![0xf0, 0, 0, rng.random_range(0..2)];
     data.extend(U256::from(rng.random_range(0..8)).to_be_bytes::<32>());
     let mut request = TransactionRequest::default()
-        .from(*[SENDER, CONTRACTS[0], Address::ZERO].choose(rng).unwrap())
+        .from(
+            *[SENDER, CONTRACTS[0], DELEGATED[0], Address::ZERO]
+                .choose(rng)
+                .unwrap(),
+        )
         .gas_limit(*[25_000, 60_000, 300_000, 1_000_000].choose(rng).unwrap());
     if rng.random_bool(0.1) {
         request.input = program(rng).into();
@@ -1006,6 +1586,21 @@ fn any_call(rng: &mut StdRng) -> AnyCall {
     } else {
         request.input = Bytes::from(data).into();
         request = request.to(any_address(rng));
+    }
+    if request.to != Some(alloy_primitives::TxKind::Create) && rng.random_bool(0.1) {
+        let signer = PrivateKeySigner::from_bytes(&B256::repeat_byte(1)).unwrap();
+        let authorization = Authorization {
+            chain_id: U256::ZERO,
+            address: any_address(rng),
+            nonce: rng.random_range(0..2),
+        };
+        let signature = signer.sign_hash_sync(&authorization.signature_hash());
+        let signed = authorization.into_signed(signature.unwrap());
+        request.authorization_list = Some(vec![signed]);
+        // The account that delegates is called in some of them.
+        if rng.random_bool(0.5) {
+            request = request.to(signer.address());
+        }
     }
     if rng.random_bool(0.3) {
         request.value = Some(U256::from(rng.random_range(0..5)));
@@ -1019,20 +1614,25 @@ fn any_call(rng: &mut StdRng) -> AnyCall {
         });
         request.access_list = Some(items.collect::<Vec<_>>().into());
     }
+    // Any mix of overrides on up to three accounts, but not both kinds for slots.
     let state = rng.random_bool(0.3).then(|| {
-        let mut account = AccountOverride::default();
-        let slots = |rng: &mut StdRng| {
-            let slot = B256::from(U256::from(rng.random_range(0..8)));
-            [(slot, B256::repeat_byte(rng.random_range(0..3)))].into_iter()
-        };
-        match rng.random_range(0..5) {
-            0 => account.balance = Some(U256::from(77)),
-            1 => account.nonce = Some(9),
-            2 => account.code = Some(program(rng)),
-            3 => account.state = Some(slots(rng).collect()),
-            _ => account.state_diff = Some(slots(rng).collect()),
-        }
-        [(any_address(rng), account)].into_iter().collect()
+        let accounts = (0..rng.random_range(1..4)).map(|_| {
+            let mut account = AccountOverride::default();
+            let slots = |rng: &mut StdRng| {
+                let slot = B256::from(U256::from(rng.random_range(0..8)));
+                [(slot, B256::repeat_byte(rng.random_range(0..3)))].into_iter()
+            };
+            account.balance = rng.random_bool(0.3).then_some(U256::from(77));
+            account.nonce = rng.random_bool(0.3).then_some(9);
+            account.code = rng.random_bool(0.3).then(|| program(rng));
+            match rng.random_range(0..4) {
+                0 => account.state = Some(slots(rng).collect()),
+                1 | 2 => account.state_diff = Some(slots(rng).collect()),
+                _ => {}
+            }
+            (any_address(rng), account)
+        });
+        accounts.collect()
     });
     let block = rng.random_bool(0.1).then(|| BlockOverrides {
         time: Some(1_800_000_000),
@@ -1049,6 +1649,7 @@ fn expected(
     db: &InMemoryDB,
     header: &Header,
     (request, state, block): AnyCall,
+    tracer: GethDebugTracingOptions,
     handle: &Handle,
 ) -> [String; 4] {
     let run = |execute: &dyn Fn(&mut Runner<StandardEvmRules>, CallTx) -> String| {
@@ -1085,7 +1686,7 @@ fn expected(
         }),
         run(&|runner, call| {
             let tx = call.build(call.gas()).unwrap();
-            let mut tracer = DebugInspector::new(GethDebugTracingOptions::default()).unwrap();
+            let mut tracer = DebugInspector::new(tracer.clone()).unwrap();
             let result = match runner.run(&tx, Some(&mut tracer)) {
                 Ok(result) => result,
                 Err(err) => return format!("{:?}", Err::<(), _>(err)),
@@ -1123,13 +1724,13 @@ async fn random_calls_match_plain_execution() {
         let executor = &executor.with_pool(SimPool::new(2, 4 * AT_ONCE, 4 * AT_ONCE));
         let dbs = [0, 1].map(|n| Arc::new(plain(&accounts[n], &states.blocks[..=n])));
 
-        let calls = (0..CALLS).map(|_| (rng.random_range(0..2usize), any_call(rng)));
+        let calls = (0..CALLS).map(|_| (rng.random_range(0..2), any_call(rng), any_tracer(rng)));
         let calls: Vec<_> = calls.collect();
-        let results = stream::iter(calls).map(async |(number, call)| {
+        let results = stream::iter(calls).map(async |(number, call, tracer): (usize, _, _)| {
             let (db, handle) = (dbs[number].clone(), Handle::current());
             let header = states.blocks[number].0.header.clone();
-            let plain = call.clone();
-            let expected = spawn_blocking(move || expected(&db, &header, plain, &handle));
+            let (plain, options) = (call.clone(), tracer.clone());
+            let expected = spawn_blocking(move || expected(&db, &header, plain, options, &handle));
             let expected = expected.await.unwrap();
 
             let (request, state, block) = call.clone();
@@ -1137,7 +1738,7 @@ async fn random_calls_match_plain_execution() {
             let outcome = executor.call(request.clone(), at, state.clone(), block.clone());
             let gas = executor.estimate_gas(request.clone(), at, state.clone(), block.clone());
             let list = executor.create_access_list(request.clone(), at, state.clone());
-            let mut options = GethDebugTracingCallOptions::default();
+            let mut options = GethDebugTracingCallOptions::new(tracer);
             (options.state_overrides, options.block_overrides) = (state, block.clone());
             let trace = executor.trace_call(request, at, options);
             let (outcome, gas, list, trace) = tokio::join!(outcome, gas, list, trace);
@@ -1164,9 +1765,10 @@ async fn random_calls_match_plain_execution() {
         total.held += reads.held;
         total.first += reads.first;
         total.single += reads.single;
+        total.rounds += reads.rounds;
     }
-    // Every kind of result, and every source of values.
+    // Every kind of result, every source of values, and calls that ran again.
     assert!(kinds.values().all(|count| *count > 20), "{kinds:?}");
-    let sources = [total.held, total.first, total.single];
+    let sources = [total.held, total.first, total.single, total.rounds];
     assert!(sources.iter().all(|count| *count > 100), "{total:?}");
 }

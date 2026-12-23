@@ -175,9 +175,15 @@ pub fn parse_spec_id(name: &str) -> Option<SpecId> {
 /// Implement this trait to reproduce custom fee settlement, gas sponsorship, custom precompiles,
 /// fork schedules, or custom system calls during `eth_call`, `eth_estimateGas`,
 /// `eth_createAccessList`, and `debug_trace*` / `trace_*` block replay.
+///
+/// A simulated call may run more than once before it is answered, and early runs may see zero, empty
+/// code, or no account instead of what the chain has. So everything here must depend on nothing but
+/// its arguments. The handlers, precompiles, and inspectors that it gives the EVM must depend on
+/// nothing but their arguments and the state they read, and must leave nothing behind once the EVM
+/// has discarded a transaction.
 pub trait ExecutionRules: Send + Sync + 'static {
     /// `evm2` type family for this chain (`BaseEvmTypes` for standard Ethereum).
-    type Types: EvmTypes<SpecId = SpecId, Tx = TxEnvelope, BlockEnvExt: Send> + 'static;
+    type Types: EvmTypes<SpecId = SpecId, Tx = TxEnvelope, BlockEnvExt: Send + Sync> + 'static;
 
     /// EIP-155 chain ID.
     fn chain_id(&self) -> u64;

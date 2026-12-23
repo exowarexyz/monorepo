@@ -416,39 +416,68 @@ simulation thread pool (`SimPool`) with warm thread-local `evm2` instances and
 cooperative request cancellation.
 
 The EVM asks for one account, slot, or code at a time, and each one that is not in memory
-takes a Store request. So before a call takes a thread, what it is known to need is read
-at once:
+takes a Store request. So a call first reads at once what it is known to need. Then it runs
+without waiting: for a value that is not in memory, it gets zero, empty code, or an account
+that does not exist, and the key is noted. If a run missed something, all of that is read at
+once, and the call runs again from a clean start:
 
 ```text
-request 1   the block's header, if it is not in memory
+request     the block's header, if it is not in memory
             the sender and the target
             up to 64 accounts and slots that the last call of the same contract and function
             read, if it had no overrides, and returned or reverted
             the access list, until there are 256 accounts and slots in all
-request 2   the code of these contracts that is not cached, for up to 64 of them
-then        one request for each other value, when the EVM asks for it
+request     the code of these contracts that is not cached, for up to 64 of them
+
+run         missed nothing: this is the answer
+request     the accounts, slots, and block hashes that the run missed. It stops after 2,047 values
+request     the code that it missed, and that of these accounts if it is not cached, for up to 256
+            contracts
+run         and so on, until eight runs have missed something
+
+run         the ninth one waits, with one request for each other value that it asks for
 ```
 
+Only a run that missed nothing is returned, and it is the same as if each of its values had
+been read when the EVM asked for it: the same output, gas, and error. Tracers get only that run.
+So a traced call is executed once more without its tracer, unless it had to wait for its values.
+Each round reads at least one value that the call needs, and usually all that do not depend on
+each other. For example, a multicall of the balances of 100 tokens takes this many requests, once
+the head is in memory:
+
+| Known at this head | 100 tokens | 100 tokens behind proxies |
+| --- | ---: | ---: |
+| nothing | 5 | 8 |
+| the multicall contract | 3 | 6 |
+| the tokens too, but not these users | 1 | 1 |
+
+A token that asks further contracts for a balance takes one or two requests more for each step.
+All tokens of the call take these steps together. A contract that reverts when a token returns no
+data stops at the first token that is not known. So a loop over many such tokens in Solidity takes
+nearly one request for each value, unless this head has seen them.
+
 A replay first reads the senders, the recipients, the access lists, and the code that the
-block names. None of this changes a result or its gas: the access list of the call stays as
-it is, and a value that the EVM does not ask for has no effect, even if it could not be read.
+block names. Then it runs once, with one request for each other value. None of this changes a
+result or its gas: the access list of the call stays as it is, and a value that the EVM does not
+ask for has no effect, even if it could not be read.
 
 The accounts and slots that requests read at the head which a server holds are shared by all
 requests at that head, up to 100,000 of them. The next head starts with none. A request at
 an older block, or without a held head, keeps its own. `Reader::call_reads` returns how many
-Store requests calls have made, and how many of the values they used were in memory, were
-read first, or took a request of their own. The same numbers are logged for each call at
-debug level.
+Store requests calls have made, how often they ran, and how many of the values they used were in
+memory, were read together before a run, or took a request of their own. The same numbers are
+logged for each call at debug level.
 
 A thread that waits for the Store does not use the CPU. So a pool has more threads than CPU
 slots. A thread holds a slot while it runs the EVM, gives it up for each read that has to
-wait, and stands in line for one again before it goes on:
+wait, and stands in line for one again before it goes on. While a call reads what a run missed,
+it holds no thread either:
 
 ```rust
 use exoware_evm::SimPool;
 
-// 4 calls use the CPU at once, 32 run or wait for the Store, and 4 more wait for a thread.
-// Pass it to `Executor::with_pool`.
+// 4 calls use the CPU at once, and 32 run or wait for the Store. 4 more are let in, so that 36
+// have a thread, wait for one, or read what a run missed. Pass it to `Executor::with_pool`.
 let pool = SimPool::new(4, 32, 4);
 # drop(pool);
 ```
@@ -601,9 +630,9 @@ or `Override::Rewrite`, is at the same published block, whatever is published
 meanwhile. Only `ctx.reader()` is outside of this: each of its calls finds a head of its
 own, which may be newer. So is `eth_sendRawTransactionSync`, which waits for a later block.
 
-`ctx.call(...)` takes the same path as `eth_call`, with the same first reads.
-`ctx.simulate(...)` runs any code of yours, so nothing is read for it beforehand, and each
-value that is not in memory takes a Store request of its own.
+`ctx.call(...)` takes the same path as `eth_call`, with the same first reads and rounds.
+`ctx.simulate(...)` runs any code of yours, so it runs once and only on real values. It
+waits for each value that is not in memory, with a Store request for each.
 
 ### Integrating with a Commonware node
 
@@ -849,7 +878,7 @@ All limits are configurable through `RpcConfig`:
 | `max_batch` | `100` | Maximum calls per JSON-RPC batch |
 | `rate_limit_per_sec` | `500` | Per-client weighted cost units/sec (`0` disables) |
 | `request_timeout` | `30s` | Per-request execution and Store read deadline |
-| `gas_cap` | `50,000,000` | Gas cap for `eth_call` and `eth_estimateGas` (further bounded by EIP-7825) |
+| `gas_cap` | `50,000,000` | Gas cap for `eth_call` and `eth_estimateGas` (further bounded by EIP-7825). A call whose values are not in memory may run up to nine times, each time up to this cap |
 | `max_log_blocks` | `10,000` | Maximum block span for `eth_getLogs` (`0` = unlimited) |
 | `max_log_results` | `10,000` | Maximum logs returned by one `eth_getLogs` call |
 | `max_filter_addresses` | `256` | Maximum addresses per log filter |
@@ -863,7 +892,7 @@ All limits are configurable through `RpcConfig`:
 | `ws_buffer_bytes` | `1 MiB` | Queued notification/reply byte cap per WebSocket |
 | `max_simulations` | `(cores / 2).clamp(2, 32)` | Simulations that use the CPU at once |
 | `max_simulation_threads` | `8 × max_simulations`, at most `256` | Simulations that run or wait for the Store. Never fewer than `max_simulations` |
-| `max_simulation_queue` | `max_simulations` | Simulations that wait for a thread. More are refused as busy |
+| `max_simulation_queue` | `max_simulations` | Simulations that wait for a thread. A simulation has one of `max_simulation_threads + max_simulation_queue` places from its first run until it ends, also while a call reads what a run missed. One that finds no place is refused as busy |
 | `max_simulations_per_client` | a quarter of the threads | Simulations one client has at once. Further ones wait. One client has the same part of the queue, and that part of `max_simulations` as places in the line for a CPU slot, but at least one of each |
 | `head_poll_interval` | `2s` | How often to ask the Store for the newest block, next to the subscription. The longest `latest` can lag while the subscription is stalled |
 | `recent_block_bytes` | `64 MiB` | Memory for the rows of recent blocks (`0` = none) |
@@ -886,6 +915,10 @@ These have flags in `evm-rpc`. The last three are set on the `Reader`:
 
 A server also keeps up to about 20 MiB of accounts and slots for the head, and as much for each
 older head that a request still uses. What calls have read before takes up to about 20 MiB more.
+A call that reads what a run missed has no thread, but keeps all that it has read, which is at
+most about 53 MiB if no contract has more than 24 KiB of code. It also keeps its place, one of
+`max_simulation_threads + max_simulation_queue`. So with the defaults on 8 cores there are at most
+36 such calls, with about 2 GiB.
 
 No limit counts the bytes of a reply of the Store while it is read. They are bounded by what is
 read at once:
@@ -898,7 +931,7 @@ reads at once   x   what a read holds of its reply
                                       one row, which can be 32 MiB
                     other reads       all of it: the rows of one block, as for logs by block
                                       hash, one row for each key or range, or the code of up
-                                      to 64 contracts for a call and 1,024 for a replay
+                                      to 256 contracts for a call and 1,024 for a replay
 ```
 
 With the default of 128 reads, that is about 512 MiB if each of them holds a full frame of logs.

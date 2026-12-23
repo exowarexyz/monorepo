@@ -212,7 +212,8 @@ pub struct RpcConfig {
     pub namespaces: BTreeSet<String>,
     /// Per-request deadline (enforced on simulations and reads).
     pub request_timeout: Duration,
-    /// Gas cap for `eth_call` / `eth_estimateGas` (further bounded by EIP-7825 per-tx cap).
+    /// Gas cap for `eth_call` / `eth_estimateGas` (further bounded by EIP-7825 per-tx cap). A call
+    /// whose values are not in memory may run up to nine times, each time up to this cap.
     pub gas_cap: u64,
     /// Maximum block span for `eth_getLogs` (`0` means unlimited, bounded only by log candidate/result caps).
     pub max_log_blocks: u64,
@@ -248,10 +249,13 @@ pub struct RpcConfig {
     pub idle_timeout: Duration,
     /// Maximum simulations that use the CPU at once. One that waits for the Store does not count.
     pub max_simulations: usize,
-    /// Maximum simulation threads. Each simulation keeps one until it ends, also while it waits
-    /// for the Store. Never fewer than `max_simulations`, which needs a thread for each.
+    /// Maximum simulation threads. Each run of a simulation keeps one until it ends, also while it
+    /// waits for the Store. A call has none while it reads what a run missed. Never fewer than
+    /// `max_simulations`, which needs a thread for each.
     pub max_simulation_threads: usize,
-    /// Maximum queued simulations waiting for a thread. More are refused as busy.
+    /// Maximum queued simulations waiting for a thread. A simulation has one of
+    /// `max_simulation_threads + max_simulation_queue` places from its first run until it ends, also
+    /// while a call reads what a run missed. One that finds no place is refused as busy.
     pub max_simulation_queue: usize,
     /// Maximum simulations one client may have at once. Further ones wait.
     ///
@@ -958,8 +962,23 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         Ok((at.number(), snapshot.at(at.number())?))
     }
 
-    /// Waits until the client of `request` may make another call, reads what `prepare` does, and then
-    /// runs `job` with it on a simulation thread.
+    /// Waits until the client of `request` may make another call, and reads what `prepare` does. The
+    /// permit has to be held until the simulation has ended, and no thread runs it any more.
+    async fn admit<C>(
+        &self,
+        request: &Request,
+        prepare: impl Future<Output = RpcResult<C>>,
+    ) -> RpcResult<(Option<ClientPermit>, C)> {
+        let ready = async {
+            let permit = self.simulating.acquire(request.client).await?;
+            Ok((permit, prepare.await?))
+        };
+        tokio::time::timeout_at(request.deadline.into(), ready)
+            .await
+            .map_err(|_| RpcError::timed_out())?
+    }
+
+    /// Runs `job` with what `prepare` reads, once the client of `request` may make another call.
     pub(crate) async fn simulate<C, T>(
         &self,
         request: &Request,
@@ -970,13 +989,7 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         C: Send + 'static,
         T: Send + 'static,
     {
-        let ready = async {
-            let permit = self.simulating.acquire(request.client).await?;
-            Ok::<_, RpcError>((permit, prepare.await?))
-        };
-        let (permit, ready) = tokio::time::timeout_at(request.deadline.into(), ready)
-            .await
-            .map_err(|_| RpcError::timed_out())??;
+        let (permit, ready) = self.admit(request, prepare).await?;
         let share = permit.as_ref().map(ClientPermit::share);
         let (deadline, request) = (request.deadline, request.clone());
         let job = move |seat| {
@@ -984,7 +997,7 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
             let _permit = permit;
             job(&request, ready, seat)
         };
-        self.simulations.run(share, deadline, job).await
+        self.simulations.run(None, share, deadline, job).await
     }
 }
 

@@ -735,6 +735,26 @@ impl Snapshot {
         }
     }
 
+    /// Hash of block `number` from memory, or `None` if it is not there or not published.
+    pub(crate) fn held_hash(&self, number: u64) -> Option<B256> {
+        if number >= self.head.number {
+            return (number == self.head.number).then_some(self.head.hash);
+        }
+        let cached = self.reader.caches.block_hashes.lock().get(&number).copied();
+        cached.or_else(|| Some(self.recent(number)?.hash()))
+    }
+
+    /// Decodes a `HEAD` row, and remembers its hash.
+    pub(crate) fn keep_hash(
+        &self,
+        (key, value): &(Key, bytes::Bytes),
+    ) -> Result<(u64, B256), Malformed> {
+        let number = schema::decode_head_height(key)?;
+        let hash = schema::decode_hash(value, "block hash")?;
+        self.reader.cache_hash(number, hash);
+        Ok((number, hash))
+    }
+
     /// Hash of block `number`, if it is published.
     pub(crate) async fn block_hash(&self, number: u64) -> Result<Option<B256>, ReadError> {
         Ok(self.block_hashes(&[number]).await?.remove(&number))
@@ -749,13 +769,7 @@ impl Snapshot {
         let mut found = HashMap::with_capacity(numbers.len());
         let mut missing = Vec::new();
         for &number in numbers.iter().filter(|number| **number <= self.head.number) {
-            let known = if number == self.head.number {
-                Some(self.head.hash)
-            } else {
-                let cached = self.reader.caches.block_hashes.lock().get(&number).copied();
-                cached.or_else(|| Some(self.recent(number)?.hash()))
-            };
-            match known {
+            match self.held_hash(number) {
                 Some(hash) => drop(found.insert(number, hash)),
                 None => missing.push(number),
             }
@@ -772,10 +786,8 @@ impl Snapshot {
             if self.reader.verify_chain_marker(marker.as_deref())? == ChainMatch::Uninitialized {
                 return Err(self.unmarked());
             }
-            for (key, value) in rows {
-                let number = schema::decode_head_height(&key)?;
-                let hash = schema::decode_hash(&value, "block hash")?;
-                self.reader.cache_hash(number, hash);
+            for row in rows {
+                let (number, hash) = self.keep_hash(&row)?;
                 found.insert(number, hash);
             }
         }

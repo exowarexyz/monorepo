@@ -317,8 +317,9 @@ impl Drop for Held {
 
 /// Limits on the simulated calls of each client.
 ///
-/// One of its calls holds a permit from before it reads state until its thread is done with it. The
-/// client's [`Share`] bounds how many of these are queued, and how many stand in line for a CPU slot.
+/// One of its calls holds a permit from before it reads state until it has ended and no thread runs
+/// it any more. The client's [`Share`] bounds how many of these are queued, and how many stand in
+/// line for a CPU slot.
 #[derive(Debug)]
 pub(crate) struct ClientCalls {
     calls: usize,
