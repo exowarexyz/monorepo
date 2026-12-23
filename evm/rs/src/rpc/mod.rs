@@ -975,7 +975,7 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
     }
 
     /// Resolves `id` to its published height and pinned [`HistoricalDatabase`] using only
-    /// lightweight marker/index keys (`CANONICAL` / `BLOCK_HASH`), without downloading the full
+    /// lightweight marker/index keys (`HEAD` / `BLOCK_HASH`), without downloading the full
     /// block body.
     pub(crate) async fn state_at(&self, id: BlockId) -> RpcResult<(u64, HistoricalDatabase)> {
         let number = match id {

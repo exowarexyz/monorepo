@@ -31,8 +31,8 @@ use evm2::{
 };
 use exoware_evm::{
     AccountDiff, BlockRecord, ChainIdentity, CodeDiff, ExecutionRules as _, ForkSchedule,
-    GenesisAccount, Reader, RpcConfig, RpcServer, StandardEvmRules, StateDiff, StorageDiff, Writer,
-    NAMESPACES,
+    GenesisAccount, PreparedBlock, Reader, RpcConfig, RpcServer, StandardEvmRules, StateDiff,
+    StorageDiff, Writer, NAMESPACES,
 };
 use exoware_sdk::{StoreClient, StoreKeyPrefix, StoreWriteBatch};
 use std::{
@@ -178,7 +178,7 @@ fn execute_block(
     parent_hash: B256,
     timestamp: u64,
     txs: &[(Bytes, B256, Recovered<TxEnvelope>)],
-) -> BlockRecord {
+) -> (BlockRecord, StateDiff) {
     let beneficiary = Address::repeat_byte(0xfe);
     let base_fee = 1_000_000_000u64;
     let mut header = Header {
@@ -259,7 +259,8 @@ fn execute_block(
     }
     db.cache.merge(overlay.clone());
 
-    BlockRecord::new(header, raw_txs, senders, receipts, diff)
+    let block = BlockRecord::new(header, raw_txs, senders, receipts);
+    (block, diff)
 }
 
 #[tokio::main]
@@ -301,7 +302,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
     let rules = StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka());
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch).await?;
     let reader = Reader::from_store(space, chain);
 
     let mut db = InMemoryDB::default();
@@ -338,7 +340,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     let txs_b1 = vec![
         sign_tx(&signer, 0, add_calldata(10)),
@@ -346,9 +347,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         sign_tx(&signer, 2, add_calldata(7)),
     ];
     let tx2_hash = txs_b1[2].1;
-    let b1 = execute_block(&rules, &mut db, 1, b0.hash, 1_700_000_012, &txs_b1);
+    let (b1, b1_diff) = execute_block(&rules, &mut db, 1, b0.hash, 1_700_000_012, &txs_b1);
 
-    let mut batch = StoreWriteBatch::new();
+    let b0 = PreparedBlock::ethereum(&b0, &StateDiff::default())?;
+    let b1 = PreparedBlock::ethereum(&b1, &b1_diff)?;
     writer.stage_genesis(&alloc, &mut batch)?;
     writer.stage_block_atomic(&b0, &mut batch)?;
     writer.stage_block_atomic(&b1, &mut batch)?;

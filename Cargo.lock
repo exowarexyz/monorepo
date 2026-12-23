@@ -4079,6 +4079,7 @@ dependencies = [
  "axum",
  "bytes",
  "clap",
+ "commonware-codec",
  "evm2",
  "evm2-inspectors",
  "exoware-sdk",

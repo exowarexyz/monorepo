@@ -950,7 +950,6 @@ mod tests {
             vec![Bytes::new()],
             vec![Address::ZERO],
             vec![receipt],
-            crate::StateDiff::default(),
         );
         // Failed replay (success = false) with matching gas must succeed for pre-EIP-658 receipts.
         verify_replay_receipt(&block, 0, false, 50_000).unwrap();
