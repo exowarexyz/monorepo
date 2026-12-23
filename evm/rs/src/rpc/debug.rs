@@ -652,7 +652,7 @@ async fn trace_call<R: ExecutionRules, X: RpcExtensions>(
     tracer(tracing.clone())?;
     let run = move |req: &Request, runner: &mut Runner<R>, call: CallTx| {
         let tx = call.build(call.gas())?;
-        let mut inspector = bounded_tracer(tracing, req.remaining())?;
+        let mut inspector = bounded_tracer(tracing.clone(), req.remaining())?;
         let ran = runner.run(&tx, Some(&mut inspector));
         let result = ran.map_err(|err| {
             if hit_record_limit(&err) {

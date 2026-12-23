@@ -130,7 +130,8 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
     /// Executes a simulated `eth_call` on the server's shared simulation pool, respecting
     /// `max_simulations`, per-client concurrency caps, `gas_cap`, and the request deadline.
     ///
-    /// Reads the state like `eth_call`: first what it is known to need, all at once.
+    /// Reads the state like `eth_call`: first what it is known to need, and then, in rounds, all that a
+    /// run has missed, each time at once.
     pub async fn call(
         &self,
         request: TransactionRequest,
@@ -156,9 +157,9 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
     /// Runs custom simulation logic with a warm [`Runner`] on the server's shared simulation pool,
     /// pinned to `block` (with optional `overrides`).
     ///
-    /// Nothing is known of what `f` needs, so nothing is read for it beforehand. It waits for each
-    /// account, slot, and code that is not in memory, which costs one Store request each. For a single
-    /// call, [`Self::call`] is faster.
+    /// `f` may do anything, so it runs once, and is never given a placeholder for a value that is not
+    /// in memory. It waits for each such account, slot, and code, which costs one Store request each.
+    /// For a single call, [`Self::call`] is faster.
     pub async fn simulate<T, F>(
         &self,
         block: impl Into<BlockId>,
