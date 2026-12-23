@@ -1,82 +1,75 @@
-//! Converting [`BlockRecord`] entries into `alloy_rpc_types_eth` JSON-RPC objects.
+//! Converting stored blocks, transactions, and receipts into `alloy_rpc_types_eth` JSON-RPC
+//! objects.
 
-use crate::{execution::ExecutionRules, types::BlockRecord};
-use alloy_consensus::{transaction::Recovered, Transaction as _, TxEnvelope};
-use alloy_eips::{eip2718::Encodable2718 as _, eip4895::Withdrawals};
-use alloy_primitives::{keccak256, Bytes, TxKind, B256, U256};
+use crate::{
+    blocks::{Body, MinedReceipt},
+    execution::ExecutionRules,
+    rows::{Recipient, Tx},
+    schema::Malformed,
+    types::{BlockRecord, HeaderRecord},
+};
+use alloy_consensus::{transaction::Recovered, TxEnvelope};
+use alloy_eips::{
+    eip2718::Decodable2718 as _,
+    eip4895::{Withdrawal, Withdrawals},
+};
+use alloy_primitives::{keccak256, Log as PrimitiveLog, B256, U256};
 use alloy_rpc_types_eth::{Block, BlockTransactions, Header, Log, Transaction, TransactionReceipt};
 
-/// Builds the RPC [`Header`] with exact RLP block `size`.
-pub(crate) fn header(block: &BlockRecord) -> Header {
+/// Builds the RPC [`Header`].
+pub(crate) fn header(record: HeaderRecord) -> Header {
     Header {
-        hash: block.hash,
-        inner: block.header.clone(),
+        hash: record.hash,
+        inner: record.header,
         total_difficulty: Some(U256::ZERO),
-        size: Some(U256::from(block_size(block))),
+        size: Some(U256::from(record.size)),
     }
 }
 
-fn block_size(block: &BlockRecord) -> usize {
-    let list = |payload: usize| alloy_rlp::length_of_length(payload).saturating_add(payload);
-    let transactions = block
-        .transactions
-        .iter()
-        .map(|raw| match raw.first() {
-            Some(first) if *first >= alloy_rlp::EMPTY_LIST_CODE => raw.len(),
-            _ => list(raw.len()),
-        })
-        .fold(0usize, usize::saturating_add);
-    let withdrawals_bytes = if block.header.withdrawals_root.is_some() {
-        let items = block
-            .withdrawals
-            .iter()
-            .map(alloy_rlp::Encodable::length)
-            .fold(0usize, usize::saturating_add);
-        list(items)
-    } else {
-        0
-    };
-    let payload = alloy_rlp::Encodable::length(&block.header)
-        .saturating_add(list(transactions))
-        .saturating_add(1)
-        .saturating_add(withdrawals_bytes);
-    list(payload)
-}
-
-/// Builds the RPC [`Block`] with either full transaction objects or transaction hashes.
-pub(crate) fn block<R: ExecutionRules>(block: &BlockRecord, rules: &R, full: bool) -> Block {
-    let transactions = if full {
-        BlockTransactions::Full(
-            (0..block.transactions.len())
-                .filter_map(|index| transaction(block, rules, index))
-                .collect(),
-        )
-    } else {
-        BlockTransactions::Hashes(block.transactions.iter().map(keccak256).collect())
-    };
-    let withdrawals = block
-        .header
-        .withdrawals_root
-        .map(|_| Withdrawals::new(block.withdrawals.clone()));
+fn block(
+    record: HeaderRecord,
+    transactions: BlockTransactions<Transaction>,
+    withdrawals: Vec<Withdrawal>,
+) -> Block {
     Block {
-        header: header(block),
+        withdrawals: committed(&record, withdrawals),
+        header: header(record),
         uncles: Vec::new(),
         transactions,
-        withdrawals,
     }
+}
+
+/// Withdrawals of a block, or `None` before the fork that added them.
+fn committed(record: &HeaderRecord, withdrawals: Vec<Withdrawal>) -> Option<Withdrawals> {
+    let root = record.header.withdrawals_root;
+    root.map(|_| Withdrawals::new(withdrawals))
+}
+
+/// Builds the RPC [`Block`] with transaction hashes.
+pub(crate) fn hashed_block(
+    record: HeaderRecord,
+    hashes: Vec<B256>,
+    withdrawals: Vec<Withdrawal>,
+) -> Block {
+    block(record, BlockTransactions::Hashes(hashes), withdrawals)
+}
+
+/// Builds the RPC [`Block`] with whole transactions.
+pub(crate) fn full_block<R: ExecutionRules>(body: Body, rules: &R) -> Result<Block, Malformed> {
+    let transactions = (0u32..)
+        .zip(body.txs)
+        .map(|(index, tx)| transaction(&body.header, rules, index, tx))
+        .collect::<Result<_, _>>()?;
+    let transactions = BlockTransactions::Full(transactions);
+    Ok(block(body.header, transactions, body.withdrawals))
 }
 
 /// Builds the canonical Ethereum consensus block for `debug_getRawBlock`.
-pub(crate) fn consensus_block(block: &BlockRecord) -> Option<alloy_consensus::Block<TxEnvelope>> {
-    let transactions = (0..block.transactions.len())
-        .map(|index| block.transaction(index))
-        .collect::<Option<_>>()?;
-    let withdrawals = block
-        .header
-        .withdrawals_root
-        .map(|_| Withdrawals::new(block.withdrawals.clone()));
-    Some(alloy_consensus::Block {
-        header: block.header.clone(),
+pub(crate) fn consensus_block(body: Body) -> Result<alloy_consensus::Block<TxEnvelope>, Malformed> {
+    let transactions = body.txs.iter().map(envelope).collect::<Result<_, _>>()?;
+    let withdrawals = committed(&body.header, body.withdrawals);
+    Ok(alloy_consensus::Block {
+        header: body.header.header,
         body: alloy_consensus::BlockBody {
             transactions,
             ommers: Vec::new(),
@@ -85,22 +78,27 @@ pub(crate) fn consensus_block(block: &BlockRecord) -> Option<alloy_consensus::Bl
     })
 }
 
-/// Builds the RPC [`Transaction`] at `index` in `block`.
+fn envelope(tx: &Tx) -> Result<TxEnvelope, Malformed> {
+    TxEnvelope::decode_2718_exact(&tx.raw)
+        .map_err(|err| Malformed(format!("stored transaction does not decode: {err}")))
+}
+
+/// Builds the RPC [`Transaction`] at `index` in the block of `record`.
 pub(crate) fn transaction<R: ExecutionRules>(
-    block: &BlockRecord,
+    record: &HeaderRecord,
     rules: &R,
-    index: usize,
-) -> Option<Transaction> {
-    let envelope = block.transaction(index)?;
-    let sender = *block.senders.get(index)?;
-    let effective_gas_price = rules.effective_gas_price(&envelope, &block.header);
-    Some(Transaction {
-        inner: Recovered::new_unchecked(envelope, sender),
-        block_hash: Some(block.hash),
-        block_number: Some(block.number()),
-        transaction_index: Some(u64::try_from(index).ok()?),
+    index: u32,
+    tx: Tx,
+) -> Result<Transaction, Malformed> {
+    let envelope = envelope(&tx)?;
+    let effective_gas_price = rules.effective_gas_price(&envelope, &record.header);
+    Ok(Transaction {
+        inner: Recovered::new_unchecked(envelope, tx.sender),
+        block_hash: Some(record.hash),
+        block_number: Some(record.number()),
+        transaction_index: Some(index.into()),
         effective_gas_price: Some(effective_gas_price),
-        block_timestamp: Some(block.header.timestamp),
+        block_timestamp: Some(record.header.timestamp),
     })
 }
 
@@ -116,128 +114,100 @@ pub(crate) const fn pending_transaction(tx: Recovered<TxEnvelope>) -> Transactio
     }
 }
 
-fn push_transaction_logs(block: &BlockRecord, index: usize, first: u64, out: &mut Vec<Log>) {
-    let Some(receipt) = block.receipts.get(index) else {
-        return;
-    };
-    if receipt.logs().is_empty() {
-        return;
+/// The transaction that emitted some logs, and its place in the chain.
+struct Emitter {
+    block_hash: B256,
+    block_number: u64,
+    timestamp: u64,
+    tx_hash: B256,
+    tx_index: u64,
+    /// Logs in the block before this transaction.
+    first_log: u64,
+}
+
+impl Emitter {
+    fn of(mined: &MinedReceipt) -> Self {
+        Self {
+            block_hash: mined.block_hash,
+            block_number: mined.number,
+            timestamp: mined.timestamp,
+            tx_hash: mined.receipt.tx_hash,
+            tx_index: mined.index.into(),
+            first_log: mined.first_log,
+        }
     }
-    let Some(raw) = block.transactions.get(index) else {
-        return;
-    };
-    let hash = keccak256(raw);
-    let tx_index = u64::try_from(index).ok();
-    out.extend((0u64..).zip(receipt.logs()).map(|(offset, log)| Log {
-        inner: log.clone(),
-        block_hash: Some(block.hash),
-        block_number: Some(block.number()),
-        block_timestamp: Some(block.header.timestamp),
-        transaction_hash: Some(hash),
-        transaction_index: tx_index,
-        log_index: Some(first.saturating_add(offset)),
-        removed: false,
-    }));
+
+    /// Builds the RPC [`Log`] of this transaction's log number `offset`.
+    const fn log(&self, offset: u64, inner: PrimitiveLog) -> Log {
+        Log {
+            inner,
+            block_hash: Some(self.block_hash),
+            block_number: Some(self.block_number),
+            block_timestamp: Some(self.timestamp),
+            transaction_hash: Some(self.tx_hash),
+            transaction_index: Some(self.tx_index),
+            log_index: Some(self.first_log.saturating_add(offset)),
+            removed: false,
+        }
+    }
+}
+
+/// Every RPC [`Log`] of a receipt, in order.
+pub(crate) fn receipt_logs(mined: MinedReceipt) -> impl Iterator<Item = Log> {
+    let emitter = Emitter::of(&mined);
+    let logs = (0u64..).zip(mined.receipt.inner.logs);
+    logs.map(move |(offset, log)| emitter.log(offset, log))
 }
 
 /// Every RPC [`Log`] emitted in `block`, in chain order.
 pub(crate) fn block_logs(block: &BlockRecord) -> Vec<Log> {
-    let total = block
-        .receipts
-        .iter()
-        .map(|receipt| receipt.logs().len())
-        .fold(0usize, usize::saturating_add);
-    let mut out = Vec::with_capacity(total);
-    let mut first = 0u64;
-    for (index, receipt) in block.receipts.iter().enumerate() {
-        push_transaction_logs(block, index, first, &mut out);
-        first = first.saturating_add(u64::try_from(receipt.logs().len()).unwrap_or(u64::MAX));
+    let mut out = Vec::new();
+    for (index, (raw, receipt)) in (0u64..).zip(block.transactions.iter().zip(&block.receipts)) {
+        if receipt.logs().is_empty() {
+            continue;
+        }
+        let emitter = Emitter {
+            block_hash: block.hash,
+            block_number: block.number(),
+            timestamp: block.header.timestamp,
+            tx_hash: keccak256(raw),
+            tx_index: index,
+            first_log: out.len() as u64,
+        };
+        let logs = (0u64..).zip(receipt.logs());
+        out.extend(logs.map(|(offset, log)| emitter.log(offset, log.clone())));
     }
     out
 }
 
-/// Builds the RPC [`TransactionReceipt`] for transaction `index`.
-pub(crate) fn receipt<R: ExecutionRules>(
-    block: &BlockRecord,
-    rules: &R,
-    index: usize,
-) -> Option<TransactionReceipt> {
-    receipt_at(block, rules, index, block.first_log_index(index))
-}
-
-fn receipt_at<R: ExecutionRules>(
-    block: &BlockRecord,
-    rules: &R,
-    index: usize,
-    first_log: u64,
-) -> Option<TransactionReceipt> {
-    let envelope = block.transaction(index)?;
-    let stored = block.receipts.get(index)?;
-    let from = *block.senders.get(index)?;
-    let tx_hash = *envelope.tx_hash();
-    let tx_index = u64::try_from(index).ok()?;
-    let block_number = block.number();
-    let mut offset = 0u64;
-    let inner = stored.clone().map_logs(|log| {
-        let log_index = first_log.saturating_add(offset);
-        offset = offset.saturating_add(1);
-        Log {
-            inner: log,
-            block_hash: Some(block.hash),
-            block_number: Some(block_number),
-            block_timestamp: Some(block.header.timestamp),
-            transaction_hash: Some(tx_hash),
-            transaction_index: Some(tx_index),
-            log_index: Some(log_index),
-            removed: false,
-        }
-    });
-    let (to, contract_address) = match envelope.kind() {
-        TxKind::Call(to) => (Some(to), None),
-        TxKind::Create => (None, Some(from.create(envelope.nonce()))),
+/// Builds the RPC [`TransactionReceipt`] of a stored receipt.
+pub(crate) fn receipt(mined: MinedReceipt) -> TransactionReceipt {
+    let emitter = Emitter::of(&mined);
+    let gas_used = mined.gas_used();
+    let receipt = mined.receipt;
+    let (to, contract_address) = match receipt.recipient {
+        Recipient::Called(to) => (Some(to), None),
+        Recipient::Created(contract) => (None, Some(contract)),
     };
-    let effective_gas_price = rules.effective_gas_price(&envelope, &block.header);
-    let blob_gas_used = envelope.blob_gas_used();
-    let blob_gas_price = blob_gas_used.map(|_| rules.blob_base_fee(&block.header));
-    Some(TransactionReceipt {
+    let (from, effective_gas_price, blob) = (receipt.from, receipt.gas_price, receipt.blob);
+    let mut offsets = 0u64..;
+    let inner = receipt
+        .into_envelope()
+        .map_logs(|log| emitter.log(offsets.next().unwrap_or(u64::MAX), log));
+    TransactionReceipt {
         inner,
-        transaction_hash: tx_hash,
-        transaction_index: Some(tx_index),
-        block_hash: Some(block.hash),
-        block_number: Some(block_number),
-        gas_used: block.gas_used(index)?,
+        transaction_hash: emitter.tx_hash,
+        transaction_index: Some(emitter.tx_index),
+        block_hash: Some(emitter.block_hash),
+        block_number: Some(emitter.block_number),
+        gas_used,
         effective_gas_price,
-        blob_gas_used,
-        blob_gas_price,
+        blob_gas_used: blob.map(|blob| blob.used),
+        blob_gas_price: blob.map(|blob| blob.price),
         from,
         to,
         contract_address,
-    })
-}
-
-/// Every RPC [`TransactionReceipt`] of `block`, in order.
-pub(crate) fn receipts<R: ExecutionRules>(
-    block: &BlockRecord,
-    rules: &R,
-) -> Vec<TransactionReceipt> {
-    let mut out = Vec::with_capacity(block.receipts.len());
-    let mut first = 0u64;
-    for (index, receipt) in block.receipts.iter().enumerate() {
-        if let Some(built) = receipt_at(block, rules, index, first) {
-            out.push(built);
-        }
-        first = first.saturating_add(u64::try_from(receipt.logs().len()).unwrap_or(u64::MAX));
     }
-    out
-}
-
-/// EIP-2718 encodings of all receipts in `block` (`debug_getRawReceipts`).
-pub(crate) fn raw_receipts(block: &BlockRecord) -> Vec<Bytes> {
-    block
-        .receipts
-        .iter()
-        .map(|receipt| Bytes::from(receipt.encoded_2718()))
-        .collect()
 }
 
 /// Finds the transaction index of `hash` inside `block`.

@@ -21,7 +21,7 @@ alloy-consensus = { version = "2.7", features = ["k256", "secp256k1", "serde"] }
 alloy-eips = { version = "2.7", features = ["serde"] }
 alloy-genesis = "2.7"
 alloy-primitives = { version = "1.7", features = ["serde", "rlp", "k256"] }
-alloy-rlp = { version = "0.3.17", features = ["derive"] }
+alloy-rlp = "0.3.17"
 alloy-rpc-types-eth = { version = "2.7", features = ["serde"] }
 alloy-rpc-types-trace = "2.7"
 alloy-rpc-types-txpool = "2.7"
@@ -57,6 +57,8 @@ url = "2"
 [dev-dependencies]
 alloy-signer = "2.7"
 alloy-signer-local = "2.7"
+buffa = { workspace = true }
 exoware-simulator = { path = "../../examples/simulator" }
+http-body-util = { workspace = true }
 reqwest = { workspace = true }
 tokio-tungstenite = "0.29"

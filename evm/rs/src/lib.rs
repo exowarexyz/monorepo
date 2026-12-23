@@ -12,10 +12,12 @@
 //! A chain stages deterministic EVM rows alongside its existing Exoware writes, then points any
 //! number of standalone [`RpcServer`] replicas at the Store without adding consensus peers.
 
+mod blocks;
 pub mod execution;
 pub mod logs;
 pub mod prepared;
 pub mod reader;
+mod rows;
 pub mod rpc;
 pub mod schema;
 pub mod state;
@@ -47,6 +49,6 @@ pub use state::HistoricalDatabase;
 pub use store::{ConnectError, StoreConfig};
 pub use types::{
     alloc_from_alloy_genesis, log_json_bytes, log_json_bytes_parts, AccountDiff, BlockRecord,
-    ChainIdentity, CodeDiff, GenesisAccount, StateDiff, StorageDiff, TxLocation,
+    ChainIdentity, CodeDiff, GenesisAccount, HeaderRecord, StateDiff, StorageDiff, TxLocation,
 };
 pub use writer::{WriteError, Writer};

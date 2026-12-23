@@ -15,7 +15,7 @@ use crate::{
         Inner, Payload, Request, RpcConfig, RpcExtensions, RpcServer,
     },
     state::HistoricalDatabase,
-    types::BlockRecord,
+    types::{BlockRecord, HeaderRecord},
 };
 use alloy_eips::BlockId;
 use alloy_rpc_types_eth::{state::StateOverride, BlockOverrides, TransactionRequest};
@@ -90,9 +90,10 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
         self.request.deadline
     }
 
-    /// Latest published block, or `-32000` if no blocks have been published yet.
-    pub async fn head(&self) -> RpcResult<Arc<BlockRecord>> {
-        eth::head_block(&self.inner).await
+    /// Header of the latest published block, or `-32000` if no blocks have been published yet.
+    pub async fn head(&self) -> RpcResult<HeaderRecord> {
+        let head = self.inner.head_header().await?;
+        head.ok_or_else(eth::no_blocks)
     }
 
     /// Resolves `id` (number, tag, or hash) to its published [`BlockRecord`], if present.

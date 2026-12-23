@@ -8,7 +8,7 @@ use crate::schema::Malformed;
 use alloy_consensus::{Header, ReceiptEnvelope, TxEnvelope};
 use alloy_eips::{eip2718::Decodable2718 as _, eip4895::Withdrawal};
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
-use alloy_rlp::{Encodable as _, RlpDecodable, RlpEncodable};
+use alloy_rlp::Encodable as _;
 use std::collections::BTreeMap;
 
 /// Chain identity stored in the `META/chain` row: EIP-155 chain ID and a 32-byte genesis
@@ -168,14 +168,43 @@ pub struct StateDiff {
     pub cleared_storage: Vec<Address>,
 }
 
+/// A finalized block's header, with the facts about the whole block that RPC serves next to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderRecord {
+    /// Consensus block header.
+    pub header: Header,
+    /// `keccak256(rlp(header))`.
+    pub hash: B256,
+    /// Length in bytes of the RLP encoding of the whole block.
+    pub size: u64,
+    /// Number of transactions in the block.
+    pub tx_count: usize,
+}
+
+impl HeaderRecord {
+    /// Block height (`header.number`).
+    pub const fn number(&self) -> u64 {
+        self.header.number
+    }
+}
+
+impl From<&BlockRecord> for HeaderRecord {
+    fn from(block: &BlockRecord) -> Self {
+        Self {
+            header: block.header.clone(),
+            hash: block.hash,
+            size: block.size(),
+            tx_count: block.transactions.len(),
+        }
+    }
+}
+
 /// A finalized EVM block together with its recovered senders and receipts.
-///
-/// Encoded with alloy RLP so header and receipt codecs are reused verbatim.
-#[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockRecord {
     /// Consensus block header.
     pub header: Header,
-    /// `keccak256(rlp(header))`, stored so readers can verify without recomputing on every field.
+    /// `keccak256(rlp(header))`.
     pub hash: B256,
     /// Raw EIP-2718 encoded transactions in block order.
     pub transactions: Vec<Bytes>,
@@ -261,23 +290,34 @@ impl BlockRecord {
         u64::try_from(logs).unwrap_or(u64::MAX)
     }
 
-    /// Encoded RLP length without allocating.
-    pub fn encoded_len(&self) -> usize {
-        self.length()
-    }
-
-    /// Encodes the block record with alloy RLP.
-    pub fn encode_rlp(&self) -> Vec<u8> {
-        alloy_rlp::encode(self)
-    }
-
-    /// Decodes a block record produced by [`Self::encode_rlp`], rejecting trailing bytes.
-    pub fn decode_rlp(mut bytes: &[u8]) -> Result<Self, alloy_rlp::Error> {
-        let decoded: Self = alloy_rlp::Decodable::decode(&mut bytes)?;
-        if !bytes.is_empty() {
-            return Err(alloy_rlp::Error::UnexpectedLength);
-        }
-        Ok(decoded)
+    /// Length in bytes of the consensus RLP encoding of this block.
+    fn size(&self) -> u64 {
+        let list = |payload: usize| alloy_rlp::length_of_length(payload).saturating_add(payload);
+        let transactions = self
+            .transactions
+            .iter()
+            .map(|raw| match raw.first() {
+                Some(first) if *first >= alloy_rlp::EMPTY_LIST_CODE => raw.len(),
+                _ => list(raw.len()),
+            })
+            .fold(0usize, usize::saturating_add);
+        let withdrawals = if self.header.withdrawals_root.is_some() {
+            let items = self
+                .withdrawals
+                .iter()
+                .map(Withdrawal::length)
+                .fold(0usize, usize::saturating_add);
+            list(items)
+        } else {
+            0
+        };
+        let payload = self
+            .header
+            .length()
+            .saturating_add(list(transactions))
+            .saturating_add(1)
+            .saturating_add(withdrawals);
+        u64::try_from(list(payload)).unwrap_or(u64::MAX)
     }
 }
 
@@ -298,40 +338,6 @@ pub fn log_json_bytes(log: &alloy_primitives::Log) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Eip658Value, Receipt};
-
-    #[test]
-    fn block_record_round_trips_and_rejects_trailing_bytes() {
-        let receipt = Receipt {
-            status: Eip658Value::Eip658(true),
-            cumulative_gas_used: 21_000,
-            logs: vec![],
-        };
-        let header = Header {
-            number: 7,
-            ..Header::default()
-        };
-        let block = BlockRecord::new(
-            header,
-            vec![Bytes::from_static(&[2, 0xc0])],
-            vec![Address::repeat_byte(3)],
-            vec![ReceiptEnvelope::Eip1559(receipt.with_bloom())],
-        )
-        .with_withdrawals(vec![Withdrawal {
-            index: 1,
-            validator_index: 2,
-            address: Address::repeat_byte(4),
-            amount: 500,
-        }]);
-        let encoded = block.encode_rlp();
-        assert_eq!(encoded.len(), block.encoded_len());
-        assert_eq!(BlockRecord::decode_rlp(&encoded).unwrap(), block);
-        assert_eq!(block.gas_used(0), Some(21_000));
-
-        let mut trailing = encoded;
-        trailing.push(0);
-        assert!(BlockRecord::decode_rlp(&trailing).is_err());
-    }
 
     #[test]
     fn chain_identity_from_alloc_is_deterministic() {
