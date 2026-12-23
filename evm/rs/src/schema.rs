@@ -7,18 +7,25 @@
 //! | --- | --- | --- |
 //! | `META` (`0x00`) | `"chain"` | format version (1) ‖ chain id (8) ‖ genesis fingerprint (32) |
 //! | `HEAD` (`0x01`) | kind (1) ‖ number (8) | block hash (32). Written on publication. The highest key is the published head |
+//! | `HEADER` (`0x02`) | number (8) | [`HeaderRecord`](crate::types::HeaderRecord) |
 //! | `BLOCK_HASH` (`0x03`) | block hash (32) ‖ number (8) | empty |
 //! | `TX` (`0x04`) | transaction hash (32) ‖ number (8) | index in block (varint) ‖ extension |
+//! | `TXS` (`0x05`) | number (8) ‖ index of the first transaction (4) | chunk of transactions with their senders |
+//! | `ITEM` (`0x06`) | kind (1) ‖ number (8) ‖ part (2) | a list that belongs to the block. Kind `1` is its transaction hashes, kind `2` its withdrawals |
+//! | `EXEC` (`0x07`) | number (8) | gas and fee totals, then the tip and gas of each transaction |
+//! | `RECEIPTS` (`0x08`) | number (8) ‖ index of the first receipt (4) | chunk of receipts |
 //! | `ACCOUNT` (`0x0b`) | address (20) ‖ number (8) | `Account`, or empty if deleted |
 //! | `STORAGE` (`0x0c`) | address (20) ‖ slot (32) ‖ number (8) | value, or empty if zero |
 //! | `ACCOUNT_CLEAR` (`0x0d`) | address (20) ‖ number (8) | empty (`<= number`) or `0x01` (`< number`, same-block recreation) |
 //! | `CODE` (`0x0e`) | code hash (32) | bytecode |
-//! | `BLOCK` (`0xf0`) | number (8) ‖ part (2) | slice of the RLP [`BlockRecord`](crate::types::BlockRecord) |
 //! | `LOG` (`0xf1`) | number (8) ‖ log index (4) | log with block and transaction context |
 //! | `LOG_ADDRESS` (`0xf2`) | address (20) ‖ number (8) ‖ log index (4) | empty |
 //! | `LOG_TOPIC` (`0xf3`) | position (1) ‖ topic (32) ‖ number (8) ‖ log index (4) | empty |
 //!
 //! The only `HEAD` kind is `1`: the block is final and executed.
+//!
+//! An `ITEM` list is always whole in part `0`. A block without transactions has no hash list, and
+//! a block whose header has no withdrawals root has no withdrawals row.
 //!
 //! Balances and storage values are stored in minimal big-endian (zero is empty). Deleted
 //! accounts and cleared storage slots are written as empty tombstones so a reverse range read
@@ -49,13 +56,17 @@ pub const FORMAT_VERSION: u8 = 0;
 
 const META: u8 = 0x00;
 const HEAD: u8 = 0x01;
+const HEADER: u8 = 0x02;
 const BLOCK_HASH: u8 = 0x03;
 const TX: u8 = 0x04;
+const TXS: u8 = 0x05;
+const ITEM: u8 = 0x06;
+const EXEC: u8 = 0x07;
+const RECEIPTS: u8 = 0x08;
 const ACCOUNT: u8 = 0x0b;
 const STORAGE: u8 = 0x0c;
 const ACCOUNT_CLEAR: u8 = 0x0d;
 const CODE: u8 = 0x0e;
-const BLOCK: u8 = 0xf0;
 const LOG: u8 = 0xf1;
 const LOG_ADDRESS: u8 = 0xf2;
 const LOG_TOPIC: u8 = 0xf3;
@@ -63,15 +74,17 @@ const LOG_TOPIC: u8 = 0xf3;
 /// `HEAD` kind of a final, executed block.
 const EXECUTED: u8 = 1;
 
+/// `ITEM` kind of a block's transaction hashes.
+const TX_HASHES: u8 = 1;
+
+/// `ITEM` kind of a block's withdrawals.
+const WITHDRAWALS: u8 = 2;
+
 /// `ACCOUNT` flag: the account has code, so the value carries its hash.
 const HAS_CODE: u8 = 1;
 
-/// Bytes of an encoded block per `BLOCK` row. Almost every block fits in part 0; chunking
-/// keeps a worst-case block well below the Store's 32 MiB single-value limit.
-pub(crate) const BLOCK_PART_BYTES: usize = 8 * 1024 * 1024;
-
 /// Maximum topics an EVM log can carry (`LOG4`).
-const MAX_TOPICS: usize = 4;
+pub(crate) const MAX_TOPICS: usize = 4;
 
 /// Width of a [`Position`] suffix on every log key (`u64` block number + `u32` log index).
 const POSITION_BYTES: usize = 12;
@@ -112,8 +125,35 @@ pub(crate) fn head(number: u64) -> Key {
     row(&[&[HEAD, EXECUTED], &number.to_be_bytes()])
 }
 
-pub(crate) fn block_part(number: u64, part: u16) -> Key {
-    row(&[&[BLOCK], &number.to_be_bytes(), &part.to_be_bytes()])
+pub(crate) fn header(number: u64) -> Key {
+    row(&[&[HEADER], &number.to_be_bytes()])
+}
+
+/// `first` is the block index of the first transaction in the row.
+pub(crate) fn txs(number: u64, first: u32) -> Key {
+    row(&[&[TXS], &number.to_be_bytes(), &first.to_be_bytes()])
+}
+
+fn item(kind: u8, number: u64) -> Key {
+    let part = 0u16;
+    row(&[&[ITEM, kind], &number.to_be_bytes(), &part.to_be_bytes()])
+}
+
+pub(crate) fn tx_hashes(number: u64) -> Key {
+    item(TX_HASHES, number)
+}
+
+pub(crate) fn withdrawals(number: u64) -> Key {
+    item(WITHDRAWALS, number)
+}
+
+pub(crate) fn exec(number: u64) -> Key {
+    row(&[&[EXEC], &number.to_be_bytes()])
+}
+
+/// `first` is the block index of the first receipt in the row.
+pub(crate) fn receipts(number: u64, first: u32) -> Key {
+    row(&[&[RECEIPTS], &number.to_be_bytes(), &first.to_be_bytes()])
 }
 
 pub(crate) fn block_hash(hash: B256, number: u64) -> Key {
@@ -224,6 +264,14 @@ pub(crate) fn decode_block_hash(key: &[u8], value: &[u8]) -> Result<u64, Malform
         )));
     }
     decode_height(key, &[BLOCK_HASH], 1 + 32 + 8, "block hash")
+}
+
+/// Reads the first index that ends a `TXS` or `RECEIPTS` key.
+pub(crate) fn decode_first_index(key: &[u8]) -> Result<u32, Malformed> {
+    key.split_last_chunk()
+        .filter(|_| key.len() == 1 + 8 + 4)
+        .map(|(_, first)| u32::from_be_bytes(*first))
+        .ok_or_else(|| Malformed(format!("unexpected chunk key ({} bytes)", key.len())))
 }
 
 /// `TX` value of the transaction at `index` in its block.
@@ -648,7 +696,11 @@ mod tests {
         );
         assert!(account(address, 255) < account(address, 256));
         assert!(storage(address, U256::from(1), u64::MAX) < storage(address, U256::from(2), 0));
-        assert!(block_part(1, u16::MAX) < block_part(2, 0));
+        assert!(header(255) < header(256));
+        assert!(txs(1, 255) < txs(1, 256) && txs(1, u32::MAX) < txs(2, 0));
+        assert!(receipts(1, 255) < receipts(1, 256) && receipts(1, u32::MAX) < receipts(2, 0));
+        assert!(tx_hashes(255) < tx_hashes(256) && tx_hashes(u64::MAX) < withdrawals(0));
+        assert!(exec(255) < exec(256));
         assert!(head(u64::MAX - 1) < head(u64::MAX));
         let hash = B256::repeat_byte(2);
         assert!(block_hash(hash, 255) < block_hash(hash, 256));
@@ -662,13 +714,17 @@ mod tests {
         let keys = [
             meta_chain(),
             head(u64::MAX),
+            header(u64::MAX),
             block_hash(hash, u64::MAX),
             transaction(hash, u64::MAX),
+            txs(u64::MAX, u32::MAX),
+            withdrawals(u64::MAX),
+            exec(u64::MAX),
+            receipts(u64::MAX, u32::MAX),
             account(Address::repeat_byte(0xff), u64::MAX),
             storage(Address::repeat_byte(0xff), U256::MAX, u64::MAX),
             account_clear(Address::repeat_byte(0xff), u64::MAX),
             code(hash),
-            block_part(u64::MAX, u16::MAX),
             log(AT),
             log_address(Address::repeat_byte(0xff), AT),
             log_topic(3, hash, AT),
@@ -677,7 +733,10 @@ mod tests {
         assert!(keys.iter().all(|key| key.len() <= 61));
         assert_eq!(
             keys.each_ref().map(|key| key[0]),
-            [0x00, 0x01, 0x03, 0x04, 0x0b, 0x0c, 0x0d, 0x0e, 0xf0, 0xf1, 0xf2, 0xf3]
+            [
+                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0b, 0x0c, 0x0d, 0x0e, 0xf1,
+                0xf2, 0xf3
+            ]
         );
         assert_eq!(
             decode_account_clear(&account_clear(Address::repeat_byte(1), 99), &[]).unwrap(),
@@ -769,6 +828,23 @@ mod tests {
         );
         assert!(decode_hash(&[7; 31], "block hash").is_err());
         assert!(decode_hash(&[7; 33], "block hash").is_err());
+    }
+
+    #[test]
+    fn block_layouts() {
+        let number = [0, 0, 0, 0, 0, 0, 1, 2];
+        let with = |tag: &[u8], end: &[u8]| [tag, &number, end].concat();
+        assert_eq!(header(258).as_ref(), with(&[2], &[]));
+        assert_eq!(txs(258, 0x0304).as_ref(), with(&[5], &[0, 0, 3, 4]));
+        assert_eq!(tx_hashes(258).as_ref(), with(&[6, 1], &[0, 0]));
+        assert_eq!(withdrawals(258).as_ref(), with(&[6, 2], &[0, 0]));
+        assert_eq!(exec(258).as_ref(), with(&[7], &[]));
+        assert_eq!(receipts(258, 0x0304).as_ref(), with(&[8], &[0, 0, 3, 4]));
+
+        assert_eq!(decode_first_index(&txs(258, 0x0304)).unwrap(), 0x0304);
+        assert_eq!(decode_first_index(&receipts(258, 9)).unwrap(), 9);
+        assert!(decode_first_index(&exec(258)).is_err());
+        assert!(decode_first_index(&[]).is_err());
     }
 
     #[test]

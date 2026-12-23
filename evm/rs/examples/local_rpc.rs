@@ -349,8 +349,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let tx2_hash = txs_b1[2].1;
     let (b1, b1_diff) = execute_block(&rules, &mut db, 1, b0.hash, 1_700_000_012, &txs_b1);
 
-    let b0 = PreparedBlock::ethereum(&b0, &StateDiff::default())?;
-    let b1 = PreparedBlock::ethereum(&b1, &b1_diff)?;
+    let b0 = PreparedBlock::ethereum(&b0, &StateDiff::default(), &rules)?;
+    let b1 = PreparedBlock::ethereum(&b1, &b1_diff, &rules)?;
     writer.stage_genesis(&alloc, &mut batch)?;
     writer.stage_block_atomic(&b0, &mut batch)?;
     writer.stage_block_atomic(&b1, &mut batch)?;

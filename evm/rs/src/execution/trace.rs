@@ -166,7 +166,7 @@ impl<R: ExecutionRules> Executor<R> {
         block_number: u64,
         block_overrides: Option<&BlockOverrides>,
     ) -> Result<(SimContext<crate::HistoricalDatabase, R>, u64), ExecutionError> {
-        let block = match self.reader.block_by_number(block_number).await? {
+        let block = match self.reader.header_by_number(block_number).await? {
             Some(block) => block,
             None => {
                 return Err(crate::ReadError::NotAvailable {

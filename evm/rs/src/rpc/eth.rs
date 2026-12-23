@@ -4,11 +4,13 @@
 //! of the request so concurrent block publication never mixes two heights within one call.
 
 use crate::{
+    blocks::{BlockRef, MinedReceipt},
     execution::{
         sim::{compute_access_list, estimate_gas, CallTx, Outcome, Runner, SimContext, SimMode},
         ExecutionError, ExecutionRules,
     },
     reader::ReadError,
+    rows::Exec,
     rpc::{
         convert, debug,
         error::{RpcError, RpcResult, LIMIT_EXCEEDED, METHOD_NOT_FOUND, SYNC_TIMEOUT},
@@ -17,7 +19,7 @@ use crate::{
         params::{none, one, parse},
         Elements, ExtensionError, Inner, Payload, Request, RpcExtensions,
     },
-    types::{log_json_bytes, BlockRecord},
+    types::{log_json_bytes, BlockRecord, HeaderRecord},
 };
 use alloy_consensus::{transaction::Recovered, Transaction as _, TxEnvelope};
 use alloy_eips::{eip2718::Encodable2718 as _, BlockId, BlockNumberOrTag};
@@ -35,6 +37,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -66,13 +69,22 @@ fn nullary<T: Serialize + ?Sized>(req: &Request, params: &Value, value: &T) -> R
     req.result(value)
 }
 
-pub(crate) async fn of_block<R: ExecutionRules, X: RpcExtensions, T: Serialize>(
+/// Answers with `view` of what `read` returns for block `id`, or null if it is not published.
+pub(crate) async fn of_block<R: ExecutionRules, X: RpcExtensions, T, V: Serialize, F>(
     node: &Inner<R, X>,
     req: &Request,
     id: impl Into<BlockId>,
-    view: impl FnOnce(&BlockRecord) -> T,
-) -> RpcResult<Payload> {
-    req.result(&node.block_by_id(id.into()).await?.map(|block| view(&block)))
+    read: impl FnOnce(BlockRef) -> F,
+    view: impl FnOnce(T) -> Result<V, ReadError>,
+) -> RpcResult<Payload>
+where
+    F: Future<Output = Result<Option<T>, ReadError>>,
+{
+    let found = match node.locate(id.into()).await? {
+        Some(at) => read(at).await?,
+        None => None,
+    };
+    req.result(&found.map(view).transpose()?)
 }
 
 pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
@@ -177,13 +189,8 @@ async fn chain<R: ExecutionRules, X: RpcExtensions>(
         "eth_hashrate" => nullary(req, &params, &U64::ZERO),
         "eth_blobBaseFee" => {
             none(&params)?;
-            let fee = match node.published_head().await? {
-                Some(height) => match node.reader.block_by_number(height).await? {
-                    Some(head) => node.rules.blob_base_fee(&head.header),
-                    None => 0,
-                },
-                None => 0,
-            };
+            let head = node.head_header().await?;
+            let fee = head.map_or(0, |head| node.rules.blob_base_fee(&head.header));
             req.result(&U256::from(fee))
         }
         "eth_accounts" => nullary::<[Address]>(req, &params, &[]),
@@ -191,21 +198,29 @@ async fn chain<R: ExecutionRules, X: RpcExtensions>(
         "eth_protocolVersion" => nullary(req, &params, &U64::from(69)),
         "eth_gasPrice" => {
             none(&params)?;
-            let head = head_block(node).await?;
-            let base = u128::from(node.rules.next_base_fee(&head.header));
-            let tip = suggested_tip(node, head.number()).await?;
+            let head = node.published_head().await?.ok_or_else(no_blocks)?;
+            let (header, tip) = match node.cached_tip(head) {
+                Some(tip) => (node.reader.header_by_number(head).await?, tip),
+                None => suggested_tip(node, head).await?,
+            };
+            let header = header.ok_or_else(no_blocks)?.header;
+            let base = u128::from(node.rules.next_base_fee(&header));
             req.result(&U256::from(base.saturating_add(tip)))
         }
         "eth_maxPriorityFeePerGas" => {
             none(&params)?;
             let head = node.published_head().await?.unwrap_or(0);
-            req.result(&U256::from(suggested_tip(node, head).await?))
+            let tip = match node.cached_tip(head) {
+                Some(tip) => tip,
+                None => suggested_tip(node, head).await?.1,
+            };
+            req.result(&U256::from(tip))
         }
         "eth_feeHistory" => fee_history(node, req, params).await,
         "eth_coinbase" => {
             none(&params)?;
-            let head = head_block(node).await?;
-            req.result(&node.extensions.coinbase(&head))
+            let head = node.head_header().await?.ok_or_else(no_blocks)?;
+            req.result(&node.extensions.coinbase(&head.header))
         }
         "eth_getBalance" => {
             let (address, block): (Address, Option<BlockId>) = parse(params, 2)?;
@@ -328,21 +343,34 @@ async fn transactions<R: ExecutionRules, X: RpcExtensions>(
         "eth_getRawTransactionByHash" => raw_transaction_by_hash(node, req, one(params)?).await,
         "eth_getTransactionByBlockHashAndIndex" => {
             let (hash, index): (B256, Index) = parse(params, 2)?;
-            of_block(node, req, hash, |block| {
-                convert::transaction(block, &*node.rules, index.0)
-            })
-            .await
+            transaction_at(node, req, hash, index).await
         }
         "eth_getTransactionByBlockNumberAndIndex" => {
             let (tag, index): (BlockNumberOrTag, Index) = parse(params, 2)?;
-            of_block(node, req, tag, |block| {
-                convert::transaction(block, &*node.rules, index.0)
-            })
-            .await
+            transaction_at(node, req, tag, index).await
         }
-        "eth_getTransactionReceipt" => transaction_receipt(node, req, one(params)?).await,
+        "eth_getTransactionReceipt" => {
+            let receipt = node.reader.receipt(one(params)?).await?;
+            req.result(&receipt.map(convert::receipt))
+        }
         _ => blocks(node, req, method, params).await,
     }
+}
+
+async fn transaction_at<R: ExecutionRules, X: RpcExtensions>(
+    node: &Inner<R, X>,
+    req: &Request,
+    id: impl Into<BlockId>,
+    Index(index): Index,
+) -> RpcResult<Payload> {
+    // No block has a transaction at the largest index.
+    let index = u32::try_from(index).unwrap_or(u32::MAX);
+    let read = |at| node.reader.transaction_at(at, index);
+    of_block(node, req, id, read, |(header, tx)| {
+        let tx = tx.map(|tx| convert::transaction(&header, &*node.rules, index, tx));
+        Ok(tx.transpose()?)
+    })
+    .await
 }
 
 async fn transaction_by_hash<R: ExecutionRules, X: RpcExtensions>(
@@ -350,13 +378,12 @@ async fn transaction_by_hash<R: ExecutionRules, X: RpcExtensions>(
     req: &Request,
     hash: B256,
 ) -> RpcResult<Payload> {
-    if let Some((block, index)) = node.reader.transaction_by_hash(hash).await? {
-        return req.result(&convert::transaction(&block, &*node.rules, index));
+    if let Some((header, index, tx)) = node.reader.transaction(hash).await? {
+        let tx = convert::transaction(&header, &*node.rules, index, tx);
+        return req.result(&tx.map_err(ReadError::from)?);
     }
-    if let Some(pending) = node.extensions.pending_transaction(hash) {
-        return req.result(&Some(convert::pending_transaction(pending)));
-    }
-    req.result(&Option::<alloy_rpc_types_eth::Transaction>::None)
+    let pending = node.extensions.pending_transaction(hash);
+    req.result(&pending.map(convert::pending_transaction))
 }
 
 async fn raw_transaction_by_hash<R: ExecutionRules, X: RpcExtensions>(
@@ -364,22 +391,62 @@ async fn raw_transaction_by_hash<R: ExecutionRules, X: RpcExtensions>(
     req: &Request,
     hash: B256,
 ) -> RpcResult<Payload> {
-    if let Some((block, index)) = node.reader.transaction_by_hash(hash).await? {
-        return req.result(&block.transactions.get(index).cloned());
+    if let Some((_, _, tx)) = node.reader.transaction(hash).await? {
+        return req.result(&tx.raw);
     }
-    if let Some(pending) = node.extensions.pending_transaction(hash) {
-        return req.result(&Some(Bytes::from(pending.inner().encoded_2718())));
-    }
-    req.result(&Option::<Bytes>::None)
+    let pending = node.extensions.pending_transaction(hash);
+    req.result(&pending.map(|tx| Bytes::from(tx.inner().encoded_2718())))
 }
 
-async fn transaction_receipt<R: ExecutionRules, X: RpcExtensions>(
+async fn block<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     req: &Request,
-    hash: B256,
+    id: impl Into<BlockId>,
+    full: bool,
 ) -> RpcResult<Payload> {
-    let found = node.reader.transaction_by_hash(hash).await?;
-    req.result(&found.and_then(|(block, index)| convert::receipt(&block, &*node.rules, index)))
+    if full {
+        let read = |at| node.reader.body(at);
+        return of_block(node, req, id, read, |body| {
+            Ok(convert::full_block(body, &*node.rules)?)
+        })
+        .await;
+    }
+    let read = |at| node.reader.tx_hashes(at);
+    of_block(node, req, id, read, |(header, hashes, withdrawals)| {
+        Ok(convert::hashed_block(header, hashes, withdrawals))
+    })
+    .await
+}
+
+async fn header<R: ExecutionRules, X: RpcExtensions>(
+    node: &Inner<R, X>,
+    req: &Request,
+    id: impl Into<BlockId>,
+) -> RpcResult<Payload> {
+    let read = |at| node.reader.header(at);
+    of_block(node, req, id, read, |header| Ok(convert::header(header))).await
+}
+
+async fn tx_count<R: ExecutionRules, X: RpcExtensions>(
+    node: &Inner<R, X>,
+    req: &Request,
+    id: impl Into<BlockId>,
+) -> RpcResult<Payload> {
+    let read = |at| node.reader.header(at);
+    of_block(node, req, id, read, |header| {
+        Ok(U64::from(header.tx_count as u64))
+    })
+    .await
+}
+
+/// Zero for every published block, which has no uncles.
+async fn uncle_count<R: ExecutionRules, X: RpcExtensions>(
+    node: &Inner<R, X>,
+    req: &Request,
+    id: impl Into<BlockId>,
+) -> RpcResult<Payload> {
+    let read = |at| async move { Ok(node.reader.is_published(at).await?.then_some(U64::ZERO)) };
+    of_block(node, req, id, read, Ok).await
 }
 
 async fn blocks<R: ExecutionRules, X: RpcExtensions>(
@@ -388,46 +455,35 @@ async fn blocks<R: ExecutionRules, X: RpcExtensions>(
     method: &str,
     params: Value,
 ) -> RpcResult<Payload> {
-    let tx_count = |block: &BlockRecord| {
-        U64::from(u64::try_from(block.transactions.len()).unwrap_or(u64::MAX))
-    };
     match method {
         "eth_getBlockByNumber" => {
             let (tag, full): (BlockNumberOrTag, Option<bool>) = parse(params, 2)?;
-            of_block(node, req, tag, |block| {
-                convert::block(block, &*node.rules, full.unwrap_or_default())
-            })
-            .await
+            block(node, req, tag, full.unwrap_or_default()).await
         }
         "eth_getBlockByHash" => {
             let (hash, full): (B256, Option<bool>) = parse(params, 2)?;
-            of_block(node, req, hash, |block| {
-                convert::block(block, &*node.rules, full.unwrap_or_default())
-            })
-            .await
+            block(node, req, hash, full.unwrap_or_default()).await
         }
-        "eth_getHeaderByNumber" => {
-            of_block(node, req, one::<BlockNumberOrTag>(params)?, convert::header).await
-        }
-        "eth_getHeaderByHash" => of_block(node, req, one::<B256>(params)?, convert::header).await,
+        "eth_getHeaderByNumber" => header(node, req, one::<BlockNumberOrTag>(params)?).await,
+        "eth_getHeaderByHash" => header(node, req, one::<B256>(params)?).await,
         "eth_getBlockReceipts" => {
-            of_block(node, req, one::<BlockId>(params)?, |block| {
-                convert::receipts(block, &*node.rules)
+            let read = |at| node.reader.receipts(at);
+            of_block(node, req, one::<BlockId>(params)?, read, |receipts| {
+                Ok(receipts
+                    .into_iter()
+                    .map(convert::receipt)
+                    .collect::<Vec<_>>())
             })
             .await
         }
         "eth_getBlockTransactionCountByNumber" => {
-            of_block(node, req, one::<BlockNumberOrTag>(params)?, tx_count).await
+            tx_count(node, req, one::<BlockNumberOrTag>(params)?).await
         }
-        "eth_getBlockTransactionCountByHash" => {
-            of_block(node, req, one::<B256>(params)?, tx_count).await
-        }
+        "eth_getBlockTransactionCountByHash" => tx_count(node, req, one::<B256>(params)?).await,
         "eth_getUncleCountByBlockNumber" => {
-            of_block(node, req, one::<BlockNumberOrTag>(params)?, |_| U64::ZERO).await
+            uncle_count(node, req, one::<BlockNumberOrTag>(params)?).await
         }
-        "eth_getUncleCountByBlockHash" => {
-            of_block(node, req, one::<B256>(params)?, |_| U64::ZERO).await
-        }
+        "eth_getUncleCountByBlockHash" => uncle_count(node, req, one::<B256>(params)?).await,
         "eth_getUncleByBlockNumberAndIndex" => {
             parse::<(BlockNumberOrTag, Index)>(params, 2)?;
             req.result(&Value::Null)
@@ -535,37 +591,22 @@ async fn code_at<R: ExecutionRules, X: RpcExtensions>(
         .original_bytes())
 }
 
-pub(crate) async fn head_block<R: ExecutionRules, X: RpcExtensions>(
-    node: &Inner<R, X>,
-) -> RpcResult<Arc<BlockRecord>> {
-    let Some(head) = node.published_head().await? else {
-        return Err(RpcError::server("no blocks published yet"));
-    };
-    node.reader
-        .block_by_number(head)
-        .await?
-        .map(Arc::new)
-        .ok_or_else(|| RpcError::server("no blocks published yet"))
+pub(crate) fn no_blocks() -> RpcError {
+    RpcError::server("no blocks published yet")
 }
 
+/// Computes and caches the tip to suggest at published `head`. Also returns the header of `head`,
+/// which comes with the rows the tip needs.
 async fn suggested_tip<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     head: u64,
-) -> RpcResult<u128> {
-    if let Some((_, tip)) = node.tip.lock().filter(|(at, _)| *at == head) {
-        return Ok(tip);
-    }
-    let mut tips = Vec::new();
-    for number in head.saturating_sub(TIP_SAMPLE_BLOCKS.saturating_sub(1))..=head {
-        let Some(block) = node.reader.block_by_number(number).await? else {
-            continue;
-        };
-        let base_fee = block.header.base_fee_per_gas.unwrap_or_default();
-        let paying = (0..block.transactions.len())
-            .filter_map(|index| block.transaction(index))
-            .filter(|tx| tx.max_fee_per_gas() != 0);
-        tips.extend(paying.map(|tx| tx.effective_tip_per_gas(base_fee).unwrap_or_default()));
-        tokio::task::yield_now().await;
+) -> RpcResult<(Option<HeaderRecord>, u128)> {
+    let oldest = head.saturating_sub(TIP_SAMPLE_BLOCKS.saturating_sub(1));
+    let (header, execs) = node.reader.fees(oldest, head).await?.unzip();
+    let mut tips: Vec<u128> = Vec::new();
+    for exec in execs.into_iter().flatten() {
+        let txs = exec.map_err(ReadError::from)?.txs;
+        tips.extend(txs.iter().filter(|tx| tx.sampled).map(|tx| tx.tip));
     }
     tips.sort_unstable();
     let index = tips.len().saturating_mul(TIP_PERCENTILE) / 100;
@@ -579,7 +620,7 @@ async fn suggested_tip<R: ExecutionRules, X: RpcExtensions>(
     if cached.is_none_or(|(at, _)| head > at) {
         *cached = Some((head, tip));
     }
-    Ok(tip)
+    Ok((header, tip))
 }
 
 async fn fee_history<R: ExecutionRules, X: RpcExtensions>(
@@ -615,46 +656,32 @@ async fn fee_history<R: ExecutionRules, X: RpcExtensions>(
         .unwrap_or(head)
         .min(head);
     let oldest = newest.saturating_add(1).saturating_sub(count);
+    let Some((header, execs)) = node.reader.fees(oldest, newest).await? else {
+        return req.result(&history);
+    };
+    history.oldest_block = oldest;
     let mut rewards = Vec::new();
-    let mut last = None;
-    for number in oldest..=newest {
-        tokio::task::yield_now().await;
-        let Some(block) = node.reader.block_by_number(number).await? else {
-            if last.is_none() {
-                history.oldest_block = number.saturating_add(1);
-                continue;
-            }
-            break;
-        };
-        if last.is_none() {
-            history.oldest_block = number;
-        }
-        let header = &block.header;
-        history
-            .base_fee_per_gas
-            .push(u128::from(header.base_fee_per_gas.unwrap_or_default()));
+    for (step, exec) in (0u64..).zip(execs) {
+        breathe(step).await;
+        let exec = exec.map_err(ReadError::from)?;
+        history.base_fee_per_gas.push(u128::from(exec.base_fee));
         history
             .gas_used_ratio
-            .push(ratio(header.gas_used, header.gas_limit));
-        history
-            .base_fee_per_blob_gas
-            .push(node.rules.blob_base_fee(header));
+            .push(ratio(exec.gas_used, exec.gas_limit));
+        history.base_fee_per_blob_gas.push(exec.blob_base_fee);
         history
             .blob_gas_used_ratio
-            .push(node.rules.blob_gas_used_ratio(header));
+            .push(ratio(exec.blob_gas_used, exec.blob_gas_limit));
         if let Some(percentiles) = &percentiles {
-            rewards.push(block_rewards(&block, percentiles));
+            rewards.push(block_rewards(&exec, percentiles));
         }
-        last = Some(block);
     }
-    if let Some(block) = last {
-        history
-            .base_fee_per_gas
-            .push(u128::from(node.rules.next_base_fee(&block.header)));
-        history
-            .base_fee_per_blob_gas
-            .push(node.rules.next_blob_base_fee(&block.header));
-    }
+    history
+        .base_fee_per_gas
+        .push(u128::from(node.rules.next_base_fee(&header.header)));
+    history
+        .base_fee_per_blob_gas
+        .push(node.rules.next_blob_base_fee(&header.header));
     history.reward = percentiles.map(|_| rewards);
     req.result(&history)
 }
@@ -713,24 +740,20 @@ async fn wait_included<R: ExecutionRules, X: RpcExtensions>(
     hash: B256,
     mut blocks: broadcast::Receiver<Arc<BlockRecord>>,
 ) -> RpcResult<TransactionReceipt> {
-    if let Some((block, index)) = node.reader.transaction_by_hash(hash).await? {
-        return convert::receipt(&block, &*node.rules, index)
-            .ok_or_else(|| RpcError::internal(format!("failed to build receipt for {hash}")));
+    if let Some(receipt) = node.reader.receipt(hash).await? {
+        return Ok(convert::receipt(receipt));
     }
     loop {
         match blocks.recv().await {
             Ok(block) => {
                 if let Some(index) = convert::position(&block, hash) {
-                    return convert::receipt(&block, &*node.rules, index).ok_or_else(|| {
-                        RpcError::internal(format!("failed to build receipt for {hash}"))
-                    });
+                    let receipt = MinedReceipt::of(&block, &*node.rules, index);
+                    return Ok(convert::receipt(receipt.map_err(ReadError::from)?));
                 }
             }
             Err(RecvError::Lagged(_)) => {
-                if let Some((block, index)) = node.reader.transaction_by_hash(hash).await? {
-                    return convert::receipt(&block, &*node.rules, index).ok_or_else(|| {
-                        RpcError::internal(format!("failed to build receipt for {hash}"))
-                    });
+                if let Some(receipt) = node.reader.receipt(hash).await? {
+                    return Ok(convert::receipt(receipt));
                 }
             }
             Err(RecvError::Closed) => return Err(RpcError::server("server is shutting down")),
@@ -760,12 +783,9 @@ async fn send_raw_sync<R: ExecutionRules, X: RpcExtensions>(
     let hash = match submit(node, raw).await {
         Ok(hash) => hash,
         Err(err) => {
-            if let Ok(Some((block, index))) = node.reader.transaction_by_hash(raw_hash).await {
-                let receipt = convert::receipt(&block, &*node.rules, index).ok_or_else(|| {
-                    RpcError::internal(format!("failed to build receipt for {raw_hash}"))
-                })?;
+            if let Ok(Some(receipt)) = node.reader.receipt(raw_hash).await {
                 return req
-                    .result(&receipt)
+                    .result(&convert::receipt(receipt))
                     .map_err(|err| with_tx_hash_fitting(req, err, raw_hash));
             }
             return Err(err);
@@ -827,51 +847,6 @@ impl LogLimitsCheck {
     }
 }
 
-fn visit_block_logs(
-    filter: &Filter,
-    block: &BlockRecord,
-    mut on_log: impl FnMut(&alloy_primitives::Log, Log) -> RpcResult<()>,
-) -> RpcResult<()> {
-    if !block.header.logs_bloom.is_zero() && !filter.matches_bloom(block.header.logs_bloom) {
-        return Ok(());
-    }
-    let block_number = block.number();
-    let mut log_index = 0u64;
-    for (tx_idx, receipt) in block.receipts.iter().enumerate() {
-        let receipt_logs = receipt.logs();
-        let count = u64::try_from(receipt_logs.len()).unwrap_or(u64::MAX);
-        let receipt_bloom = *receipt.logs_bloom();
-        if receipt_logs.is_empty()
-            || (!receipt_bloom.is_zero() && !filter.matches_bloom(receipt_bloom))
-        {
-            log_index = log_index.saturating_add(count);
-            continue;
-        }
-        let mut tx_hash = None;
-        let tx_index = u64::try_from(tx_idx).ok();
-        for (offset, log) in (0u64..).zip(receipt_logs) {
-            if !filter.matches(log) {
-                continue;
-            }
-            let hash = *tx_hash
-                .get_or_insert_with(|| block.transactions.get(tx_idx).map_or_default(keccak256));
-            let rpc_log = Log {
-                inner: log.clone(),
-                block_hash: Some(block.hash),
-                block_number: Some(block_number),
-                block_timestamp: Some(block.header.timestamp),
-                transaction_hash: Some(hash),
-                transaction_index: tx_index,
-                log_index: Some(log_index.saturating_add(offset)),
-                removed: false,
-            };
-            on_log(log, rpc_log)?;
-        }
-        log_index = log_index.saturating_add(count);
-    }
-    Ok(())
-}
-
 struct LogStream {
     out: Elements,
     limits: LogLimitsCheck,
@@ -899,11 +874,14 @@ impl LogStream {
         Ok(())
     }
 
-    fn append_block(&mut self, filter: &Filter, block: &BlockRecord) -> RpcResult<()> {
-        visit_block_logs(filter, block, |raw, rpc_log| {
-            let _ = self.limits.record(raw)?;
-            self.out.push(&rpc_log)
-        })
+    fn append(&mut self, filter: &Filter, receipts: Vec<MinedReceipt>) -> RpcResult<()> {
+        for log in receipts.into_iter().flat_map(convert::receipt_logs) {
+            if filter.matches(&log.inner) {
+                self.limits.record(&log.inner)?;
+                self.out.push(&log)?;
+            }
+        }
+        Ok(())
     }
 
     fn finish(self) -> RpcResult<Payload> {
@@ -919,17 +897,17 @@ async fn get_logs<R: ExecutionRules, X: RpcExtensions>(
     node.check_filter(filter)?;
     match filter.block_option {
         FilterBlockOption::AtBlockHash(hash) => {
-            let block = node
-                .reader
-                .block_by_hash(hash)
-                .await?
-                .ok_or_else(|| RpcError::server("unknown block"))?;
+            let receipts = match node.reader.find_block(hash).await? {
+                Some(at) => node.reader.receipts(at).await?,
+                None => None,
+            };
+            let receipts = receipts.ok_or_else(|| RpcError::server("unknown block"))?;
             let mut stream = LogStream::new(
                 req,
                 node.config.max_log_results,
                 node.config.max_response_bytes,
             )?;
-            stream.append_block(filter, &block)?;
+            stream.append(filter, receipts)?;
             stream.finish()
         }
         FilterBlockOption::Range {
@@ -1153,7 +1131,7 @@ pub(crate) async fn call_context<R: ExecutionRules, X: RpcExtensions>(
     let mut cached_block_hash = None;
     let (env, default_height, default_time) =
         if matches!(block_id, BlockId::Number(BlockNumberOrTag::Pending)) {
-            let env = node.rules.pending_block_env(&block);
+            let env = node.rules.pending_block_env(&block.header);
             cached_block_hash = Some((block.number(), block.hash));
             let height = u64::try_from(env.number).unwrap_or(block.number().saturating_add(1));
             let time = u64::try_from(env.timestamp).unwrap_or(block.header.timestamp);
@@ -1256,23 +1234,14 @@ fn ratio(used: u64, limit: u64) -> f64 {
     }
 }
 
-fn block_rewards(block: &BlockRecord, percentiles: &[f64]) -> Vec<u128> {
-    let base_fee = block.header.base_fee_per_gas.unwrap_or_default();
-    let mut txs: Vec<(u128, u64)> = (0..block.transactions.len())
-        .filter_map(|index| {
-            let tx = block.transaction(index)?;
-            Some((
-                tx.effective_tip_per_gas(base_fee).unwrap_or_default(),
-                block.gas_used(index)?,
-            ))
-        })
-        .collect();
+fn block_rewards(exec: &Exec, percentiles: &[f64]) -> Vec<u128> {
+    let mut txs: Vec<(u128, u64)> = exec.txs.iter().map(|tx| (tx.tip, tx.gas_used)).collect();
     txs.sort_unstable_by_key(|(tip, _)| *tip);
     let mut rest = txs.iter();
     let Some((mut tip, mut cumulative)) = rest.next().copied() else {
         return vec![0; percentiles.len()];
     };
-    let total = gas_f64(block.header.gas_used);
+    let total = gas_f64(exec.gas_used);
     percentiles
         .iter()
         .map(|percentile| {

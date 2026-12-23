@@ -1,6 +1,7 @@
 //! `debug_*` (raw encodings and Geth tracers) and `trace_*` (Parity traces) RPC handlers.
 
 use crate::{
+    blocks::MinedReceipt,
     execution::{
         sim::{decode_mined_tx, verify_replay_receipt, CallTx, Runner, SimContext, SimMode},
         ExecutionError, ExecutionRules,
@@ -15,7 +16,7 @@ use crate::{
     types::BlockRecord,
 };
 use alloy_consensus::transaction::Recovered;
-use alloy_eips::{BlockId, BlockNumberOrTag};
+use alloy_eips::{eip2718::Encodable2718 as _, BlockId, BlockNumberOrTag};
 use alloy_primitives::{keccak256, Bytes, B256};
 use alloy_rpc_types_eth::{TransactionInfo, TransactionRequest};
 use alloy_rpc_types_trace::{
@@ -305,23 +306,35 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
 ) -> RpcResult<Payload> {
     match method {
         "debug_getRawHeader" => {
-            let raw = |block: &BlockRecord| Bytes::from(alloy_rlp::encode(&block.header));
-            of_block(node, req, one::<BlockId>(params)?, raw).await
+            let read = |at| node.reader.header(at);
+            of_block(node, req, one::<BlockId>(params)?, read, |header| {
+                Ok(Bytes::from(alloy_rlp::encode(&header.header)))
+            })
+            .await
         }
         "debug_getRawBlock" => {
-            let Some(block) = node.block_by_id(one(params)?).await? else {
-                return req.result(&Value::Null);
-            };
-            let full = convert::consensus_block(&block)
-                .ok_or_else(|| RpcError::internal("corrupt block record"))?;
-            req.result(&Bytes::from(alloy_rlp::encode(&full)))
+            let read = |at| node.reader.body(at);
+            of_block(node, req, one::<BlockId>(params)?, read, |body| {
+                Ok(Bytes::from(alloy_rlp::encode(convert::consensus_block(
+                    body,
+                )?)))
+            })
+            .await
         }
         "debug_getRawReceipts" => {
-            of_block(node, req, one::<BlockId>(params)?, convert::raw_receipts).await
+            let read = |at| node.reader.receipts(at);
+            of_block(node, req, one::<BlockId>(params)?, read, |receipts| {
+                let raw = |mined: MinedReceipt| mined.receipt.into_envelope().encoded_2718();
+                Ok(receipts
+                    .into_iter()
+                    .map(|mined| Bytes::from(raw(mined)))
+                    .collect::<Vec<_>>())
+            })
+            .await
         }
         "debug_getRawTransaction" => {
-            let found = node.reader.transaction_by_hash(one(params)?).await?;
-            req.result(&found.and_then(|(block, index)| block.transactions.get(index).cloned()))
+            let found = node.reader.transaction(one(params)?).await?;
+            req.result(&found.map(|(_, _, tx)| tx.raw))
         }
         "debug_traceTransaction" => {
             let (hash, options): (B256, Option<GethDebugTracingOptions>) = parse(params, 2)?;
@@ -404,14 +417,15 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
     }
 }
 
-async fn replay<R: ExecutionRules, X: RpcExtensions>(
+/// Prepares to replay published `block`.
+fn replay<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     block: &BlockRecord,
 ) -> RpcResult<Option<SimContext<crate::HistoricalDatabase, R>>> {
     let Some(parent) = block.number().checked_sub(1) else {
         return Ok(None);
     };
-    let state = node.reader.at(parent).await?;
+    let state = node.reader.at_verified(parent);
     let spec = node.rules.spec_at(block.number(), block.header.timestamp)?;
     Ok(Some(SimContext {
         state,
@@ -433,7 +447,7 @@ async fn trace_block_geth<R: ExecutionRules, X: RpcExtensions>(
     let req = with_tracer_timeout(req, options.timeout.as_deref())?;
     let req = &req;
     tracer(options.clone())?;
-    let Some(context) = replay(node, &block).await? else {
+    let Some(context) = replay(node, &block)? else {
         return match only {
             Some(_) => Err(RpcError::internal("a transaction in the genesis block")),
             None => req.result::<[TraceResult]>(&[]),
@@ -473,7 +487,7 @@ async fn trace_block_parity<R: ExecutionRules, X: RpcExtensions>(
     only: Option<usize>,
     mut sink: ParitySink,
 ) -> RpcResult<ParitySink> {
-    let Some(context) = replay(node, &block).await? else {
+    let Some(context) = replay(node, &block)? else {
         return Ok(sink);
     };
     node.simulate(req, context, move |_, mut runner| {
@@ -548,12 +562,12 @@ async fn trace_filter<R: ExecutionRules, X: RpcExtensions>(
         .map_err(|err| RpcError::invalid_params(err.to_string()))?
     {
         TraceFilterBlockOption::AtBlockHash(hash) => {
-            let block = node
+            let number = node
                 .reader
-                .block_by_hash(hash)
+                .block_number_by_hash(hash)
                 .await?
                 .ok_or_else(|| RpcError::server("unknown block"))?;
-            (block.number(), block.number())
+            (number, number)
         }
         TraceFilterBlockOption::Range {
             from_block,

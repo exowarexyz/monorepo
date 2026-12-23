@@ -28,7 +28,9 @@
 //! A block's data rows are invisible to readers until its `HEAD` publication marker is written:
 //!
 //! ```no_run
-//! # use exoware_evm::{BlockRecord, ChainIdentity, PreparedBlock, StateDiff, Writer};
+//! # use exoware_evm::{
+//! #     BlockRecord, ChainIdentity, PreparedBlock, StandardEvmRules, StateDiff, Writer,
+//! # };
 //! # use exoware_sdk::{PrefixedStoreClient, StoreClient, StoreWriteBatch};
 //! # async fn example(
 //! #     client: &StoreClient,
@@ -36,9 +38,10 @@
 //! #     chain: ChainIdentity,
 //! #     block: BlockRecord,
 //! #     diff: StateDiff,
+//! #     rules: StandardEvmRules,
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
 //! let evm = Writer::open(space, chain).await?;
-//! let block = PreparedBlock::ethereum(&block, &diff)?;
+//! let block = PreparedBlock::ethereum(&block, &diff, &rules)?;
 //!
 //! // Stage block data rows (may be split across multiple commits alongside app rows).
 //! let mut data = StoreWriteBatch::new();
@@ -56,9 +59,9 @@
 //! When everything fits in one atomic write, call [`Writer::stage_block_atomic`] to stage both
 //! the block data and its `HEAD` marker in the same batch.
 //!
-//! Every key and value is a deterministic function of the finalized block and its state diff, so
-//! interrupting a split write and retrying with both unchanged produces identical rows with no
-//! duplicate logs or state corruption.
+//! Every key and value is a deterministic function of the finalized block, its state diff, and the
+//! chain's rules, so interrupting a split write and retrying with all of them unchanged produces
+//! identical rows with no duplicate logs or state corruption.
 
 use crate::{
     prepared::PreparedBlock,
@@ -211,10 +214,12 @@ impl Writer {
     /// Stages all data and index rows of `block` into `batch` without staging its `HEAD`
     /// publication marker.
     ///
-    /// Staged rows include transaction lookups (`TX`), denormalized logs (`LOG`), address and
-    /// topic log indexes (`LOG_ADDRESS`, `LOG_TOPIC`), versioned accounts and storage (`ACCOUNT`,
-    /// `STORAGE`, with empty tombstones for deletions/zeros, and `ACCOUNT_CLEAR`), deployed
-    /// bytecodes (`CODE`), chunked block payloads (`BLOCK`), and block hash lookup (`BLOCK_HASH`).
+    /// Staged rows include the block's header (`HEADER`), transactions (`TXS`), transaction hashes
+    /// and withdrawals (`ITEM`), fee totals (`EXEC`), and receipts (`RECEIPTS`), lookups by block and
+    /// transaction hash (`BLOCK_HASH`, `TX`), denormalized logs (`LOG`) with address and topic
+    /// indexes (`LOG_ADDRESS`, `LOG_TOPIC`), versioned accounts and storage (`ACCOUNT`, `STORAGE`,
+    /// with empty tombstones for deletions/zeros, and `ACCOUNT_CLEAR`), and deployed bytecodes
+    /// (`CODE`).
     ///
     /// Readers will not observe the block, its transactions, its logs, or its state until
     /// [`Self::stage_head`] is committed for `block.number()`.
