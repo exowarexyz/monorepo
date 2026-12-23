@@ -222,9 +222,8 @@ impl From<ReadError> for RpcError {
             ReadError::NotAvailable { .. } => Self::server(err.to_string()),
             ReadError::TooManyResults { .. }
             | ReadError::TooManyBytes { .. }
-            | ReadError::ResponseLimit { .. }
             | ReadError::QueryTooBroad { .. }
-            | ReadError::InFlight(_) => Self::limit(err.to_string()),
+            | ReadError::InFlight { .. } => Self::limit(err.to_string()),
             ReadError::Store(err)
                 if err.rpc_code() == Some(exoware_sdk::ErrorCode::DeadlineExceeded) =>
             {

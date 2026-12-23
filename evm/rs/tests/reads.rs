@@ -18,15 +18,18 @@ use alloy_primitives::{
     keccak256, logs_bloom, Address, Bloom, Bytes, Log as PrimitiveLog, Signature, TxKind, B256,
     U256,
 };
-use alloy_rpc_types_eth::{Block, BlockTransactions, Log, Transaction, TransactionReceipt};
+use alloy_rpc_types_eth::{Block, BlockTransactions, Filter, Log, Transaction, TransactionReceipt};
 use common::{
-    add_calldata, builder, call, config, prepare, server, space, until, Chain, Recorder, Ws,
-    BLOB_FORK, BOB, CHAIN_ID, CONTRACT_ADDR, EVENT_TOPIC, RECREATED,
+    add_calldata, builder, call, config, log_filters, prepare, rules, server, space, until, Chain,
+    Recorder, Ws, BLOB_FORK, BOB, CHAIN_ID, CONTRACT_ADDR, RECREATED,
 };
-use exoware_evm::{BlockRecord, ChainIdentity, ReadError, Reader, StateDiff, Writer};
+use exoware_evm::{
+    BlockRecord, ChainIdentity, ReadError, Reader, RpcConfig, RpcServer, StateDiff, Writer,
+};
 use exoware_sdk::{Key, PrefixedStoreClient, StoreClient, StoreKeyPrefix, StoreWriteBatch};
+use futures::future::join_all;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 
 const TXS: u8 = 0x05;
 const RECEIPTS: u8 = 0x08;
@@ -1106,26 +1109,17 @@ async fn store_requests_of_every_method() {
             by_hash.clone(),
             vec!["TIP", "BLOCK_HASH", "HEAD RECEIPTS"],
         ),
-        (
-            "eth_getLogs",
-            json!([{"fromBlock": "0x0"}]),
-            vec!["TIP", "LOG"],
-        ),
-        (
-            "eth_getLogs",
-            json!([{"fromBlock": "0x0", "address": CONTRACT_ADDR}]),
-            vec!["TIP", "LOG_ADDRESS", "LOG"],
-        ),
-        (
-            "eth_getLogs",
-            json!([{"fromBlock": "0x0", "address": CONTRACT_ADDR, "topics": [EVENT_TOPIC]}]),
-            vec!["TIP", "LOG_ADDRESS", "LOG_TOPIC", "LOG"],
-        ),
         ("eth_newBlockFilter", json!([]), vec!["TIP"]),
         ("eth_newFilter", json!([{}]), vec!["TIP"]),
     ] {
         let found = requests(method, params.clone()).await;
         assert_eq!(found.reads(), expected, "{method} {params}");
+    }
+
+    for (filter, expected) in log_filters(&chain) {
+        let found = requests("eth_getLogs", json!([filter])).await;
+        let expected = [&["TIP"], &expected[..]].concat();
+        assert_eq!(found.reads(), expected, "{filter}");
     }
 
     // Calls read a header, then one request for each piece of state: the sender, the contract, its
@@ -1223,4 +1217,407 @@ async fn store_requests_of_every_method() {
         ]
         .concat()
     );
+}
+
+/// A log query fails if one of its replies has no chain marker, whichever it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn log_queries_need_the_marker_in_every_reply() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let chain = Chain::new();
+    chain
+        .write(&space(&StoreClient::new(&url), "chain/"), 4)
+        .await;
+    let recorder = Recorder::new(&url);
+    for (filter, reads) in log_filters(&chain) {
+        // The first request is for the head.
+        for unmarked in 1..=reads.len() {
+            let mut sent = 0;
+            recorder.unmark("chain/", move |_| {
+                sent += 1;
+                sent - 1 == unmarked
+            });
+            let server = server(recorder.space("chain/"), chain.id);
+            let reply = call(&server, "eth_getLogs", json!([filter])).await;
+            assert!(reply.get("error").is_some(), "{filter}: {reply}");
+            let sent = recorder.take("chain/").requests.len();
+            assert_eq!(sent, unmarked + 1, "{filter}");
+        }
+    }
+}
+
+/// The log queries of one client hold at most half of the log memory, however it asks for logs. A
+/// call without a client has all of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_gets_half_of_the_log_memory() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let chain = Chain::new();
+    let space = space(&StoreClient::new(&url), "chain/");
+    chain.write(&space, 4).await;
+
+    // What the logs of block 3 take: a fixed size, their topics, and their data.
+    let by_number = json!([{"fromBlock": "0x3"}]);
+    let logs = call(
+        &server(space.clone(), chain.id),
+        "eth_getLogs",
+        by_number.clone(),
+    )
+    .await;
+    let held = |log: &Value| {
+        let topics = log["topics"].as_array().unwrap().len();
+        let data = (log["data"].as_str().unwrap().len() - 2) / 2;
+        size_of::<Log>() + 32 * topics + data
+    };
+    let need: usize = logs["result"].as_array().unwrap().iter().map(held).sum();
+
+    // One byte short of the half for a client.
+    let reader = Reader::from_store(space, chain.id).with_log_memory(2 * need - 2);
+    let server = RpcServer::new(reader, rules(), config());
+    let client = IpAddr::from([10, 0, 0, 1]);
+    let ask = async |method: &str, params: Value, from: Option<IpAddr>| {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let request = request.to_string();
+        let reply = match from {
+            Some(ip) => server.handle_from(request.as_bytes(), ip).await,
+            None => server.handle(request.as_bytes()).await,
+        };
+        serde_json::from_str::<Value>(&reply.unwrap()).unwrap()
+    };
+    let by_hash = json!([{ "blockHash": chain.blocks[3].hash }]);
+    for params in [by_number.clone(), by_hash] {
+        let reply = ask("eth_getLogs", params.clone(), None).await;
+        assert_eq!(reply["result"], logs["result"], "{params}");
+        let reply = ask("eth_getLogs", params.clone(), Some(client)).await;
+        let message = format!("query returns more than {} bytes of logs", need - 1);
+        let found = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(found.starts_with(&message), "{params}: {reply}");
+    }
+    for from in [None, Some(client)] {
+        let id = ask("eth_newFilter", by_number.clone(), from).await["result"].clone();
+        let reply = ask("eth_getFilterChanges", json!([id]), from).await;
+        match from {
+            None => assert_eq!(reply["result"], logs["result"]),
+            Some(_) => assert_eq!(reply["error"]["code"], -32005, "{reply}"),
+        }
+    }
+}
+
+/// Requests of log queries over 300 blocks, after the one for the head.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_requests_of_log_queries() {
+    const BUSY: Address = Address::repeat_byte(0xb1);
+    const QUIET: Address = Address::repeat_byte(0xb2);
+    const COMMON: B256 = B256::repeat_byte(0xc1);
+    const SPARSE: B256 = B256::repeat_byte(0xc2);
+    const RARE: B256 = B256::repeat_byte(0xc3);
+    const ABSENT: B256 = B256::repeat_byte(0xc4);
+    let blocks: Vec<_> = (0..300)
+        .map(|number| {
+            let log = |address, topics: &[B256]| {
+                PrimitiveLog::new_unchecked(address, topics.to_vec(), Bytes::new())
+            };
+            let mut logs = vec![log(BUSY, &[COMMON])];
+            if number % 10 == 0 {
+                logs.push(log(BUSY, &[SPARSE]));
+            }
+            if number % 100 == 7 {
+                logs.push(log(BUSY, &[COMMON, RARE]));
+                logs.push(log(QUIET, &[COMMON]));
+            }
+            let header = Header {
+                number,
+                ..Header::default()
+            };
+            let tx = tx(TxType::Legacy, number, TxKind::Call(BOB), 0);
+            block(header, vec![mined(tx, logs)], vec![])
+        })
+        .collect();
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    write(&space(&StoreClient::new(&url), "logs/"), &blocks).await;
+    let recorder = Recorder::new(&url);
+    let ask = async |filter: &Value, max_log_results| {
+        let config = RpcConfig {
+            max_log_results,
+            ..config()
+        };
+        let reader = Reader::from_store(recorder.space("logs/"), chain_id());
+        let server = RpcServer::new(reader, rules(), config);
+        let reply = call(&server, "eth_getLogs", json!([filter])).await;
+        let log = recorder.take("logs/");
+        let reads: Vec<_> = log.reads().into_iter().map(str::to_owned).collect();
+        assert_eq!(reads[0], "TIP");
+        (reply, reads[1..].to_vec())
+    };
+
+    // The last column is the number of requests it takes to refuse one log fewer. A complete topic
+    // list tells before any log is read, if the filter has no other topic.
+    let (rows, list, both) = ("LOG_ADDRESS", "LOG_TOPIC", "LOG_ADDRESS LOG_TOPIC");
+    for (address, topics, logs, expected, refused) in [
+        // A quiet contract.
+        (json!(QUIET), json!([]), 3, vec![rows], 1),
+        (json!(QUIET), json!([COMMON]), 3, vec![both], 1),
+        // A busy contract, with a rare topic, with one that it always has, and with one that has
+        // more rows than are read at first, but fewer than the contract.
+        (json!(BUSY), json!([]), 333, vec![rows], 1),
+        (json!(BUSY), json!([null, RARE]), 3, vec![both, rows], 1),
+        (json!(BUSY), json!([COMMON]), 303, vec![both, rows], 2),
+        (json!(BUSY), json!([SPARSE]), 30, vec![both, list, rows], 2),
+        // Topics alone. The first list names 303 rows, which are read with four requests.
+        (
+            json!([]),
+            json!([COMMON]),
+            306,
+            vec![list, rows, rows, rows, rows],
+            1,
+        ),
+        (json!([]), json!([COMMON, RARE]), 3, vec![list, rows], 2),
+        // Nothing matches.
+        (json!(BOB), json!([]), 0, vec![rows], 0),
+        (json!([]), json!([ABSENT]), 0, vec![list], 0),
+        (json!(BUSY), json!([null, ABSENT]), 0, vec![both], 0),
+        (json!(QUIET), json!([null, RARE]), 0, vec![both], 0),
+        // Everything.
+        (json!([]), json!([]), 336, vec!["RECEIPTS"], 1),
+    ] {
+        let filter = json!({"fromBlock": "0x0", "address": address, "topics": topics});
+        let (reply, reads) = ask(&filter, logs).await;
+        let found = reply["result"].as_array().map(Vec::len);
+        assert_eq!(found, Some(logs), "{filter}");
+        assert_eq!(reads, expected, "{filter}");
+        if logs > 0 {
+            let (reply, reads) = ask(&filter, logs - 1).await;
+            let message = format!("query returns more than {} logs", logs - 1);
+            assert_eq!(reply["error"]["message"], message, "{filter}");
+            assert_eq!(reads, expected[..refused], "{filter}");
+        }
+    }
+}
+
+/// Two blocks in which 130 contracts each emit one log with the topic [`WIDE`]. So its list names 260
+/// rows, which are read with four requests of 65.
+fn wide_blocks(count: u64) -> Vec<BlockRecord> {
+    let contract = |n: u8| Address::repeat_byte(n);
+    let logs = (0..130).map(|n| PrimitiveLog::new_unchecked(contract(n), vec![WIDE], Bytes::new()));
+    let logs: Vec<_> = logs.collect();
+    let blocks = (0..count).map(|number| {
+        let header = Header {
+            number,
+            ..Header::default()
+        };
+        let tx = tx(TxType::Legacy, number, TxKind::Call(BOB), 0);
+        block(header, vec![mined(tx, logs.clone())], vec![])
+    });
+    blocks.collect()
+}
+
+const WIDE: B256 = B256::repeat_byte(0xe1);
+
+/// The block and the index of each log.
+fn places(logs: &[Log]) -> Vec<(u64, u64)> {
+    let place = |log: &Log| (log.block_number.unwrap(), log.log_index.unwrap());
+    logs.iter().map(place).collect()
+}
+
+fn wide_places() -> Vec<(u64, u64)> {
+    let blocks = 0..2;
+    blocks.flat_map(|n| (0..130).map(move |i| (n, i))).collect()
+}
+
+/// Many rows are read with a few requests at once, and few rows with one. A query has at most four of
+/// them, and at most an eighth of the reads that are allowed.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_log_rows_are_read_with_a_few_requests() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    write(&space(&StoreClient::new(&url), "wide/"), &wide_blocks(2)).await;
+    let recorder = Recorder::new(&url);
+    let reader = Reader::from_store(recorder.space("wide/"), chain_id());
+    for (contracts, reads, requests) in [
+        (32, 128, 1),
+        (33, 128, 2),
+        (130, 1_000, 4),
+        (130, 128, 4),
+        (130, 16, 2),
+        (130, 15, 1),
+        (130, 1, 1),
+    ] {
+        // The addresses are too many to look up. So the list is read, and joined with them.
+        let addresses = (0..=u8::MAX).filter(|n| *n < contracts || *n >= 130);
+        let more = (0u64..1_000).map(|n| Address::left_padding_from(&(n + 1).to_be_bytes()));
+        let addresses: Vec<_> = addresses.map(Address::repeat_byte).chain(more).collect();
+        let filter = Filter::new().event_signature(WIDE).address(addresses);
+        let reader = reader.clone().with_read_concurrency(reads);
+        let logs = reader.get_logs(&filter, 0, 1).await.unwrap();
+        assert_eq!(logs.len(), 2 * usize::from(contracts));
+        let log = recorder.take("wide/");
+        let mut expected = vec!["TIP", "LOG_TOPIC"];
+        expected.extend(vec!["LOG_ADDRESS"; requests]);
+        assert_eq!(
+            log.reads(),
+            expected,
+            "{contracts} contracts, {reads} reads"
+        );
+    }
+}
+
+/// The logs of each request are taken as they arrive, whatever the others do, and are in chain order
+/// in the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn log_rows_arrive_in_any_order() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    write(&space(&StoreClient::new(&url), "wide/"), &wide_blocks(2)).await;
+    let recorder = Recorder::new(&url);
+    let reader = Reader::from_store(recorder.space("wide/"), chain_id());
+    let filter = Filter::new().event_signature(WIDE);
+    let ask = || {
+        let (reader, filter) = (reader.clone(), filter.clone());
+        tokio::spawn(async move { reader.get_logs(&filter, 0, 1).await })
+    };
+    let four_reads = async || {
+        let rows = |log: &common::Log| log.reads().iter().filter(|r| **r == "LOG_ADDRESS").count();
+        recorder
+            .until("wide/", "four requests at once", |log| rows(log) == 4)
+            .await;
+    };
+
+    // While all are held, a query holds only its list.
+    let gate = recorder.hold("wide/", |request| request.reads == "LOG_ADDRESS");
+    let query = ask();
+    four_reads().await;
+    let list = reader.log_memory_used();
+    assert!(list > 0);
+    gate.close();
+    assert_eq!(places(&query.await.unwrap().unwrap()), wide_places());
+    recorder.take("wide/");
+
+    // The first request has the first logs, and is answered last.
+    let mut first = true;
+    let gate = recorder.hold("wide/", move |request| {
+        request.reads == "LOG_ADDRESS" && std::mem::take(&mut first)
+    });
+    let query = ask();
+    four_reads().await;
+    let others = 195 * (size_of::<Log>() + 32);
+    until("the logs of the other three", async || {
+        reader.log_memory_used() == list + others
+    })
+    .await;
+    gate.close();
+    assert_eq!(places(&query.await.unwrap().unwrap()), wide_places());
+    assert_eq!(reader.log_memory_used(), 0);
+}
+
+/// If one of the requests for rows fails, or the query is given up, the others end too. Nothing is
+/// held after that, neither memory nor the right to read.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_for_log_rows_end_together() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    write(&space(&StoreClient::new(&url), "wide/"), &wide_blocks(2)).await;
+    let recorder = Recorder::new(&url);
+    let filter = Filter::new().event_signature(WIDE);
+    // Two for each query, so eight queries have them all.
+    let reader = Reader::from_store(recorder.space("wide/"), chain_id()).with_read_concurrency(16);
+    let is_row = |request: &common::StoreRequest| request.reads == "LOG_ADDRESS";
+    let works = async |reader: &Reader| {
+        recorder.stall("wide/", |_| false);
+        recorder.refuse("wide/", |_| false);
+        assert_eq!(reader.log_memory_used(), 0);
+        // All at once, so most wait for others to end.
+        let queries = (0..32).map(|_| reader.get_logs(&filter, 0, 1));
+        for logs in join_all(queries).await {
+            assert_eq!(places(&logs.unwrap()), wide_places());
+        }
+        recorder.take("wide/");
+    };
+
+    // Of the two requests of each query, one gets no answer and one is refused.
+    for _ in 0..8 {
+        let (mut stalled, mut refused) = (0, 0);
+        recorder.stall("wide/", move |request| {
+            stalled += usize::from(is_row(request));
+            is_row(request) && stalled == 1
+        });
+        recorder.refuse("wide/", move |request| {
+            refused += usize::from(is_row(request));
+            is_row(request) && refused == 1
+        });
+        let err = reader.get_logs(&filter, 0, 1).await.unwrap_err();
+        assert!(matches!(err, ReadError::Store(_)), "{err}");
+        assert!(!err.to_string().contains("timed out"), "{err}");
+    }
+    works(&reader).await;
+
+    // One request without an answer is enough to miss the deadline.
+    let mut stalled = 0;
+    recorder.stall("wide/", move |request| {
+        stalled += usize::from(is_row(request));
+        is_row(request) && stalled == 2
+    });
+    let hasty = reader.clone().with_read_timeout(Duration::from_secs(1));
+    let err = hasty.get_logs(&filter, 0, 1).await.unwrap_err();
+    assert!(err.to_string().contains("get_many timed out"), "{err}");
+    works(&reader).await;
+
+    // Eight queries that wait for rows are dropped.
+    recorder.stall("wide/", is_row);
+    let queries = (0..8).map(|_| {
+        let (reader, filter) = (reader.clone(), filter.clone());
+        tokio::spawn(async move { reader.get_logs(&filter, 0, 1).await })
+    });
+    let queries: Vec<_> = queries.collect();
+    recorder
+        .until("wide/", "every read is taken", |log| {
+            log.requests
+                .iter()
+                .filter(|request| is_row(request))
+                .count()
+                == 16
+        })
+        .await;
+    assert!(reader.log_memory_used() > 0);
+    for query in queries {
+        query.abort();
+        assert!(query.await.unwrap_err().is_cancelled());
+    }
+    works(&reader).await;
+}
+
+/// All requests for rows are at the head that the query started with, also if a block is published
+/// before any of them, and each one checks the chain marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_for_log_rows_have_one_head() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let (client, recorder) = (&StoreClient::new(&url), &Recorder::new(&url));
+    let blocks = wide_blocks(3);
+    // The head, the list, and the rows.
+    for k in 1..=6 {
+        let prefix = &format!("wide-{k}/");
+        let writer = write(&space(client, prefix), &blocks[..2]).await;
+        let mut third = StoreWriteBatch::new();
+        let block = prepare(&blocks[2], &StateDiff::default());
+        writer.stage_block_atomic(&block, &mut third).unwrap();
+        recorder.write_before(prefix, k, vec![third]);
+
+        let server = server(recorder.space(prefix), chain_id());
+        let filter = json!([{"fromBlock": "0x0", "topics": [WIDE]}]);
+        let reply = call(&server, "eth_getLogs", filter.clone()).await;
+        let logs: Vec<Log> = serde_json::from_value(reply["result"].clone()).unwrap();
+        let expected = if k == 1 { 390 } else { 260 };
+        assert_eq!(logs.len(), expected, "k = {k}");
+        let requests = recorder.take(prefix).requests;
+        assert_eq!(requests.len(), 6);
+        let at = requests[1].min_sequence;
+        assert!(at.is_some());
+        assert!(
+            requests[1..].iter().all(|r| r.min_sequence == at),
+            "k = {k}"
+        );
+
+        // Without a marker in the reply to request k, the query fails.
+        let mut sent = 0;
+        recorder.unmark(prefix, move |_| {
+            sent += 1;
+            sent == k
+        });
+        let reply = call(&server, "eth_getLogs", filter).await;
+        assert!(k == 1 || reply.get("error").is_some(), "k = {k}: {reply}");
+    }
 }

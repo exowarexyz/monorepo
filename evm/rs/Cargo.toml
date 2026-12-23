@@ -39,12 +39,9 @@ evm2-inspectors = "1.0.0"
 exoware-sdk = { workspace = true }
 foldhash = "0.2"
 futures = { workspace = true }
-http = { workspace = true }
-http-body = "1"
 lru = "0.18"
 parking_lot = { workspace = true }
 rand = { workspace = true }
-rustls-platform-verifier = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = "1"
 thiserror = { workspace = true }
@@ -59,6 +56,8 @@ alloy-signer = "2.7"
 alloy-signer-local = "2.7"
 buffa = { workspace = true }
 exoware-simulator = { path = "../../examples/simulator" }
+http = { workspace = true }
+http-body = "1"
 http-body-util = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
