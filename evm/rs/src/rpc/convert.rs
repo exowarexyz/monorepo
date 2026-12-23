@@ -4,6 +4,7 @@
 use crate::{
     blocks::{Body, MinedReceipt},
     execution::ExecutionRules,
+    logs::Emitter,
     rows::{Recipient, Tx},
     schema::Malformed,
     types::HeaderRecord,
@@ -13,8 +14,8 @@ use alloy_eips::{
     eip2718::Decodable2718 as _,
     eip4895::{Withdrawal, Withdrawals},
 };
-use alloy_primitives::{Log as PrimitiveLog, B256, U256};
-use alloy_rpc_types_eth::{Block, BlockTransactions, Header, Log, Transaction, TransactionReceipt};
+use alloy_primitives::{B256, U256};
+use alloy_rpc_types_eth::{Block, BlockTransactions, Header, Transaction, TransactionReceipt};
 
 /// Builds the RPC [`Header`].
 pub(crate) fn header(record: HeaderRecord) -> Header {
@@ -114,54 +115,9 @@ pub(crate) const fn pending_transaction(tx: Recovered<TxEnvelope>) -> Transactio
     }
 }
 
-/// The transaction that emitted some logs, and its place in the chain.
-struct Emitter {
-    block_hash: B256,
-    block_number: u64,
-    timestamp: u64,
-    tx_hash: B256,
-    tx_index: u64,
-    /// Logs in the block before this transaction.
-    first_log: u64,
-}
-
-impl Emitter {
-    fn of(mined: &MinedReceipt) -> Self {
-        Self {
-            block_hash: mined.block_hash,
-            block_number: mined.number,
-            timestamp: mined.timestamp,
-            tx_hash: mined.receipt.tx_hash,
-            tx_index: mined.index.into(),
-            first_log: mined.first_log,
-        }
-    }
-
-    /// Builds the RPC [`Log`] of this transaction's log number `offset`.
-    const fn log(&self, offset: u64, inner: PrimitiveLog) -> Log {
-        Log {
-            inner,
-            block_hash: Some(self.block_hash),
-            block_number: Some(self.block_number),
-            block_timestamp: Some(self.timestamp),
-            transaction_hash: Some(self.tx_hash),
-            transaction_index: Some(self.tx_index),
-            log_index: Some(self.first_log.saturating_add(offset)),
-            removed: false,
-        }
-    }
-}
-
-/// Every RPC [`Log`] of a receipt, in order.
-pub(crate) fn receipt_logs(mined: MinedReceipt) -> impl Iterator<Item = Log> {
-    let emitter = Emitter::of(&mined);
-    let logs = (0u64..).zip(mined.receipt.inner.logs);
-    logs.map(move |(offset, log)| emitter.log(offset, log))
-}
-
 /// Builds the RPC [`TransactionReceipt`] of a stored receipt.
 pub(crate) fn receipt(mined: MinedReceipt) -> TransactionReceipt {
-    let emitter = Emitter::of(&mined);
+    let emitter = Emitter::from(&mined);
     let gas_used = mined.gas_used();
     let receipt = mined.receipt;
     let (to, contract_address) = match receipt.recipient {
@@ -169,10 +125,10 @@ pub(crate) fn receipt(mined: MinedReceipt) -> TransactionReceipt {
         Recipient::Created(contract) => (None, Some(contract)),
     };
     let (from, effective_gas_price, blob) = (receipt.from, receipt.gas_price, receipt.blob);
-    let mut offsets = 0u64..;
+    let mut indexes = mined.first_log..;
     let inner = receipt
         .into_envelope()
-        .map_logs(|log| emitter.log(offsets.next().unwrap_or(u64::MAX), log));
+        .map_logs(|log| emitter.log(indexes.next().unwrap_or(u64::MAX), log));
     TransactionReceipt {
         inner,
         transaction_hash: emitter.tx_hash,

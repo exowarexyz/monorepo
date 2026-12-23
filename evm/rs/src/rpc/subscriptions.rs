@@ -3,6 +3,7 @@
 
 use crate::{
     execution::ExecutionRules,
+    logs::receipt_logs,
     recent::Block,
     rpc::{
         convert,
@@ -510,7 +511,7 @@ impl BlockNotes {
             // The rows were decoded once before the block was sent, so this cannot fail.
             let receipts = self.block.receipts().unwrap_or_default().into_iter();
             receipts
-                .flat_map(convert::receipt_logs)
+                .flat_map(receipt_logs)
                 .map(|log| LogNote {
                     log,
                     json: OnceLock::new(),

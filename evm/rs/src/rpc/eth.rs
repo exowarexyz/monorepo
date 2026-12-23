@@ -20,11 +20,11 @@ use crate::{
         error::{RpcError, RpcResult, LIMIT_EXCEEDED, METHOD_NOT_FOUND, SYNC_TIMEOUT},
         filters::{Kind, Poll},
         height,
-        limits::{Exhausted, LogBudget},
+        limits::Exhausted,
         params::{none, one, parse},
-        Elements, ExtensionError, Inner, Payload, Request, RpcExtensions,
+        ExtensionError, Inner, Payload, Request, RpcExtensions,
     },
-    types::{log_json_bytes, HeaderRecord},
+    types::HeaderRecord,
 };
 use alloy_consensus::{transaction::Recovered, Transaction as _, TxEnvelope};
 use alloy_eips::{eip2718::Encodable2718 as _, BlockId, BlockNumberOrTag};
@@ -54,7 +54,6 @@ const MAX_FEE_HISTORY: u64 = 1_024;
 const MAX_REWARD_PERCENTILES: usize = 100;
 const YIELD_EVERY: u64 = 16;
 const SYNC_MARGIN: Duration = Duration::from_secs(1);
-const MIN_ARRAY_ENVELOPE: usize = r#"{"jsonrpc":"2.0","id":1,"result":[]}"#.len();
 
 type CallParams = (
     TransactionRequest,
@@ -835,85 +834,6 @@ async fn send_raw_sync<R: ExecutionRules, X: RpcExtensions>(
     }
 }
 
-struct LogLimitsCheck {
-    count: usize,
-    bytes: usize,
-    max_logs: usize,
-    max_bytes: usize,
-}
-
-impl LogLimitsCheck {
-    const fn new(max_logs: usize, max_bytes: usize) -> Self {
-        Self {
-            count: 0,
-            bytes: MIN_ARRAY_ENVELOPE,
-            max_logs,
-            max_bytes,
-        }
-    }
-
-    fn record(&mut self, log: &alloy_primitives::Log) -> RpcResult<usize> {
-        let est = log_json_bytes(log);
-        self.count = self.count.saturating_add(1);
-        if self.count > self.max_logs {
-            return Err(RpcError::limit(format!(
-                "query returns more than {} logs",
-                self.max_logs
-            )));
-        }
-        self.bytes = self.bytes.saturating_add(est);
-        if self.bytes > self.max_bytes {
-            return Err(RpcError::limit(format!(
-                "query returns more than {} bytes of logs; narrow the block range or the filter",
-                self.max_bytes
-            )));
-        }
-        Ok(est)
-    }
-}
-
-struct LogStream {
-    out: Elements,
-    limits: LogLimitsCheck,
-}
-
-impl LogStream {
-    fn new(req: &Request, max_logs: usize, max_bytes: usize) -> RpcResult<Self> {
-        Ok(Self {
-            out: req.elements()?,
-            limits: LogLimitsCheck::new(max_logs, max_bytes),
-        })
-    }
-
-    fn lend_log_budget(&mut self) -> LogBudget {
-        self.out.lend_log_budget()
-    }
-
-    fn extend_reserved(&mut self, logs: Vec<Log>, budget: &LogBudget) -> RpcResult<()> {
-        self.out.reclaim_log_budget(budget);
-        for log in logs {
-            let est = self.limits.record(&log.inner)?;
-            let granted = budget.take_reserved(est);
-            self.out.push_with_granted(&log, granted)?;
-        }
-        Ok(())
-    }
-
-    fn append(&mut self, filter: &Filter, receipts: Vec<MinedReceipt>) -> RpcResult<()> {
-        for log in receipts.into_iter().flat_map(convert::receipt_logs) {
-            if filter.matches(&log.inner) {
-                self.limits.record(&log.inner)?;
-                self.out.push(&log)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> RpcResult<Payload> {
-        self.out.finish()
-    }
-}
-
 async fn get_logs<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     req: &Request,
@@ -926,14 +846,8 @@ async fn get_logs<R: ExecutionRules, X: RpcExtensions>(
             let unknown = || RpcError::server("unknown block");
             let snapshot = snapshot.ok_or_else(unknown)?;
             let at = snapshot.find_block(hash).await?.ok_or_else(unknown)?;
-            let receipts = snapshot.receipts(at).await?.ok_or_else(unknown)?;
-            let mut stream = LogStream::new(
-                req,
-                node.config.max_log_results,
-                node.config.max_response_bytes,
-            )?;
-            stream.append(filter, receipts)?;
-            stream.finish()
+            let found = logs::block_logs(&snapshot, filter, at, req.client).await?;
+            req.result(found.ok_or_else(unknown)?.logs())
         }
         FilterBlockOption::Range {
             from_block,
@@ -960,72 +874,8 @@ async fn get_logs<R: ExecutionRules, X: RpcExtensions>(
                     node.config.max_log_blocks
                 )));
             }
-            collect_logs_payload(node, req, &snapshot, filter, from, end)
-                .await
-                .map_err(Into::into)
-        }
-    }
-}
-
-/// Answers with the logs of published blocks `from..=to`. If memory has all of these blocks, filters
-/// their receipts, and otherwise asks the log index.
-async fn collect_logs_payload<R: ExecutionRules, X: RpcExtensions>(
-    node: &Inner<R, X>,
-    req: &Request,
-    snapshot: &Snapshot,
-    filter: &Filter,
-    from: u64,
-    to: u64,
-) -> Result<Payload, LogCollectError> {
-    let mut stream = LogStream::new(
-        req,
-        node.config.max_log_results,
-        node.config.max_response_bytes,
-    )
-    .map_err(LogCollectError::Other)?;
-    if let Some(blocks) = snapshot.recent_blocks(from, to) {
-        for block in blocks {
-            // Decoding many blocks in a row would hold up other requests.
-            tokio::task::yield_now().await;
-            let receipts = block.receipts().map_err(ReadError::from);
-            let receipts = receipts.map_err(|err| LogCollectError::Other(err.into()))?;
-            stream.append(filter, receipts).map_err(overflow)?;
-        }
-        return stream.finish().map_err(LogCollectError::Other);
-    }
-    let log_budget = stream.lend_log_budget();
-    let logs = logs::get_logs(snapshot, filter, from, to, Some(&log_budget))
-        .await
-        .map_err(|err| match err {
-            ReadError::TooManyResults { .. }
-            | ReadError::TooManyBytes { .. }
-            | ReadError::ResponseLimit { .. }
-            | ReadError::QueryTooBroad { .. } => LogCollectError::Overflow(err.into()),
-            other => LogCollectError::Other(other.into()),
-        })?;
-    stream
-        .extend_reserved(logs, &log_budget)
-        .map_err(overflow)?;
-    stream.finish().map_err(LogCollectError::Other)
-}
-
-const fn overflow(err: RpcError) -> LogCollectError {
-    if err.code == LIMIT_EXCEEDED {
-        LogCollectError::Overflow(err)
-    } else {
-        LogCollectError::Other(err)
-    }
-}
-
-enum LogCollectError {
-    Overflow(RpcError),
-    Other(RpcError),
-}
-
-impl From<LogCollectError> for RpcError {
-    fn from(err: LogCollectError) -> Self {
-        match err {
-            LogCollectError::Overflow(e) | LogCollectError::Other(e) => e,
+            let found = logs::get_logs(&snapshot, filter, from, end, req.client).await?;
+            req.result(found.logs())
         }
     }
 }
@@ -1124,7 +974,6 @@ async fn new_logs<R: ExecutionRules, X: RpcExtensions>(
         let changes: FilterChanges = FilterChanges::Logs(Vec::new());
         return req.result(&changes);
     }
-    let full_cap = node.config.max_response_bytes;
     let max_span = if node.config.max_log_blocks == 0 {
         10_000
     } else {
@@ -1133,29 +982,31 @@ async fn new_logs<R: ExecutionRules, X: RpcExtensions>(
     let mut span = max_span.max(1);
     loop {
         let end = to.min(next.saturating_add(span.saturating_sub(1)));
-        match collect_logs_payload(node, req, snapshot, filter, next, end).await {
-            Ok(payload) => {
-                node.filters.advance(id, end.saturating_add(1));
-                return Ok(payload);
-            }
-            Err(LogCollectError::Overflow(_)) if end > next => {
-                span = end.saturating_sub(next).saturating_add(1) / 2;
-            }
-            Err(LogCollectError::Overflow(err)) if end == next => {
-                let max_bytes = full_cap.saturating_sub(MIN_ARRAY_ENVELOPE);
-                let max_logs = node.config.max_log_results;
-                let too_large =
-                    logs::logs_exceed_limits(snapshot, filter, next, next, max_logs, max_bytes);
-                if too_large.await? {
-                    let overflow = single_block_overflow(next);
-                    req.reserve_for_error(&overflow)?;
+        let found = logs::get_logs(snapshot, filter, next, end, req.client).await;
+        let (err, too_large) = match found {
+            Ok(found) => match req.result(found.logs()) {
+                Ok(payload) => {
                     node.filters.advance(id, end.saturating_add(1));
-                    return Err(overflow);
+                    return Ok(payload);
                 }
-                return Err(err);
-            }
+                // Other calls of the batch share the response, so alone the block may fit.
+                Err(err) if err.code == LIMIT_EXCEEDED => (err, false),
+                Err(err) => return Err(err),
+            },
+            Err(err) if err.is_limit() => (err.into(), true),
             Err(err) => return Err(err.into()),
+        };
+        if end > next {
+            span = end.saturating_sub(next).saturating_add(1) / 2;
+            continue;
         }
+        if too_large {
+            let overflow = single_block_overflow(next);
+            req.reserve_for_error(&overflow)?;
+            node.filters.advance(id, end.saturating_add(1));
+            return Err(overflow);
+        }
+        return Err(err);
     }
 }
 

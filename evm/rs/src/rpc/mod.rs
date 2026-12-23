@@ -11,7 +11,7 @@ mod debug;
 pub mod error;
 mod eth;
 mod filters;
-mod limits;
+pub(crate) mod limits;
 mod listener;
 pub mod methods;
 mod params;
@@ -35,10 +35,7 @@ use crate::{
             revert_message, revert_reason_min_bytes, EXECUTION_REVERTED, REVERT_RESPONSE_OVERHEAD,
         },
         filters::Filters,
-        limits::{
-            weight, Budget, ClientKey, ClientSemaphores, Exhausted, LogBudget, PerClient,
-            RateLimiter,
-        },
+        limits::{weight, Budget, ClientKey, ClientSemaphores, Exhausted, PerClient, RateLimiter},
         subscriptions::Notifications,
     },
     state::HistoricalDatabase,
@@ -78,6 +75,8 @@ pub const PUBLIC_NAMESPACES: [&str; 3] = ["eth", "net", "web3"];
 /// Default for [`RpcConfig::recent_block_bytes`].
 const DEFAULT_RECENT_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const FALLBACK_ERROR_OVERHEAD: usize = 153;
+/// Bytes of a response that are not its list of logs.
+const MIN_ARRAY_ENVELOPE: usize = r#"{"jsonrpc":"2.0","id":1,"result":[]}"#.len();
 
 /// Pending and queued transactions returned by a plugged-in txpool provider.
 #[derive(Clone, Debug, Default)]
@@ -727,36 +726,12 @@ pub(crate) struct Mark {
 }
 
 impl Elements {
-    pub(crate) fn lend_log_budget(&mut self) -> LogBudget {
-        let keep = self.out.len().saturating_add(2);
-        let loan = self.credit.saturating_sub(keep);
-        self.credit = self.credit.saturating_sub(loan);
-        LogBudget::with_credit_loan(&self.budget, loan, Arc::clone(&self.reserved))
-    }
-
-    pub(crate) fn reclaim_log_budget(&mut self, log_budget: &LogBudget) {
-        let loan = log_budget.reclaim_loan();
-        self.credit = self.credit.saturating_add(loan);
-    }
-
     pub(crate) fn push<T: Serialize + ?Sized>(&mut self, value: &T) -> RpcResult<()> {
-        self.push_with_granted(value, 0)
-    }
-
-    pub(crate) fn push_with_granted<T: Serialize + ?Sized>(
-        &mut self,
-        value: &T,
-        granted: usize,
-    ) -> RpcResult<()> {
         let separator = if self.empty { "" } else { "," };
         let unused_credit = self.credit.saturating_sub(self.out.len());
-        let (encoded, _) = self.budget.encode_with_credit_and_granted(
-            separator,
-            value,
-            "",
-            unused_credit,
-            granted,
-        )?;
+        let (encoded, _) = self
+            .budget
+            .encode_with_credit(separator, value, "", unused_credit)?;
         self.out.push_str(&encoded);
         self.empty = false;
         Ok(())
@@ -851,7 +826,9 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         if config.filter_timeout.is_zero() {
             config.filter_timeout = Duration::from_secs(1);
         }
+        let log_bytes = config.max_response_bytes - MIN_ARRAY_ENVELOPE;
         let reader = reader
+            .with_log_limits(config.max_log_results, log_bytes)
             .with_read_timeout(config.request_timeout)
             .with_memory(config.recent_block_bytes);
         Self {

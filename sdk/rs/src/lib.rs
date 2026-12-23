@@ -1961,7 +1961,8 @@ impl RangeManyProgress {
                     "range_many returned a key outside range {range}"
                 )));
             }
-            self.last = Some(last.clone());
+            // A copy. The key is a part of its frame, which would stay in memory with it.
+            self.last = Some(Key::copy_from_slice(last));
         }
         Ok(rows)
     }
@@ -5216,6 +5217,24 @@ mod tests {
         assert!(
             matches!(error, ClientError::WireFormat(message) if message.contains("below the requested minimum 10"))
         );
+    }
+
+    /// The stream keeps the last key of each range as a copy. A part of the frame would keep the
+    /// whole frame in memory, one frame for each range.
+    #[tokio::test]
+    async fn range_many_keeps_no_part_of_a_frame() {
+        let frame = range_many_frame(vec![
+            range_many_result(0, &[b"p/a"]),
+            range_many_result(1, &[b"p/b"]),
+        ]);
+        let mut stream = range_many_with_frames(vec![frame], 2).await.unwrap();
+        let chunk = stream.next_chunk().await.unwrap().unwrap();
+        for (range, rows) in &chunk.results {
+            let (key, _) = rows.last().unwrap();
+            let kept = stream.ranges[*range].last.as_ref().unwrap();
+            assert_eq!(kept, key);
+            assert_ne!(kept.as_ptr(), key.as_ptr());
+        }
     }
 
     #[tokio::test]

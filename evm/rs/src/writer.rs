@@ -173,6 +173,9 @@ impl Writer {
 
     /// Stages the genesis allocation as block-0 `ACCOUNT`, `CODE`, and non-zero `STORAGE` rows.
     ///
+    /// `alloc` must be the whole state before the first block that is written. What it lacks reads
+    /// as zero, without an error.
+    ///
     /// Readers see none of it until block 0 is published, so a large allocation can span
     /// multiple Store writes.
     pub fn stage_genesis(
@@ -216,10 +219,9 @@ impl Writer {
     ///
     /// Staged rows include the block's header (`HEADER`), transactions (`TXS`), transaction hashes
     /// and withdrawals (`ITEM`), fee totals (`EXEC`), and receipts (`RECEIPTS`), lookups by block and
-    /// transaction hash (`BLOCK_HASH`, `TX`), denormalized logs (`LOG`) with address and topic
-    /// indexes (`LOG_ADDRESS`, `LOG_TOPIC`), versioned accounts and storage (`ACCOUNT`, `STORAGE`,
-    /// with empty tombstones for deletions/zeros, and `ACCOUNT_CLEAR`), and deployed bytecodes
-    /// (`CODE`).
+    /// transaction hash (`BLOCK_HASH`, `TX`), logs by contract and lists of them by topic
+    /// (`LOG_ADDRESS`, `LOG_TOPIC`), versioned accounts and storage (`ACCOUNT`, `STORAGE`, with empty
+    /// tombstones for deletions/zeros, and `ACCOUNT_CLEAR`), and deployed bytecodes (`CODE`).
     ///
     /// Readers will not observe the block, its transactions, its logs, or its state until
     /// [`Self::stage_head`] is committed for `block.number()`.

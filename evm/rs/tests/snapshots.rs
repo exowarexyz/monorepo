@@ -14,8 +14,8 @@ use alloy_eips::BlockId;
 use alloy_primitives::{bytes, keccak256, Address, Bytes, TxKind, B256, U256};
 use alloy_rpc_types_eth::TransactionRequest;
 use common::{
-    builder, call, config, rules, space, Chain, Log, Recorder, StoreRequest, BOB, CONTRACT_ADDR,
-    DELETED, EVENT_TOPIC, RECREATED,
+    builder, call, config, log_filters, rules, space, Chain, Log, Recorder, StoreRequest, BOB,
+    CONTRACT_ADDR, DELETED, RECREATED,
 };
 use evm2::evm::DynDatabase as _;
 use exoware_evm::{
@@ -111,7 +111,7 @@ fn calls(chain: &Chain) -> Vec<Call> {
     let tracer = json!({"tracer": "callTracer"});
     let read = json!({"to": RECREATED});
     let deleted = json!({"to": DELETED});
-    vec![
+    let mut calls = vec![
         // The head.
         ("eth_blockNumber", json!([])),
         ("eth_blobBaseFee", json!([])),
@@ -178,20 +178,7 @@ fn calls(chain: &Chain) -> Vec<Call> {
             json!([hash, "0x1"]),
         ),
         ("eth_getTransactionReceipt", json!([tx])),
-        // Logs.
-        ("eth_getLogs", json!([{"fromBlock": "0x0"}])),
-        (
-            "eth_getLogs",
-            json!([{"fromBlock": "0x0", "address": CONTRACT_ADDR}]),
-        ),
-        (
-            "eth_getLogs",
-            json!([{"fromBlock": "0x0", "topics": [EVENT_TOPIC]}]),
-        ),
-        (
-            "eth_getLogs",
-            json!([{"fromBlock": "0x0", "address": CONTRACT_ADDR, "topics": [EVENT_TOPIC]}]),
-        ),
+        // Logs of one block.
         ("eth_getLogs", json!([at_hash])),
         // Replays.
         ("debug_traceTransaction", json!([tx, tracer])),
@@ -201,7 +188,10 @@ fn calls(chain: &Chain) -> Vec<Call> {
         ("trace_transaction", json!([tx])),
         ("trace_filter", json!([{"fromBlock": "0x1"}])),
         ("trace_filter", json!([{ "blockHash": hash }])),
-    ]
+    ];
+    let filters = log_filters(chain).into_iter();
+    calls.extend(filters.map(|(filter, _)| ("eth_getLogs", json!([filter]))));
+    calls
 }
 
 /// Answers every call with cold caches from what is written under `space` now.

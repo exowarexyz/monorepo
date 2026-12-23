@@ -2,8 +2,11 @@
 
 use crate::{
     execution::ExecutionRules,
-    rows::{self, Exec, Receipt, ReceiptChunk, Tx, TxChunk, TxFee, TxHashes, Withdrawals},
-    schema::{self, Account, Key, LogContext, Malformed, Position},
+    rows::{
+        self, AddressLog, AddressLogs, Exec, Receipt, ReceiptChunk, TopicGroup, TopicLogs, Tx,
+        TxChunk, TxFee, TxHashes, Withdrawals, BLOCK_CHUNK_BYTES, LOG_CHUNK_BYTES,
+    },
+    schema::{self, Account, Key, Malformed, MAX_TOPICS},
     types::{BlockRecord, HeaderRecord, StateDiff},
 };
 use alloy_consensus::{proofs::calculate_withdrawals_root, Transaction as _, TxEnvelope};
@@ -58,6 +61,10 @@ impl PreparedBlock {
     /// - each transaction is the exact EIP-2718 encoding found in a mined block, without a blob
     ///   sidecar
     /// - each bytecode in `diff` hashes to its code hash
+    /// - no transaction is in the block twice, and `diff` has one entry for an account and one for
+    ///   a slot, so that no key is written twice with different values
+    /// - `diff` is empty for block 0, whose state is the allocation of
+    ///   [`Writer::stage_genesis`](crate::Writer::stage_genesis)
     /// - every row fits the Store's value limit
     ///
     /// Everything else is trusted. In particular, transactions and receipts are not compared with
@@ -94,9 +101,13 @@ impl PreparedBlock {
         let base_fee = header.base_fee_per_gas.unwrap_or_default();
         let mut receipts = Vec::with_capacity(block.receipts.len());
         let mut fees = Vec::with_capacity(block.receipts.len());
+        let mut hashes = BTreeSet::new();
         for (index, raw) in block.transactions.iter().enumerate() {
             let invalid = |err| Malformed(format!("block {number} tx {index} {err}"));
             let tx = ethereum_tx(raw).map_err(invalid)?;
+            if !hashes.insert(*tx.tx_hash()) {
+                return Err(invalid("is in the block twice".into()).into());
+            }
             let (sender, receipt) = (block.senders[index], &block.receipts[index]);
             let receipt = Receipt::new(rules, header, &tx, sender, receipt)
                 .map_err(|Malformed(err)| invalid(err))?;
@@ -127,6 +138,31 @@ impl PreparedBlock {
                 .into());
             }
         }
+
+        // Two entries for one key would be two rows with that key. Which of them the Store keeps
+        // would depend on the order of its writes.
+        let mut accounts = BTreeSet::new();
+        let mut twice = diff.accounts.iter();
+        if let Some(twice) = twice.find(|account| !accounts.insert(account.address)) {
+            let address = twice.address;
+            return Err(Malformed(format!(
+                "block {number} has two entries for account {address}"
+            ))
+            .into());
+        }
+        let mut slots = BTreeSet::new();
+        let mut twice = diff.storage.iter();
+        if let Some(twice) = twice.find(|slot| !slots.insert((slot.address, slot.slot))) {
+            let (address, slot) = (twice.address, twice.slot);
+            return Err(Malformed(format!(
+                "block {number} has two entries for slot {slot} of {address}"
+            ))
+            .into());
+        }
+        if number == 0 && *diff != StateDiff::default() {
+            let err = "block 0 has a state diff, but its state is the genesis allocation";
+            return Err(Malformed(err.into()).into());
+        }
         Ok(Self::encode(block, diff, receipts, &exec)?)
     }
 
@@ -142,34 +178,14 @@ impl PreparedBlock {
         let number = block.number();
         let mut rows = Vec::new();
 
-        // Transaction lookups and logs.
-        let mut log_index = 0u32;
-        for (tx_index, receipt) in (0u32..).zip(&receipts) {
+        // Transaction lookups.
+        for (index, receipt) in (0u32..).zip(&receipts) {
             rows.push((
                 schema::transaction(receipt.tx_hash, number),
-                schema::transaction_value(tx_index),
+                schema::transaction_value(index),
             ));
-            let context = LogContext {
-                block_hash: block.hash,
-                timestamp: block.header.timestamp,
-                tx_hash: receipt.tx_hash,
-                tx_index,
-            };
-            for log in &receipt.inner.logs {
-                let position = Position {
-                    number,
-                    index: log_index,
-                };
-                rows.push((schema::log(position), schema::log_value(&context, log)?));
-                rows.push((schema::log_address(log.address, position), Bytes::new()));
-                for (slot, topic) in (0u8..).zip(log.topics()) {
-                    rows.push((schema::log_topic(slot, *topic, position), Bytes::new()));
-                }
-                log_index = log_index
-                    .checked_add(1)
-                    .ok_or_else(|| Malformed(format!("block {number} has more than 2^32 logs")))?;
-            }
         }
+        encode_logs(block, &receipts, &mut rows)?;
 
         // State. Every deletion also gets an `ACCOUNT_CLEAR` row, because slot reads rely on it
         // alone to hide the slots of a deleted account.
@@ -230,14 +246,14 @@ impl PreparedBlock {
             sender,
             raw: raw.clone(),
         });
-        for (first, txs) in rows::chunk(txs.collect()) {
+        for (first, txs) in rows::chunk(txs.collect(), BLOCK_CHUNK_BYTES) {
             rows.push((schema::txs(number, first), TxChunk(txs).encode()));
         }
 
         // Execution results.
         rows.push((schema::exec(number), exec.encode()));
         let (mut first_log, mut gas_before) = (0u32, 0u64);
-        for (first, receipts) in rows::chunk(receipts) {
+        for (first, receipts) in rows::chunk(receipts, BLOCK_CHUNK_BYTES) {
             let chunk = ReceiptChunk {
                 block_hash: block.hash,
                 timestamp: block.header.timestamp,
@@ -247,7 +263,7 @@ impl PreparedBlock {
             };
             rows.push((schema::receipts(number, first), chunk.encode()));
             for receipt in chunk.receipts {
-                // Cannot overflow, because the log rows above counted every log in a `u32`.
+                // Cannot overflow, because every log above has an index in a `u32`.
                 first_log += receipt.inner.logs.len() as u32;
                 gas_before = receipt.inner.cumulative_gas_used;
             }
@@ -285,6 +301,69 @@ impl PreparedBlock {
     }
 }
 
+/// Encodes the `LOG_ADDRESS` and `LOG_TOPIC` rows of a block with `receipts`.
+fn encode_logs(
+    block: &BlockRecord,
+    receipts: &[Receipt],
+    rows: &mut Vec<(Key, Bytes)>,
+) -> Result<(), Malformed> {
+    let number = block.number();
+    let mut contracts: BTreeMap<Address, Vec<AddressLog>> = BTreeMap::new();
+    let mut indexes = 0u32..=u32::MAX;
+    for (tx_index, receipt) in (0u32..).zip(receipts) {
+        for log in &receipt.inner.logs {
+            let index = indexes
+                .next()
+                .ok_or_else(|| Malformed(format!("block {number} has more than 2^32 logs")))?;
+            let topics = log.topics().len();
+            if topics > MAX_TOPICS {
+                return Err(Malformed(format!(
+                    "block {number} log {index} has {topics} topics"
+                )));
+            }
+            contracts.entry(log.address).or_default().push(AddressLog {
+                index,
+                tx_index,
+                tx_hash: receipt.tx_hash,
+                data: log.data.clone(),
+            });
+        }
+    }
+
+    // Contracts are in order, and so are the rows of each. So every topic gets its groups in order.
+    let mut topics: BTreeMap<(u8, B256), TopicLogs> = BTreeMap::new();
+    for (address, logs) in contracts {
+        for (_, logs) in rows::chunk(logs, LOG_CHUNK_BYTES) {
+            let first = logs[0].index;
+            for log in &logs {
+                for (position, topic) in (0u8..).zip(log.data.topics()) {
+                    let TopicLogs(groups) = topics.entry((position, *topic)).or_default();
+                    match groups.last_mut() {
+                        Some(group) if (group.address, group.first) == (address, first) => {
+                            group.logs.push(log.index);
+                        }
+                        _ => groups.push(TopicGroup {
+                            address,
+                            first,
+                            logs: vec![log.index],
+                        }),
+                    }
+                }
+            }
+            let row = AddressLogs {
+                block_hash: block.hash,
+                timestamp: block.header.timestamp,
+                logs,
+            };
+            rows.push((schema::log_address(address, number, first), row.encode()));
+        }
+    }
+    for ((position, topic), logs) in topics {
+        rows.push((schema::log_topic(position, topic, number), logs.encode()));
+    }
+    Ok(())
+}
+
 /// Decodes a mined transaction encoded in exactly `raw`.
 fn ethereum_tx(raw: &[u8]) -> Result<TxEnvelope, String> {
     let envelope = TxEnvelope::decode_2718_exact(raw)
@@ -310,7 +389,7 @@ mod tests {
     use super::*;
     use crate::{
         execution::{ExecutionError, ForkSchedule, StandardEvmRules},
-        types::CodeDiff,
+        types::{AccountDiff, CodeDiff, StorageDiff},
     };
     use alloy_consensus::{
         constants::EMPTY_WITHDRAWALS, Eip658Value, Header, Receipt, ReceiptEnvelope,
@@ -319,7 +398,7 @@ mod tests {
     use alloy_eips::{
         eip2718::Encodable2718 as _, eip4844::BlobTransactionSidecar, eip4895::Withdrawal,
     };
-    use alloy_primitives::{bytes, Bloom, Log, Signature};
+    use alloy_primitives::{bytes, Bloom, Log, Signature, U256};
     use evm2::{env::BlockEnv, evm::DynDatabase, BaseEvmTypes, Evm, SpecId};
 
     const WITHDRAWAL: Withdrawal = Withdrawal {
@@ -668,6 +747,276 @@ mod tests {
     fn code_must_hash_to_its_code_hash() {
         let reason = malformed(|_, diff| diff.code[0].hash = B256::repeat_byte(9));
         assert!(reason.contains("code hash mismatch"), "{reason}");
+    }
+
+    /// No key gets two values. The same address twice in `cleared_storage` is one row.
+    #[test]
+    fn keys_are_written_once() {
+        let account = |balance: u64| AccountDiff {
+            address: Address::ZERO,
+            exists: true,
+            balance: U256::from(balance),
+            nonce: 0,
+            code_hash: B256::ZERO,
+        };
+        let reason = malformed(|_, diff| diff.accounts = vec![account(1), account(2)]);
+        assert!(reason.contains("two entries for account"), "{reason}");
+
+        let slot = |value: u64| StorageDiff {
+            address: Address::ZERO,
+            slot: U256::from(1),
+            value: U256::from(value),
+        };
+        let reason = malformed(|_, diff| diff.storage = vec![slot(1), slot(2)]);
+        assert!(reason.contains("two entries for slot"), "{reason}");
+
+        let reason = malformed(|block, _| {
+            block.transactions.push(block.transactions[0].clone());
+            block.senders.push(block.senders[0]);
+            block.receipts.push(block.receipts[0].clone());
+        });
+        assert!(reason.contains("tx 1 is in the block twice"), "{reason}");
+
+        let (block, mut diff) = valid();
+        diff.cleared_storage = vec![Address::ZERO; 2];
+        let prepared = prepare(&block, &diff).unwrap();
+        let mut keys: Vec<_> = prepared.rows().iter().map(|(key, _)| key).collect();
+        let rows = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), rows);
+    }
+
+    /// The state of block 0 is the genesis allocation, so the block has no state diff.
+    #[test]
+    fn block_zero_has_no_state_diff() {
+        let first = |diff: &StateDiff| {
+            let header = Header {
+                base_fee_per_gas: Some(1),
+                ..Header::default()
+            };
+            let block = BlockRecord::new(header, vec![], vec![], vec![]);
+            prepare(&block, diff)
+        };
+        assert!(first(&StateDiff::default()).is_ok());
+        let (_, code) = valid();
+        let cleared = StateDiff {
+            cleared_storage: vec![Address::ZERO],
+            ..StateDiff::default()
+        };
+        for diff in [code, cleared] {
+            let Err(PrepareError::Malformed(Malformed(reason))) = first(&diff) else {
+                panic!("expected a malformed block");
+            };
+            assert!(reason.contains("block 0 has a state diff"), "{reason}");
+        }
+    }
+
+    /// The state rows of a block, written out by hand.
+    #[test]
+    fn state_rows_are_written_as_the_diff_says() {
+        let [live, deleted, recreated, cleared] = [1, 2, 3, 4].map(Address::repeat_byte);
+        let (block, mut diff) = valid();
+        let code_hash = diff.code[0].hash;
+        let account = |address, exists, balance: u64, code_hash| AccountDiff {
+            address,
+            exists,
+            balance: U256::from(balance),
+            nonce: 1,
+            code_hash,
+        };
+        diff.accounts = vec![
+            account(live, true, 0x0102, code_hash),
+            account(deleted, false, 9, code_hash),
+            account(recreated, true, 0, B256::ZERO),
+        ];
+        diff.cleared_storage = vec![recreated, cleared];
+        let slot = |slot: u64, value: u64| StorageDiff {
+            address: live,
+            slot: U256::from(slot),
+            value: U256::from(value),
+        };
+        diff.storage = vec![slot(5, 0x0100), slot(6, 0)];
+        let prepared = prepare(&block, &diff).unwrap();
+        let mut found: Vec<_> = prepared.rows().iter().collect();
+        found.retain(|(key, _)| (0x0b..=0x0e).contains(&key[0]));
+        found.sort();
+
+        let number = 7u64.to_be_bytes();
+        let key = |tag: u8, address: Address, slot: Option<u8>| {
+            let mut key = [&[tag][..], address.as_slice()].concat();
+            if let Some(slot) = slot {
+                key.extend([0; 31]);
+                key.push(slot);
+            }
+            key.extend(number);
+            key
+        };
+        // Flags, nonce, the balance with its length, the code hash if any, and no extension.
+        let contract = [&[1, 1, 2, 1, 2][..], code_hash.as_slice(), &[0]].concat();
+        let expected = [
+            (key(0x0b, live, None), contract),
+            (key(0x0b, deleted, None), vec![]),
+            (key(0x0b, recreated, None), vec![0, 1, 0, 0]),
+            (key(0x0c, live, Some(5)), vec![1, 0]),
+            (key(0x0c, live, Some(6)), vec![]),
+            // Slots of the deleted account up to this block are gone. Those of the others up to the
+            // block before it.
+            (key(0x0d, deleted, None), vec![]),
+            (key(0x0d, recreated, None), vec![1]),
+            (key(0x0d, cleared, None), vec![1]),
+            ([&[0x0e][..], code_hash.as_slice()].concat(), vec![0x60, 0]),
+        ];
+        let found = found.into_iter().map(|(key, value)| (&key[..], &value[..]));
+        let expected = expected.iter().map(|(key, value)| (&key[..], &value[..]));
+        assert_eq!(found.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    }
+
+    /// Transactions and receipts whose entries have 8,192 bytes in all share a row. One byte more
+    /// starts another row.
+    #[test]
+    fn blocks_are_cut_at_the_target() {
+        // A transaction whose entry has `size` bytes: the sender, two bytes of length, and itself.
+        let tx = |nonce, size: usize| {
+            let sized = |input: usize| {
+                let input = vec![0; input].into();
+                let tx = TxEip1559 {
+                    nonce,
+                    input,
+                    ..TxEip1559::default()
+                };
+                raw_tx(tx.into_signed(Signature::test_signature()))
+            };
+            let raw = sized(size - 22 - (sized(1_000).len() - 1_000));
+            assert_eq!(20 + 2 + raw.len(), size);
+            raw
+        };
+        // A receipt whose entry has `size` bytes. All but the data of its log take 104: flags, type,
+        // status, three bytes of gas, the hash, two addresses, the price, the count of logs, the
+        // address of the log, its count of topics, two bytes of length, and the extension.
+        let sized = |size: usize| {
+            let data = vec![0; size - 104].into();
+            receipt(vec![Log::new_unchecked(Address::ZERO, vec![], data)])
+        };
+        let keys = |block: &BlockRecord, tag: u8| {
+            let prepared = prepare(block, &StateDiff::default()).unwrap();
+            let rows = prepared.rows().iter().filter(|(key, _)| key[0] == tag);
+            rows.map(|(key, value)| (key[9..].to_vec(), value.len()))
+                .collect::<Vec<_>>()
+        };
+        let (mut block, _) = valid();
+        block.senders = vec![Address::ZERO; 2];
+
+        block.receipts = vec![receipt(vec![]); 2];
+        block.transactions = vec![tx(0, 4_096), tx(1, 4_096)];
+        assert_eq!(keys(&block, 5), [(vec![0, 0, 0, 0], 1 + 8_192)]);
+        block.transactions[1] = tx(1, 4_097);
+        let (first, second) = (vec![0, 0, 0, 0], vec![0, 0, 0, 1]);
+        assert_eq!(
+            keys(&block, 5),
+            [(first.clone(), 1 + 4_096), (second.clone(), 1 + 4_097)]
+        );
+
+        // A row of receipts starts with the block hash, the time, the first log index, and the gas
+        // used before it, which takes two bytes more in the second row.
+        let small = |nonce| {
+            let tx = TxEip1559 {
+                nonce,
+                ..TxEip1559::default()
+            };
+            raw_tx(tx.into_signed(Signature::test_signature()))
+        };
+        block.transactions = vec![small(0), small(1)];
+        block.receipts = vec![sized(4_096), sized(4_096)];
+        assert_eq!(keys(&block, 8), [(first.clone(), 42 + 1 + 8_192)]);
+        block.receipts[1] = sized(4_097);
+        assert_eq!(
+            keys(&block, 8),
+            [(first, 42 + 1 + 4_096), (second, 44 + 1 + 4_097)]
+        );
+    }
+
+    /// The rows of logs, written out by hand. Contract `b` has more logs than one row holds.
+    #[test]
+    fn logs_are_grouped_by_contract_and_topic() {
+        let [a, b, c] = [0x0a, 0x0b, 0x0c].map(Address::repeat_byte);
+        let [x, y] = [0x01, 0x02].map(B256::repeat_byte);
+        let log = |address, topics: &[B256], data| {
+            Log::new_unchecked(address, topics.to_vec(), vec![0xda; data].into())
+        };
+        // A log takes 36 bytes, or 37 with 128 bytes of data or more, 32 for each topic, and the
+        // data. The first two logs of `b` fill a row to the byte. The next is over the target alone.
+        // The two logs of `c` are one byte over it together.
+        let logs = vec![
+            log(b, &[x], 4_096 - 69 - 100),
+            log(a, &[x, y], 0),
+            log(b, &[x, x], 0),
+            log(b, &[], 5_000),
+            log(b, &[y, x], 1),
+            log(c, &[], 2_000 - 37),
+            log(c, &[], 2_097 - 37),
+        ];
+        let (mut block, diff) = valid();
+        block.receipts[0] = receipt(logs.clone());
+        let prepared = prepare(&block, &diff).unwrap();
+        let family = |tag| {
+            let rows = prepared.rows().iter().filter(move |(key, _)| key[0] == tag);
+            rows.map(|(key, value)| (key.to_vec(), value.to_vec()))
+                .collect::<Vec<_>>()
+        };
+
+        let number = 7u64.to_be_bytes();
+        let hash = keccak256(&block.transactions[0]);
+        let row = |address: Address, indexes: &[u8]| {
+            let first = [0, 0, 0, indexes[0]];
+            let key = [&[9][..], address.as_slice(), &number, &first].concat();
+            let mut value = block.hash.to_vec();
+            value.extend([0; 8]);
+            value.push(indexes.len() as u8);
+            for &index in indexes {
+                let log = &logs[usize::from(index)];
+                value.extend([index, 0]);
+                value.extend(hash);
+                value.push(log.topics().len() as u8);
+                value.extend(log.topics().concat());
+                let len = log.data.data.len();
+                if len < 128 {
+                    value.push(len as u8);
+                } else {
+                    value.extend([len as u8 | 0x80, (len >> 7) as u8]);
+                }
+                value.extend(&log.data.data);
+            }
+            (key, value)
+        };
+        let expected = [
+            row(a, &[1]),
+            row(b, &[0, 2]),
+            row(b, &[3]),
+            row(b, &[4]),
+            row(c, &[5]),
+            row(c, &[6]),
+        ];
+        assert_eq!(expected[1].1.len(), 32 + 8 + 1 + 4_096);
+        assert_eq!(family(9), expected);
+
+        // Each group is a contract, the first log of its row, and the logs as differences.
+        let list = |position, topic: B256, groups: &[(Address, &[u8])]| {
+            let key = [&[10, position][..], topic.as_slice(), &number].concat();
+            let mut value = vec![groups.len() as u8];
+            for (address, group) in groups {
+                value.extend(address);
+                value.extend(*group);
+            }
+            (key, value)
+        };
+        let expected = [
+            list(0, x, &[(a, &[1, 1, 0]), (b, &[0, 2, 0, 2])]),
+            list(0, y, &[(b, &[4, 1, 0])]),
+            list(1, x, &[(b, &[0, 1, 2]), (b, &[4, 1, 0])]),
+            list(1, y, &[(a, &[1, 1, 0])]),
+        ];
+        assert_eq!(family(10), expected);
     }
 
     #[test]
