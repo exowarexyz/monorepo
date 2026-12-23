@@ -6,14 +6,14 @@ use crate::{
     execution::ExecutionRules,
     rows::{Recipient, Tx},
     schema::Malformed,
-    types::{BlockRecord, HeaderRecord},
+    types::HeaderRecord,
 };
 use alloy_consensus::{transaction::Recovered, TxEnvelope};
 use alloy_eips::{
     eip2718::Decodable2718 as _,
     eip4895::{Withdrawal, Withdrawals},
 };
-use alloy_primitives::{keccak256, Log as PrimitiveLog, B256, U256};
+use alloy_primitives::{Log as PrimitiveLog, B256, U256};
 use alloy_rpc_types_eth::{Block, BlockTransactions, Header, Log, Transaction, TransactionReceipt};
 
 /// Builds the RPC [`Header`].
@@ -159,27 +159,6 @@ pub(crate) fn receipt_logs(mined: MinedReceipt) -> impl Iterator<Item = Log> {
     logs.map(move |(offset, log)| emitter.log(offset, log))
 }
 
-/// Every RPC [`Log`] emitted in `block`, in chain order.
-pub(crate) fn block_logs(block: &BlockRecord) -> Vec<Log> {
-    let mut out = Vec::new();
-    for (index, (raw, receipt)) in (0u64..).zip(block.transactions.iter().zip(&block.receipts)) {
-        if receipt.logs().is_empty() {
-            continue;
-        }
-        let emitter = Emitter {
-            block_hash: block.hash,
-            block_number: block.number(),
-            timestamp: block.header.timestamp,
-            tx_hash: keccak256(raw),
-            tx_index: index,
-            first_log: out.len() as u64,
-        };
-        let logs = (0u64..).zip(receipt.logs());
-        out.extend(logs.map(|(offset, log)| emitter.log(offset, log.clone())));
-    }
-    out
-}
-
 /// Builds the RPC [`TransactionReceipt`] of a stored receipt.
 pub(crate) fn receipt(mined: MinedReceipt) -> TransactionReceipt {
     let emitter = Emitter::of(&mined);
@@ -208,12 +187,4 @@ pub(crate) fn receipt(mined: MinedReceipt) -> TransactionReceipt {
         to,
         contract_address,
     }
-}
-
-/// Finds the transaction index of `hash` inside `block`.
-pub(crate) fn position(block: &BlockRecord, hash: B256) -> Option<usize> {
-    block
-        .transactions
-        .iter()
-        .position(|raw| keccak256(raw) == hash)
 }

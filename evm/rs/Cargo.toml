@@ -61,4 +61,5 @@ buffa = { workspace = true }
 exoware-simulator = { path = "../../examples/simulator" }
 http-body-util = { workspace = true }
 reqwest = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
 tokio-tungstenite = "0.29"

@@ -1,11 +1,25 @@
 //! Publication-gated, chain-verified EVM history reader backed by an Exoware Store.
 //!
 //! Every read verifies `META/chain` against the configured [`ChainIdentity`] and
-//! [`FORMAT_VERSION`], and gates visibility on `HEAD` publication markers. Rows written during an
-//! incomplete split write above the published height are invisible to block, hash, transaction,
-//! log, and state queries.
+//! [`FORMAT_VERSION`].
+//!
+//! A request first learns the published head, then makes every read as a `Snapshot` at that head:
+//!
+//! ```text
+//! request      head           read 1           read 2           ...
+//!              block 500,     blocks <= 500    blocks <= 500
+//!              write 105      replica >= 105   replica >= 105
+//! ```
+//!
+//! Rows of block 501 are above every range, so a block that is half written or published meanwhile
+//! is invisible. Published rows never change, so all reads agree.
+//!
+//! The head comes from memory while a server's head task runs, and from the Store otherwise. The
+//! reads after it are the same.
 
 use crate::{
+    blocks::Rows,
+    head::{Head, Memory},
     logs::{self, BytePool, LogReservation, DEFAULT_LOG_MEMORY_BYTES},
     schema::{self, Key, Malformed, FORMAT_VERSION},
     state::HistoricalDatabase,
@@ -21,17 +35,8 @@ use exoware_sdk::{
 use foldhash::{HashMap, HashMapExt as _};
 use lru::LruCache;
 use parking_lot::Mutex;
-use std::{
-    net::IpAddr,
-    num::NonZeroUsize,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{net::IpAddr, num::NonZeroUsize, sync::Arc, time::Duration};
 
-const CURSOR_UNKNOWN: u64 = u64::MAX;
 const CODE_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2_047);
 const HASH_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(16_383);
 
@@ -163,16 +168,19 @@ impl Default for Caches {
 
 /// Read handle over an Exoware Store containing EVM history.
 ///
-/// Cheap to clone; clones share the read concurrency semaphore, shared log memory budget,
-/// monotonic `ReadSession`, and immutable bytecode/block-hash caches.
+/// Cheap to clone. Clones share the read concurrency semaphore, the log memory budget, the caches
+/// of bytecode and block hashes, and the lowest sequence at which they look up the head.
+///
+/// Each call answers from one snapshot at the head it finds first, which costs one Store request.
+/// Two calls may see two heads. Use [`Self::at_latest`] or [`Self::at`] to read more state at one.
 #[derive(Clone, Debug)]
 pub struct Reader {
     store: Store,
     chain: ChainIdentity,
     pub(crate) log_limits: LogLimits,
     log_memory: Arc<BytePool>,
-    known_cursor: Arc<AtomicU64>,
     caches: Arc<Caches>,
+    memory: Arc<Memory>,
 }
 
 impl Reader {
@@ -180,6 +188,9 @@ impl Reader {
     ///
     /// Uses a streaming transport that enforces the shared log memory pool at the Connect frame
     /// layer. Nothing is sent on the network until the first read.
+    ///
+    /// A replica that has not caught up with the head refuses to answer, and is asked again every
+    /// 20 ms, for up to 180 ms. The Store client is tuned for that, so write with another one.
     pub fn connect(config: &StoreConfig, chain: ChainIdentity) -> Result<Self, ConnectError> {
         Ok(Self::from_internal_store(Store::connect(config)?, chain))
     }
@@ -188,6 +199,11 @@ impl Reader {
     ///
     /// Useful when an application shares one [`exoware_sdk::StoreClient`] across EVM and other
     /// namespaces (such as SQL or QMDB).
+    ///
+    /// The client keeps its own transport and retry settings. With the SDK's standard ones, a read
+    /// refused by a replica that has not caught up with the head waits a whole second. Set
+    /// `initial_backoff` and `max_backoff` in [`exoware_sdk::RetryConfig`] to a few milliseconds,
+    /// and allow more attempts, if reads go to replicas that can lag.
     pub fn from_store(store: PrefixedStoreClient, chain: ChainIdentity) -> Self {
         Self::from_internal_store(Store::from_prefixed(store), chain)
     }
@@ -202,9 +218,19 @@ impl Reader {
             chain,
             log_limits,
             log_memory: BytePool::new(DEFAULT_LOG_MEMORY_BYTES),
-            known_cursor: Arc::new(AtomicU64::new(CURSOR_UNKNOWN)),
             caches: Arc::new(Caches::default()),
+            memory: Arc::new(Memory::new(0)),
         }
+    }
+
+    /// Gives this handle a memory of its own for the head and up to `bytes` of recent blocks.
+    pub(crate) fn with_memory(mut self, bytes: usize) -> Self {
+        self.memory = Arc::new(Memory::new(bytes));
+        self
+    }
+
+    pub(crate) const fn memory(&self) -> &Arc<Memory> {
+        &self.memory
     }
 
     /// Expected chain identity for this reader.
@@ -217,10 +243,13 @@ impl Reader {
         self.store.prefixed()
     }
 
-    /// Advances the minimum Store sequence number observed by future reads (for example, after
-    /// committing a local write batch so subsequent reads immediately see that commit).
+    /// Requires later lookups of the head to see the Store write `sequence`, for example after
+    /// committing a block, so that the next call answers at that block.
+    ///
+    /// Does not move a head that a server holds in memory. Use
+    /// [`RpcServer::notify_block`](crate::RpcServer::notify_block) for that.
     pub fn advance_min_sequence(&self, sequence: u64) {
-        self.store.advance_min_sequence(sequence);
+        self.store.raise_floor(sequence);
     }
 
     /// Caps concurrent Store reads in flight across this handle and subsequent clones.
@@ -300,22 +329,11 @@ impl Reader {
         Ok(())
     }
 
-    fn reset_cached_state(&self) {
-        self.known_cursor.store(CURSOR_UNKNOWN, Ordering::Release);
-        self.caches.block_hashes.lock().clear();
-        self.caches.code.lock().clear();
-        self.store.reset_session();
-    }
-
     pub(crate) fn verify_chain_marker(
         &self,
         marker: Option<&[u8]>,
     ) -> Result<ChainMatch, ReadError> {
-        let found = check_chain_marker(self.chain, marker);
-        if !matches!(found, Ok(ChainMatch::Matched)) {
-            self.reset_cached_state();
-        }
-        found
+        check_chain_marker(self.chain, marker)
     }
 
     /// Reads and verifies `META/chain` against [`Self::chain`].
@@ -334,44 +352,52 @@ impl Reader {
             .transpose()
     }
 
-    async fn row<T>(
-        &self,
-        key: Key,
-        decode: impl FnOnce(&[u8]) -> Result<T, Malformed>,
-    ) -> Result<Option<T>, ReadError> {
-        let chain_key = schema::meta_chain();
-        let mut rows = self
-            .store
-            .get_many(&[chain_key.clone(), key.clone()])
-            .await?;
-        if self.verify_chain_marker(rows.remove(&chain_key).as_deref())?
-            == ChainMatch::Uninitialized
-        {
-            return Ok(None);
-        }
-        Ok(rows.remove(&key).as_deref().map(decode).transpose()?)
+    /// Reads the newest published block, and the sequence it was read at.
+    pub(crate) async fn look_up_head(&self) -> Result<(u64, Option<Head>), ReadError> {
+        let newest = last_row_range(schema::head(0), schema::head(u64::MAX));
+        let (sequence, rows) = self.ranges(&[newest]).await?;
+        // A later lookup must not find an older head.
+        self.store.raise_floor(sequence);
+        let Some((key, value)) = rows.into_iter().flatten().flatten().next() else {
+            return Ok((sequence, None));
+        };
+        let head = Head {
+            number: schema::decode_head_height(&key)?,
+            hash: schema::decode_hash(&value, "block hash")?,
+            sequence,
+            header: None,
+        };
+        self.cache_hash(head.number, head.hash);
+        Ok((sequence, Some(head)))
     }
 
-    /// Row with the highest key in `first..=last`, if any.
-    pub(crate) async fn last_row(
-        &self,
-        first: Key,
-        last: Key,
-    ) -> Result<Option<(Key, bytes::Bytes)>, ReadError> {
-        let batches = self
-            .range_many_checked(&[last_row_range(first, last)])
-            .await?;
-        Ok(batches.into_iter().flatten().flatten().next())
+    /// Fixes the head for one request. `None` if no block is published.
+    ///
+    /// A request calls this once, and makes every read through the snapshot.
+    pub(crate) async fn snapshot(&self) -> Result<Option<Snapshot>, ReadError> {
+        let head = match self.memory.head() {
+            Some(head) => Some(head),
+            None => {
+                let (_, found) = self.look_up_head().await?;
+                self.memory.settle(found)
+            }
+        };
+        Ok(head.map(|head| Snapshot::new(self, head)))
     }
 
-    /// Remembers that block `number` is published as `hash`.
-    pub(crate) fn note_published(&self, number: u64, hash: B256) {
+    /// Like [`Self::snapshot`], but fails unless `block` is published.
+    pub(crate) async fn snapshot_with(&self, block: u64) -> Result<Snapshot, ReadError> {
+        let snapshot = self.snapshot().await?.ok_or(ReadError::NotAvailable {
+            block,
+            published: None,
+        })?;
+        snapshot.require(block)?;
+        Ok(snapshot)
+    }
+
+    /// Remembers the hash of a published block.
+    pub(crate) fn cache_hash(&self, number: u64, hash: B256) {
         self.caches.block_hashes.lock().put(number, hash);
-        let _ = self
-            .known_cursor
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
-                (prev == CURSOR_UNKNOWN || number > prev).then_some(number)
-            });
     }
 
     pub(crate) fn cached_code(&self, hash: &B256) -> Option<Bytes> {
@@ -382,19 +408,10 @@ impl Reader {
         self.caches.code.lock().put(hash, code);
     }
 
-    /// Returns the highest published `(height, block_hash)` by reading `META/chain` and the
-    /// highest `HEAD` key in a single `RangeMany` snapshot.
+    /// Returns the highest published `(height, block_hash)`.
     pub async fn published_tip(&self) -> Result<Option<(u64, B256)>, ReadError> {
-        let Some((key, value)) = self
-            .last_row(schema::head(0), schema::head(u64::MAX))
-            .await?
-        else {
-            return Ok(None);
-        };
-        let number = schema::decode_head_height(&key)?;
-        let hash = schema::decode_hash(&value, "block hash")?;
-        self.note_published(number, hash);
-        Ok(Some((number, hash)))
+        let snapshot = self.snapshot().await?;
+        Ok(snapshot.map(|snapshot| (snapshot.head.number, snapshot.head.hash)))
     }
 
     /// Highest published block height, or `None` if uninitialized or no block is published yet.
@@ -402,22 +419,20 @@ impl Reader {
         Ok(self.published_tip().await?.map(|(number, _)| number))
     }
 
-    pub(crate) async fn range_many_checked(
+    /// Reads `ranges` together with the chain marker. Returns the rows of each range, or `None` if
+    /// there is no marker, and the sequence of the last request.
+    async fn ranges(
         &self,
         ranges: &[RangeManyRange],
-    ) -> Result<Option<Vec<Vec<(Key, bytes::Bytes)>>>, ReadError> {
-        if ranges.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
+    ) -> Result<(u64, Option<Vec<Rows>>), ReadError> {
         let deadline = self.store.read_deadline();
-        let chain_range = chain_marker_range();
-        let max_data = MAX_RANGE_MANY_RANGES.saturating_sub(1).max(1);
+        let mut sequence = 0;
         let mut results = Vec::with_capacity(ranges.len());
-        for chunk in ranges.chunks(max_data) {
-            let mut batch = Vec::with_capacity(chunk.len().saturating_add(1));
-            batch.push(chain_range.clone());
+        for chunk in ranges.chunks(MAX_RANGE_MANY_RANGES - 1) {
+            let mut batch = Vec::with_capacity(chunk.len() + 1);
+            batch.push(chain_marker_range());
             batch.extend_from_slice(chunk);
-            let mut rows = self.store.range_many_until(&batch, deadline).await?;
+            let (at, mut rows) = self.store.range_many_until(&batch, deadline).await?;
             if rows.len() != batch.len() {
                 return Err(Malformed(format!(
                     "range_many returned {} ranges for {} requested",
@@ -426,89 +441,35 @@ impl Reader {
                 ))
                 .into());
             }
-            let marker_rows = rows.remove(0);
-            let marker = marker_rows.into_iter().next().map(|(_, value)| value);
+            sequence = at;
+            let marker = rows.remove(0).into_iter().next().map(|(_, value)| value);
             if self.verify_chain_marker(marker.as_deref())? == ChainMatch::Uninitialized {
-                return Ok(None);
+                return Ok((sequence, None));
             }
             results.append(&mut rows);
         }
-        Ok(Some(results))
+        Ok((sequence, Some(results)))
     }
 
     /// Fails with [`ReadError::NotAvailable`] unless `block` is at or below the published cursor.
     pub async fn ensure_published(&self, block: u64) -> Result<(), ReadError> {
-        let seen = self.known_cursor.load(Ordering::Acquire);
-        if seen != CURSOR_UNKNOWN && block <= seen {
-            return match self.check_chain().await? {
-                ChainMatch::Matched => Ok(()),
-                ChainMatch::Uninitialized => Err(ReadError::NotAvailable {
-                    block,
-                    published: None,
-                }),
-            };
-        }
-        match self.cursor().await? {
-            Some(cursor) if block <= cursor => Ok(()),
-            published => Err(ReadError::NotAvailable { block, published }),
-        }
+        self.snapshot_with(block).await.map(drop)
     }
 
     /// Canonical hash of published block `number`, if published.
     pub async fn block_hash(&self, number: u64) -> Result<Option<B256>, ReadError> {
-        if let Some(hash) = self.caches.block_hashes.lock().get(&number).copied() {
-            return Ok(Some(hash));
+        match self.snapshot().await? {
+            Some(snapshot) => snapshot.block_hash(number).await,
+            None => Ok(None),
         }
-        let found = self
-            .row(schema::head(number), |hash| {
-                schema::decode_hash(hash, "block hash")
-            })
-            .await?;
-        if let Some(hash) = found {
-            self.note_published(number, hash);
-        }
-        Ok(found)
     }
 
     /// Batched lookup of canonical hashes for `numbers`.
     pub async fn block_hashes(&self, numbers: &[u64]) -> Result<HashMap<u64, B256>, ReadError> {
-        const FETCH_CHUNK: usize = 256;
-        let mut found = HashMap::with_capacity(numbers.len());
-        let mut missing = Vec::new();
-        {
-            let mut cache = self.caches.block_hashes.lock();
-            for &number in numbers {
-                if found.contains_key(&number) {
-                    continue;
-                }
-                if let Some(&hash) = cache.get(&number) {
-                    found.insert(number, hash);
-                } else {
-                    missing.push(number);
-                }
-            }
+        match self.snapshot().await? {
+            Some(snapshot) => snapshot.block_hashes(numbers).await,
+            None => Ok(HashMap::new()),
         }
-        missing.sort_unstable();
-        missing.dedup();
-        let chain_key = schema::meta_chain();
-        for chunk in missing.chunks(FETCH_CHUNK) {
-            let mut keys: Vec<Key> = Vec::with_capacity(chunk.len().saturating_add(1));
-            keys.push(chain_key.clone());
-            keys.extend(chunk.iter().map(|&number| schema::head(number)));
-            let mut rows = self.store.get_many(&keys).await?;
-            if self.verify_chain_marker(rows.remove(&chain_key).as_deref())?
-                == ChainMatch::Uninitialized
-            {
-                return Ok(HashMap::new());
-            }
-            for (key, value) in rows {
-                let number = schema::decode_head_height(&key)?;
-                let hash = schema::decode_hash(&value, "block hash")?;
-                self.note_published(number, hash);
-                found.insert(number, hash);
-            }
-        }
-        Ok(found)
     }
 
     /// Logs in `from..=to` matching `filter`'s addresses and topics, in chain order.
@@ -520,7 +481,7 @@ impl Reader {
         from: u64,
         to: u64,
     ) -> Result<Vec<Log>, ReadError> {
-        logs::get_logs(self, filter, from, to, None).await
+        logs::get_logs(&self.snapshot_with(to).await?, filter, from, to, None).await
     }
 
     /// Like [`Self::get_logs`], also reserving each matching log's estimated JSON bytes through
@@ -532,7 +493,8 @@ impl Reader {
         to: u64,
         reservation: &dyn LogReservation,
     ) -> Result<Vec<Log>, ReadError> {
-        logs::get_logs(self, filter, from, to, Some(reservation)).await
+        let snapshot = self.snapshot_with(to).await?;
+        logs::get_logs(&snapshot, filter, from, to, Some(reservation)).await
     }
 
     /// Zero-allocation check for whether matching logs in `from..=to` exceed `max_results` or
@@ -545,21 +507,15 @@ impl Reader {
         max_results: usize,
         max_bytes: usize,
     ) -> Result<bool, ReadError> {
-        logs::logs_exceed_limits(self, filter, from, to, max_results, max_bytes).await
+        let snapshot = self.snapshot_with(to).await?;
+        logs::logs_exceed_limits(&snapshot, filter, from, to, max_results, max_bytes).await
     }
 
     /// Opens an `evm2` [`HistoricalDatabase`] at the post-state of published block `block`.
     ///
     /// Fails with [`ReadError::NotAvailable`] if `block` is above the published cursor.
     pub async fn at(&self, block: u64) -> Result<HistoricalDatabase, ReadError> {
-        self.ensure_published(block).await?;
-        Ok(HistoricalDatabase::new(self.clone(), block))
-    }
-
-    /// Opens a [`HistoricalDatabase`] at `block` without re-checking the cursor (for callers
-    /// that already verified `block` is published in the same request).
-    pub(crate) fn at_verified(&self, block: u64) -> HistoricalDatabase {
-        HistoricalDatabase::new(self.clone(), block)
+        self.snapshot_with(block).await?.at(block)
     }
 
     /// Resolves `latest` once and returns both its [`HeaderRecord`] and a [`HistoricalDatabase`]
@@ -568,13 +524,11 @@ impl Reader {
     /// Every read through the returned [`HistoricalDatabase`] sees only state at or below that
     /// height even if newer blocks become published before the call finishes.
     pub async fn at_latest(&self) -> Result<Option<(HeaderRecord, HistoricalDatabase)>, ReadError> {
-        let Some((height, _)) = self.published_tip().await? else {
+        let Some(snapshot) = self.snapshot().await? else {
             return Ok(None);
         };
-        let Some(header) = self.header_by_number(height).await? else {
-            return Ok(None);
-        };
-        Ok(Some((header, self.at_verified(height))))
+        let header = snapshot.head_header().await?;
+        Ok(Some((header, snapshot.at(snapshot.head.number)?)))
     }
 
     /// Account state at published block `block`.
@@ -625,6 +579,114 @@ impl Reader {
         block: u64,
     ) -> Result<Vec<U256>, ReadError> {
         self.at(block).await?.storage_many(address, slots).await
+    }
+}
+
+/// Reads of one request, all at one published head.
+///
+/// Every Store read requires a replica that has seen the head's write, whatever other requests do
+/// meanwhile. No read returns anything of a block above the head, from the Store or from memory.
+#[derive(Clone, Debug)]
+pub(crate) struct Snapshot {
+    /// Its Store handle is pinned.
+    reader: Reader,
+    head: Arc<Head>,
+}
+
+impl Snapshot {
+    pub(crate) fn new(reader: &Reader, head: Arc<Head>) -> Self {
+        let mut reader = reader.clone();
+        reader.store = reader.store.pinned(head.sequence);
+        Self { reader, head }
+    }
+
+    /// The pinned reader.
+    pub(crate) const fn reader(&self) -> &Reader {
+        &self.reader
+    }
+
+    pub(crate) fn head(&self) -> &Head {
+        &self.head
+    }
+
+    /// Fails unless `block` is at or below the head.
+    pub(crate) fn require(&self, block: u64) -> Result<(), ReadError> {
+        if block <= self.head.number {
+            return Ok(());
+        }
+        Err(ReadError::NotAvailable {
+            block,
+            published: Some(self.head.number),
+        })
+    }
+
+    /// State after `block`, which must be at or below the head.
+    pub(crate) fn at(&self, block: u64) -> Result<HistoricalDatabase, ReadError> {
+        self.require(block)?;
+        Ok(HistoricalDatabase::new(self.clone(), block))
+    }
+
+    /// The error if a reply has no chain marker. It was written before the head, so every replica
+    /// that may answer has it.
+    pub(crate) fn unmarked(&self) -> ReadError {
+        ReadError::NotAvailable {
+            block: self.head.number,
+            published: None,
+        }
+    }
+
+    /// Reads `ranges` in one request, and returns the rows of each. The caller must bound them by
+    /// the head.
+    pub(crate) async fn ranges(&self, ranges: &[RangeManyRange]) -> Result<Vec<Rows>, ReadError> {
+        let (_, rows) = self.reader.ranges(ranges).await?;
+        rows.ok_or_else(|| self.unmarked())
+    }
+
+    /// Hash of block `number`, if it is published.
+    pub(crate) async fn block_hash(&self, number: u64) -> Result<Option<B256>, ReadError> {
+        Ok(self.block_hashes(&[number]).await?.remove(&number))
+    }
+
+    /// Hashes of those of `numbers` that are published.
+    pub(crate) async fn block_hashes(
+        &self,
+        numbers: &[u64],
+    ) -> Result<HashMap<u64, B256>, ReadError> {
+        const FETCH_CHUNK: usize = 256;
+        let mut found = HashMap::with_capacity(numbers.len());
+        let mut missing = Vec::new();
+        for &number in numbers.iter().filter(|number| **number <= self.head.number) {
+            let known = if number == self.head.number {
+                Some(self.head.hash)
+            } else {
+                let cached = self.reader.caches.block_hashes.lock().get(&number).copied();
+                cached.or_else(|| Some(self.recent(number)?.hash()))
+            };
+            match known {
+                Some(hash) => drop(found.insert(number, hash)),
+                None => missing.push(number),
+            }
+        }
+        missing.sort_unstable();
+        missing.dedup();
+        let chain_key = schema::meta_chain();
+        for chunk in missing.chunks(FETCH_CHUNK) {
+            let mut keys: Vec<Key> = Vec::with_capacity(chunk.len() + 1);
+            keys.push(chain_key.clone());
+            keys.extend(chunk.iter().map(|&number| schema::head(number)));
+            let mut rows = self.reader.store.get_many(&keys).await?;
+            let marker = rows.remove(&chain_key);
+            if self.reader.verify_chain_marker(marker.as_deref())? == ChainMatch::Uninitialized {
+                return Err(self.unmarked());
+            }
+            for (key, value) in rows {
+                let number = schema::decode_head_height(&key)?;
+                let hash = schema::decode_hash(&value, "block hash")?;
+                self.reader.cache_hash(number, hash);
+                found.insert(number, hash);
+            }
+        }
+        Ok(found)
     }
 }
 

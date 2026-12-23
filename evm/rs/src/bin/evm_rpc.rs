@@ -95,9 +95,14 @@ struct Cli {
     #[arg(long, env = "EVM_RPC_MAX_TRACE_BLOCKS", default_value_t = 100)]
     max_trace_blocks: u64,
 
-    /// Store head polling interval in milliseconds for WebSocket subscriptions.
-    #[arg(long, env = "EVM_RPC_HEAD_POLL_MS", default_value_t = 250)]
+    /// How often to ask the Store for the newest block, in milliseconds, next to the subscription
+    /// that reports new blocks. `latest` can lag by this long if the subscription stalls.
+    #[arg(long, env = "EVM_RPC_HEAD_POLL_MS", default_value_t = 2_000)]
     head_poll_ms: u64,
+
+    /// Memory for recent blocks, in bytes (0 = keep none).
+    #[arg(long, env = "EVM_RPC_RECENT_BLOCK_BYTES", default_value_t = 64 * 1024 * 1024)]
+    recent_block_bytes: usize,
 }
 
 fn parse_blob_fork(fork: &str) -> Result<(u64, BlobParams), String> {
@@ -163,6 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         max_log_results: cli.max_log_results,
         max_trace_blocks: cli.max_trace_blocks,
         head_poll_interval: Duration::from_millis(cli.head_poll_ms),
+        recent_block_bytes: cli.recent_block_bytes,
         ..RpcConfig::default()
     };
 

@@ -20,8 +20,8 @@ use alloy_primitives::{
 };
 use alloy_rpc_types_eth::{Block, BlockTransactions, Log, Transaction, TransactionReceipt};
 use common::{
-    add_calldata, builder, call, prepare, server, space, Chain, Recorder, BLOB_FORK, BOB, CHAIN_ID,
-    CONTRACT_ADDR, EVENT_TOPIC, RECREATED,
+    add_calldata, builder, call, config, prepare, server, space, until, Chain, Recorder, Ws,
+    BLOB_FORK, BOB, CHAIN_ID, CONTRACT_ADDR, EVENT_TOPIC, RECREATED,
 };
 use exoware_evm::{BlockRecord, ChainIdentity, ReadError, Reader, StateDiff, Writer};
 use exoware_sdk::{Key, PrefixedStoreClient, StoreClient, StoreKeyPrefix, StoreWriteBatch};
@@ -847,7 +847,7 @@ async fn store_requests_of_a_method_context() {
             ["TIP", "HEAD HEADER TXS ITEM RECEIPTS"],
         ),
     ] {
-        let server = builder(recorder.space("chain/"), chain.id)
+        let server = builder(recorder.space("chain/"), chain.id, config())
             .method("test_head", async |ctx, ()| Ok(ctx.head().await?.number()))
             .method("test_balance", async |ctx, ()| {
                 let (_, state) = ctx.state_at(BlockId::latest()).await?;
@@ -865,6 +865,72 @@ async fn store_requests_of_a_method_context() {
     }
 }
 
+/// A block with more than 1,024 rows of transactions or receipts is not kept in memory, but its
+/// header still is, as part of the head. Clients hear of it too, and only for them is it read whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_blocks_stay_in_the_store() {
+    // Each transaction is over the target size of a row, so it gets its own.
+    let of = |number, count| {
+        let call = TxKind::Call(BOB);
+        let txs = (0..count).map(|n| mined(tx(TxType::Eip1559, n, call, 8_192), vec![]));
+        let header = Header {
+            number,
+            base_fee_per_gas: Some(7),
+            ..Header::default()
+        };
+        block(header, txs.collect(), vec![])
+    };
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let blocks = [of(0, 1), of(1, 1_024), of(2, 1_025), of(3, 1_025)];
+    for (block, count) in blocks.iter().zip([1, 1_024, 1_025, 1_025]) {
+        assert_eq!(starts(&rows(&url, block).await, TXS).len(), count);
+    }
+    let client = StoreClient::new(&url);
+    let writer = write(&space(&client, "blocks/"), &blocks[..1]).await;
+    let recorder = Recorder::new(&url);
+    let follow = recorder.follow("blocks/", chain_id(), 0, 64 * 1024 * 1024);
+    let (server, _streams, stream) = follow.await;
+
+    // Somebody listens to the last block only.
+    let mut ws = None;
+    for (block, kept, loads) in [
+        (&blocks[1], true, 1),
+        (&blocks[2], false, 1),
+        (&blocks[3], false, 2),
+    ] {
+        if loads == 2 {
+            let mut client = Ws::connect(&server).await;
+            client.call("eth_subscribe", json!(["newHeads"])).await;
+            ws = Some(client);
+        }
+        let mut batch = StoreWriteBatch::new();
+        let prepared = prepare(block, &StateDiff::default());
+        writer.stage_block_atomic(&prepared, &mut batch).unwrap();
+        let sequence = batch.commit(&client).await.unwrap();
+        stream.heads("blocks/", sequence, &[block]);
+        let number = json!(format!("{:#x}", block.number()));
+        until("the head moves", async || {
+            call(&server, "eth_blockNumber", json!([])).await["result"] == number
+        })
+        .await;
+        if let Some(ws) = &mut ws {
+            assert_eq!(ws.heads(1).await, std::slice::from_ref(&number));
+        }
+        // A block that is too large is read once for its header, and once more to be announced.
+        let found = recorder.take("blocks/").loads();
+        assert_eq!(found, vec![block.number(); loads]);
+
+        let header = call(&server, "eth_getHeaderByNumber", json!(["latest"])).await;
+        assert_eq!(header["result"]["number"], number);
+        assert!(recorder.take("blocks/").requests.is_empty());
+        let receipts = call(&server, "eth_getBlockReceipts", json!(["latest"])).await;
+        let count = block.transactions.len();
+        assert_eq!(receipts["result"].as_array().unwrap().len(), count);
+        let expected: &[&str] = if kept { &[] } else { &["HEAD RECEIPTS"] };
+        assert_eq!(recorder.take("blocks/").reads(), expected);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn store_requests_of_every_method() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -873,15 +939,13 @@ async fn store_requests_of_every_method() {
         .write(&space(&StoreClient::new(&url), "chain/"), 4)
         .await;
 
-    // Requests of a call with cold caches, then of the same call again.
+    // Requests of a call with cold caches and without a head task, so it looks up the head first.
     let recorder = Recorder::new(&url);
     let requests = async |method: &str, params: Value| {
         let server = server(recorder.space("chain/"), chain.id);
         let reply = call(&server, method, params.clone()).await;
         assert!(!reply["result"].is_null(), "{method} {params}: {reply}");
-        let first = recorder.take("chain/");
-        call(&server, method, params).await;
-        (first, recorder.take("chain/"))
+        recorder.take("chain/")
     };
 
     let hash = chain.blocks[3].hash;
@@ -919,12 +983,12 @@ async fn store_requests_of_every_method() {
         (
             "eth_getBalance",
             json!([BOB, "0x1"]),
-            vec!["TIP", "HEAD", "ACCOUNT"],
+            vec!["TIP", "ACCOUNT"],
         ),
         (
             "eth_getBalance",
             json!([BOB, { "blockHash": old_hash }]),
-            vec!["BLOCK_HASH", "HEAD", "ACCOUNT"],
+            vec!["TIP", "BLOCK_HASH", "HEAD", "ACCOUNT"],
         ),
         (
             "eth_getTransactionCount",
@@ -950,7 +1014,7 @@ async fn store_requests_of_every_method() {
         (
             "eth_getBlockByHash",
             json!([hash, false]),
-            vec!["BLOCK_HASH", "HEAD HEADER ITEM"],
+            vec!["TIP", "BLOCK_HASH", "HEAD HEADER ITEM"],
         ),
         (
             "eth_getBlockByNumber",
@@ -960,13 +1024,13 @@ async fn store_requests_of_every_method() {
         (
             "eth_getBlockByHash",
             json!([hash, true]),
-            vec!["BLOCK_HASH", body],
+            vec!["TIP", "BLOCK_HASH", body],
         ),
         ("eth_getHeaderByNumber", json!(["0x1"]), vec!["TIP", header]),
         (
             "eth_getHeaderByHash",
             json!([hash]),
-            vec!["BLOCK_HASH", header],
+            vec!["TIP", "BLOCK_HASH", header],
         ),
         (
             "eth_getBlockTransactionCountByNumber",
@@ -976,17 +1040,17 @@ async fn store_requests_of_every_method() {
         (
             "eth_getBlockTransactionCountByHash",
             json!([hash]),
-            vec!["BLOCK_HASH", header],
+            vec!["TIP", "BLOCK_HASH", header],
         ),
         (
             "eth_getUncleCountByBlockNumber",
             json!(["latest"]),
-            vec!["TIP", "HEAD"],
+            vec!["TIP"],
         ),
         (
             "eth_getUncleCountByBlockHash",
             json!([hash]),
-            vec!["BLOCK_HASH", "HEAD"],
+            vec!["TIP", "BLOCK_HASH"],
         ),
         (
             "eth_getBlockReceipts",
@@ -996,7 +1060,7 @@ async fn store_requests_of_every_method() {
         (
             "eth_getBlockReceipts",
             by_hash.clone(),
-            vec!["BLOCK_HASH", "HEAD RECEIPTS"],
+            vec!["TIP", "BLOCK_HASH", "HEAD RECEIPTS"],
         ),
         ("debug_getRawHeader", json!(["latest"]), vec!["TIP", header]),
         ("debug_getRawBlock", json!(["latest"]), vec!["TIP", body]),
@@ -1009,17 +1073,17 @@ async fn store_requests_of_every_method() {
         (
             "eth_getTransactionByHash",
             json!([tx]),
-            vec!["TX", "HEAD HEADER TXS:1"],
+            vec!["TIP", "TX", "HEAD HEADER TXS:1"],
         ),
         (
             "eth_getRawTransactionByHash",
             json!([tx]),
-            vec!["TX", "HEAD HEADER TXS:1"],
+            vec!["TIP", "TX", "HEAD HEADER TXS:1"],
         ),
         (
             "debug_getRawTransaction",
             json!([tx]),
-            vec!["TX", "HEAD HEADER TXS:1"],
+            vec!["TIP", "TX", "HEAD HEADER TXS:1"],
         ),
         (
             "eth_getTransactionByBlockNumberAndIndex",
@@ -1029,85 +1093,86 @@ async fn store_requests_of_every_method() {
         (
             "eth_getTransactionByBlockHashAndIndex",
             json!([hash, "0x1"]),
-            vec!["BLOCK_HASH", "HEAD HEADER TXS:1"],
+            vec!["TIP", "BLOCK_HASH", "HEAD HEADER TXS:1"],
         ),
         (
             "eth_getTransactionReceipt",
             json!([tx]),
-            vec!["TX", "HEAD RECEIPTS:1"],
+            vec!["TIP", "TX", "HEAD RECEIPTS:1"],
         ),
         // Logs.
         (
             "eth_getLogs",
             by_hash.clone(),
-            vec!["BLOCK_HASH", "HEAD RECEIPTS"],
+            vec!["TIP", "BLOCK_HASH", "HEAD RECEIPTS"],
         ),
         (
             "eth_getLogs",
             json!([{"fromBlock": "0x0"}]),
-            vec!["TIP", "META", "LOG"],
+            vec!["TIP", "LOG"],
         ),
         (
             "eth_getLogs",
             json!([{"fromBlock": "0x0", "address": CONTRACT_ADDR}]),
-            vec!["TIP", "META", "LOG_ADDRESS", "LOG"],
+            vec!["TIP", "LOG_ADDRESS", "LOG"],
         ),
         (
             "eth_getLogs",
             json!([{"fromBlock": "0x0", "address": CONTRACT_ADDR, "topics": [EVENT_TOPIC]}]),
-            vec!["TIP", "META", "LOG_ADDRESS", "LOG_TOPIC", "LOG"],
+            vec!["TIP", "LOG_ADDRESS", "LOG_TOPIC", "LOG"],
         ),
         ("eth_newBlockFilter", json!([]), vec!["TIP"]),
         ("eth_newFilter", json!([{}]), vec!["TIP"]),
     ] {
-        let (found, _) = requests(method, params.clone()).await;
+        let found = requests(method, params.clone()).await;
         assert_eq!(found.reads(), expected, "{method} {params}");
     }
-
-    // A tip already computed at the head is not computed again.
-    let (_, again) = requests("eth_gasPrice", json!([])).await;
-    assert_eq!(again.reads(), ["TIP", header]);
-    let (_, again) = requests("eth_maxPriorityFeePerGas", json!([])).await;
-    assert_eq!(again.reads(), ["TIP"]);
 
     // Calls read a header, then one request for each piece of state: the sender, the contract, its
     // code, each slot, and the hash of an older block. A pending call has the hash of the head.
     let read = json!({"to": RECREATED});
     let add = json!({"to": CONTRACT_ADDR, "data": add_calldata(1)});
     let reads = ["ACCOUNT", "ACCOUNT", "CODE", slot, slot, "HEAD"];
-    for (method, params, first, state) in [
-        ("eth_call", json!([read, "latest"]), "TIP", &reads[..]),
-        ("eth_call", json!([read, "pending"]), "TIP", &reads[..5]),
+    let latest = &["TIP", header][..];
+    let named = &["TIP", "BLOCK_HASH", header][..];
+    for (method, params, block, state) in [
+        ("eth_call", json!([read, "latest"]), latest, &reads[..]),
+        ("eth_call", json!([read, "pending"]), latest, &reads[..5]),
         (
             "eth_call",
             json!([read, { "blockHash": hash }]),
-            "BLOCK_HASH",
+            named,
             &reads,
         ),
         (
             "eth_estimateGas",
             json!([add, "latest"]),
-            "TIP",
+            latest,
             &reads[..4],
         ),
         (
             "eth_createAccessList",
             json!([read, "latest"]),
-            "TIP",
+            latest,
             &reads,
         ),
-        ("debug_traceCall", json!([read, "latest"]), "TIP", &reads),
+        ("debug_traceCall", json!([read, "latest"]), latest, &reads),
     ] {
-        let (found, _) = requests(method, params.clone()).await;
+        let found = requests(method, params.clone()).await;
         let found = found.reads();
-        assert_eq!(found[..2], [first, header], "{method} {params}");
-        assert_eq!(found[2..], *state, "{method} {params}");
+        let (first, rest) = found.split_at(block.len());
+        assert_eq!(first, block, "{method} {params}");
+        assert_eq!(rest, state, "{method} {params}");
     }
 
     // Replays read the whole block once, then only state.
     for (method, params, block) in [
-        ("debug_traceTransaction", json!([tx]), vec!["TX", whole]),
-        ("trace_transaction", json!([tx]), vec!["TX", whole]),
+        (
+            "debug_traceTransaction",
+            json!([tx]),
+            vec!["TIP", "TX", whole],
+        ),
+        ("trace_transaction", json!([tx]), vec!["TIP", "TX", whole]),
         (
             "debug_traceBlockByNumber",
             json!(["latest"]),
@@ -1116,7 +1181,7 @@ async fn store_requests_of_every_method() {
         (
             "debug_traceBlockByHash",
             json!([hash]),
-            vec!["BLOCK_HASH", whole],
+            vec!["TIP", "BLOCK_HASH", whole],
         ),
         ("trace_block", json!(["latest"]), vec!["TIP", whole]),
         (
@@ -1124,13 +1189,9 @@ async fn store_requests_of_every_method() {
             json!([{"fromBlock": "0x3"}]),
             vec!["TIP", whole],
         ),
-        (
-            "trace_filter",
-            by_hash,
-            vec!["TIP", "BLOCK_HASH", "HEAD", whole],
-        ),
+        ("trace_filter", by_hash, vec!["TIP", "BLOCK_HASH", whole]),
     ] {
-        let (found, _) = requests(method, params.clone()).await;
+        let found = requests(method, params.clone()).await;
         let found = found.reads();
         let (first, state) = found.split_at(block.len());
         assert_eq!(first, block, "{method} {params}");
@@ -1138,7 +1199,7 @@ async fn store_requests_of_every_method() {
         assert!(state.iter().all(is_state), "{method} {params}: {state:?}");
     }
 
-    // Lookups that find nothing stop at the first request.
+    // Lookups that find nothing stop at the first request after the head.
     let server = server(recorder.space("chain/"), chain.id);
     let unknown = json!([B256::repeat_byte(9)]);
     for method in [
@@ -1153,6 +1214,13 @@ async fn store_requests_of_every_method() {
     }
     assert_eq!(
         recorder.take("chain/").reads(),
-        ["TX", "TX", "TX", "BLOCK_HASH", "BLOCK_HASH"]
+        [
+            ["TIP", "TX"],
+            ["TIP", "TX"],
+            ["TIP", "TX"],
+            ["TIP", "BLOCK_HASH"],
+            ["TIP", "BLOCK_HASH"]
+        ]
+        .concat()
     );
 }

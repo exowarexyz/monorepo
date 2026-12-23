@@ -16,7 +16,7 @@
 //! ```
 
 use crate::{
-    reader::{last_row_range, ChainMatch, ReadError, Reader},
+    reader::{last_row_range, ChainMatch, ReadError, Snapshot},
     schema,
 };
 use alloy_primitives::{keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
@@ -28,18 +28,20 @@ use evm2::{
 
 /// An `evm2` [`AsyncDatabase`] pinned to the post-state of published block `block`.
 ///
-/// Obtain one from [`Reader::at`] or [`Reader::at_latest`]. Because every query scans only
+/// Obtain one from [`Reader::at`](crate::Reader::at) or
+/// [`Reader::at_latest`](crate::Reader::at_latest). Because every query scans only
 /// `0..=self.block`, subsequent blocks published while a call is running never bleed into reads
-/// made through this handle.
+/// made through this handle. Every read goes to a Store replica that has the block.
 #[derive(Clone, Debug)]
 pub struct HistoricalDatabase {
-    reader: Reader,
+    snapshot: Snapshot,
     block: u64,
 }
 
 impl HistoricalDatabase {
-    pub(crate) const fn new(reader: Reader, block: u64) -> Self {
-        Self { reader, block }
+    /// `block` must be at or below the head of `snapshot`.
+    pub(crate) const fn new(snapshot: Snapshot, block: u64) -> Self {
+        Self { snapshot, block }
     }
 
     /// Block height whose post-state this database observes.
@@ -53,9 +55,7 @@ impl HistoricalDatabase {
             schema::account(address, 0),
             schema::account(address, self.block),
         );
-        let Some(rows) = self.reader.range_many_checked(&[range]).await? else {
-            return Err(self.unavailable());
-        };
+        let rows = self.snapshot.ranges(&[range]).await?;
         match rows.iter().flatten().next() {
             Some((_, value)) => Ok(schema::decode_account(value)?),
             None => Ok(None),
@@ -88,9 +88,7 @@ impl HistoricalDatabase {
                 schema::storage(address, slot, self.block),
             )
         }));
-        let Some(rows) = self.reader.range_many_checked(&ranges).await? else {
-            return Err(self.unavailable());
-        };
+        let rows = self.snapshot.ranges(&ranges).await?;
 
         let mut rows = rows.into_iter().map(|range| range.into_iter().next());
         let clear = rows
@@ -113,34 +111,22 @@ impl HistoricalDatabase {
         .collect()
     }
 
-    const fn unavailable(&self) -> ReadError {
-        ReadError::NotAvailable {
-            block: self.block,
-            published: None,
-        }
-    }
-
     /// Contract bytecode by hash. Empty code hash and zero hash return empty bytes.
     pub async fn code_by_hash(&self, code_hash: B256) -> Result<Bytes, ReadError> {
         if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
             return Ok(Bytes::new());
         }
-        if let Some(cached) = self.reader.cached_code(&code_hash) {
+        let reader = self.snapshot.reader();
+        if let Some(cached) = reader.cached_code(&code_hash) {
             return Ok(cached);
         }
         let chain_key = schema::meta_chain();
         let code_key = schema::code(code_hash);
-        let mut rows = self
-            .reader
-            .store()
-            .get_many(&[chain_key.clone(), code_key.clone()])
-            .await?;
-        if self
-            .reader
-            .verify_chain_marker(rows.remove(&chain_key).as_deref())?
-            == ChainMatch::Uninitialized
-        {
-            return Err(self.unavailable());
+        let keys = [chain_key.clone(), code_key.clone()];
+        let mut rows = reader.store().get_many(&keys).await?;
+        let marker = rows.remove(&chain_key);
+        if reader.verify_chain_marker(marker.as_deref())? == ChainMatch::Uninitialized {
+            return Err(self.snapshot.unmarked());
         }
         let code = rows
             .remove(&code_key)
@@ -153,7 +139,7 @@ impl HistoricalDatabase {
             ))
             .into());
         }
-        self.reader.cache_code(code_hash, code.clone());
+        reader.cache_code(code_hash, code.clone());
         Ok(code)
     }
 
@@ -170,7 +156,8 @@ impl HistoricalDatabase {
         if number > self.block {
             return Ok(B256::ZERO);
         }
-        Ok(self.reader.block_hash(number).await?.unwrap_or(B256::ZERO))
+        let hash = self.snapshot.block_hash(number).await?;
+        Ok(hash.unwrap_or(B256::ZERO))
     }
 }
 

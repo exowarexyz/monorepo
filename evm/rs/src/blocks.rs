@@ -1,7 +1,8 @@
 //! Reads of published blocks: whole, or only the rows a query needs.
 //!
-//! A block's rows are read in one request together with its `HEAD` row, which is written after all
-//! of them. So a block is either absent or complete:
+//! Every read is made at one published head, and finds only blocks at or below it. A block in memory
+//! answers without a request. Otherwise its rows are read in one request together with its `HEAD`
+//! row, which is written after all of them. So a block is either absent or complete:
 //!
 //! ```text
 //! request   META | HEAD n | the rows this query needs
@@ -13,11 +14,13 @@
 //! A row that is missing, extra, or out of place is a [`Malformed`] error. A read of receipts alone
 //! cannot see that the last row is missing, because the count is in `HEADER`. A read of a block
 //! without receipts cannot see that transaction rows of equal length traded places, because the
-//! receipts name their transactions. Reads of the whole block see both.
+//! receipts name their transactions. Reads of the whole block see both, and so does the check of a
+//! block that enters memory.
 
 use crate::{
-    execution::ExecutionRules,
-    reader::{last_row_range, point_range, ReadError, Reader},
+    head::Head,
+    reader::{last_row_range, point_range, ReadError, Reader, Snapshot},
+    recent::Block,
     rows::{Exec, Receipt, ReceiptChunk, Tx, TxChunk, TxHashes, Withdrawals},
     schema::{self, Key, Malformed},
     types::{BlockRecord, HeaderRecord, TxLocation},
@@ -27,9 +30,13 @@ use alloy_primitives::{keccak256, B256};
 use bytes::Bytes;
 use commonware_codec::{DecodeExt as _, Read};
 use exoware_sdk::{RangeManyRange, RangeMode};
+use std::sync::Arc;
 
 /// Rows of one range, in key order.
-type Rows = Vec<(Key, Bytes)>;
+pub(crate) type Rows = Vec<(Key, Bytes)>;
+
+/// Most rows of `TXS`, and of `RECEIPTS`, in a block that memory keeps.
+pub(crate) const MAX_KEPT_ROWS: usize = 1_024;
 
 /// A block to read. It may turn out not to be published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,10 +46,37 @@ pub(crate) struct BlockRef {
     hash: Option<B256>,
 }
 
+impl BlockRef {
+    pub(crate) const fn number(self) -> u64 {
+        self.number
+    }
+
+    fn is(self, hash: B256) -> bool {
+        self.hash.is_none_or(|wanted| wanted == hash)
+    }
+}
+
 impl From<u64> for BlockRef {
     fn from(number: u64) -> Self {
         Self { number, hash: None }
     }
+}
+
+impl From<&Head> for BlockRef {
+    fn from(head: &Head) -> Self {
+        Self {
+            number: head.number,
+            hash: Some(head.hash),
+        }
+    }
+}
+
+/// A block read to be kept in memory.
+#[derive(Clone, Debug)]
+pub(crate) enum Loaded {
+    Whole(Arc<Block>),
+    /// It has more rows than the caller allowed, so only its header was used.
+    Large(Box<HeaderRecord>),
 }
 
 /// A block without its receipts.
@@ -69,28 +103,6 @@ pub(crate) struct MinedReceipt {
 }
 
 impl MinedReceipt {
-    /// Builds the receipt of transaction `index` of `block`, as reading it from the Store would.
-    pub(crate) fn of<R: ExecutionRules>(
-        block: &BlockRecord,
-        rules: &R,
-        index: usize,
-    ) -> Result<Self, Malformed> {
-        let missing = || Malformed(format!("block {} has no valid tx {index}", block.number()));
-        let tx = block.transaction(index).ok_or_else(missing)?;
-        let sender = *block.senders.get(index).ok_or_else(missing)?;
-        let receipt = block.receipts.get(index).ok_or_else(missing)?;
-        let cumulative = receipt.cumulative_gas_used();
-        Ok(Self {
-            block_hash: block.hash,
-            number: block.number(),
-            timestamp: block.header.timestamp,
-            index: to_index(index)?,
-            first_log: block.first_log_index(index),
-            gas_before: cumulative.saturating_sub(block.gas_used(index).unwrap_or_default()),
-            receipt: Receipt::new(rules, &block.header, &tx, sender, receipt)?,
-        })
-    }
-
     pub(crate) const fn gas_used(&self) -> u64 {
         self.receipt
             .inner
@@ -120,15 +132,20 @@ const fn all_rows(start: Key, end: Key) -> RangeManyRange {
     }
 }
 
-fn txs_range(number: u64) -> RangeManyRange {
+pub(crate) fn txs_range(number: u64) -> RangeManyRange {
     all_rows(schema::txs(number, 0), schema::txs(number, u32::MAX))
 }
 
-fn receipts_range(number: u64) -> RangeManyRange {
+pub(crate) fn receipts_range(number: u64) -> RangeManyRange {
     all_rows(
         schema::receipts(number, 0),
         schema::receipts(number, u32::MAX),
     )
+}
+
+/// The last `RECEIPTS` row that starts at or before receipt `index`.
+fn receipt_range(number: u64, index: u32) -> RangeManyRange {
+    last_row_range(schema::receipts(number, 0), schema::receipts(number, index))
 }
 
 /// Decodes the one row of a point range.
@@ -282,17 +299,17 @@ fn decode_body(
     })
 }
 
-fn decode_block(
+/// Decodes the rows of a whole block, and checks that they agree.
+fn decode_whole(
     number: u64,
     hash: B256,
     [header, txs, withdrawals, receipts]: [Rows; 4],
-) -> Result<BlockRecord, Malformed> {
+) -> Result<(Body, Vec<MinedReceipt>), Malformed> {
     let body = decode_body(number, hash, [header, txs, withdrawals])?;
     let receipts = decode_receipts(number, hash, receipts)?;
     check_count(&body.header, "receipts", receipts.len())?;
-    let header = body.header.header;
     for (tx, mined) in body.txs.iter().zip(&receipts) {
-        if mined.timestamp != header.timestamp {
+        if mined.timestamp != body.header.header.timestamp {
             return Err(Malformed(format!(
                 "block {number} has receipts with another block time"
             )));
@@ -305,9 +322,14 @@ fn decode_block(
             keccak256(&tx.raw),
         )?;
     }
+    Ok((body, receipts))
+}
+
+fn decode_block(number: u64, hash: B256, rows: [Rows; 4]) -> Result<BlockRecord, Malformed> {
+    let (body, receipts) = decode_whole(number, hash, rows)?;
     let (transactions, senders) = body.txs.into_iter().map(|tx| (tx.raw, tx.sender)).unzip();
     Ok(BlockRecord {
-        header,
+        header: body.header.header,
         hash,
         transactions,
         senders,
@@ -317,6 +339,31 @@ fn decode_block(
             .collect(),
         withdrawals: body.withdrawals,
     })
+}
+
+/// Checks every row of the block published at `number` as `hash`, which `read` returns by range.
+/// Returns its header and the hashes of its transactions.
+pub(crate) fn check(
+    number: u64,
+    hash: B256,
+    read: impl Fn(RangeManyRange) -> Rows,
+) -> Result<(HeaderRecord, Vec<B256>), Malformed> {
+    let rows = [
+        header_range(number),
+        txs_range(number),
+        point_range(schema::withdrawals(number)),
+        receipts_range(number),
+    ];
+    let (body, receipts) = decode_whole(number, hash, rows.map(&read))?;
+    let hashes = read(point_range(schema::tx_hashes(number)));
+    let hashes = decode_tx_hashes(&body.header, hashes)?;
+    for (mined, found) in receipts.iter().zip(&hashes) {
+        check_tx(mined.receipt.tx_hash, number, mined.index, *found)?;
+    }
+    let exec = read(point_range(schema::exec(number)));
+    let exec: Exec = decode_row(number, "execution row", exec)?;
+    check_count(&body.header, "fees", exec.txs.len())?;
+    Ok((body.header, hashes))
 }
 
 /// Decodes transaction `index` from the last `TXS` row that starts at or before it. `None` if the
@@ -335,6 +382,23 @@ fn decode_tx(header: &HeaderRecord, index: u32, rows: Rows) -> Result<Option<Tx>
     tx.ok_or_else(missing).map(Some)
 }
 
+/// Decodes the receipt of transaction `index`, which has hash `tx_hash`, from the last `RECEIPTS` row
+/// that starts at or before it.
+fn decode_receipt(
+    (number, hash): (u64, B256),
+    (index, tx_hash): (u32, B256),
+    rows: Rows,
+) -> Result<MinedReceipt, Malformed> {
+    let missing = || Malformed(format!("block {number} has no row with receipt {index}"));
+    let row = rows.into_iter().next().ok_or_else(missing)?;
+    let receipt = decode_receipt_chunk(number, hash, row)?
+        .into_iter()
+        .find(|receipt| receipt.index == index)
+        .ok_or_else(missing)?;
+    check_tx(tx_hash, number, index, receipt.receipt.tx_hash)?;
+    Ok(receipt)
+}
+
 /// Decodes the `EXEC` rows of blocks `from..=to`, each one when it is taken.
 fn decode_execs(from: u64, to: u64, rows: Rows) -> impl Iterator<Item = Result<Exec, Malformed>> {
     let mut rows = rows.into_iter();
@@ -344,27 +408,72 @@ fn decode_execs(from: u64, to: u64, rows: Rows) -> impl Iterator<Item = Result<E
     })
 }
 
-impl Reader {
-    /// Reads `ranges` in one request with the `HEAD` row of `at`. Returns the block's hash and the
-    /// rows of each range, or `None` if `at` is not published.
+impl Block {
+    /// Every receipt, in block order.
+    pub(crate) fn receipts(&self) -> Result<Vec<MinedReceipt>, Malformed> {
+        let number = self.number();
+        decode_receipts(number, self.hash(), self.range(&receipts_range(number)))
+    }
+
+    /// The receipt of the transaction with `hash`, if it is in this block.
+    pub(crate) fn receipt(&self, hash: B256) -> Result<Option<MinedReceipt>, Malformed> {
+        let Some(index) = self.tx_hashes().iter().position(|found| *found == hash) else {
+            return Ok(None);
+        };
+        let (number, index) = (self.number(), to_index(index)?);
+        let rows = self.range(&receipt_range(number, index));
+        decode_receipt((number, self.hash()), (index, hash), rows).map(Some)
+    }
+}
+
+impl Snapshot {
+    /// Block `number` from memory, if it is there and at or below the head.
+    pub(crate) fn recent(&self, number: u64) -> Option<Arc<Block>> {
+        self.require(number).ok()?;
+        self.reader().memory().block(number)
+    }
+
+    /// Blocks `from..=to` from memory, if all of them are there and at or below the head.
+    pub(crate) fn recent_blocks(&self, from: u64, to: u64) -> Option<Vec<Arc<Block>>> {
+        self.require(to).ok()?;
+        self.reader().memory().blocks(from, to)
+    }
+
+    /// Finds `ranges` in memory, or else in the Store. All of them must lie within the block `at`.
+    /// Returns the block's hash and the rows of each range, or `None` if `at` is not published.
     async fn rows_of<const N: usize>(
         &self,
         at: BlockRef,
         ranges: [RangeManyRange; N],
     ) -> Result<Option<(B256, [Rows; N])>, ReadError> {
+        if let Some(block) = self.recent(at.number) {
+            let rows = || ranges.map(|range| block.range(&range));
+            return Ok(at.is(block.hash()).then(|| (block.hash(), rows())));
+        }
+        self.stored_rows(at, ranges).await
+    }
+
+    /// Reads `ranges` from the Store in one request with the `HEAD` row of `at`. They may span
+    /// earlier blocks. Returns the same as [`Self::rows_of`].
+    async fn stored_rows<const N: usize>(
+        &self,
+        at: BlockRef,
+        ranges: [RangeManyRange; N],
+    ) -> Result<Option<(B256, [Rows; N])>, ReadError> {
         let number = at.number;
+        if number > self.head().number {
+            return Ok(None);
+        }
         let mut all = Vec::with_capacity(N + 1);
         all.push(point_range(schema::head(number)));
         all.extend(ranges);
-        let Some(mut found) = self.range_many_checked(&all).await? else {
-            return Ok(None);
-        };
+        let mut found = self.ranges(&all).await?;
         let Some((_, hash)) = found.remove(0).into_iter().next() else {
             return Ok(None);
         };
         let hash = schema::decode_hash(&hash, "block hash")?;
-        self.note_published(number, hash);
-        if at.hash.is_some_and(|wanted| wanted != hash) {
+        self.reader().cache_hash(number, hash);
+        if !at.is(hash) {
             return Ok(None);
         }
         let rows = found.try_into().map_err(|found: Vec<Rows>| {
@@ -373,45 +482,108 @@ impl Reader {
         Ok(Some((hash, rows)))
     }
 
-    /// Finds the block with `hash`, published or not.
+    /// Reads every row of a block that must be published, and checks them. If the block has more
+    /// than `most` rows of transactions or of receipts, the read stops there, and only the header is
+    /// returned.
+    pub(crate) async fn load(&self, at: BlockRef, most: usize) -> Result<Loaded, ReadError> {
+        let number = at.number;
+        // One more row tells a block that is too large.
+        let bounded = |range| RangeManyRange {
+            limit: most.saturating_add(1),
+            ..range
+        };
+        let ranges = [
+            header_range(number),
+            bounded(txs_range(number)),
+            bounded(receipts_range(number)),
+            point_range(schema::tx_hashes(number)),
+            point_range(schema::withdrawals(number)),
+            point_range(schema::exec(number)),
+        ];
+        let Some((hash, rows)) = self.rows_of(at, ranges).await? else {
+            return Err(Malformed(format!("published block {number} has no matching head")).into());
+        };
+        if rows.iter().any(|rows| rows.len() > most) {
+            let [header, ..] = rows;
+            let header = decode_header(number, hash, header)?;
+            return Ok(Loaded::Large(Box::new(header)));
+        }
+        let block = Block::new(number, hash, rows.into_iter().flatten().collect())?;
+        Ok(Loaded::Whole(Arc::new(block)))
+    }
+
+    /// Finds the block with `hash` at or below the head.
     pub(crate) async fn find_block(&self, hash: B256) -> Result<Option<BlockRef>, ReadError> {
-        let (first, last) = (
-            schema::block_hash(hash, 0),
-            schema::block_hash(hash, u64::MAX),
-        );
-        let Some((key, value)) = self.last_row(first, last).await? else {
-            return Ok(None);
+        let newest = self.head().number;
+        let held = self.reader().memory().number(&hash);
+        let number = match held.filter(|number| *number <= newest) {
+            Some(number) => number,
+            None => {
+                let range = last_row_range(
+                    schema::block_hash(hash, 0),
+                    schema::block_hash(hash, newest),
+                );
+                let rows = self.ranges(&[range]).await?;
+                let Some((key, value)) = rows.into_iter().flatten().next() else {
+                    return Ok(None);
+                };
+                schema::decode_block_hash(&key, &value)?
+            }
         };
         Ok(Some(BlockRef {
-            number: schema::decode_block_hash(&key, &value)?,
+            number,
             hash: Some(hash),
         }))
     }
 
-    /// Finds the transaction with `hash`. Its block may not be published.
-    async fn find_transaction(&self, hash: B256) -> Result<Option<TxLocation>, ReadError> {
-        let (first, last) = (
+    /// Finds the transaction with `hash` in a block at or below the head.
+    pub(crate) async fn find_transaction(
+        &self,
+        hash: B256,
+    ) -> Result<Option<TxLocation>, ReadError> {
+        let newest = self.head().number;
+        let held = self.reader().memory().transaction(&hash);
+        if let Some(found) = held.filter(|found| found.height <= newest) {
+            return Ok(Some(found));
+        }
+        let range = last_row_range(
             schema::transaction(hash, 0),
-            schema::transaction(hash, u64::MAX),
+            schema::transaction(hash, newest),
         );
-        let Some((key, value)) = self.last_row(first, last).await? else {
+        let rows = self.ranges(&[range]).await?;
+        let Some((key, value)) = rows.into_iter().flatten().next() else {
             return Ok(None);
         };
         Ok(Some(schema::decode_transaction(&key, &value)?))
     }
 
-    /// Whether `at` is published.
+    /// Whether `at` is published. Only a block named by hash has to be read.
     pub(crate) async fn is_published(&self, at: BlockRef) -> Result<bool, ReadError> {
-        Ok(self.rows_of(at, []).await?.is_some())
+        if at.hash.is_none() {
+            return Ok(at.number <= self.head().number);
+        }
+        Ok(self.block_hash(at.number).await? == at.hash)
     }
 
     /// Reads a block's header.
     pub(crate) async fn header(&self, at: BlockRef) -> Result<Option<HeaderRecord>, ReadError> {
+        // The head has its header even if its block is not in memory.
+        let head = self.head();
+        if let Some(header) = head.header.as_ref().filter(|_| at.number == head.number) {
+            return Ok(at.is(head.hash).then(|| header.clone()));
+        }
         let ranges = [header_range(at.number)];
         let Some((hash, [header])) = self.rows_of(at, ranges).await? else {
             return Ok(None);
         };
         Ok(Some(decode_header(at.number, hash, header)?))
+    }
+
+    /// Reads the header of the head.
+    pub(crate) async fn head_header(&self) -> Result<HeaderRecord, ReadError> {
+        let number = self.head().number;
+        let header = self.header(self.head().into()).await?;
+        header.ok_or_else(|| Malformed(format!("head {number} is not published")).into())
     }
 
     /// Reads a block's header, transaction hashes, and withdrawals.
@@ -515,21 +687,15 @@ impl Reader {
         let Some(TxLocation { height, index }) = self.find_transaction(hash).await? else {
             return Ok(None);
         };
-        let ranges = [last_row_range(
-            schema::receipts(height, 0),
-            schema::receipts(height, index),
-        )];
+        let ranges = [receipt_range(height, index)];
         let Some((block_hash, [rows])) = self.rows_of(height.into(), ranges).await? else {
             return Ok(None);
         };
-        let missing = || Malformed(format!("block {height} has no row with receipt {index}"));
-        let row = rows.into_iter().next().ok_or_else(missing)?;
-        let receipt = decode_receipt_chunk(height, block_hash, row)?
-            .into_iter()
-            .find(|receipt| receipt.index == index)
-            .ok_or_else(missing)?;
-        check_tx(hash, height, index, receipt.receipt.tx_hash)?;
-        Ok(Some(receipt))
+        Ok(Some(decode_receipt(
+            (height, block_hash),
+            (index, hash),
+            rows,
+        )?))
     }
 
     /// Reads the `EXEC` rows of blocks `from..=to`, and the header of `to`. `None` if `to` is not
@@ -540,63 +706,27 @@ impl Reader {
         to: u64,
     ) -> Result<Option<(HeaderRecord, impl Iterator<Item = Result<Exec, Malformed>>)>, ReadError>
     {
+        if let Some(blocks) = self.recent_blocks(from, to) {
+            let rows = blocks.iter().flat_map(|block| {
+                let number = block.number();
+                block.range(&point_range(schema::exec(number)))
+            });
+            let execs = decode_execs(from, to, rows.collect());
+            return Ok(blocks.last().map(|last| (last.header().clone(), execs)));
+        }
         let ranges = [
             header_range(to),
             all_rows(schema::exec(from), schema::exec(to)),
         ];
-        let Some((hash, [header, execs])) = self.rows_of(to.into(), ranges).await? else {
+        let Some((hash, [header, execs])) = self.stored_rows(to.into(), ranges).await? else {
             return Ok(None);
         };
         let header = decode_header(to, hash, header)?;
         Ok(Some((header, decode_execs(from, to, execs))))
     }
 
-    /// Header of published block `number`, or `None` if it is not published.
-    pub async fn header_by_number(&self, number: u64) -> Result<Option<HeaderRecord>, ReadError> {
-        self.header(number.into()).await
-    }
-
-    /// Reads published block `number` with its transactions, receipts, and withdrawals, or `None`
-    /// if it is not published.
-    pub async fn block_by_number(&self, number: u64) -> Result<Option<BlockRecord>, ReadError> {
-        self.block(number.into()).await
-    }
-
-    /// Published block with Ethereum hash `hash`, verified to hash to `hash`.
-    pub async fn block_by_hash(&self, hash: B256) -> Result<Option<BlockRecord>, ReadError> {
-        match self.find_block(hash).await? {
-            Some(at) => self.block(at).await,
-            None => Ok(None),
-        }
-    }
-
-    /// Number of the published block with Ethereum hash `hash`, if published.
-    ///
-    /// Checks `HEAD(number) == hash` so an unpublished block from an incomplete split write is
-    /// never visible by hash.
-    pub async fn block_number_by_hash(&self, hash: B256) -> Result<Option<u64>, ReadError> {
-        let Some(at) = self.find_block(hash).await? else {
-            return Ok(None);
-        };
-        Ok(self.is_published(at).await?.then_some(at.number))
-    }
-
-    /// Location of transaction `hash` if its enclosing block is published.
-    ///
-    /// Checks `HEAD(location.height)` so transactions from an incomplete split write are
-    /// invisible until publication.
-    pub async fn transaction_location(&self, hash: B256) -> Result<Option<TxLocation>, ReadError> {
-        let Some(location) = self.find_transaction(hash).await? else {
-            return Ok(None);
-        };
-        let published = self.is_published(location.height.into()).await?;
-        Ok(published.then_some(location))
-    }
-
-    /// Resolves transaction `hash` to its published block and its index there.
-    ///
-    /// Reads the whole block, as replaying the transaction needs.
-    pub async fn transaction_by_hash(
+    /// Reads the block with the transaction that has `hash`, and the transaction's index in it.
+    pub(crate) async fn block_of(
         &self,
         hash: B256,
     ) -> Result<Option<(BlockRecord, usize)>, ReadError> {
@@ -614,6 +744,71 @@ impl Reader {
     }
 }
 
+impl Reader {
+    /// Header of published block `number`, or `None` if it is not published.
+    pub async fn header_by_number(&self, number: u64) -> Result<Option<HeaderRecord>, ReadError> {
+        match self.snapshot().await? {
+            Some(snapshot) => snapshot.header(number.into()).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Reads published block `number` with its transactions, receipts, and withdrawals, or `None`
+    /// if it is not published.
+    pub async fn block_by_number(&self, number: u64) -> Result<Option<BlockRecord>, ReadError> {
+        match self.snapshot().await? {
+            Some(snapshot) => snapshot.block(number.into()).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Published block with Ethereum hash `hash`, verified to hash to `hash`.
+    pub async fn block_by_hash(&self, hash: B256) -> Result<Option<BlockRecord>, ReadError> {
+        let Some(snapshot) = self.snapshot().await? else {
+            return Ok(None);
+        };
+        match snapshot.find_block(hash).await? {
+            Some(at) => snapshot.block(at).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Number of the published block with Ethereum hash `hash`, if published.
+    ///
+    /// Checks `HEAD(number) == hash`, so a hash never finds a number that was published as
+    /// another block.
+    pub async fn block_number_by_hash(&self, hash: B256) -> Result<Option<u64>, ReadError> {
+        let Some(snapshot) = self.snapshot().await? else {
+            return Ok(None);
+        };
+        let Some(at) = snapshot.find_block(hash).await? else {
+            return Ok(None);
+        };
+        Ok(snapshot.is_published(at).await?.then_some(at.number))
+    }
+
+    /// Location of transaction `hash` if its enclosing block is published.
+    pub async fn transaction_location(&self, hash: B256) -> Result<Option<TxLocation>, ReadError> {
+        match self.snapshot().await? {
+            Some(snapshot) => snapshot.find_transaction(hash).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Resolves transaction `hash` to its published block and its index there.
+    ///
+    /// Reads the whole block, as replaying the transaction needs.
+    pub async fn transaction_by_hash(
+        &self,
+        hash: B256,
+    ) -> Result<Option<(BlockRecord, usize)>, ReadError> {
+        match self.snapshot().await? {
+            Some(snapshot) => snapshot.block_of(hash).await,
+            None => Ok(None),
+        }
+    }
+}
+
 /// Checks that transaction `index` of block `height` has the hash that another row gives it.
 fn check_tx(wanted: B256, height: u64, index: u32, found: B256) -> Result<(), Malformed> {
     if found == wanted {
@@ -622,60 +817,4 @@ fn check_tx(wanted: B256, height: u64, index: u32, found: B256) -> Result<(), Ma
     Err(Malformed(format!(
         "tx {index} of block {height} is {found}, not {wanted}"
     )))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        execution::{ForkSchedule, StandardEvmRules},
-        prepared::PreparedBlock,
-        types::StateDiff,
-    };
-    use alloy_consensus::{
-        Header, Receipt as ConsensusReceipt, ReceiptEnvelope, SignableTransaction as _, TxEnvelope,
-        TxLegacy,
-    };
-    use alloy_eips::eip2718::Encodable2718 as _;
-    use alloy_primitives::{Address, Log, Signature};
-
-    #[test]
-    fn receipts_of_a_block_equal_the_stored_ones() {
-        // Each receipt has as many logs as its index modulo 3, which fills several rows.
-        let (mut txs, mut receipts) = (Vec::new(), Vec::new());
-        for index in 0..100u64 {
-            let tx = TxLegacy {
-                nonce: index,
-                gas_price: u128::from(index),
-                ..TxLegacy::default()
-            };
-            let tx = TxEnvelope::from(tx.into_signed(Signature::test_signature()));
-            txs.push(tx.encoded_2718().into());
-            let log = Log::new_unchecked(Address::ZERO, vec![B256::ZERO], vec![1; 200].into());
-            let receipt = ConsensusReceipt {
-                status: true.into(),
-                cumulative_gas_used: 1_000 * (index + 1) + index,
-                logs: vec![log; index as usize % 3],
-            };
-            receipts.push(ReceiptEnvelope::Legacy(receipt.with_bloom()));
-        }
-        let senders = vec![Address::repeat_byte(1); txs.len()];
-        let block = BlockRecord::new(Header::default(), txs, senders, receipts);
-
-        let rules = StandardEvmRules::new(1, ForkSchedule::osaka());
-        let prepared = PreparedBlock::ethereum(&block, &StateDiff::default(), &rules).unwrap();
-        let range = receipts_range(0);
-        let mut rows = prepared.rows().to_vec();
-        rows.retain(|(key, _)| (&range.start..=&range.end).contains(&key));
-        assert!(rows.len() > 2);
-
-        let stored = decode_receipts(0, block.hash, rows).unwrap();
-        assert_eq!(stored.len(), 100);
-        for (index, stored) in stored.into_iter().enumerate() {
-            let derived = MinedReceipt::of(&block, &rules, index).unwrap();
-            assert_eq!(derived.gas_used(), if index == 0 { 1_000 } else { 1_001 });
-            assert_eq!(derived, stored);
-        }
-        assert!(MinedReceipt::of(&block, &rules, 100).is_err());
-    }
 }

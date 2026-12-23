@@ -45,6 +45,7 @@ use commonware_codec::{
     ReadExt as _, Write,
 };
 use evm2::evm::AccountInfo;
+use exoware_sdk::{kv_codec::Utf8, selector::Selector, stream_filter::StreamFilter};
 
 pub(crate) type Key = exoware_sdk::Key;
 
@@ -123,6 +124,23 @@ pub(crate) fn meta_chain() -> Key {
 /// Publication marker of block `number`.
 pub(crate) fn head(number: u64) -> Key {
     row(&[&[HEAD, EXECUTED], &number.to_be_bytes()])
+}
+
+/// Selects the `HEAD` rows of a subscription.
+pub(crate) fn heads() -> StreamFilter {
+    StreamFilter {
+        selectors: vec![Selector {
+            prefix: Bytes::from_static(&[HEAD, EXECUTED]),
+            payload_regex: Utf8::from("(?s-u)^.{8}$"),
+        }],
+        value_filters: vec![],
+    }
+}
+
+/// Whether `key` belongs to a family that holds one block's own rows: `HEADER`, `TXS`, `ITEM`,
+/// `EXEC`, or `RECEIPTS`.
+pub(crate) const fn is_block_row(key: &[u8]) -> bool {
+    matches!(key.first(), Some(&(HEADER | TXS | ITEM | EXEC | RECEIPTS)))
 }
 
 pub(crate) fn header(number: u64) -> Key {
@@ -652,6 +670,7 @@ pub(crate) fn decode_storage(value: &[u8]) -> Result<U256, Malformed> {
 mod tests {
     use super::*;
     use alloy_primitives::bytes;
+    use exoware_sdk::selector::compile_payload_regex;
 
     const AT: Position = Position {
         number: 7,
@@ -828,6 +847,27 @@ mod tests {
         );
         assert!(decode_hash(&[7; 31], "block hash").is_err());
         assert!(decode_hash(&[7; 33], "block hash").is_err());
+    }
+
+    /// The server drops every row the selector does not match.
+    #[test]
+    fn subscriptions_select_head_rows_only() {
+        let filter = heads();
+        let [selector] = &filter.selectors[..] else {
+            panic!("one selector");
+        };
+        let regex = compile_payload_regex(&selector.payload_regex).unwrap();
+        let selects = |key: &[u8]| {
+            let payload = key.strip_prefix(selector.prefix.as_ref());
+            payload.is_some_and(|payload| regex.is_match(payload))
+        };
+        for number in [0, 10, 0x0a0a_0a0a_0a0a_0a0a, u64::MAX] {
+            assert!(selects(&head(number)), "{number}");
+        }
+        assert!(!selects(&header(1)));
+        assert!(!selects(&head(1)[..9]));
+        // Another kind of head.
+        assert!(!selects(&[1, 2, 0, 0, 0, 0, 0, 0, 0, 1]));
     }
 
     #[test]

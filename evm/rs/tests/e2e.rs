@@ -2795,9 +2795,10 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
     writer
         .stage_block_atomic(&prepare(&b5, &StateDiff::default()), &mut b45)
         .unwrap();
-    reader.advance_min_sequence(b45.commit(&client).await.unwrap());
+    let sequence = b45.commit(&client).await.unwrap();
+    reader.advance_min_sequence(sequence);
     // Out-of-order hint for block 5 must NOT skip block 4!
-    server.notify_block(Arc::new(b5));
+    server.notify_block(&prepare(&b5, &StateDiff::default()), sequence);
 
     let n1: Value = tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await

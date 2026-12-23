@@ -225,7 +225,7 @@ next, even though the version stays the same.
 
 ### Reader and `latest` consistency
 
-`Reader` enforces two invariants on every read path:
+`Reader` enforces three invariants on every read path:
 
 1. **Chain and format verification**: Every uncached Store read checks `META/chain`
    against the configured `ChainIdentity` and the supported format version. It
@@ -238,20 +238,38 @@ next, even though the version stays the same.
    slot reads return zero after a deletion, and recreating an address in a later
    block never resurrects prior storage slots, even without per-slot zero diffs.
 
+3. **One head per request**: A request learns the published head once, at its start.
+   No read after that returns anything of a block above it, whether by number, by hash,
+   or by range. Each read also names the Store sequence at which the head was seen, so a
+   replica that has not caught up refuses to answer instead of returning older state.
+
 Block reads fetch only the rows a method needs, in one request together with the
-block's `HEAD` row. For example, a receipt by hash takes two requests:
+block's `HEAD` row. For example, a receipt by hash takes two requests after the head
+is known:
 
 ```text
-request 1   TX        tx hash, any height          -> height n, index i
-request 2   HEAD      n                            -> n is published
+head        block 500, seen at sequence 105
+request 1   TX        tx hash, height <= 500       -> height n, index i
+request 2   HEAD      n                            -> the block's hash
             RECEIPTS  n, last row that starts <= i -> receipt i
+            both from a replica at sequence 105 or later
 ```
 
-State queries resolve `latest` **once per request** via `Reader::at_latest()` or
-`Reader::at(height)`, returning a `HistoricalDatabase` implementing
-`evm2::evm::r#async::AsyncDatabase`. Even if newer blocks commit mid-request,
-every account, storage, code, and `BLOCKHASH` read in that call remains pinned
-to the resolved block height.
+Without a server, each `Reader` call first asks the Store for the head, which is one
+more request. To read several things at one block, open a `HistoricalDatabase` with
+`Reader::at_latest()` or `Reader::at(height)`. It implements
+`evm2::evm::r#async::AsyncDatabase`. Even if newer blocks commit mid-request, every
+account, storage, code, and `BLOCKHASH` read through it stays at that height.
+
+A lagging replica's refusal asks the client to wait for a second. `Reader::connect`
+sets up a client that asks again every 20 ms, up to 10 times in all. A read holds its
+place among the allowed concurrent reads while it waits, so an overloaded Store never
+gets more reads at once because of this. It is asked more often, though: about 60 times
+a second for each allowed read if it fails at once. A write through that client is
+retried only if the Store asks for a wait of 20 ms or less, so write with a client of
+your own. `Reader::from_store` keeps the settings of the client you pass in. With the
+SDK's standard `RetryConfig`, such a read waits the whole second, so lower
+`initial_backoff` and `max_backoff` if your replicas can lag.
 
 Log queries use a multi-index planner that probes `LOG_ADDRESS`, `LOG_TOPIC`,
 and `LOG` ranges, chooses the narrowest index or intersects selective indexes,
@@ -311,8 +329,45 @@ Chains customize execution by implementing `ExecutionRules`:
 ### Server and pluggable extensions
 
 `RpcServer` serves Ethereum JSON-RPC over HTTP (single and batch requests) and
-WebSocket (requests + `newHeads`, `logs`, and `syncing` subscriptions fed by a
-Store head poller).
+WebSocket (requests + `newHeads`, `logs`, and `syncing` subscriptions).
+
+A server holds the published head and the rows of recent blocks in memory. One task
+keeps them current:
+
+```text
+1. read the newest HEAD                      block 500, at sequence 105
+2. load block 500 and hold it as the head
+3. subscribe to HEAD rows from 106
+4. HEAD 501 arrives in write 109             load all its rows in one request, check them,
+                                             hold it as the head, then tell WebSocket clients
+```
+
+So a client that hears of a block finds it, its logs, and its state on the same server.
+If the subscription ends or fails, the task starts again from step 1. A subscription
+cannot tell that it stalled, so the task also asks for the newest block every
+`head_poll_interval`, and loads it if the subscription has not. Blocks that the server
+missed are loaded behind the head, and WebSocket clients still hear of every block once
+and in order.
+
+Requests about recent blocks need no Store request: blocks, headers, transactions,
+receipts, their raw forms, logs by block hash, logs of a range that is all in memory,
+filter polls, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory` over blocks in
+memory, and `BLOCKHASH`. Anything not in memory is read from the Store, so memory never
+decides that a block or transaction does not exist. `recent_block_bytes` limits the
+memory. A block with more than 1,024 rows of transactions or of receipts is not kept.
+
+`RpcServer::bind` and `serve` start the task, and accept connections once it knows the
+head, or that no block is published yet. Until then connections wait, for as long as the
+Store does not answer. So a WebSocket client hears of every block that is published
+after it subscribed. If you mount `RpcServer::router` yourself, call
+`RpcServer::start_head_task`, and await `RpcServer::ready` before you serve. Without the
+task, each request looks up the head in the Store first. The task stops with the last
+clone of the server.
+
+`GET /health` returns the head and how many milliseconds ago it last moved or the Store
+last had no newer one, such as `{"confirmed_ms_ago":812,"head":501}`. The status is
+`503` if the Store cannot be asked, or the head has neither moved nor been confirmed for
+three poll intervals and at least ten seconds.
 
 By default, `RpcServer::new(reader, rules, config)` uses `ReadOnlyExtensions`:
 it requires only a Store connection, chain identity, and execution rules, and
@@ -396,6 +451,12 @@ All overridden and custom methods automatically run across HTTP single calls,
 HTTP batches, and WebSockets under the same namespace gate (`RpcConfig::namespaces`),
 rate limiter, request timeout, and response byte budget.
 
+A request has one head, also with a handler of your own. All that the handler reads
+through its context, and all that the built-in method reads after `Override::Continue`
+or `Override::Rewrite`, is at the same published block, whatever is published
+meanwhile. Only `ctx.reader()` is outside of this: each of its calls finds a head of its
+own, which may be newer. So is `eth_sendRawTransactionSync`, which waits for a later block.
+
 ### Integrating with a Commonware node
 
 Because `Writer` never commits on its own and every subsystem uses a disjoint
@@ -410,7 +471,7 @@ use exoware_evm::{
     RpcServer, StandardEvmRules, StateDiff, Writer, PUBLIC_NAMESPACES,
 };
 use exoware_sdk::{StoreClient, StoreKeyPrefix, StoreWriteBatch};
-use std::{net::SocketAddr, sync::Arc};
+use std::net::SocketAddr;
 
 async fn setup_embedded_node<X: RpcExtensions>(
     store_url: &str,
@@ -444,17 +505,19 @@ async fn commit_finalized_block<X: RpcExtensions>(
     reader: &Reader,
     rpc: &RpcServer<StandardEvmRules, X>,
     rules: &StandardEvmRules,
-    record: BlockRecord,
-    diff: StateDiff,
+    record: &BlockRecord,
+    diff: &StateDiff,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let block = PreparedBlock::ethereum(&record, &diff, rules)?;
+    let block = PreparedBlock::ethereum(record, diff, rules)?;
     let mut batch = StoreWriteBatch::new();
     // Stage EVM rows alongside Simplex / QMDB / application rows in `batch`:
     writer.stage_block_atomic(&block, &mut batch)?;
     let seq = batch.commit(client).await?;
+    // The server answers at the block from here on, without reading it back. It would also find
+    // the block through its subscription.
+    rpc.notify_block(&block, seq);
+    // The next call on `reader` sees the block too.
     reader.advance_min_sequence(seq);
-    // Optional zero-latency push for embedded WS subscribers (standalone replicas poll HEAD):
-    rpc.notify_block(Arc::new(record));
     Ok(())
 }
 ```
@@ -481,8 +544,8 @@ mainnet, Sepolia, and Hoodi that changes its blob parameters between hard forks,
 needs `--spec osaka`),
 `--namespaces`, `--trust-forwarded-for`, `--cors-origin`,
 `--rate-limit-per-sec`, `--max-log-blocks`, `--max-log-results`,
-`--max-trace-blocks`, `--gas-cap`, and `--head-poll-ms` (every flag also supports
-an `EVM_RPC_*` environment variable; run `evm-rpc --help` for the full list).
+`--max-trace-blocks`, `--gas-cap`, `--head-poll-ms`, and `--recent-block-bytes` (every
+flag also supports an `EVM_RPC_*` environment variable; run `evm-rpc --help` for the full list).
 On startup, `evm-rpc` verifies the Store's `META/chain` marker, including the format
 version, before binding.
 
@@ -650,7 +713,8 @@ All limits are configurable through `RpcConfig`:
 | `max_websockets` / `max_websockets_per_client` | `2,048` / `32` | Concurrent WebSocket connections |
 | `ws_buffer_bytes` | `1 MiB` | Queued notification/reply byte cap per WebSocket |
 | `max_simulations` | `(cores / 2).clamp(2, 32)` | Concurrent simulation worker threads (`max_simulation_queue` equals `max_simulations`) |
-| `head_poll_interval` | `250ms` | Store `HEAD` polling cadence for WebSocket subscriptions |
+| `head_poll_interval` | `2s` | How often to ask the Store for the newest block, next to the subscription. The longest `latest` can lag while the subscription is stalled |
+| `recent_block_bytes` | `64 MiB` | Memory for the rows of recent blocks (`0` = none) |
 
 ## Status
 

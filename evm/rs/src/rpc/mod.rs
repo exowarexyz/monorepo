@@ -19,13 +19,16 @@ mod server;
 mod subscriptions;
 
 use crate::{
-    blocks::BlockRef,
+    blocks::{BlockRef, Loaded},
     execution::{
         sim::{Runner, SimContext},
         simpool::{Cancel, SimPool},
         ExecutionRules,
     },
-    reader::Reader,
+    head::{self, Feed, Follower},
+    prepared::PreparedBlock,
+    reader::{Reader, Snapshot},
+    recent::Block,
     rpc::{
         builder::RegisteredMethod,
         error::{
@@ -39,7 +42,7 @@ use crate::{
         subscriptions::Notifications,
     },
     state::HistoricalDatabase,
-    types::{BlockRecord, HeaderRecord},
+    types::HeaderRecord,
 };
 use alloy_consensus::{transaction::Recovered, Header, TxEnvelope};
 use alloy_eips::{BlockId, BlockNumberOrTag};
@@ -63,7 +66,7 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{broadcast, Notify},
+    sync::{broadcast, OnceCell},
     task::AbortHandle,
 };
 
@@ -72,7 +75,8 @@ pub const NAMESPACES: [&str; 6] = ["eth", "net", "web3", "txpool", "debug", "tra
 /// Namespaces recommended for public read-only endpoints (excludes `debug`, `trace`, `txpool`).
 pub const PUBLIC_NAMESPACES: [&str; 3] = ["eth", "net", "web3"];
 
-const BLOCK_FEED_CAPACITY: usize = 256;
+/// Default for [`RpcConfig::recent_block_bytes`].
+const DEFAULT_RECENT_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const FALLBACK_ERROR_OVERHEAD: usize = 153;
 
 /// Pending and queued transactions returned by a plugged-in txpool provider.
@@ -255,9 +259,14 @@ pub struct RpcConfig {
     pub send_sync_max_timeout: Duration,
     /// Floor for `eth_maxPriorityFeePerGas`.
     pub min_priority_fee: u128,
-    /// How frequently the Store head poller checks for newly published blocks for WebSocket
-    /// `newHeads` / `logs` subscriptions.
+    /// How often the head task asks the Store for the newest block, next to its subscription.
+    ///
+    /// The subscription delivers new blocks at once, but cannot tell that it stalled. While it
+    /// does, `latest` can lag by this long. At least 50 ms.
     pub head_poll_interval: Duration,
+    /// Memory for the rows of recent blocks, in bytes. Requests about these blocks do not read
+    /// them from the Store. `0` keeps none.
+    pub recent_block_bytes: usize,
     /// Value returned by `web3_clientVersion`.
     pub client_version: String,
 }
@@ -302,7 +311,8 @@ impl Default for RpcConfig {
             send_sync_timeout: Duration::from_secs(5),
             send_sync_max_timeout: Duration::from_secs(20),
             min_priority_fee: 0,
-            head_poll_interval: Duration::from_millis(250),
+            head_poll_interval: Duration::from_secs(2),
+            recent_block_bytes: DEFAULT_RECENT_BLOCK_BYTES,
             client_version: format!("exoware-evm/v{}", env!("CARGO_PKG_VERSION")),
         }
     }
@@ -355,6 +365,9 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
 
     /// Creates a JSON-RPC server with custom [`RpcExtensions`].
     ///
+    /// The server holds the published head and recent blocks of its own, not shared with `reader`,
+    /// once its head task runs. See [`Self::start_head_task`].
+    ///
     /// # Panics
     ///
     /// Panics if `reader.chain().chain_id != rules.chain_id()`.
@@ -362,75 +375,57 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
         Self::builder(reader, rules, extensions, config).build()
     }
 
-    /// Underlying [`Reader`].
+    /// Underlying [`Reader`]. While the head task runs, it answers at the head the server holds.
     pub fn reader(&self) -> &Reader {
         &self.inner.reader
     }
 
-    /// Pushes a newly published block directly into the server's WebSocket subscription broadcast
-    /// feed (optional optimization for embedded deployments; standalone servers also poll the Store).
-    pub fn notify_block(&self, block: Arc<BlockRecord>) {
-        self.inner.publish_block(block);
+    /// Tells the server of a block that this process has just published, so that it need not wait
+    /// for the Store to report it, or read it back.
+    ///
+    /// `sequence` is the Store write that committed the block's `HEAD` row, or a later one. All of
+    /// the block's rows, and all blocks before it, must be committed by then. When this returns,
+    /// requests answer at the block, and WebSocket clients are being told. Safe to call for a block
+    /// that the server already has.
+    ///
+    /// Without the head task, WebSocket clients hear only of blocks notified in order without gaps.
+    pub fn notify_block(&self, block: &PreparedBlock, sequence: u64) {
+        let inner = &self.inner;
+        match Block::prepared(block) {
+            Ok(block) => {
+                let block = Loaded::Whole(Arc::new(block));
+                head::install(&inner.reader, &inner.feed, sequence, block);
+            }
+            // Only a wrong row encoding gets here. The block is still in the Store.
+            Err(err) => {
+                tracing::error!(%err, number = block.number(), "a prepared block is malformed");
+            }
+        }
     }
 
-    /// Starts the background Store head poller for WebSocket `newHeads`/`logs` subscriptions.
-    /// Idempotent; automatically called by [`Self::bind`].
-    pub fn start_head_poller(&self) {
-        let mut slot = self.inner.poller.lock();
-        if slot.is_some() {
+    /// Starts the task that holds the published head and recent blocks in memory, and feeds
+    /// WebSocket `newHeads` and `logs` subscriptions.
+    ///
+    /// Without it, every request looks up the head in the Store first. Does nothing if the task
+    /// already runs. [`Self::bind`] calls this. Call it yourself when you mount [`Self::router`],
+    /// and wait for [`Self::ready`] before you serve. The task stops when the last clone of the
+    /// server is dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
+    pub fn start_head_task(&self) {
+        let inner = &self.inner;
+        let mut task = inner.head_task.lock();
+        if task.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
-        let weak = Arc::downgrade(&self.inner);
-        let notify = Arc::clone(&self.inner.head_notify);
-        let interval = self
-            .inner
-            .config
-            .head_poll_interval
-            .max(Duration::from_millis(20));
-        let task = tokio::spawn(async move {
-            if let Some(inner) = weak.upgrade() {
-                if let Ok(Some(tip)) = inner.reader.cursor().await {
-                    let mut last = inner.last_broadcast.lock();
-                    if last.is_none() {
-                        *last = Some(tip);
-                    }
-                }
-            } else {
-                return;
-            }
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {}
-                    _ = notify.notified() => {}
-                }
-                let Some(inner) = weak.upgrade() else {
-                    break;
-                };
-                let Ok(Some(tip)) = inner.reader.cursor().await else {
-                    continue;
-                };
-                let start = match *inner.last_broadcast.lock() {
-                    Some(prev) if tip > prev => prev.saturating_add(1),
-                    None => 0,
-                    _ => continue,
-                };
-                for number in start..=tip {
-                    match inner.reader.block_by_number(number).await {
-                        Ok(Some(block)) => {
-                            inner.publish_block(Arc::new(block));
-                        }
-                        Ok(None) => break,
-                        Err(err) => {
-                            tracing::debug!(%err, number, "head poller read failed; will retry");
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        *slot = Some(task.abort_handle());
+        let follower = Follower::new(
+            inner.reader.clone(),
+            Arc::clone(&inner.feed),
+            inner.config.head_poll_interval,
+        );
+        *task = Some(tokio::spawn(follower.run()).abort_handle());
     }
 }
 
@@ -446,21 +441,18 @@ pub(crate) struct Inner<R: ExecutionRules, X: RpcExtensions> {
     pub(crate) websockets: Arc<PerClient>,
     pub(crate) ws_queued: Arc<AtomicUsize>,
     pub(crate) notifications: Notifications,
-    pub(crate) tip: Mutex<Option<(u64, u128)>>,
     pub(crate) health_cache: Mutex<Option<(Instant, Option<u64>)>>,
     pub(crate) custom_methods: HashMap<&'static str, RegisteredMethod<R, X>>,
     simulations: SimPool,
     simulating: Arc<ClientSemaphores>,
-    block_feed: broadcast::Sender<Arc<BlockRecord>>,
-    last_broadcast: Mutex<Option<u64>>,
-    head_notify: Arc<Notify>,
-    poller: Mutex<Option<AbortHandle>>,
+    pub(crate) feed: Arc<Feed>,
+    head_task: Mutex<Option<AbortHandle>>,
 }
 
 impl<R: ExecutionRules, X: RpcExtensions> Drop for Inner<R, X> {
     fn drop(&mut self) {
-        if let Some(handle) = self.poller.get_mut().take() {
-            handle.abort();
+        if let Some(task) = self.head_task.get_mut().take() {
+            task.abort();
         }
     }
 }
@@ -498,6 +490,8 @@ pub(crate) struct Request {
     id: Option<Arc<str>>,
     fallback: usize,
     reserved: Arc<AtomicUsize>,
+    /// See [`Inner::snapshot`]. Shared by the clones of one request, but not by those of a batch.
+    snapshot: Arc<OnceCell<Option<Snapshot>>>,
 }
 
 #[derive(Debug)]
@@ -512,6 +506,7 @@ impl Request {
             id: None,
             fallback: 0,
             reserved: Arc::new(AtomicUsize::new(0)),
+            snapshot: Arc::default(),
         }
     }
 
@@ -529,6 +524,7 @@ impl Request {
             id,
             fallback,
             reserved,
+            snapshot: Arc::default(),
             ..self.clone()
         };
         Ok((req, slot))
@@ -855,8 +851,9 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         if config.filter_timeout.is_zero() {
             config.filter_timeout = Duration::from_secs(1);
         }
-        let reader = reader.with_read_timeout(config.request_timeout);
-        let (block_feed, _) = broadcast::channel(BLOCK_FEED_CAPACITY);
+        let reader = reader
+            .with_read_timeout(config.request_timeout)
+            .with_memory(config.recent_block_bytes);
         Self {
             reader,
             rules: Arc::new(rules),
@@ -879,36 +876,13 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
             websockets: PerClient::new(config.max_websockets_per_client, config.max_websockets),
             ws_queued: Arc::new(AtomicUsize::new(0)),
             notifications: Notifications::default(),
-            tip: Mutex::new(None),
             health_cache: Mutex::new(None),
             custom_methods,
             simulations: SimPool::new(config.max_simulations, config.max_simulation_queue),
             simulating: ClientSemaphores::new(config.max_simulations_per_client),
-            block_feed,
-            last_broadcast: Mutex::new(None),
-            head_notify: Arc::new(Notify::new()),
-            poller: Mutex::new(None),
+            feed: Arc::default(),
+            head_task: Mutex::new(None),
             config,
-        }
-    }
-
-    pub(crate) fn subscribe_blocks(&self) -> broadcast::Receiver<Arc<BlockRecord>> {
-        self.block_feed.subscribe()
-    }
-
-    pub(crate) fn publish_block(&self, block: Arc<BlockRecord>) {
-        let mut last = self.last_broadcast.lock();
-        match *last {
-            Some(prev) if block.number() <= prev => {}
-            Some(prev) if block.number() > prev.saturating_add(1) => {
-                // Gap detected: let the ordered poller backfill missing heights in sequence.
-                drop(last);
-                self.head_notify.notify_one();
-            }
-            _ => {
-                *last = Some(block.number());
-                let _ = self.block_feed.send(block);
-            }
         }
     }
 
@@ -931,111 +905,55 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         )
     }
 
-    /// Resolves the Store's published head height once.
-    pub(crate) async fn published_head(&self) -> RpcResult<Option<u64>> {
-        Ok(self.reader.cursor().await?)
+    /// The snapshot that all reads of `request` go through. The first call fixes its head. `None` if
+    /// no block was published then.
+    pub(crate) async fn snapshot(&self, request: &Request) -> RpcResult<Option<Snapshot>> {
+        let snapshot = request.snapshot.get_or_try_init(|| self.reader.snapshot());
+        Ok(snapshot.await?.clone())
     }
 
-    /// Resolves a block tag against a previously fetched `head`.
-    pub(crate) const fn resolve_tag(
+    /// Finds the block `id` names at `snapshot`, without reading it. A number above the head finds
+    /// nothing. A hash may turn out not to be that of the published block.
+    pub(crate) async fn locate(
         &self,
-        tag: BlockNumberOrTag,
-        head: Option<u64>,
-    ) -> Option<u64> {
-        match tag {
-            BlockNumberOrTag::Number(number) => Some(number),
-            BlockNumberOrTag::Earliest => match head {
-                Some(_) => Some(0),
-                None => None,
-            },
-            BlockNumberOrTag::Latest
-            | BlockNumberOrTag::Safe
-            | BlockNumberOrTag::Finalized
-            | BlockNumberOrTag::Pending => head,
-        }
-    }
-
-    /// Header of the published head. `None` before the first block.
-    pub(crate) async fn head_header(&self) -> RpcResult<Option<HeaderRecord>> {
-        let Some(head) = self.published_head().await? else {
-            return Ok(None);
-        };
-        Ok(self.reader.header_by_number(head).await?)
-    }
-
-    /// Suggested tip already computed at `head`.
-    pub(crate) fn cached_tip(&self, head: u64) -> Option<u128> {
-        let cached = *self.tip.lock();
-        cached.filter(|(at, _)| *at == head).map(|(_, tip)| tip)
-    }
-
-    /// Finds the block `id` names, without reading it. A block found by hash may not be published.
-    pub(crate) async fn locate(&self, id: BlockId) -> RpcResult<Option<BlockRef>> {
+        snapshot: &Snapshot,
+        id: BlockId,
+    ) -> RpcResult<Option<BlockRef>> {
         match id {
-            BlockId::Hash(hash) => Ok(self.reader.find_block(hash.block_hash).await?),
+            BlockId::Hash(hash) => Ok(snapshot.find_block(hash.block_hash).await?),
             BlockId::Number(tag) => {
-                let head = self.published_head().await?;
-                let number = self.resolve_tag(tag, head);
-                Ok(number
-                    .filter(|number| Some(*number) <= head)
-                    .map(Into::into))
+                let number = height(snapshot, tag);
+                Ok((number <= snapshot.head().number).then(|| number.into()))
             }
         }
     }
 
-    pub(crate) async fn block_by_id(&self, id: BlockId) -> RpcResult<Option<Arc<BlockRecord>>> {
-        let Some(at) = self.locate(id).await? else {
-            return Ok(None);
-        };
-        Ok(self.reader.block(at).await?.map(Arc::new))
+    /// Opens the state after block `id` without reading the block.
+    pub(crate) async fn state_at(
+        &self,
+        request: &Request,
+        id: BlockId,
+    ) -> RpcResult<(u64, HistoricalDatabase)> {
+        let not_found = || unknown_block(id);
+        let snapshot = self.snapshot(request).await?.ok_or_else(not_found)?;
+        let at = self.locate(&snapshot, id).await?.ok_or_else(not_found)?;
+        if !snapshot.is_published(at).await? {
+            return Err(not_found());
+        }
+        Ok((at.number(), snapshot.at(at.number())?))
     }
 
-    /// Resolves `id` to its published height and pinned [`HistoricalDatabase`] using only
-    /// lightweight marker/index keys (`HEAD` / `BLOCK_HASH`), without downloading the full
-    /// block body.
-    pub(crate) async fn state_at(&self, id: BlockId) -> RpcResult<(u64, HistoricalDatabase)> {
-        let number = match id {
-            BlockId::Hash(hash) => self
-                .reader
-                .block_number_by_hash(hash.block_hash)
-                .await?
-                .ok_or_else(|| RpcError::server(format!("block {} not found", hash.block_hash)))?,
-            BlockId::Number(tag) => {
-                let head = self.published_head().await?;
-                let Some(number) = self.resolve_tag(tag, head) else {
-                    return Err(RpcError::server("block not found"));
-                };
-                if head.is_some_and(|h| number > h) {
-                    return Err(RpcError::server(format!("block {number} not found")));
-                }
-                if self.reader.block_hash(number).await?.is_none() {
-                    return Err(RpcError::server(format!("block {number} not found")));
-                }
-                number
-            }
-        };
-        let state = self.reader.at_verified(number);
-        Ok((number, state))
-    }
-
-    /// Resolves `id` ONCE and returns both its [`HeaderRecord`] and a [`HistoricalDatabase`]
-    /// pinned to that exact height.
-    pub(crate) async fn at(&self, id: BlockId) -> RpcResult<(HeaderRecord, HistoricalDatabase)> {
-        let header = match self.locate(id).await? {
-            Some(at) => self.reader.header(at).await?,
-            None => None,
-        };
-        let header = header.ok_or_else(|| {
-            RpcError::server(match id {
-                BlockId::Hash(hash) => format!("block {} not found", hash.block_hash),
-                BlockId::Number(BlockNumberOrTag::Number(number)) => {
-                    format!("block {number} not found")
-                }
-                BlockId::Number(_) => "block not found".to_owned(),
-            })
-        })?;
-        let state = self.reader.at_verified(header.number());
-        Ok((header, state))
+    /// Reads the header of block `id`, and opens the state after it.
+    pub(crate) async fn at(
+        &self,
+        request: &Request,
+        id: BlockId,
+    ) -> RpcResult<(HeaderRecord, HistoricalDatabase)> {
+        let not_found = || unknown_block(id);
+        let snapshot = self.snapshot(request).await?.ok_or_else(not_found)?;
+        let at = self.locate(&snapshot, id).await?.ok_or_else(not_found)?;
+        let header = snapshot.header(at).await?.ok_or_else(not_found)?;
+        Ok((header, snapshot.at(at.number())?))
     }
 
     pub(crate) async fn simulate<T, F>(
@@ -1071,4 +989,25 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         abandoned.disarm();
         result
     }
+}
+
+/// Number of the block that `tag` names at `snapshot`. A number names itself, and may be above the
+/// head.
+pub(crate) fn height(snapshot: &Snapshot, tag: BlockNumberOrTag) -> u64 {
+    match tag {
+        BlockNumberOrTag::Number(number) => number,
+        BlockNumberOrTag::Earliest => 0,
+        BlockNumberOrTag::Latest
+        | BlockNumberOrTag::Safe
+        | BlockNumberOrTag::Finalized
+        | BlockNumberOrTag::Pending => snapshot.head().number,
+    }
+}
+
+fn unknown_block(id: BlockId) -> RpcError {
+    RpcError::server(match id {
+        BlockId::Hash(hash) => format!("block {} not found", hash.block_hash),
+        BlockId::Number(BlockNumberOrTag::Number(number)) => format!("block {number} not found"),
+        BlockId::Number(_) => "block not found".to_owned(),
+    })
 }
