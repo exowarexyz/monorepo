@@ -15,6 +15,7 @@
 use crate::{
     execution::{simpool::PoolError, ExecutionError},
     reader::ReadError,
+    rpc::metrics::Limit,
 };
 use alloy_primitives::{Bytes, U256};
 use serde::Serialize;
@@ -86,6 +87,16 @@ fn abi_error_string_len(output: &[u8]) -> Option<usize> {
     (data_end <= output.len()).then_some(len)
 }
 
+/// What an error is due to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Cause {
+    /// What the client asked for, such as wrong parameters, an unknown block, or a call that reverts.
+    Request,
+    /// The server failed, or took too long.
+    Server,
+    Limit(Limit),
+}
+
 /// JSON-RPC error object.
 #[derive(Debug, thiserror::Error)]
 #[error("{code}: {message}")]
@@ -96,9 +107,11 @@ pub struct RpcError {
     pub message: String,
     /// Optional structured JSON error data.
     pub data: Option<Value>,
-    raw_data: Option<Bytes>,
+    /// Boxed to keep the error small, since every handler returns one by value.
+    raw_data: Option<Box<Bytes>>,
     /// Server-side diagnostic detail (logged, never serialized to the client).
     pub detail: Option<String>,
+    cause: Cause,
 }
 
 struct HexBytes<'a>(&'a [u8]);
@@ -146,14 +159,25 @@ impl RpcError {
             data: None,
             raw_data: None,
             detail: None,
+            cause: Cause::Request,
         }
     }
 
-    /// Attaches internal diagnostic detail for server logs.
+    pub(crate) const fn cause(&self) -> Cause {
+        self.cause
+    }
+
+    #[must_use]
+    pub(crate) const fn with_cause(mut self, cause: Cause) -> Self {
+        self.cause = cause;
+        self
+    }
+
+    /// Attaches internal diagnostic detail for server logs, which makes it a failure of the server.
     #[must_use]
     pub fn with_detail(mut self, detail: impl std::fmt::Display) -> Self {
         self.detail = Some(detail.to_string());
-        self
+        self.with_cause(Cause::Server)
     }
 
     /// Attaches structured JSON `data`.
@@ -183,6 +207,11 @@ impl RpcError {
         Self::new(LIMIT_EXCEEDED, message)
     }
 
+    /// The error of a request that `limit` refuses.
+    pub(crate) fn refused(limit: Limit, message: impl Into<String>) -> Self {
+        Self::limit(message).with_cause(Cause::Limit(limit))
+    }
+
     /// `-32601` method not found.
     pub fn method_not_found(method: &str) -> Self {
         Self::new(
@@ -205,25 +234,27 @@ impl RpcError {
             code: EXECUTION_REVERTED,
             message: revert_message(output),
             data: None,
-            raw_data: Some(output.clone()),
+            raw_data: Some(Box::new(output.clone())),
             detail: None,
+            cause: Cause::Request,
         }
     }
 
     /// `-32000` request timed out.
     pub fn timed_out() -> Self {
-        Self::server("request timed out")
+        Self::server("request timed out").with_cause(Cause::Server)
     }
 }
 
 impl From<ReadError> for RpcError {
     fn from(err: ReadError) -> Self {
+        let refused = |limit| Self::refused(limit, err.to_string());
         match err {
             ReadError::NotAvailable { .. } => Self::server(err.to_string()),
-            ReadError::TooManyResults { .. }
-            | ReadError::TooManyBytes { .. }
-            | ReadError::QueryTooBroad { .. }
-            | ReadError::InFlight { .. } => Self::limit(err.to_string()),
+            ReadError::TooManyResults { .. } => refused(Limit::LogResults),
+            ReadError::TooManyBytes { .. } => refused(Limit::ResponseBytes),
+            ReadError::QueryTooBroad { .. } => refused(Limit::LogCandidates),
+            ReadError::InFlight { .. } => refused(Limit::LogMemory),
             ReadError::Store(err)
                 if err.rpc_code() == Some(exoware_sdk::ErrorCode::DeadlineExceeded) =>
             {
@@ -242,7 +273,7 @@ impl From<ReadError> for RpcError {
 impl From<PoolError> for RpcError {
     fn from(err: PoolError) -> Self {
         match err {
-            PoolError::Busy => Self::limit(err.to_string()),
+            PoolError::Busy => Self::refused(Limit::Simulations, err.to_string()),
             PoolError::Closed => Self::server(err.to_string()),
         }
     }
@@ -272,6 +303,7 @@ pub type RpcResult<T> = Result<T, RpcError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::limits::Exhausted;
     use alloy_sol_types::{Revert, SolError as _};
 
     #[test]
@@ -310,5 +342,34 @@ mod tests {
             RpcError::from(ExecutionError::Reverted(Bytes::new())).code,
             EXECUTION_REVERTED
         );
+    }
+
+    /// Metrics count an error by its cause, which its code does not always tell.
+    #[test]
+    fn errors_know_their_cause() {
+        let refused = |err: RpcError| match err.cause() {
+            Cause::Limit(limit) => limit,
+            cause => panic!("{err} is due to {cause:?}"),
+        };
+        let busy = ReadError::InFlight { max: 1 };
+        assert!(matches!(refused(busy.into()), Limit::LogMemory));
+        let broad = ReadError::QueryTooBroad { max: 1 };
+        assert!(matches!(refused(broad.into()), Limit::LogCandidates));
+        for cause in [Exhausted::Client, Exhausted::Node] {
+            assert!(matches!(refused(cause.into()), Limit::InFlightBytes));
+        }
+
+        let late = RpcError::from(ExecutionError::TimedOut);
+        let unknown = RpcError::from(ReadError::NotAvailable {
+            block: 5,
+            published: None,
+        });
+        assert_eq!(late.code, unknown.code);
+        assert!(matches!(late.cause(), Cause::Server));
+        assert!(matches!(unknown.cause(), Cause::Request));
+        let reverted = RpcError::reverted(&Bytes::new());
+        assert!(matches!(reverted.cause(), Cause::Request));
+        let detailed = RpcError::server("unavailable").with_detail("why");
+        assert!(matches!(detailed.cause(), Cause::Server));
     }
 }

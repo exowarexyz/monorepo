@@ -10,6 +10,7 @@ use crate::{
         error::{RpcError, RpcResult},
         filters::fresh_id,
         limits::{Budget, Held},
+        metrics::Limit,
         params::{one, parse},
         Payload, Request, RpcExtensions, RpcServer,
     },
@@ -559,6 +560,13 @@ enum Feed {
     Syncing,
 }
 
+fn too_many_subscriptions() -> RpcError {
+    RpcError::refused(
+        Limit::Subscriptions,
+        "too many subscriptions on this connection",
+    )
+}
+
 pub(crate) async fn subscribe<R: ExecutionRules, X: RpcExtensions>(
     rpc: &RpcServer<R, X>,
     request: &Request,
@@ -574,7 +582,7 @@ pub(crate) async fn subscribe<R: ExecutionRules, X: RpcExtensions>(
             return Err(RpcError::server("connection closed"));
         }
         if existing.len() >= inner.config.max_subscriptions {
-            return Err(RpcError::limit("too many subscriptions on this connection"));
+            return Err(too_many_subscriptions());
         }
     }
     let feed = match parse::<(SubscriptionKind, Option<Params>)>(params, 2)? {
@@ -630,7 +638,7 @@ pub(crate) async fn subscribe<R: ExecutionRules, X: RpcExtensions>(
             drop(subs);
             *permit = guard.take_permit();
             request.discard_payload(reply.0.len());
-            return Err(RpcError::limit("too many subscriptions on this connection"));
+            return Err(too_many_subscriptions());
         }
         match outbox.try_respond(reply.0, guard) {
             Ok(()) => {

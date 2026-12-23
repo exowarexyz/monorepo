@@ -1,6 +1,9 @@
 //! Guarded TCP listener enforcing connection caps, idle timeouts, and write-stall deadlines.
 
-use crate::rpc::limits::{ClientKey, Held, PerClient};
+use crate::rpc::{
+    limits::{ClientKey, Held, PerClient},
+    metrics::{Limit, Metrics},
+};
 use axum::{
     extract::connect_info::Connected,
     serve::{IncomingStream, Listener},
@@ -37,15 +40,22 @@ impl Connected<IncomingStream<'_, Guarded>> for Peer {
 pub(crate) struct Guarded {
     listener: TcpListener,
     slots: Arc<PerClient>,
+    metrics: Arc<Metrics>,
     idle: Duration,
     stall: Duration,
 }
 
 impl Guarded {
-    pub(crate) const fn new(listener: TcpListener, slots: Arc<PerClient>, idle: Duration) -> Self {
+    pub(crate) const fn new(
+        listener: TcpListener,
+        slots: Arc<PerClient>,
+        metrics: Arc<Metrics>,
+        idle: Duration,
+    ) -> Self {
         Self {
             listener,
             slots,
+            metrics,
             idle,
             stall: WRITE_STALL,
         }
@@ -66,6 +76,7 @@ impl Listener for Guarded {
                 }
             };
             let Some(slot) = self.slots.acquire(ClientKey::of(peer.ip())) else {
+                self.metrics.refuse(Limit::Connections);
                 tracing::debug!(%peer, "connection refused: at the connection cap");
                 continue;
             };
