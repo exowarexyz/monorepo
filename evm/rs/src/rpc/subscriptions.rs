@@ -3,6 +3,7 @@
 
 use crate::{
     execution::ExecutionRules,
+    recent::Block,
     rpc::{
         convert,
         error::{RpcError, RpcResult},
@@ -11,7 +12,6 @@ use crate::{
         params::{one, parse},
         Payload, Request, RpcExtensions, RpcServer,
     },
-    types::BlockRecord,
 };
 use alloy_primitives::B256;
 use alloy_rpc_types_eth::{
@@ -489,7 +489,7 @@ struct LogNote {
 
 #[derive(Debug)]
 pub(crate) struct BlockNotes {
-    block: Arc<BlockRecord>,
+    block: Arc<Block>,
     header: OnceLock<Option<Arc<str>>>,
     logs: OnceLock<Vec<LogNote>>,
 }
@@ -501,14 +501,16 @@ fn encode(value: &impl Serialize) -> Option<Arc<str>> {
 impl BlockNotes {
     fn header(&self) -> Option<Arc<str>> {
         self.header
-            .get_or_init(|| encode(&convert::header(self.block.as_ref().into())))
+            .get_or_init(|| encode(&convert::header(self.block.header().clone())))
             .clone()
     }
 
     fn logs(&self, filter: &Filter) -> Vec<Arc<str>> {
         let logs = self.logs.get_or_init(|| {
-            convert::block_logs(&self.block)
-                .into_iter()
+            // The rows were decoded once before the block was sent, so this cannot fail.
+            let receipts = self.block.receipts().unwrap_or_default().into_iter();
+            receipts
+                .flat_map(convert::receipt_logs)
                 .map(|log| LogNote {
                     log,
                     json: OnceLock::new(),
@@ -528,9 +530,9 @@ pub(crate) struct Notifications {
 }
 
 impl Notifications {
-    fn of(&self, block: &Arc<BlockRecord>) -> Arc<BlockNotes> {
+    fn of(&self, block: &Arc<Block>) -> Arc<BlockNotes> {
         let mut blocks = self.blocks.lock();
-        if let Some((_, notes)) = blocks.iter().rev().find(|(hash, _)| *hash == block.hash) {
+        if let Some((_, notes)) = blocks.iter().rev().find(|(hash, _)| *hash == block.hash()) {
             return Arc::clone(notes);
         }
         let notes = Arc::new(BlockNotes {
@@ -538,7 +540,7 @@ impl Notifications {
             header: OnceLock::new(),
             logs: OnceLock::new(),
         });
-        blocks.push_back((block.hash, Arc::clone(&notes)));
+        blocks.push_back((block.hash(), Arc::clone(&notes)));
         if blocks.len() > NOTIFIED_BLOCKS {
             blocks.pop_front();
         }
@@ -547,8 +549,8 @@ impl Notifications {
 }
 
 enum Feed {
-    Heads(broadcast::Receiver<Arc<BlockRecord>>),
-    Logs(broadcast::Receiver<Arc<BlockRecord>>, Box<Filter>),
+    Heads(broadcast::Receiver<Arc<Block>>),
+    Logs(broadcast::Receiver<Arc<Block>>, Box<Filter>),
     Pending {
         hashes: broadcast::Receiver<B256>,
         full: bool,
@@ -575,7 +577,7 @@ pub(crate) async fn subscribe<R: ExecutionRules, X: RpcExtensions>(
         }
     }
     let feed = match parse::<(SubscriptionKind, Option<Params>)>(params, 2)? {
-        (SubscriptionKind::NewHeads, _) => Feed::Heads(inner.subscribe_blocks()),
+        (SubscriptionKind::NewHeads, _) => Feed::Heads(inner.feed.subscribe()),
         (SubscriptionKind::Logs, extra) => {
             let filter = match extra {
                 Some(Params::Logs(filter)) => filter,
@@ -585,7 +587,7 @@ pub(crate) async fn subscribe<R: ExecutionRules, X: RpcExtensions>(
                 }
             };
             inner.check_filter(&filter)?;
-            Feed::Logs(inner.subscribe_blocks(), filter)
+            Feed::Logs(inner.feed.subscribe(), filter)
         }
         (SubscriptionKind::NewPendingTransactions, extra) => {
             let Some(hashes) = inner.extensions.subscribe_pending() else {
@@ -702,10 +704,9 @@ async fn run<R: ExecutionRules, X: RpcExtensions>(
             .await;
         }
         Feed::Logs(blocks, filter) => {
-            let logs = |block: Arc<BlockRecord>| {
-                if block.header.logs_bloom.is_zero()
-                    || filter.matches_bloom(block.header.logs_bloom)
-                {
+            let logs = |block: Arc<Block>| {
+                let bloom = block.header().header.logs_bloom;
+                if bloom.is_zero() || filter.matches_bloom(bloom) {
                     inner.notifications.of(&block).logs(&filter)
                 } else {
                     Vec::new()
