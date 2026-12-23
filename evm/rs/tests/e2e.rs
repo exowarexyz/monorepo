@@ -1,6 +1,8 @@
 //! End-to-end integration tests for `exoware-evm` against the in-process Exoware simulator.
 
 use alloy_consensus::{
+    constants::EMPTY_WITHDRAWALS,
+    proofs::calculate_withdrawals_root,
     transaction::{Recovered, SignerRecoverable as _},
     Eip658Value, Header, Receipt, ReceiptEnvelope, SignableTransaction as _, TxEip1559,
     TxEnvelope as SignedEnvelope,
@@ -31,16 +33,16 @@ use evm2_inspectors::tracing::{
 };
 use exoware_evm::{
     AccountDiff, BlockRecord, ChainIdentity, CodeDiff, ExecutionError, ExecutionRules, Executor,
-    ExtensionError, ForkSchedule, GenesisAccount, PoolContent, ReadError, Reader, RpcConfig,
-    RpcExtensions, RpcServer, StandardEvmRules, StateDiff, StorageDiff, StoreConfig, Writer,
-    NAMESPACES,
+    ExtensionError, ForkSchedule, GenesisAccount, PoolContent, PreparedBlock, ReadError, Reader,
+    RpcConfig, RpcExtensions, RpcServer, StandardEvmRules, StateDiff, StorageDiff, StoreConfig,
+    WriteError, Writer, NAMESPACES,
 };
-use exoware_sdk::{Key, StoreClient, StoreKeyPrefix, StoreWriteBatch};
+use exoware_sdk::{Key, RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch};
 use futures::{future::BoxFuture, SinkExt as _, StreamExt as _};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     sync::Arc,
     time::Duration,
 };
@@ -203,7 +205,8 @@ fn sign_tx(
 }
 
 /// Executes a list of transactions directly against an in-memory `evm2` database using `rules`,
-/// returning the resulting [`BlockRecord`] and direct Geth + Parity traces for parity checks.
+/// returning the resulting [`BlockRecord`], its [`StateDiff`], and direct Geth + Parity traces for
+/// parity checks.
 #[allow(clippy::too_many_arguments)]
 fn execute_block_directly<R: ExecutionRules>(
     rules: &R,
@@ -216,6 +219,7 @@ fn execute_block_directly<R: ExecutionRules>(
     txs: &[(Bytes, B256, Recovered<TxEnvelope>)],
 ) -> (
     BlockRecord,
+    StateDiff,
     Vec<alloy_rpc_types_trace::geth::GethTrace>,
     Vec<alloy_rpc_types_trace::parity::LocalizedTransactionTrace>,
 ) {
@@ -375,23 +379,18 @@ fn execute_block_directly<R: ExecutionRules>(
         transactions: raw_txs,
         senders,
         receipts,
-        diff: StateDiff {
-            accounts: accounts_diff,
-            storage: storage_diff,
-            code: code_diff,
-            cleared_storage: Vec::new(),
-        },
         withdrawals: Vec::new(),
     };
-    (block, direct_geth_traces, parity_localized)
+    let diff = StateDiff {
+        accounts: accounts_diff,
+        storage: storage_diff,
+        code: code_diff,
+        cleared_storage: Vec::new(),
+    };
+    (block, diff, direct_geth_traces, parity_localized)
 }
 
-fn synthetic_block(
-    number: u64,
-    parent_hash: B256,
-    logs: Vec<PrimitiveLog>,
-    diff: StateDiff,
-) -> BlockRecord {
+fn synthetic_block(number: u64, parent_hash: B256, logs: Vec<PrimitiveLog>) -> BlockRecord {
     let mut bloom = Bloom::default();
     for log in &logs {
         bloom.accrue_log(log);
@@ -428,8 +427,11 @@ fn synthetic_block(
         vec![raw],
         vec![Address::repeat_byte(0xa1)],
         vec![ReceiptEnvelope::Eip1559(receipt)],
-        diff,
     )
+}
+
+fn prepare(block: &BlockRecord, diff: &StateDiff) -> PreparedBlock {
+    PreparedBlock::ethereum(block, diff).unwrap()
 }
 
 async fn rpc_post(client: &reqwest::Client, url: &str, body: Value) -> Value {
@@ -483,7 +485,10 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     );
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(evm_space.clone(), chain);
+    let mut initial = StoreWriteBatch::new();
+    let writer = Writer::create(evm_space.clone(), chain, &mut initial)
+        .await
+        .unwrap();
     let reader = Reader::connect(
         &StoreConfig {
             url: url.clone(),
@@ -495,40 +500,33 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     .unwrap();
 
     // Commit genesis + block 0 + block 1 alongside an application metadata row in one atomic batch.
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
     let log1 = PrimitiveLog::new_unchecked(emitter, vec![topic0, topic1], bytes!("deadbeef"));
-    let b1 = synthetic_block(
-        1,
-        b0.hash,
-        vec![log1],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: alice,
-                exists: true,
-                balance: U256::from(9_000u64),
-                nonce: 1,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![StorageDiff {
-                address: ephemeral,
-                slot: U256::from(7),
-                value: U256::from(123),
-            }],
-            code: vec![],
-            cleared_storage: vec![],
-        },
-    );
+    let b1_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: alice,
+            exists: true,
+            balance: U256::from(9_000u64),
+            nonce: 1,
+            code_hash: KECCAK256_EMPTY,
+        }],
+        storage: vec![StorageDiff {
+            address: ephemeral,
+            slot: U256::from(7),
+            value: U256::from(123),
+        }],
+        code: vec![],
+        cleared_storage: vec![],
+    };
+    let b1 = synthetic_block(1, b0.hash, vec![log1]);
 
-    let mut initial = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut initial).unwrap();
-    writer.stage_block_atomic(&b0, &mut initial).unwrap();
-    writer.stage_block_atomic(&b1, &mut initial).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut initial)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut initial)
+        .unwrap();
     initial
         .push(
             &app_space,
@@ -566,41 +564,39 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     // Block 2: emits 2 logs, clears slot 7 to zero, deletes `ephemeral`, updates `alice`.
     let log2a = PrimitiveLog::new_unchecked(emitter, vec![topic0, topic1], bytes!("01"));
     let log2b = PrimitiveLog::new_unchecked(emitter, vec![topic0], bytes!("02"));
-    let b2 = synthetic_block(
-        2,
-        b1.hash,
-        vec![log2a, log2b],
-        StateDiff {
-            accounts: vec![
-                AccountDiff {
-                    address: alice,
-                    exists: true,
-                    balance: U256::from(8_000u64),
-                    nonce: 2,
-                    code_hash: KECCAK256_EMPTY,
-                },
-                AccountDiff {
-                    address: ephemeral,
-                    exists: false,
-                    balance: U256::ZERO,
-                    nonce: 0,
-                    code_hash: B256::ZERO,
-                },
-            ],
-            storage: vec![StorageDiff {
+    let b2_diff = StateDiff {
+        accounts: vec![
+            AccountDiff {
+                address: alice,
+                exists: true,
+                balance: U256::from(8_000u64),
+                nonce: 2,
+                code_hash: KECCAK256_EMPTY,
+            },
+            AccountDiff {
                 address: ephemeral,
-                slot: U256::from(7),
-                value: U256::ZERO,
-            }],
-            code: vec![],
-            cleared_storage: vec![],
-        },
-    );
+                exists: false,
+                balance: U256::ZERO,
+                nonce: 0,
+                code_hash: B256::ZERO,
+            },
+        ],
+        storage: vec![StorageDiff {
+            address: ephemeral,
+            slot: U256::from(7),
+            value: U256::ZERO,
+        }],
+        code: vec![],
+        cleared_storage: vec![],
+    };
+    let b2 = synthetic_block(2, b1.hash, vec![log2a, log2b]);
     let tx2_hash = keccak256(&b2.transactions[0]);
 
     // Split write step 1: stage block 2 data + co-staged app row and commit WITHOUT publication.
     let mut data_batch = StoreWriteBatch::new();
-    writer.stage_block(&b2, &mut data_batch).unwrap();
+    writer
+        .stage_block(&prepare(&b2, &b2_diff), &mut data_batch)
+        .unwrap();
     data_batch
         .push(
             &app_space,
@@ -659,19 +655,21 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     assert_eq!(reader.cursor().await.unwrap(), Some(1));
     assert_eq!(reader.block_by_number(2).await.unwrap(), None);
 
-    let restarted_writer = Writer::new(evm_space, chain);
+    let restarted_writer = Writer::open(evm_space, chain).await.unwrap();
     let mut retry_data = StoreWriteBatch::new();
-    restarted_writer.stage_block(&b2, &mut retry_data).unwrap();
+    restarted_writer
+        .stage_block(&prepare(&b2, &b2_diff), &mut retry_data)
+        .unwrap();
     let seq = retry_data.commit(&client).await.unwrap();
     reader.advance_min_sequence(seq);
 
-    // Still unpublished until canonical marker lands.
+    // Still unpublished until the head marker lands.
     assert_eq!(reader.cursor().await.unwrap(), Some(1));
 
     // Commit publication marker + app height update together.
     let mut pub_batch = StoreWriteBatch::new();
     restarted_writer
-        .stage_canonical(b2.number(), b2.hash, &mut pub_batch)
+        .stage_head(b2.number(), b2.hash, &mut pub_batch)
         .unwrap();
     pub_batch
         .push(
@@ -768,41 +766,37 @@ async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
         },
     );
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
-    let b1 = synthetic_block(
-        1,
-        b0.hash,
-        vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: addr,
-                exists: true,
-                balance: U256::from(111),
-                nonce: 1,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![StorageDiff {
-                address: addr,
-                slot: U256::from(0),
-                value: U256::from(111),
-            }],
-            code: vec![],
-            cleared_storage: vec![],
-        },
-    );
-    let mut batch = StoreWriteBatch::new();
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
+    let b1_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: addr,
+            exists: true,
+            balance: U256::from(111),
+            nonce: 1,
+            code_hash: KECCAK256_EMPTY,
+        }],
+        storage: vec![StorageDiff {
+            address: addr,
+            slot: U256::from(0),
+            value: U256::from(111),
+        }],
+        code: vec![],
+        cleared_storage: vec![],
+    };
+    let b1 = synthetic_block(1, b0.hash, vec![]);
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     // Resolve `latest` ONCE -> pinned at block 1.
@@ -814,29 +808,27 @@ async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
     );
 
     // Block 2 becomes visible while the call is still running!
-    let b2 = synthetic_block(
-        2,
-        b1.hash,
-        vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: addr,
-                exists: true,
-                balance: U256::from(222),
-                nonce: 2,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![StorageDiff {
-                address: addr,
-                slot: U256::from(0),
-                value: U256::from(222),
-            }],
-            code: vec![],
-            cleared_storage: vec![],
-        },
-    );
+    let b2_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: addr,
+            exists: true,
+            balance: U256::from(222),
+            nonce: 2,
+            code_hash: KECCAK256_EMPTY,
+        }],
+        storage: vec![StorageDiff {
+            address: addr,
+            slot: U256::from(0),
+            value: U256::from(222),
+        }],
+        code: vec![],
+        cleared_storage: vec![],
+    };
+    let b2 = synthetic_block(2, b1.hash, vec![]);
     let mut batch2 = StoreWriteBatch::new();
-    writer.stage_block_atomic(&b2, &mut batch2).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b2, &b2_diff), &mut batch2)
+        .unwrap();
     reader.advance_min_sequence(batch2.commit(&client).await.unwrap());
 
     // The pinned handle STILL sees block 1's state, not block 2's.
@@ -896,7 +888,8 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
     let rules = StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka());
-    let writer = Writer::new(space, chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space, chain, &mut batch).await.unwrap();
     let reader = Reader::connect(
         &StoreConfig {
             url: sim_url.clone(),
@@ -943,7 +936,6 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
 
     // Block 1: 3 signed transactions modifying slot 0: +10, +25, +7 => final 42.
@@ -979,7 +971,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
             3_000_000,
         ),
     ];
-    let (b1, direct_geth_b1, direct_parity_b1) = execute_block_directly(
+    let (b1, b1_diff, direct_geth_b1, direct_parity_b1) = execute_block_directly(
         &rules,
         &mut mem_db,
         1,
@@ -990,10 +982,13 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         &txs_b1,
     );
 
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     let config = RpcConfig {
@@ -1268,7 +1263,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         2_000_000_000,
         1_000_000,
     )];
-    let (b2, _, _) = execute_block_directly(
+    let (b2, b2_diff, _, _) = execute_block_directly(
         &rules,
         &mut mem_db,
         2,
@@ -1279,7 +1274,9 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         &txs_b2,
     );
     let mut batch2 = StoreWriteBatch::new();
-    writer.stage_block_atomic(&b2, &mut batch2).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b2, &b2_diff), &mut batch2)
+        .unwrap();
     reader.advance_min_sequence(batch2.commit(&client).await.unwrap());
 
     let mut saw_head = false;
@@ -1382,18 +1379,16 @@ async fn pluggable_extensions_route_submit_pending_txpool_and_proof() {
     let client = StoreClient::new(&url);
     let space = client.prefixed(StoreKeyPrefix::identity());
     let chain = ChainIdentity::new(CHAIN_ID, B256::repeat_byte(1));
-    let writer = Writer::new(space.clone(), chain);
-    let reader = Reader::from_store(space, chain);
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
     let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
+    let reader = Reader::from_store(space, chain);
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
     writer.stage_genesis(&BTreeMap::new(), &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     let submitted = Arc::new(Mutex::new(Vec::new()));
@@ -1629,7 +1624,10 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
     let rules = FeeCollectorRules {
         inner: StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka()),
     };
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
     let mut mem_db = InMemoryDB::default();
@@ -1654,7 +1652,6 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     let tx = sign_tx(
         &signer,
@@ -1667,7 +1664,7 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
         1_000_000,
     );
     let tx_hash = tx.1;
-    let (b1, _, _) = execute_block_directly(
+    let (b1, b1_diff, _, _) = execute_block_directly(
         &rules,
         &mut mem_db,
         1,
@@ -1678,10 +1675,13 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
         &[tx],
     );
 
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     let cfg = RpcConfig {
@@ -1729,30 +1729,32 @@ async fn chain_mismatch_and_prefix_isolation() {
 
     let chain_a = ChainIdentity::new(1, B256::repeat_byte(0xaa));
     let chain_b = ChainIdentity::new(2, B256::repeat_byte(0xbb));
-    let writer_a = Writer::new(space_a.clone(), chain_a);
-    let writer_b = Writer::new(space_b.clone(), chain_b);
-
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
     let mut batch = StoreWriteBatch::new();
+    let writer_a = Writer::create(space_a.clone(), chain_a, &mut batch)
+        .await
+        .unwrap();
+    let writer_b = Writer::create(space_b.clone(), chain_b, &mut batch)
+        .await
+        .unwrap();
+
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
     writer_a
         .stage_genesis(&BTreeMap::new(), &mut batch)
         .unwrap();
-    writer_a.stage_block_atomic(&b0, &mut batch).unwrap();
+    writer_a
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
     writer_b
         .stage_genesis(&BTreeMap::new(), &mut batch)
         .unwrap();
-    writer_b.stage_block_atomic(&b0, &mut batch).unwrap();
+    writer_b
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
     let seq = batch.commit(&client).await.unwrap();
 
     let reader_a = Reader::from_store(space_a.clone(), chain_a);
     let reader_b = Reader::from_store(space_b, chain_b);
-    let wrong_reader = Reader::from_store(space_a, chain_b);
+    let wrong_reader = Reader::from_store(space_a.clone(), chain_b);
     reader_a.advance_min_sequence(seq);
     reader_b.advance_min_sequence(seq);
     wrong_reader.advance_min_sequence(seq);
@@ -1767,6 +1769,253 @@ async fn chain_mismatch_and_prefix_isolation() {
             ..
         })
     ));
+
+    // A writer for another chain cannot be built, whether it resumes or starts.
+    let mut batch = StoreWriteBatch::new();
+    for result in [
+        Writer::open(space_a.clone(), chain_b).await,
+        Writer::create(space_a.clone(), chain_b, &mut batch).await,
+    ] {
+        assert!(matches!(
+            result,
+            Err(WriteError::Read(ReadError::ChainMismatch {
+                chain: 2,
+                found_chain: 1,
+                ..
+            }))
+        ));
+    }
+
+    // Starting a chain that was already started resumes it.
+    assert!(Writer::create(space_a.clone(), chain_a, &mut batch)
+        .await
+        .is_ok());
+    assert!(batch.is_empty());
+    assert!(Writer::open(space_a, chain_a).await.is_ok());
+
+    // Nothing to resume.
+    let empty = client.prefixed(StoreKeyPrefix::new(b"chain-c/".to_vec()).unwrap());
+    assert!(matches!(
+        Writer::open(empty, chain_a).await,
+        Err(WriteError::Uninitialized)
+    ));
+
+    // The longest row key does not fit under this prefix, so no writer exists that could stage
+    // part of a block.
+    let long = client.prefixed(StoreKeyPrefix::new(vec![b'x'; 194]).unwrap());
+    assert!(matches!(
+        Writer::create(long, chain_a, &mut batch).await,
+        Err(WriteError::Store(_))
+    ));
+    assert!(batch.is_empty());
+
+    // A marker that cannot be read is a read failure. Nothing listens on the closed port.
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dead = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let dead = StoreClient::with_retry_config(&dead, RetryConfig::disabled())
+        .prefixed(StoreKeyPrefix::identity());
+    for result in [
+        Writer::open(dead.clone(), chain_a).await,
+        Writer::create(dead, chain_a, &mut batch).await,
+    ] {
+        assert!(
+            matches!(result, Err(WriteError::Read(ReadError::Store(_)))),
+            "{result:?}"
+        );
+    }
+    assert!(batch.is_empty());
+}
+
+/// Rows of another format version are refused before anything else in them is interpreted.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_format_versions_fail_closed() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let client = StoreClient::new(&url);
+    let space = client.prefixed(StoreKeyPrefix::identity());
+    let chain = ChainIdentity::new(1, B256::repeat_byte(0xaa));
+
+    // Start a valid chain, then replace its marker with one of version 1.
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    batch.commit(&client).await.unwrap();
+    let mut marker = StoreWriteBatch::new();
+    marker
+        .push(
+            &space,
+            &Key::from_static(b"\x00chain"),
+            b"\x01future".as_slice(),
+        )
+        .unwrap();
+    let seq = marker.commit(&client).await.unwrap();
+
+    let reader = Reader::from_store(space.clone(), chain);
+    reader.advance_min_sequence(seq);
+    let address = Address::repeat_byte(1);
+    for result in [
+        reader.check_chain().await.map(|_| ()),
+        reader.chain_marker().await.map(|_| ()),
+        reader.cursor().await.map(|_| ()),
+        reader.block_hash(0).await.map(|_| ()),
+        reader.block_by_number(0).await.map(|_| ()),
+        reader.block_by_hash(b0.hash).await.map(|_| ()),
+        reader.transaction_location(b0.hash).await.map(|_| ()),
+        reader.balance_at(address, 0).await.map(|_| ()),
+        reader.storage_at(address, U256::ZERO, 0).await.map(|_| ()),
+        reader.get_logs(&Filter::new(), 0, 0).await.map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(ReadError::VersionMismatch {
+                    found: 1,
+                    supported: 0
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    let mut batch = StoreWriteBatch::new();
+    for result in [
+        Writer::open(space.clone(), chain).await,
+        Writer::create(space, chain, &mut batch).await,
+    ] {
+        assert!(matches!(
+            result,
+            Err(WriteError::Read(ReadError::VersionMismatch {
+                found: 1,
+                supported: 0
+            }))
+        ));
+    }
+    assert!(batch.is_empty());
+}
+
+/// Slots of an account stay hidden after it is deleted, recreated in a later block, and cleared
+/// and recreated within one block, on both slot read paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn slot_reads_across_deletion_and_recreation() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let client = StoreClient::new(&url);
+    let space = client.prefixed(StoreKeyPrefix::identity());
+    let address = Address::repeat_byte(0x33);
+    let account = |exists| AccountDiff {
+        address,
+        exists,
+        balance: U256::ZERO,
+        nonce: 1,
+        code_hash: B256::ZERO,
+    };
+    let slot = |slot: u64, value: u64| StorageDiff {
+        address,
+        slot: U256::from(slot),
+        value: U256::from(value),
+    };
+
+    let alloc = BTreeMap::from([(
+        address,
+        GenesisAccount {
+            storage: BTreeMap::from([(U256::from(1), U256::from(11))]),
+            ..GenesisAccount::default()
+        },
+    )]);
+    // Each block's changes, and slots 1 to 3 after it.
+    let blocks = [
+        (StateDiff::default(), [11, 0, 0]),
+        // Deleted, without a row for the slot.
+        (
+            StateDiff {
+                accounts: vec![account(false)],
+                ..StateDiff::default()
+            },
+            [0, 0, 0],
+        ),
+        (StateDiff::default(), [0, 0, 0]),
+        // Recreated in a later block.
+        (
+            StateDiff {
+                accounts: vec![account(true)],
+                storage: vec![slot(2, 22)],
+                ..StateDiff::default()
+            },
+            [0, 22, 0],
+        ),
+        // Cleared and recreated in one block.
+        (
+            StateDiff {
+                accounts: vec![account(true)],
+                storage: vec![slot(3, 33)],
+                cleared_storage: vec![address],
+                ..StateDiff::default()
+            },
+            [0, 0, 33],
+        ),
+        // Written without a change to the account itself.
+        (
+            StateDiff {
+                storage: vec![slot(1, 15)],
+                ..StateDiff::default()
+            },
+            [15, 0, 33],
+        ),
+        // Cleared, recreated, written, and deleted again in one block.
+        (
+            StateDiff {
+                accounts: vec![account(false)],
+                storage: vec![slot(2, 99)],
+                cleared_storage: vec![address],
+                ..StateDiff::default()
+            },
+            [0, 0, 0],
+        ),
+    ];
+
+    let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
+    writer.stage_genesis(&alloc, &mut batch).unwrap();
+    let mut parent_hash = B256::ZERO;
+    for (number, (diff, _)) in (0u64..).zip(&blocks) {
+        let header = Header {
+            number,
+            parent_hash,
+            ..Header::default()
+        };
+        let block = BlockRecord::new(header, vec![], vec![], vec![]);
+        parent_hash = block.hash;
+        writer
+            .stage_block_atomic(&prepare(&block, diff), &mut batch)
+            .unwrap();
+    }
+    let reader = Reader::from_store(space, chain);
+    reader.advance_min_sequence(batch.commit(&client).await.unwrap());
+
+    let slots = [1, 2, 3].map(U256::from);
+    for (number, (_, expected)) in (0u64..).zip(blocks) {
+        let state = reader.at(number).await.unwrap();
+        let expected = expected.map(U256::from);
+        assert_eq!(
+            state.storage_many(address, &slots).await.unwrap(),
+            expected,
+            "block {number}"
+        );
+        for (slot, expected) in slots.into_iter().zip(expected) {
+            assert_eq!(
+                state.storage(address, slot).await.unwrap(),
+                expected,
+                "block {number} slot {slot}"
+            );
+        }
+    }
 }
 
 /// 7. RPC validation, zero blooms, call balance semantics, and replay divergence detection:
@@ -1776,7 +2025,7 @@ async fn chain_mismatch_and_prefix_isolation() {
 ///    - `eth_call` with `value` > sender balance fails (no `BALANCE_TOP_UP` fabrication).
 ///    - Zero blooms do not hide logs on `eth_getLogs {blockHash}`.
 ///    - Replay verifies gas and status against stored receipts and fails on divergence.
-///    - Writer rejects mismatched `CodeDiff.hash` and invalid transaction bytes.
+///    - `PreparedBlock` rejects mismatched `CodeDiff.hash` and invalid transaction bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -1812,10 +2061,20 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
     let rules = StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka());
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
-    // Writer rejects mismatched CodeDiff.hash and unparseable tx bytes.
+    // PreparedBlock rejects mismatched CodeDiff.hash and unparseable tx bytes.
+    let bad_code_block_diff = StateDiff {
+        code: vec![CodeDiff {
+            hash: B256::repeat_byte(0x11),
+            code: Bytes::from_static(&[0x60, 0x00]),
+        }],
+        ..StateDiff::default()
+    };
     let bad_code_block = BlockRecord::new(
         Header {
             number: 1,
@@ -1824,16 +2083,8 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         vec![],
         vec![],
         vec![],
-        StateDiff {
-            code: vec![CodeDiff {
-                hash: B256::repeat_byte(0x11),
-                code: Bytes::from_static(&[0x60, 0x00]),
-            }],
-            ..StateDiff::default()
-        },
     );
-    let mut bad_batch = StoreWriteBatch::new();
-    assert!(writer.stage_block(&bad_code_block, &mut bad_batch).is_err());
+    assert!(PreparedBlock::ethereum(&bad_code_block, &bad_code_block_diff).is_err());
 
     let bad_tx_block = BlockRecord::new(
         Header {
@@ -1850,12 +2101,8 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
             }
             .with_bloom(),
         )],
-        StateDiff::default(),
     );
-    let mut bad_tx_batch = StoreWriteBatch::new();
-    assert!(writer
-        .stage_block(&bad_tx_block, &mut bad_tx_batch)
-        .is_err());
+    assert!(PreparedBlock::ethereum(&bad_tx_block, &StateDiff::default()).is_err());
 
     // Build genesis + Block 1 (with zeroed blooms!) + Block 2 (with tampered receipt gas!).
     let mut mem_db = InMemoryDB::default();
@@ -1893,7 +2140,6 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
 
     let tx1 = sign_tx(
@@ -1906,7 +2152,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         2_000_000_000,
         1_000_000,
     );
-    let (mut b1, _, _) = execute_block_directly(
+    let (mut b1, b1_diff, _, _) = execute_block_directly(
         &rules,
         &mut mem_db,
         1,
@@ -1937,7 +2183,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         1_000_000,
     );
     let tx2_hash = tx2.1;
-    let (mut b2, _, _) = execute_block_directly(
+    let (mut b2, b2_diff, _, _) = execute_block_directly(
         &rules,
         &mut mem_db,
         2,
@@ -1951,11 +2197,16 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         inner.receipt.cumulative_gas_used = 999_999;
     }
 
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
-    writer.stage_block_atomic(&b2, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b2, &b2_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     // 1) Default RpcConfig disables debug/trace and rejects missing jsonrpc: "2.0".
@@ -2075,7 +2326,10 @@ async fn multipart_block_over_8mib_round_trips_through_store() {
     let client = StoreClient::new(&url);
     let space = client.prefixed(StoreKeyPrefix::identity());
     let chain = ChainIdentity::new(CHAIN_ID, B256::repeat_byte(0x42));
-    let writer = Writer::new(space.clone(), chain);
+    let mut genesis_batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut genesis_batch)
+        .await
+        .unwrap();
 
     // 9 MiB log payload forces the RLP-encoded BlockRecord across 2 BLOCK parts (> 8 MiB each).
     let big_log = PrimitiveLog::new_unchecked(
@@ -2083,26 +2337,23 @@ async fn multipart_block_over_8mib_round_trips_through_store() {
         vec![B256::repeat_byte(0xaa)],
         Bytes::from(vec![0xab; 9 * 1024 * 1024]),
     );
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
-    let b1 = synthetic_block(1, b0.hash, vec![big_log], StateDiff::default());
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
+    let b1 = synthetic_block(1, b0.hash, vec![big_log]);
     assert!(b1.encode_rlp().len() > 8 * 1024 * 1024);
 
-    let mut genesis_batch = StoreWriteBatch::new();
     writer
         .stage_genesis(&BTreeMap::new(), &mut genesis_batch)
         .unwrap();
-    writer.stage_block_atomic(&b0, &mut genesis_batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut genesis_batch)
+        .unwrap();
     genesis_batch.commit(&client).await.unwrap();
 
     // Commit b1 in a separate batch (multi-part block).
     let mut b1_batch = StoreWriteBatch::new();
-    writer.stage_block_atomic(&b1, &mut b1_batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &StateDiff::default()), &mut b1_batch)
+        .unwrap();
     let seq = b1_batch.commit(&client).await.unwrap();
 
     let reader = Reader::from_store(space, chain);
@@ -2147,7 +2398,10 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
     let rules = StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka());
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
     let mut mem_db = InMemoryDB::default();
@@ -2185,7 +2439,6 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     let tx1 = sign_tx(
         &signer,
@@ -2198,7 +2451,7 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
         1_000_000,
     );
     let tx1_hash = tx1.1;
-    let (b1, direct_geth, direct_parity) = execute_block_directly(
+    let (b1, b1_diff, direct_geth, direct_parity) = execute_block_directly(
         &rules,
         &mut mem_db,
         1,
@@ -2209,10 +2462,13 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
         &[tx1],
     );
 
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     let exec = Executor::new(reader, rules)
@@ -2309,17 +2565,26 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
         },
     );
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
     // Block 1 deletes `destroyed` WITHOUT emitting a zero StorageDiff row, and emits a log.
+    let b1_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: destroyed,
+            exists: false,
+            balance: U256::ZERO,
+            nonce: 0,
+            code_hash: B256::ZERO,
+        }],
+        storage: vec![],
+        code: vec![],
+        cleared_storage: vec![],
+    };
     let b1 = synthetic_block(
         1,
         b0.hash,
@@ -2328,23 +2593,14 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
             vec![topic0],
             bytes!("cafe"),
         )],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: destroyed,
-                exists: false,
-                balance: U256::ZERO,
-                nonce: 0,
-                code_hash: B256::ZERO,
-            }],
-            storage: vec![],
-            code: vec![],
-            cleared_storage: vec![],
-        },
     );
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     // Destroyed account returns 0 on storage_at & storage_many_at at block 1, but 777 at block 0.
@@ -2500,7 +2756,7 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
     assert_eq!(plain_res["result"], format!("{CHAIN_ID:#x}"));
 }
 
-/// 11. Account recreation storage isolation, range publication, atomic staging, blob fees/calls,
+/// 11. Account recreation storage isolation, range publication, blob fees/calls,
 ///     pre-London calls, txpool_contentFrom independence, block-filter byte pagination,
 ///     WebSocket Origin enforcement, ID-less subscribe notifications, and ordered gap backfill.
 #[tokio::test(flavor = "multi_thread")]
@@ -2534,7 +2790,10 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         },
     );
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(space.clone(), chain);
+    let mut init_batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut init_batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space.clone(), chain);
 
     // Mismatched Reader vs ExecutionRules chain IDs panic fast at construction.
@@ -2553,7 +2812,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
             timestamp: 1_000,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::ZERO),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(0),
             ..Header::default()
@@ -2561,9 +2820,20 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     // Block 1 deletes `account` without per-slot zero diffs.
+    let b1_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: account,
+            exists: false,
+            balance: U256::ZERO,
+            nonce: 0,
+            code_hash: B256::ZERO,
+        }],
+        storage: vec![],
+        code: vec![],
+        cleared_storage: vec![],
+    };
     let b1 = BlockRecord::new(
         Header {
             number: 1,
@@ -2571,7 +2841,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
             timestamp: 1_012,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::ZERO),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(262_144), // 2 blobs
             ..Header::default()
@@ -2579,20 +2849,24 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
         vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: account,
-                exists: false,
-                balance: U256::ZERO,
-                nonce: 0,
-                code_hash: B256::ZERO,
-            }],
-            storage: vec![],
-            code: vec![],
-            cleared_storage: vec![],
-        },
     );
     // Block 2 recreates `account` and sets only slot 2 = 999 (old slot 1 must stay 0!).
+    let b2_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: account,
+            exists: true,
+            balance: U256::from(50u64),
+            nonce: 1,
+            code_hash: KECCAK256_EMPTY,
+        }],
+        storage: vec![StorageDiff {
+            address: account,
+            slot: U256::from(2),
+            value: U256::from(999),
+        }],
+        code: vec![],
+        cleared_storage: vec![],
+    };
     let b2 = BlockRecord::new(
         Header {
             number: 2,
@@ -2600,7 +2874,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
             timestamp: 1_024,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::ZERO),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(131_072), // 1 blob
             ..Header::default()
@@ -2608,22 +2882,6 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
         vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: account,
-                exists: true,
-                balance: U256::from(50u64),
-                nonce: 1,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![StorageDiff {
-                address: account,
-                slot: U256::from(2),
-                value: U256::from(999),
-            }],
-            code: vec![],
-            cleared_storage: vec![],
-        },
     );
     // Block 3 for atomic range publication.
     let b3 = BlockRecord::new(
@@ -2633,7 +2891,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
             timestamp: 1_036,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::ZERO),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(0),
             ..Header::default()
@@ -2641,66 +2899,35 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
 
-    // Atomic stage_block: a late code-hash mismatch must leave caller's batch untouched.
-    let mut bad_batch = StoreWriteBatch::new();
-    bad_batch
-        .push(&space, &Key::from_static(b"app/sentinel"), b"ok")
-        .unwrap();
-    let bad_block = BlockRecord::new(
-        Header {
-            number: 1,
-            parent_hash: b0.hash,
-            ..Header::default()
-        },
-        vec![],
-        vec![],
-        vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: account,
-                exists: true,
-                balance: U256::from(1u64),
-                nonce: 1,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![],
-            code: vec![CodeDiff {
-                hash: B256::repeat_byte(0xaa), // does not match keccak256(bytes!("00"))
-                code: bytes!("00"),
-            }],
-            cleared_storage: vec![],
-        },
-    );
-    assert!(writer.stage_block(&bad_block, &mut bad_batch).is_err());
-    assert_eq!(
-        bad_batch.len(),
-        1,
-        "failed stage_block must not mutate caller batch"
-    );
-
-    // Stage genesis + b0 + b1, then stage b2 + b3 data and publish via stage_canonical_range.
-    let mut init_batch = StoreWriteBatch::new();
+    // Stage genesis + b0 + b1, then stage b2 + b3 data and publish via stage_head_range.
     writer.stage_genesis(&alloc, &mut init_batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut init_batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut init_batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut init_batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut init_batch)
+        .unwrap();
     reader.advance_min_sequence(init_batch.commit(&client).await.unwrap());
 
     let mut data_batch = StoreWriteBatch::new();
-    writer.stage_block(&b2, &mut data_batch).unwrap();
-    writer.stage_block(&b3, &mut data_batch).unwrap();
+    writer
+        .stage_block(&prepare(&b2, &b2_diff), &mut data_batch)
+        .unwrap();
+    writer
+        .stage_block(&prepare(&b3, &StateDiff::default()), &mut data_batch)
+        .unwrap();
     data_batch.commit(&client).await.unwrap();
 
     // Non-contiguous range is rejected without mutating batch.
     let mut pub_batch = StoreWriteBatch::new();
     assert!(writer
-        .stage_canonical_range(&[(2, b2.hash), (4, b3.hash)], &mut pub_batch)
+        .stage_head_range(&[(2, b2.hash), (4, b3.hash)], &mut pub_batch)
         .is_err());
     assert!(pub_batch.is_empty());
     writer
-        .stage_canonical_range(&[(2, b2.hash), (3, b3.hash)], &mut pub_batch)
+        .stage_head_range(&[(2, b2.hash), (3, b3.hash)], &mut pub_batch)
         .unwrap();
     reader.advance_min_sequence(pub_batch.commit(&client).await.unwrap());
 
@@ -2890,7 +3117,6 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     let b5 = BlockRecord::new(
         Header {
@@ -2902,11 +3128,14 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     let mut b45 = StoreWriteBatch::new();
-    writer.stage_block_atomic(&b4, &mut b45).unwrap();
-    writer.stage_block_atomic(&b5, &mut b45).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b4, &StateDiff::default()), &mut b45)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b5, &StateDiff::default()), &mut b45)
+        .unwrap();
     reader.advance_min_sequence(b45.commit(&client).await.unwrap());
     // Out-of-order hint for block 5 must NOT skip block 4!
     server.notify_block(Arc::new(b5));
@@ -2963,10 +3192,11 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
             vec![],
             vec![],
             vec![],
-            StateDiff::default(),
         );
         prev = blk.hash;
-        writer.stage_block_atomic(&blk, &mut more).unwrap();
+        writer
+            .stage_block_atomic(&prepare(&blk, &StateDiff::default()), &mut more)
+            .unwrap();
     }
     reader.advance_min_sequence(more.commit(&client).await.unwrap());
 
@@ -3038,20 +3268,22 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
     );
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
     let b0 = BlockRecord::new(
         Header {
             number: 0,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::ZERO),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
             ..Header::default()
         },
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     let withdrawal = alloy_eips::eip4895::Withdrawal {
         index: 42,
@@ -3061,33 +3293,33 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
     };
     // Block 1 clears `same_block_acct` storage and recreates it in the SAME block with slot 2 = 888,
     // and carries a post-Shanghai withdrawal.
+    let b1_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: same_block_acct,
+            exists: true,
+            balance: U256::from(200u64),
+            nonce: 1,
+            code_hash: KECCAK256_EMPTY,
+        }],
+        storage: vec![StorageDiff {
+            address: same_block_acct,
+            slot: U256::from(2),
+            value: U256::from(888),
+        }],
+        code: vec![],
+        cleared_storage: vec![same_block_acct],
+    };
     let b1 = BlockRecord::new(
         Header {
             number: 1,
             parent_hash: b0.hash,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::repeat_byte(0x77)),
+            withdrawals_root: Some(calculate_withdrawals_root(&[withdrawal])),
             ..Header::default()
         },
         vec![],
         vec![],
         vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: same_block_acct,
-                exists: true,
-                balance: U256::from(200u64),
-                nonce: 1,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![StorageDiff {
-                address: same_block_acct,
-                slot: U256::from(2),
-                value: U256::from(888),
-            }],
-            code: vec![],
-            cleared_storage: vec![same_block_acct],
-        },
     )
     .with_withdrawals(vec![withdrawal]);
 
@@ -3102,16 +3334,17 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     )
     .with_withdrawals(vec![withdrawal]);
-    let mut bad = StoreWriteBatch::new();
-    assert!(writer.stage_block(&invalid_w, &mut bad).is_err());
+    assert!(PreparedBlock::ethereum(&invalid_w, &StateDiff::default()).is_err());
 
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     // Empty live account preserves its storage on both storage_at and storage_many_at.
@@ -3128,6 +3361,16 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
             .await
             .unwrap(),
         vec![U256::from(123)]
+    );
+    // It is an account with nothing in it, not a deleted one.
+    let empty_live = reader
+        .account_at(empty_live_acct, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (empty_live.nonce, empty_live.balance, empty_live.code_hash),
+        (0, U256::ZERO, KECCAK256_EMPTY)
     );
 
     // Same-block clear+recreate hides pre-existing slot 1 (0) while keeping new slot 2 (888).
@@ -3228,7 +3471,10 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
         },
     );
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
     let b0 = BlockRecord::new(
@@ -3241,10 +3487,9 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
+    let b0 = prepare(&b0, &StateDiff::default());
     writer.stage_block_atomic(&b0, &mut batch).unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
