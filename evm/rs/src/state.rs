@@ -4,9 +4,19 @@
 //! Reading state at block `N` performs a reverse range scan of limit 1 over `(key, 0)..=(key, N)`.
 //! Empty values act as tombstones: an empty account row means the account did not exist at `N`,
 //! and an empty storage row means the slot was zero.
+//!
+//! A slot read uses the newest `ACCOUNT_CLEAR` row and the newest `STORAGE` row at or below `N`. It
+//! does not need the account row, because every deletion also writes a clear:
+//!
+//! ```text
+//! block           1      2        3                4             5
+//! change          s=7    delete   recreate, t=8    clear, s=9    -
+//! clear row              <= 2                      < 4
+//! read s, t       7,0    0,0      0,8              9,0           9,0
+//! ```
 
 use crate::{
-    reader::{ChainMatch, ReadError, Reader},
+    reader::{last_row_range, ChainMatch, ReadError, Reader},
     schema,
 };
 use alloy_primitives::{keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
@@ -15,7 +25,6 @@ use evm2::{
     evm::{r#async::AsyncDatabase, AccountInfo},
     interpreter::Word,
 };
-use exoware_sdk::{RangeManyRange, RangeMode};
 
 /// An `evm2` [`AsyncDatabase`] pinned to the post-state of published block `block`.
 ///
@@ -38,111 +47,25 @@ impl HistoricalDatabase {
         self.block
     }
 
-    /// Returns the newest row in `first..=last`, bound to `META/chain` in the same `RangeMany`
-    /// snapshot.
-    async fn latest(
-        &self,
-        first: &schema::Key,
-        last: &schema::Key,
-    ) -> Result<Option<bytes::Bytes>, ReadError> {
-        let Some(mut batches) = self
-            .reader
-            .range_many_checked(&[RangeManyRange {
-                start: first.clone(),
-                end: last.clone(),
-                limit: 1,
-                mode: RangeMode::Reverse,
-            }])
-            .await?
-        else {
-            return Err(ReadError::NotAvailable {
-                block: self.block,
-                published: None,
-            });
-        };
-        Ok(batches
-            .pop()
-            .unwrap_or_default()
-            .into_iter()
-            .next()
-            .map(|(_, value)| value))
-    }
-
     /// Account state at `self.block`, or `None` if absent/deleted.
     pub async fn account(&self, address: Address) -> Result<Option<AccountInfo>, ReadError> {
-        let row = self
-            .latest(
-                &schema::account(address, 0),
-                &schema::account(address, self.block),
-            )
-            .await?;
-        Ok(row
-            .map(|value| schema::decode_account(&value))
-            .transpose()?
-            .flatten())
+        let range = last_row_range(
+            schema::account(address, 0),
+            schema::account(address, self.block),
+        );
+        let Some(rows) = self.reader.range_many_checked(&[range]).await? else {
+            return Err(self.unavailable());
+        };
+        match rows.iter().flatten().next() {
+            Some((_, value)) => Ok(schema::decode_account(value)?),
+            None => Ok(None),
+        }
     }
 
     /// Storage value of `slot` at `self.block` (`0` if untouched, cleared, or account deleted).
     pub async fn storage(&self, address: Address, slot: U256) -> Result<U256, ReadError> {
-        let Some(rows) = self
-            .reader
-            .range_many_checked(&[
-                RangeManyRange {
-                    start: schema::account(address, 0),
-                    end: schema::account(address, self.block),
-                    limit: 1,
-                    mode: RangeMode::Reverse,
-                },
-                RangeManyRange {
-                    start: schema::account_clear(address, 0),
-                    end: schema::account_clear(address, self.block),
-                    limit: 1,
-                    mode: RangeMode::Reverse,
-                },
-                RangeManyRange {
-                    start: schema::storage(address, slot, 0),
-                    end: schema::storage(address, slot, self.block),
-                    limit: 1,
-                    mode: RangeMode::Reverse,
-                },
-            ])
-            .await?
-        else {
-            return Err(ReadError::NotAvailable {
-                block: self.block,
-                published: None,
-            });
-        };
-        let mut iter = rows.into_iter();
-        let account_row = iter.next().and_then(|r| r.into_iter().next());
-        let exists = account_row
-            .map(|(_, value)| schema::decode_account(&value))
-            .transpose()?
-            .flatten()
-            .is_some();
-        if !exists {
-            return Ok(U256::ZERO);
-        }
-        let clear_mark = iter
-            .next()
-            .and_then(|r| r.into_iter().next())
-            .map(|(key, value)| schema::decode_account_clear(&key, &value))
-            .transpose()?;
-        let Some((slot_key, value)) = iter.next().and_then(|r| r.into_iter().next()) else {
-            return Ok(U256::ZERO);
-        };
-        if let Some((cleared, strict_before)) = clear_mark {
-            let slot_height = schema::decode_storage_height(&slot_key)?;
-            let hidden = if strict_before {
-                slot_height < cleared
-            } else {
-                slot_height <= cleared
-            };
-            if hidden {
-                return Ok(U256::ZERO);
-            }
-        }
-        Ok(schema::decode_storage(&value)?)
+        let values = self.storage_many(address, &[slot]).await?;
+        Ok(values[0])
     }
 
     /// Batched storage read for `slots` of `address` at `self.block`, in request order.
@@ -154,78 +77,47 @@ impl HistoricalDatabase {
         if slots.is_empty() {
             return Ok(Vec::new());
         }
-        let mut ranges = Vec::with_capacity(slots.len().saturating_add(2));
-        ranges.push(RangeManyRange {
-            start: schema::account(address, 0),
-            end: schema::account(address, self.block),
-            limit: 1,
-            mode: RangeMode::Reverse,
-        });
-        ranges.push(RangeManyRange {
-            start: schema::account_clear(address, 0),
-            end: schema::account_clear(address, self.block),
-            limit: 1,
-            mode: RangeMode::Reverse,
-        });
-        for &slot in slots {
-            ranges.push(RangeManyRange {
-                start: schema::storage(address, slot, 0),
-                end: schema::storage(address, slot, self.block),
-                limit: 1,
-                mode: RangeMode::Reverse,
-            });
-        }
-        let Some(mut rows) = self.reader.range_many_checked(&ranges).await? else {
-            return Err(ReadError::NotAvailable {
-                block: self.block,
-                published: None,
-            });
+        let mut ranges = Vec::with_capacity(slots.len().saturating_add(1));
+        ranges.push(last_row_range(
+            schema::account_clear(address, 0),
+            schema::account_clear(address, self.block),
+        ));
+        ranges.extend(slots.iter().map(|&slot| {
+            last_row_range(
+                schema::storage(address, slot, 0),
+                schema::storage(address, slot, self.block),
+            )
+        }));
+        let Some(rows) = self.reader.range_many_checked(&ranges).await? else {
+            return Err(self.unavailable());
         };
-        if rows.len() != ranges.len() {
-            return Err(schema::Malformed(format!(
-                "range_many returned {} ranges for {} requested",
-                rows.len(),
-                ranges.len()
-            ))
-            .into());
-        }
-        let mut iter = rows.drain(..2);
-        let account_rows = iter.next().unwrap_or_default();
-        let exists = account_rows
-            .into_iter()
+
+        let mut rows = rows.into_iter().map(|range| range.into_iter().next());
+        let clear = rows
             .next()
-            .map(|(_, value)| schema::decode_account(&value))
-            .transpose()?
             .flatten()
-            .is_some();
-        if !exists {
-            return Ok(vec![U256::ZERO; slots.len()]);
-        }
-        let clear_mark = iter
-            .next()
-            .and_then(|r| r.into_iter().next())
             .map(|(key, value)| schema::decode_account_clear(&key, &value))
             .transpose()?;
-        drop(iter);
-        rows.into_iter()
-            .map(|range| {
-                let Some((slot_key, value)) = range.into_iter().next() else {
+        rows.map(|row| {
+            let Some((key, value)) = row else {
+                return Ok(U256::ZERO);
+            };
+            if let Some((cleared, strict_before)) = clear {
+                let written = schema::decode_storage_height(&key)?;
+                if written < cleared || (written == cleared && !strict_before) {
                     return Ok(U256::ZERO);
-                };
-                if let Some((cleared, strict_before)) = clear_mark {
-                    let slot_height = schema::decode_storage_height(&slot_key)?;
-                    let hidden = if strict_before {
-                        slot_height < cleared
-                    } else {
-                        slot_height <= cleared
-                    };
-                    if hidden {
-                        return Ok(U256::ZERO);
-                    }
                 }
-                Ok(schema::decode_storage(&value)?)
-            })
-            .collect()
+            }
+            Ok(schema::decode_storage(&value)?)
+        })
+        .collect()
+    }
+
+    const fn unavailable(&self) -> ReadError {
+        ReadError::NotAvailable {
+            block: self.block,
+            published: None,
+        }
     }
 
     /// Contract bytecode by hash. Empty code hash and zero hash return empty bytes.
@@ -248,10 +140,7 @@ impl HistoricalDatabase {
             .verify_chain_marker(rows.remove(&chain_key).as_deref())?
             == ChainMatch::Uninitialized
         {
-            return Err(ReadError::NotAvailable {
-                block: self.block,
-                published: None,
-            });
+            return Err(self.unavailable());
         }
         let code = rows
             .remove(&code_key)

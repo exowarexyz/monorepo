@@ -14,6 +14,7 @@
 
 pub mod execution;
 pub mod logs;
+pub mod prepared;
 pub mod reader;
 pub mod rpc;
 pub mod schema;
@@ -34,13 +35,14 @@ pub use logs::{
     LogReservation, ReserveRejected, DEFAULT_LOG_MEMORY_BYTES, MAX_LOG_BYTES, MAX_LOG_CANDIDATES,
     MAX_LOG_RESULTS,
 };
+pub use prepared::{PrepareError, PreparedBlock};
 pub use reader::{ChainMatch, ReadError, Reader};
 pub use rpc::{
     Builtin, ExtensionError, MethodContext, MethodSpec, Override, PoolContent, ReadOnlyExtensions,
     RpcBuilder, RpcConfig, RpcError, RpcExtensions, RpcMethod, RpcModule, RpcParams, RpcResult,
     RpcServer, NAMESPACES, PUBLIC_NAMESPACES,
 };
-pub use schema::Malformed;
+pub use schema::{Malformed, FORMAT_VERSION};
 pub use state::HistoricalDatabase;
 pub use store::{ConnectError, StoreConfig};
 pub use types::{

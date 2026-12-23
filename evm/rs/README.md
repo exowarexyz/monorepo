@@ -51,7 +51,7 @@ application rows (such as SQL metadata or QMDB proofs under disjoint
 `StoreKeyPrefix` namespaces).
 
 ```rust,no_run
-use exoware_evm::{BlockRecord, ChainIdentity, GenesisAccount, Writer};
+use exoware_evm::{ChainIdentity, GenesisAccount, PreparedBlock, Writer};
 use exoware_sdk::{StoreClient, StoreKeyPrefix, StoreWriteBatch};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
@@ -59,14 +59,15 @@ async fn publish_blocks(
     client: &StoreClient,
     chain: ChainIdentity,
     alloc: &BTreeMap<alloy_primitives::Address, GenesisAccount>,
-    genesis_block: &BlockRecord,
-    block: &BlockRecord,
+    genesis_block: &PreparedBlock,
+    block: &PreparedBlock,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let evm_space = client.prefixed(StoreKeyPrefix::new(b"evm/".to_vec())?);
-    let writer = Writer::new(evm_space, chain);
 
-    // 1. Genesis allocation, chain identity marker, and block 0.
+    // 1. Chain marker, genesis allocation, and block 0. After a restart, resume the chain
+    //    with `Writer::open(evm_space, chain).await?` instead.
     let mut genesis_batch = StoreWriteBatch::new();
+    let writer = Writer::create(evm_space, chain, &mut genesis_batch).await?;
     writer.stage_genesis(alloc, &mut genesis_batch)?;
     writer.stage_block_atomic(genesis_block, &mut genesis_batch)?;
     genesis_batch.commit(client).await?;
@@ -80,10 +81,10 @@ async fn publish_blocks(
         chunk.commit(client).await?;
     }
 
-    // ...and advance the canonical publication marker only after all data
+    // ...and advance the `HEAD` publication marker only after all data
     // through this height has committed.
     let mut pub_batch = StoreWriteBatch::new();
-    writer.stage_canonical(block.number(), block.hash, &mut pub_batch)?;
+    writer.stage_head(block.number(), block.hash(), &mut pub_batch)?;
     pub_batch.commit(client).await?;
 
     // When a block fits in one atomic Store write, stage both together:
@@ -92,57 +93,101 @@ async fn publish_blocks(
 }
 ```
 
-Every key is deterministic from `(height, tx_index, log_index, address, slot)`.
-If a split write is interrupted before `stage_canonical` commits, readers still
-only see the previous complete block; retrying the **same** (byte-identical)
-finalized block overwrites the exact same keys and produces zero duplicate logs
-or rows. (Note: if a producer discards an unpublished block and replaces it with
-a *different* block at the same height, it must use a fresh Store prefix so no
-orphaned state or index keys from the discarded block remain.)
+`Writer::create` and `Writer::open` read the Store's chain marker first, so a
+writer never adds rows to a prefix that holds another chain or format version:
 
-Every published height `0..=H` must have a `CANONICAL(height)` marker; use
-`Writer::stage_canonical_range` when publishing several staged heights in one
-atomic commit. `Writer::stage_block` validates standard mined EIP-2718
-transaction envelopes (rejecting pooled EIP-4844 sidecar encodings and
-non-standard transaction types) and verifies `CodeDiff.hash == keccak256(code)`
-before mutating the caller's batch. Header and receipt `logs_bloom` fields may
-either be accurately populated or left all-zero (`Bloom::ZERO`, which bypasses
-bloom pre-filtering); non-zero blooms must cover every emitted log.
+```text
+marker found        Writer::create             Writer::open
+none                stages the marker          WriteError::Uninitialized
+same chain          resumes                    resumes
+other chain         ReadError::ChainMismatch   ReadError::ChainMismatch
+other version       ReadError::VersionMismatch ReadError::VersionMismatch
+```
+
+A `ReadError`, including a failed read of the marker, arrives inside
+`WriteError::Read`. Commit the batch given to `Writer::create` before, or
+together with, any other row. The check is a read, not a lock, and a lagging
+Store replica can miss a marker committed moments ago, so do not start two
+chains under one prefix at about the same time.
+
+Blocks reach the writer as a `PreparedBlock`, which only a validating
+constructor can build. `PreparedBlock::ethereum(&block, &diff)` takes a
+`BlockRecord` and the `StateDiff` it caused, and checks that:
+
+- the header hashes to `BlockRecord::hash`
+- there is one sender and one receipt per transaction
+- the withdrawals match the header's withdrawals root, and are empty without one
+- every transaction is a standard mined EIP-2718 envelope with no trailing bytes
+  and no pooled EIP-4844 sidecar
+- every `CodeDiff::hash` is the Keccak-256 hash of its code
+
+Transactions and receipts are not compared with their roots in the header.
+Staging a prepared block checks nothing again. The `StateDiff` is stored only as
+state rows. A block that `Reader` returns does not carry it.
+
+Every key is deterministic from
+`(height, block_hash, tx_hash, log_index, address, slot)`. If a split write is
+interrupted before `stage_head` commits, readers still only see the previous
+complete block; retrying the **same** (byte-identical) finalized block and
+state diff overwrites the exact same keys and produces zero duplicate logs or
+rows. (Note: if a producer discards an unpublished block and replaces it with a
+*different* block or state diff at the same height, it must use a fresh Store
+prefix so no orphaned state or index keys from the discarded block remain.)
+
+Every published height `0..=H` must have a `HEAD` marker; use
+`Writer::stage_head_range` when publishing several staged heights in one atomic
+commit. Header and receipt `logs_bloom` fields may either be accurately populated
+or left all-zero (`Bloom::ZERO`, which bypasses bloom pre-filtering); non-zero
+blooms must cover every emitted log.
 
 ### Store keyspace
 
 All keys live under the caller's `StoreKeyPrefix` and begin with a single-byte
-family tag (`0x00`..`0x0b`):
+family tag:
 
 | Tag | Family | Key layout (big-endian integers) | Value |
 | --- | --- | --- | --- |
-| `0x00` | `META` | `0x00 \|\| "chain"` | `chain_id (8) \|\| genesis_hash (32)` |
-| `0x01` | `CANONICAL` | `0x01 \|\| height (8)` | `block_hash (32)` (publication marker) |
-| `0x02` | `BLOCK` | `0x02 \|\| height (8) \|\| part (2)` | RLP-encoded `BlockRecord` slice (≤ 8 MiB per part) |
-| `0x03` | `BLOCK_HASH` | `0x03 \|\| block_hash (32)` | `height (8)` |
-| `0x04` | `TX` | `0x04 \|\| tx_hash (32)` | `height (8) \|\| tx_index (4)` |
-| `0x05` | `LOG` | `0x05 \|\| height (8) \|\| log_index (4)` | Packed binary log record |
-| `0x06` | `LOG_ADDRESS` | `0x06 \|\| address (20) \|\| height (8) \|\| log_index (4)` | Empty (points to `LOG` row) |
-| `0x07` | `LOG_TOPIC` | `0x07 \|\| pos (1) \|\| topic (32) \|\| height (8) \|\| log_index (4)` | Empty (points to `LOG` row) |
-| `0x08` | `ACCOUNT` | `0x08 \|\| address (20) \|\| height (8)` | Packed account state, or empty deletion tombstone |
-| `0x09` | `STORAGE` | `0x09 \|\| address (20) \|\| slot (32) \|\| height (8)` | Minimal big-endian value (empty = zero) |
-| `0x0a` | `CODE` | `0x0a \|\| code_hash (32)` | Raw contract bytecode |
-| `0x0b` | `ACCOUNT_CLEAR` | `0x0b \|\| address (20) \|\| height (8)` | Empty (`<= height`) or `0x01` (`< height`, same-block recreation) |
+| `0x00` | `META` | `0x00 \|\| "chain"` | `format_version (1) \|\| chain_id (8) \|\| genesis_hash (32)` |
+| `0x01` | `HEAD` | `0x01 \|\| kind (1) \|\| height (8)` | `block_hash (32)` (publication marker). The only kind is `0x01`, final and executed |
+| `0x03` | `BLOCK_HASH` | `0x03 \|\| block_hash (32) \|\| height (8)` | Empty |
+| `0x04` | `TX` | `0x04 \|\| tx_hash (32) \|\| height (8)` | `tx_index (varint) \|\| extension` |
+| `0x0b` | `ACCOUNT` | `0x0b \|\| address (20) \|\| height (8)` | Account state (below), or empty deletion tombstone |
+| `0x0c` | `STORAGE` | `0x0c \|\| address (20) \|\| slot (32) \|\| height (8)` | Minimal big-endian value (empty = zero) |
+| `0x0d` | `ACCOUNT_CLEAR` | `0x0d \|\| address (20) \|\| height (8)` | Empty (`<= height`) or `0x01` (`< height`, same-block recreation) |
+| `0x0e` | `CODE` | `0x0e \|\| code_hash (32)` | Raw contract bytecode |
+| `0xf0` | `BLOCK` | `0xf0 \|\| height (8) \|\| part (2)` | RLP-encoded `BlockRecord` slice (≤ 8 MiB per part) |
+| `0xf1` | `LOG` | `0xf1 \|\| height (8) \|\| log_index (4)` | Packed binary log record |
+| `0xf2` | `LOG_ADDRESS` | `0xf2 \|\| address (20) \|\| height (8) \|\| log_index (4)` | Empty (points to `LOG` row) |
+| `0xf3` | `LOG_TOPIC` | `0xf3 \|\| pos (1) \|\| topic (32) \|\| height (8) \|\| log_index (4)` | Empty (points to `LOG` row) |
+
+A live account is encoded as:
+
+```text
+flags       1, bit 0 = has code
+nonce       varint
+balance     length (1), then big-endian without leading zeros
+code hash   32, only if the account has code
+extension   length (varint), then bytes that readers ignore
+```
+
+The `ACCOUNT` and `TX` extensions are empty. The format version
+is `0`, which means unstable: rows written by one build may be unreadable by the
+next, even though the version stays the same.
 
 ### Reader and `latest` consistency
 
 `Reader` enforces two invariants on every read path:
 
-1. **Chain identity verification**: Every uncached Store read checks `META/chain`
-   against the configured `ChainIdentity`, rejecting cross-chain misconfigurations
-   with `ReadError::ChainMismatch`.
+1. **Chain and format verification**: Every uncached Store read checks `META/chain`
+   against the configured `ChainIdentity` and the supported format version. It
+   fails with `ReadError::ChainMismatch` or `ReadError::VersionMismatch`.
 2. **Publication gating**: Blocks, hash lookups (`BLOCK_HASH`), transaction
    lookups (`TX`), log queries (`LOG*`), and historical state (`ACCOUNT`,
    `STORAGE`, `ACCOUNT_CLEAR`) only expose heights at or below the latest
-   `CANONICAL` marker. Data staged by an in-progress split write is invisible
-   until its `CANONICAL` row commits. Account deletions write an `ACCOUNT_CLEAR`
-   watermark so recreating an address in a later block never resurrects prior
-   storage slots even without per-slot zero diffs.
+   `HEAD` marker. Data staged by an in-progress split write is invisible until
+   its `HEAD` row commits. Account deletions write an `ACCOUNT_CLEAR` watermark, so
+   slot reads return zero after a deletion, and recreating an address in a later
+   block never resurrects prior storage slots, even without per-slot zero diffs.
 
 State queries resolve `latest` **once per request** via `Reader::at_latest()` or
 `Reader::at(height)`, returning a `HistoricalDatabase` implementing
@@ -302,8 +347,8 @@ either embedding `RpcServer` in-process or scaling read-only `evm-rpc` replicas:
 
 ```rust,no_run
 use exoware_evm::{
-    BlockRecord, ChainIdentity, ForkSchedule, Reader, RpcConfig, RpcExtensions, RpcServer,
-    StandardEvmRules, Writer, PUBLIC_NAMESPACES,
+    BlockRecord, ChainIdentity, ForkSchedule, PreparedBlock, Reader, RpcConfig, RpcExtensions,
+    RpcServer, StandardEvmRules, StateDiff, Writer, PUBLIC_NAMESPACES,
 };
 use exoware_sdk::{StoreClient, StoreKeyPrefix, StoreWriteBatch};
 use std::{net::SocketAddr, sync::Arc};
@@ -316,7 +361,8 @@ async fn setup_embedded_node<X: RpcExtensions>(
     let client = StoreClient::new(store_url);
     let evm_space = client.prefixed(StoreKeyPrefix::new(b"evm/".to_vec())?);
 
-    let writer = Writer::new(evm_space.clone(), chain);
+    // `Writer::create` starts a new chain instead.
+    let writer = Writer::open(evm_space.clone(), chain).await?;
     let reader = Reader::from_store(evm_space, chain);
 
     let rules = StandardEvmRules::new(chain.chain_id, ForkSchedule::osaka());
@@ -339,13 +385,15 @@ async fn commit_finalized_block<X: RpcExtensions>(
     reader: &Reader,
     rpc: &RpcServer<StandardEvmRules, X>,
     record: BlockRecord,
+    diff: StateDiff,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let block = PreparedBlock::ethereum(&record, &diff)?;
     let mut batch = StoreWriteBatch::new();
     // Stage EVM rows alongside Simplex / QMDB / application rows in `batch`:
-    writer.stage_block_atomic(&record, &mut batch)?;
+    writer.stage_block_atomic(&block, &mut batch)?;
     let seq = batch.commit(client).await?;
     reader.advance_min_sequence(seq);
-    // Optional zero-latency push for embedded WS subscribers (standalone replicas poll CANONICAL):
+    // Optional zero-latency push for embedded WS subscribers (standalone replicas poll HEAD):
     rpc.notify_block(Arc::new(record));
     Ok(())
 }
@@ -375,7 +423,8 @@ needs `--spec osaka`),
 `--rate-limit-per-sec`, `--max-log-blocks`, `--max-log-results`,
 `--max-trace-blocks`, `--gas-cap`, and `--head-poll-ms` (every flag also supports
 an `EVM_RPC_*` environment variable; run `evm-rpc --help` for the full list).
-On startup, `evm-rpc` verifies the Store's `META/chain` marker before binding.
+On startup, `evm-rpc` verifies the Store's `META/chain` marker, including the format
+version, before binding.
 
 ## Ethereum JSON-RPC compatibility matrix
 
@@ -390,7 +439,7 @@ Ethereum JSON-RPC method lists.
 | Method | Status | Notes |
 | --- | --- | --- |
 | `eth_chainId` | Supported | |
-| `eth_blockNumber` | Supported | Latest published `CANONICAL` height |
+| `eth_blockNumber` | Supported | Latest published `HEAD` height |
 | `eth_syncing` | Supported | `false` by default; customizable via `RpcExtensions::sync_status` |
 | `eth_protocolVersion` | Supported | Returns `0x45` (69) |
 | `eth_gasPrice` | Supported | Next base fee + suggested priority fee |
@@ -510,7 +559,7 @@ Geth tracing (`debug_trace*`) is powered by `evm2-inspectors::DebugInspector`:
 | `-32600` | Invalid JSON-RPC 2.0 request (missing/invalid `jsonrpc`, `method`, or empty batch) |
 | `-32601` | Method not found, disabled namespace, or unsupported extension method |
 | `-32602` | Invalid method parameters or unsupported tracer |
-| `-32603` | Internal error (Store/transport error, malformed record, chain mismatch) |
+| `-32603` | Internal error (Store/transport error, malformed record, chain or format version mismatch) |
 | `-32000` | Server error (block/state not found, request timeout, invalid transaction) |
 | `-32005` | Limit exceeded (rate limit, response/in-flight byte cap, log/trace range or result cap, filter/subscription cap, busy simulation pool) |
 | `3` | Execution reverted (`message` includes decoded `Error(string)` / `Panic(uint256)` when present; `data` holds raw `0x`-prefixed revert bytes) |
@@ -541,7 +590,7 @@ All limits are configurable through `RpcConfig`:
 | `max_websockets` / `max_websockets_per_client` | `2,048` / `32` | Concurrent WebSocket connections |
 | `ws_buffer_bytes` | `1 MiB` | Queued notification/reply byte cap per WebSocket |
 | `max_simulations` | `(cores / 2).clamp(2, 32)` | Concurrent simulation worker threads (`max_simulation_queue` equals `max_simulations`) |
-| `head_poll_interval` | `250ms` | Store `CANONICAL` polling cadence for WebSocket subscriptions |
+| `head_poll_interval` | `250ms` | Store `HEAD` polling cadence for WebSocket subscriptions |
 
 ## Status
 

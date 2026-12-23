@@ -470,6 +470,7 @@ impl<'a> QueryBudget<'a> {
                 self.confirmed_abort.store(true, Ordering::Release);
             }
             ReadError::ChainMismatch { .. }
+            | ReadError::VersionMismatch { .. }
             | ReadError::NotAvailable { .. }
             | ReadError::QueryTooBroad { .. }
             | ReadError::MissingCode(_)
