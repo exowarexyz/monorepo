@@ -36,6 +36,7 @@
 //! ```text
 //! state            changed by                             rule
 //! head             the task, `RpcServer::notify_block`    only while the task runs, never backwards
+//! first block      whoever reads the lowest `HEAD`        once, before any head is held
 //! state at a head  requests at that head                 what the Store returned, until it is full
 //! recent blocks    the same, backfill, and start-up       published blocks only
 //! next to tell     whoever has that block                 under a lock, in order, each block once
@@ -58,7 +59,11 @@ use crate::{
 };
 use alloy_primitives::B256;
 use parking_lot::Mutex;
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{
     sync::{broadcast, watch, Notify},
     task::yield_now,
@@ -85,6 +90,8 @@ const MAX_RETRY: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub(crate) struct Head {
     pub(crate) number: u64,
+    /// The first available block, which is the lowest published one.
+    pub(crate) first: u64,
     pub(crate) hash: B256,
     /// A Store sequence that includes the block's `HEAD` row.
     pub(crate) sequence: u64,
@@ -109,6 +116,8 @@ struct Held {
 /// The head and recent blocks of the clones of one reader.
 pub(crate) struct Memory {
     held: watch::Sender<Held>,
+    /// Lowest published block. No block is ever published below it, so it never changes.
+    first: OnceLock<u64>,
     recent: Mutex<Recent>,
     lookups: Lookups,
 }
@@ -124,6 +133,7 @@ impl Memory {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             held: watch::Sender::default(),
+            first: OnceLock::new(),
             recent: Mutex::new(Recent::new(limit)),
             lookups: Lookups::default(),
         }
@@ -143,6 +153,16 @@ impl Memory {
     fn follow(self: &Arc<Self>) -> Following {
         self.update(|held| held.following = true);
         Following(Arc::clone(self))
+    }
+
+    /// The first available block, if it is known.
+    pub(crate) fn first(&self) -> Option<u64> {
+        self.first.get().copied()
+    }
+
+    /// Remembers the lowest published block, unless it is known. Returns the known one.
+    pub(crate) fn learn_first(&self, lowest: u64) -> u64 {
+        *self.first.get_or_init(|| lowest)
     }
 
     /// The held head.
@@ -173,26 +193,27 @@ impl Memory {
         })?
     }
 
-    /// Holds `head` if a task runs, and it is newer than the held one and no older than any block
-    /// that clients may know of. Returns whether it does. The block must be in memory already,
+    /// Holds the head that `head` makes of block `number` and the first available one, if a task
+    /// runs, the first block is known, and the head is newer than the held one and no older than any
+    /// block that clients may know of. Returns whether it does. The block must be in memory already,
     /// unless it cannot be kept.
     ///
+    /// Whether the first block is known is checked under the same lock as the held head. Otherwise a
+    /// task could learn it and hold an older head between the check and the record of this block.
+    ///
     /// Calls `then` if it does, before any other head can be held.
-    fn hold(&self, head: Head, then: impl FnOnce()) -> bool {
+    fn hold(&self, number: u64, head: impl FnOnce(u64) -> Head, then: impl FnOnce()) -> bool {
         self.held.send_if_modified(|held| {
-            if !held.following {
+            let Some(first) = self.first().filter(|_| held.following) else {
                 // Clients are told of the block all the same.
-                held.served = held.served.max(Some(head.number));
+                held.served = held.served.max(Some(number));
+                return false;
+            };
+            let newer = held.head.as_ref().is_none_or(|old| old.number < number);
+            if !newer || held.served > Some(number) {
                 return false;
             }
-            let newer = held
-                .head
-                .as_ref()
-                .is_none_or(|old| old.number < head.number);
-            if !newer || held.served > Some(head.number) {
-                return false;
-            }
-            held.head = Some(Arc::new(head));
+            held.head = Some(Arc::new(head(first)));
             held.confirmed = Some(Instant::now());
             then();
             true
@@ -336,22 +357,27 @@ impl Feed {
         self.blocks.receiver_count() > 0
     }
 
-    /// The next block to send, if it is published at `head`.
+    /// The next block to send, if it is published at `head`. A feed that started before the chain had
+    /// a block goes on with the `first` one.
     ///
     /// Without listeners, the feed gives up on old blocks. One that subscribes meanwhile expects
     /// only blocks above the head at that time, which is not below `head`.
-    fn missing(&self, head: u64) -> Option<u64> {
+    fn missing(&self, first: u64, head: u64) -> Option<u64> {
         let mut next = self.next.lock();
+        let mut oldest = first;
         if !self.has_listeners() {
-            let oldest = head.saturating_sub(MAX_WARM_BLOCKS);
-            *next = next.map(|next| next.max(oldest));
+            oldest = oldest.max(head.saturating_sub(MAX_WARM_BLOCKS));
         }
+        *next = next.map(|next| next.max(oldest));
         next.filter(|next| *next <= head)
     }
 }
 
 /// Makes a published block the head, then sends it to WebSocket clients. Returns whether it became
 /// the head, which a block that is not newer does not.
+///
+/// It does not become the head either while the first available block is not known. The lookup of a
+/// request finds both then.
 ///
 /// `sequence` is a Store sequence that includes its `HEAD` row.
 pub(crate) fn install(reader: &Reader, feed: &Feed, sequence: u64, loaded: Loaded) -> bool {
@@ -367,15 +393,19 @@ pub(crate) fn install(reader: &Reader, feed: &Feed, sequence: u64, loaded: Loade
     }
     let number = header.number();
     reader.cache_hash(number, header.hash);
-    let head = Head {
+    if number == 0 {
+        memory.learn_first(0);
+    }
+    let head = |first| Head {
         number,
+        first,
         hash: header.hash,
         sequence,
         header: Some(header),
         state: Arc::default(),
     };
     // The first head that is held is not news. Every block after it is.
-    let held = memory.hold(head, || feed.start(number.saturating_add(1)));
+    let held = memory.hold(number, head, || feed.start(number.saturating_add(1)));
     match block {
         Some(block) => feed.publish(block),
         // The backfill reads the block whole to send it, which only a listener needs. A feed that
@@ -468,13 +498,17 @@ impl Follower {
         let mut stream = store.subscribe(schema::heads(), Some(since)).await?;
         while let Some(batch) = stream.next().await? {
             let mut newest = None;
+            let mut lowest = u64::MAX;
             for row in &batch.entries {
                 let number = schema::decode_head_height(&row.key)?;
                 newest = newest.max(Some((number, &row.value)));
+                lowest = lowest.min(number);
             }
             let (number, hash) = newest.ok_or_else(|| Malformed("a write without rows".into()))?;
             let head = Head {
                 number,
+                // If it is not known, the lookup found no block, and this is the first write of any.
+                first: self.reader.memory().learn_first(lowest),
                 hash: schema::decode_hash(hash, "block hash")?,
                 sequence: batch.sequence_number,
                 header: None,
@@ -550,7 +584,7 @@ impl Follower {
         loop {
             self.feed.behind.notified().await;
             while let Some(head) = self.reader.memory().head() {
-                let Some(number) = self.feed.missing(head.number) else {
+                let Some(number) = self.feed.missing(head.first, head.number) else {
                     break;
                 };
                 match self.send(head, number).await {
@@ -593,18 +627,21 @@ impl Follower {
     }
 
     /// Loads what requests at the first head need from before it: at most 1,024 blocks, down to
-    /// the first one that memory does not keep. A block that cannot be read is left to the Store.
+    /// the first available one, or the first one that memory does not keep. A block that cannot be
+    /// read is left to the Store.
     async fn warm(&self) {
         let Some(head) = self.reader.memory().first_head().await else {
             return;
         };
         let newest = head.number;
+        let oldest = |count| newest.saturating_sub(count).max(head.first);
+        let (hashes, blocks) = (oldest(BLOCKHASH_WINDOW), oldest(MAX_WARM_BLOCKS));
         let snapshot = Snapshot::new(&self.reader, head);
-        let hashes: Vec<_> = (newest.saturating_sub(BLOCKHASH_WINDOW)..newest).collect();
+        let hashes: Vec<_> = (hashes..newest).collect();
         if let Err(err) = snapshot.block_hashes(&hashes).await {
             tracing::debug!(%err, "cannot load recent block hashes");
         }
-        for number in (newest.saturating_sub(MAX_WARM_BLOCKS)..newest).rev() {
+        for number in (blocks..newest).rev() {
             match snapshot.load(number.into(), MAX_KEPT_ROWS).await {
                 Ok(Loaded::Whole(block)) => {
                     if !self.reader.memory().keep(block) {
@@ -636,6 +673,7 @@ mod tests {
     fn head(number: u64) -> Head {
         Head {
             number,
+            first: 0,
             hash: B256::with_last_byte(number as u8),
             sequence: number,
             header: None,
@@ -659,12 +697,17 @@ mod tests {
     }
 
     fn hold(memory: &Memory, number: u64) -> bool {
-        memory.hold(head(number), || ())
+        let head = |first| Head {
+            first,
+            ..head(number)
+        };
+        memory.hold(number, head, || ())
     }
 
     #[test]
     fn the_head_never_goes_back() {
         let memory = Arc::new(Memory::new(0));
+        memory.learn_first(0);
         // Nothing would replace it. Clients may still know of the block.
         hold(&memory, 3);
         assert_eq!(held(&memory), None);
@@ -694,6 +737,22 @@ mod tests {
         assert_eq!(held(&memory), None);
         hold(&memory, 8);
         assert_eq!(held(&memory), Some(8));
+    }
+
+    /// A block that comes before the first one is known is not held. Clients may still know of it, so
+    /// no older head is held once the first block is known.
+    #[test]
+    fn no_head_is_held_before_the_first_block_is_known() {
+        let memory = Arc::new(Memory::new(0));
+        let _following = memory.follow();
+        hold(&memory, 6);
+        assert_eq!(held(&memory), None);
+        memory.learn_first(2);
+        hold(&memory, 5);
+        assert_eq!(held(&memory), None);
+        hold(&memory, 6);
+        let head = memory.head().unwrap();
+        assert_eq!((head.number, head.first), (6, 2));
     }
 
     /// The blocks above the head of a request are in memory as soon as they are published.
@@ -747,6 +806,7 @@ mod tests {
         let store = StoreClient::with_retry_config("http://127.0.0.1:1", RetryConfig::disabled());
         let chain = ChainIdentity::new(1, B256::ZERO);
         let reader = Reader::from_store(store.unprefixed(), chain).with_memory(usize::MAX);
+        reader.memory().learn_first(0);
         let feed = Feed::default();
         let _following = reader.memory().follow();
         let mut blocks = feed.subscribe();
@@ -770,7 +830,7 @@ mod tests {
         // No task holds it, and nobody listens.
         let large = Loaded::Large(Box::new(block(5).header().clone()));
         assert!(!install(&reader, &feed, 0, large));
-        assert_eq!(feed.missing(9), Some(6));
+        assert_eq!(feed.missing(0, 9), Some(6));
     }
 
     #[test]
@@ -783,13 +843,13 @@ mod tests {
             feed.publish(block(number));
         }
         assert_eq!(received(&mut blocks), [3, 4, 5]);
-        assert_eq!(feed.missing(5), None);
-        assert_eq!(feed.missing(8), Some(6));
+        assert_eq!(feed.missing(0, 5), None);
+        assert_eq!(feed.missing(0, 8), Some(6));
         // Only the next block can be skipped.
         feed.skip(7);
-        assert_eq!(feed.missing(8), Some(6));
+        assert_eq!(feed.missing(0, 8), Some(6));
         feed.skip(6);
-        assert_eq!(feed.missing(8), Some(7));
+        assert_eq!(feed.missing(0, 8), Some(7));
     }
 
     /// Blocks in memory need no request, but are not sent in one run that no client could follow.
@@ -805,6 +865,7 @@ mod tests {
         for number in 1..=last {
             reader.memory().keep(block(number));
         }
+        reader.memory().learn_first(0);
         hold(reader.memory(), last);
         feed.start(1);
         let mut blocks = feed.subscribe();
@@ -826,8 +887,8 @@ mod tests {
         let feed = Feed::default();
         feed.start(1);
         let blocks = feed.subscribe();
-        assert_eq!(feed.missing(10_000), Some(1));
+        assert_eq!(feed.missing(0, 10_000), Some(1));
         drop(blocks);
-        assert_eq!(feed.missing(10_000), Some(10_000 - MAX_WARM_BLOCKS));
+        assert_eq!(feed.missing(0, 10_000), Some(10_000 - MAX_WARM_BLOCKS));
     }
 }

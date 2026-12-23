@@ -11,6 +11,7 @@
 //! | `-32005` | limit exceeded (rate limit, response/range caps, server busy) |
 //! | `3` | execution reverted, with raw revert bytes in `data` |
 //! | `4` | EIP-7966: transaction admitted but not included before timeout |
+//! | `4444` | the block is before the first available one |
 
 use crate::{
     execution::{simpool::PoolError, ExecutionError},
@@ -39,6 +40,8 @@ pub const LIMIT_EXCEEDED: i64 = -32_005;
 pub const EXECUTION_REVERTED: i64 = 3;
 /// EIP-7966 `eth_sendRawTransactionSync` timeout (`4`).
 pub const SYNC_TIMEOUT: i64 = 4;
+/// Geth pruned history unavailable (`4444`).
+pub const PRUNED_HISTORY: i64 = 4_444;
 
 /// Minimum serialized JSON bytes of a revert error response (`id` + framing + `"0x"` + hex).
 pub(crate) const REVERT_RESPONSE_OVERHEAD: usize = 85;
@@ -251,6 +254,7 @@ impl From<ReadError> for RpcError {
         let refused = |limit| Self::refused(limit, err.to_string());
         match err {
             ReadError::NotAvailable { .. } => Self::server(err.to_string()),
+            ReadError::BeforeFirst { .. } => Self::new(PRUNED_HISTORY, err.to_string()),
             ReadError::TooManyResults { .. } => refused(Limit::LogResults),
             ReadError::TooManyBytes { .. } => refused(Limit::ResponseBytes),
             ReadError::QueryTooBroad { .. } => refused(Limit::LogCandidates),
@@ -367,6 +371,8 @@ mod tests {
         assert_eq!(late.code, unknown.code);
         assert!(matches!(late.cause(), Cause::Server));
         assert!(matches!(unknown.cause(), Cause::Request));
+        let before = RpcError::from(ReadError::BeforeFirst { block: 5, first: 6 });
+        assert!(matches!(before.cause(), Cause::Request));
         let reverted = RpcError::reverted(&Bytes::new());
         assert!(matches!(reverted.cause(), Cause::Request));
         let detailed = RpcError::server("unavailable").with_detail("why");

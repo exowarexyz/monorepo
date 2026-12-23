@@ -48,6 +48,8 @@
 //!   fails. If the EVM asks for a value of a request that failed, and nobody has read it since, the
 //!   run fails with that failure, as if it had made the request itself. Such a run is dropped too if
 //!   it got a placeholder before.
+//! - The hash of a block before the first available one is never a placeholder or zero. A run that asks
+//!   for it fails at once, and is dropped too if it got a placeholder before.
 //! - Reading early changes no gas. The EVM alone decides which addresses and slots are warm.
 //!
 //! # Why every round gets further
@@ -84,7 +86,7 @@ use crate::{
     blocks::{BlockRef, Rows},
     execution::{
         sim::{CallTx, Runner, SimContext, SimMode},
-        simpool::{DbError, Seat, Share, SimPool},
+        simpool::{db_error, DbError, Seat, Share, SimPool},
         ExecutionError, ExecutionRules,
     },
     metrics::Histogram,
@@ -582,11 +584,11 @@ impl CallState {
         let mut progress = self.progress();
         let Progress { loaded, run, .. } = &mut *progress;
         if let Some(err) = loaded.failed.get(&key) {
-            return Err(DbError(err.to_string()));
+            return Err(db_error(err.to_string()));
         }
         if run.guesses {
             if run.noted.len() == MAX_ROUND_KEYS {
-                return Err(DbError("too many values are missing".into()));
+                return Err(db_error("too many values are missing"));
             }
             run.noted.push(key);
         }
@@ -632,8 +634,13 @@ impl Drop for Shared {
     }
 }
 
+/// The error of a read that failed. A block before the first available one stays what it is, so that
+/// the run fails with it. Of any other error, only the text is kept.
 fn failed(err: ReadError) -> DbError {
-    DbError(err.to_string())
+    match err {
+        ReadError::BeforeFirst { .. } => DbError::new(err, true),
+        _ => db_error(err.to_string()),
+    }
 }
 
 impl AsyncDatabase for CallState {
@@ -696,7 +703,10 @@ impl AsyncDatabase for CallState {
         let state = &self.0.state;
         let number = number.saturating_to();
         let loaded = self.progress().loaded.hashes.get(&number).copied();
-        if let Some(hash) = loaded.or_else(|| state.held_block_hash(number)) {
+        if let Some(hash) = loaded {
+            return Ok(hash);
+        }
+        if let Some(hash) = state.held_block_hash(number).map_err(failed)? {
             return Ok(hash);
         }
         if self.guess(Key::BlockHash(number))? {
@@ -957,8 +967,8 @@ pub(crate) async fn open<R: ExecutionRules>(
     context(state, &block, pending, overrides, rules).map(Some)
 }
 
-/// Prepares to replay the first `txs` transactions of `block`, which is published at `snapshot` and
-/// not the genesis block.
+/// Prepares to replay the first `txs` transactions of `block`, which must be available, or the next one
+/// after the head of `snapshot`, and not the genesis block.
 pub(crate) async fn replay<R: ExecutionRules>(
     snapshot: &Snapshot,
     rules: &Arc<R>,
@@ -969,6 +979,7 @@ pub(crate) async fn replay<R: ExecutionRules>(
     let parent = parent.ok_or_else(|| {
         ExecutionError::Internal("the genesis block has no state before it".into())
     })?;
+    let state = snapshot.at_parent(parent)?;
     let mut known = Known::default();
     for (raw, sender) in block.transactions.iter().zip(&block.senders).take(txs) {
         if known.keys.len() >= MAX_REPLAY_KEYS {
@@ -987,7 +998,6 @@ pub(crate) async fn replay<R: ExecutionRules>(
         }
     }
     let spec = rules.spec_at(block.number(), block.header.timestamp)?;
-    let state = snapshot.at(parent)?;
     let requests = snapshot.requests();
     let missing = known.missing(&state);
     let rows = snapshot.ranges(&state.ranges(&missing)).await;

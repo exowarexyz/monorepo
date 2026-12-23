@@ -355,7 +355,7 @@ impl<R: ExecutionRules> Executor<R> {
         let Some(parent) = block.number().checked_sub(1) else {
             return Ok(Vec::new());
         };
-        let snapshot = self.reader.snapshot_with(parent).await?;
+        let snapshot = self.reader.snapshot_for(parent).await?;
         let max_trace_bytes = self.max_trace_bytes;
         self.replay(&snapshot, (block, usize::MAX), move |block, mut runner| {
             runner.system_calls(&block.header)?;
@@ -416,7 +416,7 @@ impl<R: ExecutionRules> Executor<R> {
         let Some(parent) = block.number().checked_sub(1) else {
             return Ok(Vec::new());
         };
-        let snapshot = self.reader.snapshot_with(parent).await?;
+        let snapshot = self.reader.snapshot_for(parent).await?;
         let max_trace_bytes = self.max_trace_bytes;
         self.replay(&snapshot, (block, usize::MAX), move |block, mut runner| {
             runner.system_calls(&block.header)?;

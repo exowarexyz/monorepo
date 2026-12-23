@@ -583,7 +583,7 @@ async fn trace_filter<R: ExecutionRules, X: RpcExtensions>(
             if from > to {
                 return Err(RpcError::invalid_params("invalid block range params"));
             }
-            if from > head {
+            if !snapshot.has(from)? {
                 return req.result::<[LocalizedTransactionTrace]>(&[]);
             }
             (from, to.min(head))
