@@ -21,8 +21,7 @@ mod subscriptions;
 use crate::{
     blocks::{BlockRef, Loaded},
     execution::{
-        sim::{Runner, SimContext},
-        simpool::{Cancel, SimPool},
+        simpool::{default_cpus, default_threads, Seat, SimPool},
         ExecutionRules,
     },
     head::{self, Feed, Follower},
@@ -35,11 +34,12 @@ use crate::{
             revert_message, revert_reason_min_bytes, EXECUTION_REVERTED, REVERT_RESPONSE_OVERHEAD,
         },
         filters::Filters,
-        limits::{weight, Budget, ClientKey, ClientSemaphores, Exhausted, PerClient, RateLimiter},
+        limits::{
+            weight, Budget, ClientCalls, ClientKey, ClientPermit, Exhausted, PerClient, RateLimiter,
+        },
         subscriptions::Notifications,
     },
     state::HistoricalDatabase,
-    types::HeaderRecord,
 };
 use alloy_consensus::{transaction::Recovered, Header, TxEnvelope};
 use alloy_eips::{BlockId, BlockNumberOrTag};
@@ -55,6 +55,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},
+    future::Future,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -62,7 +63,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    runtime::Handle,
     sync::{broadcast, OnceCell},
     task::AbortHandle,
 };
@@ -246,11 +246,19 @@ pub struct RpcConfig {
     pub ws_ping_interval: Duration,
     /// Idle connection timeout.
     pub idle_timeout: Duration,
-    /// Maximum concurrent simulation worker threads.
+    /// Maximum simulations that use the CPU at once. One that waits for the Store does not count.
     pub max_simulations: usize,
-    /// Maximum queued simulations waiting for a worker thread.
+    /// Maximum simulation threads. Each simulation keeps one until it ends, also while it waits
+    /// for the Store. Never fewer than `max_simulations`, which needs a thread for each.
+    pub max_simulation_threads: usize,
+    /// Maximum queued simulations waiting for a thread. More are refused as busy.
     pub max_simulation_queue: usize,
-    /// Maximum simulations one client may run or queue concurrently.
+    /// Maximum simulations one client may have at once. Further ones wait.
+    ///
+    /// One client has the same part of the queue, and that part of `max_simulations` as places in
+    /// the line for a CPU slot, but at least one of each. A client alone uses every free CPU slot.
+    /// With others, slots go to the line in order. So a call has no more calls of another client
+    /// ahead of it than that client has places, however many calls that client has.
     pub max_simulations_per_client: usize,
     /// Default wait duration for `eth_sendRawTransactionSync` (EIP-7966).
     pub send_sync_timeout: Duration,
@@ -270,11 +278,30 @@ pub struct RpcConfig {
     pub client_version: String,
 }
 
+impl RpcConfig {
+    /// Sets `max_simulations` to `cpus`, and the other limits on simulations to match: eight times
+    /// as many threads, or 256 if that is less, unless `threads` says how many, a queue of `cpus`,
+    /// and a quarter of the threads for one client.
+    #[must_use]
+    pub fn with_simulations(mut self, cpus: usize, threads: Option<usize>) -> Self {
+        let threads = threads.unwrap_or_else(|| default_threads(cpus));
+        self.max_simulations = cpus;
+        self.max_simulation_threads = threads;
+        self.max_simulation_queue = cpus;
+        self.max_simulations_per_client = (threads / 4).max(1);
+        self
+    }
+
+    /// The part of `limit` that is open to one client.
+    fn client_share(&self, limit: usize) -> usize {
+        let share = limit.saturating_mul(self.max_simulations_per_client);
+        (share / self.max_simulation_threads).clamp(1, limit)
+    }
+}
+
 impl Default for RpcConfig {
     fn default() -> Self {
-        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-        let max_simulations = (cores / 2).clamp(2, 32);
-        Self {
+        let config = Self {
             max_request_bytes: 5 * 1024 * 1024,
             max_response_bytes: 25 * 1024 * 1024,
             max_inflight_bytes: 512 * 1024 * 1024,
@@ -304,16 +331,18 @@ impl Default for RpcConfig {
             ws_buffer_bytes: 1024 * 1024,
             ws_ping_interval: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(120),
-            max_simulations,
-            max_simulation_queue: max_simulations,
-            max_simulations_per_client: (max_simulations / 4).max(1),
+            max_simulations: 1,
+            max_simulation_threads: 1,
+            max_simulation_queue: 1,
+            max_simulations_per_client: 1,
             send_sync_timeout: Duration::from_secs(5),
             send_sync_max_timeout: Duration::from_secs(20),
             min_priority_fee: 0,
             head_poll_interval: Duration::from_secs(2),
             recent_block_bytes: DEFAULT_RECENT_BLOCK_BYTES,
             client_version: format!("exoware-evm/v{}", env!("CARGO_PKG_VERSION")),
-        }
+        };
+        config.with_simulations(default_cpus(), None)
     }
 }
 
@@ -443,7 +472,7 @@ pub(crate) struct Inner<R: ExecutionRules, X: RpcExtensions> {
     pub(crate) health_cache: Mutex<Option<(Instant, Option<u64>)>>,
     pub(crate) custom_methods: HashMap<&'static str, RegisteredMethod<R, X>>,
     simulations: SimPool,
-    simulating: Arc<ClientSemaphores>,
+    simulating: Arc<ClientCalls>,
     pub(crate) feed: Arc<Feed>,
     head_task: Mutex<Option<AbortHandle>>,
 }
@@ -811,6 +840,7 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         config.max_websockets_per_client = config.max_websockets_per_client.max(1);
         config.ws_buffer_bytes = config.ws_buffer_bytes.max(1024);
         config.max_simulations = config.max_simulations.max(1);
+        config.max_simulation_threads = config.max_simulation_threads.max(config.max_simulations);
         config.max_simulation_queue = config.max_simulation_queue.max(1);
         config.max_simulations_per_client = config.max_simulations_per_client.max(1);
         config.max_filters = config.max_filters.max(1);
@@ -855,8 +885,16 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
             notifications: Notifications::default(),
             health_cache: Mutex::new(None),
             custom_methods,
-            simulations: SimPool::new(config.max_simulations, config.max_simulation_queue),
-            simulating: ClientSemaphores::new(config.max_simulations_per_client),
+            simulations: SimPool::new(
+                config.max_simulations,
+                config.max_simulation_threads,
+                config.max_simulation_queue,
+            ),
+            simulating: ClientCalls::new(
+                config.max_simulations_per_client,
+                config.client_share(config.max_simulation_queue),
+                config.client_share(config.max_simulations),
+            ),
             feed: Arc::default(),
             head_task: Mutex::new(None),
             config,
@@ -920,51 +958,33 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         Ok((at.number(), snapshot.at(at.number())?))
     }
 
-    /// Reads the header of block `id`, and opens the state after it.
-    pub(crate) async fn at(
+    /// Waits until the client of `request` may make another call, reads what `prepare` does, and then
+    /// runs `job` with it on a simulation thread.
+    pub(crate) async fn simulate<C, T>(
         &self,
         request: &Request,
-        id: BlockId,
-    ) -> RpcResult<(HeaderRecord, HistoricalDatabase)> {
-        let not_found = || unknown_block(id);
-        let snapshot = self.snapshot(request).await?.ok_or_else(not_found)?;
-        let at = self.locate(&snapshot, id).await?.ok_or_else(not_found)?;
-        let header = snapshot.header(at).await?.ok_or_else(not_found)?;
-        Ok((header, snapshot.at(at.number())?))
-    }
-
-    pub(crate) async fn simulate<T, F>(
-        &self,
-        request: &Request,
-        context: SimContext<HistoricalDatabase, R>,
-        f: F,
+        prepare: impl Future<Output = RpcResult<C>>,
+        job: impl FnOnce(&Request, C, Seat) -> RpcResult<T> + Send + 'static,
     ) -> RpcResult<T>
     where
-        F: FnOnce(&Request, Runner<R>) -> RpcResult<T> + Send + 'static,
+        C: Send + 'static,
         T: Send + 'static,
     {
-        let slot = tokio::time::timeout_at(
-            request.deadline.into(),
-            self.simulating.acquire(request.client),
-        )
-        .await
-        .map_err(|_| RpcError::timed_out())??;
-        let cancel = Cancel::new(request.deadline);
-        let abandoned = cancel.on_drop();
-        let (request, handle) = (request.clone(), Handle::current());
-        let (done, result) = tokio::sync::oneshot::channel();
-        self.simulations.submit(Box::new(move || {
-            let _slot = slot;
-            if cancel.is_cancelled() {
-                return;
-            }
-            let _ = done.send(f(&request, Runner::new(context, handle, cancel)));
-        }))?;
-        let result = result
+        let ready = async {
+            let permit = self.simulating.acquire(request.client).await?;
+            Ok::<_, RpcError>((permit, prepare.await?))
+        };
+        let (permit, ready) = tokio::time::timeout_at(request.deadline.into(), ready)
             .await
-            .map_err(|_| RpcError::internal("a simulation ended without a result"))?;
-        abandoned.disarm();
-        result
+            .map_err(|_| RpcError::timed_out())??;
+        let share = permit.as_ref().map(ClientPermit::share);
+        let (deadline, request) = (request.deadline, request.clone());
+        let job = move |seat| {
+            // Held until the thread is done, even if nobody waits for the result any more.
+            let _permit = permit;
+            job(&request, ready, seat)
+        };
+        self.simulations.run(share, deadline, job).await
     }
 }
 
@@ -981,10 +1001,61 @@ pub(crate) fn height(snapshot: &Snapshot, tag: BlockNumberOrTag) -> u64 {
     }
 }
 
-fn unknown_block(id: BlockId) -> RpcError {
+pub(crate) fn unknown_block(id: BlockId) -> RpcError {
     RpcError::server(match id {
         BlockId::Hash(hash) => format!("block {} not found", hash.block_hash),
         BlockId::Number(BlockNumberOrTag::Number(number)) => format!("block {number} not found"),
         BlockId::Number(_) => "block not found".to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChainIdentity, ForkSchedule, StandardEvmRules};
+    use exoware_sdk::StoreClient;
+
+    /// Eight threads for each CPU slot, at most 256. One client may have a quarter of the threads,
+    /// and the same part of the queue and of the line for a CPU slot, but one place in each.
+    #[test]
+    fn the_limits_on_simulations_follow_the_cpu_limit() {
+        let limits = |cpus| {
+            let config = RpcConfig::default().with_simulations(cpus, None);
+            (
+                config.max_simulation_threads,
+                config.max_simulation_queue,
+                config.max_simulations_per_client,
+                config.client_share(config.max_simulation_queue),
+                config.client_share(config.max_simulations),
+            )
+        };
+        assert_eq!(limits(2), (16, 2, 4, 1, 1));
+        assert_eq!(limits(4), (32, 4, 8, 1, 1));
+        assert_eq!(limits(8), (64, 8, 16, 2, 2));
+        assert_eq!(limits(32), (256, 32, 64, 8, 8));
+        assert_eq!(limits(64), (256, 64, 64, 16, 16));
+
+        // A client that may fill the threads may fill the rest too.
+        let config = RpcConfig {
+            max_simulations_per_client: 100,
+            ..RpcConfig::default().with_simulations(4, Some(10))
+        };
+        assert_eq!(config.max_simulation_threads, 10);
+        assert_eq!(config.client_share(4), 4);
+    }
+
+    /// A simulation needs a thread to use a CPU slot.
+    #[tokio::test]
+    async fn every_cpu_slot_has_a_thread() {
+        let store = StoreClient::new("http://127.0.0.1:1").unprefixed();
+        let reader = Reader::from_store(store, ChainIdentity::new(1, B256::ZERO));
+        let rules = StandardEvmRules::new(1, ForkSchedule::osaka());
+        let config = RpcConfig {
+            max_simulations: 64,
+            max_simulation_threads: 16,
+            ..RpcConfig::default()
+        };
+        let server = RpcServer::new(reader, rules, config);
+        assert_eq!(server.inner.config.max_simulation_threads, 64);
+    }
 }

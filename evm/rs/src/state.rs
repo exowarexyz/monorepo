@@ -14,10 +14,26 @@
 //! clear row              <= 2                      < 4
 //! read s, t       7,0    0,0      0,8              9,0           9,0
 //! ```
+//!
+//! # Values in memory
+//!
+//! Published state never changes, so a value read once at a block answers every later read there:
+//!
+//! ```text
+//! read at                kept in                  shared by
+//! the held head          the map of that head     every request at that head
+//! an older block, or     a map of its own         the clones of one database
+//! without a held head
+//! ```
+//!
+//! The next head starts with an empty map, so no value outlives the block it was read at. Only what
+//! the Store returned goes in. The overrides and writes of a call stay in the overlay of its EVM,
+//! which is above this database.
 
 use crate::{
+    blocks::Rows,
     reader::{last_row_range, ChainMatch, ReadError, Snapshot},
-    schema,
+    schema::{self, Malformed},
 };
 use alloy_primitives::{keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use evm2::{
@@ -25,23 +41,160 @@ use evm2::{
     evm::{r#async::AsyncDatabase, AccountInfo},
     interpreter::Word,
 };
+use exoware_sdk::RangeManyRange;
+use foldhash::HashMap;
+use parking_lot::Mutex;
+use std::sync::Arc;
+
+/// Most accounts and slots in one map. They take up to about 20 MiB.
+const MAX_MAP_VALUES: usize = 100_000;
+
+/// An account, or one slot of a contract. Accounts come first in order, then slots by contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StateKey {
+    Account(Address),
+    Slot(Address, U256),
+}
+
+/// Accounts and slots as they are at one block.
+#[derive(Debug, Default)]
+pub(crate) struct Values {
+    /// `None` for an account that does not exist.
+    accounts: HashMap<Address, Option<AccountInfo>>,
+    slots: HashMap<(Address, U256), U256>,
+}
+
+impl Values {
+    /// The account at `address`, or `None` if it is not here.
+    pub(crate) fn account(&self, address: Address) -> Option<Option<AccountInfo>> {
+        self.accounts.get(&address).cloned()
+    }
+
+    pub(crate) fn slot(&self, address: Address, slot: U256) -> Option<U256> {
+        self.slots.get(&(address, slot)).copied()
+    }
+
+    fn len(&self) -> usize {
+        self.accounts.len() + self.slots.len()
+    }
+}
+
+/// What the Store returned at one block, up to a number of values. A full map keeps what it has.
+#[derive(Debug)]
+pub(crate) struct StateMap {
+    values: Mutex<Values>,
+    most: usize,
+}
+
+impl Default for StateMap {
+    fn default() -> Self {
+        Self::new(MAX_MAP_VALUES)
+    }
+}
+
+impl StateMap {
+    pub(crate) fn new(most: usize) -> Self {
+        Self {
+            values: Mutex::default(),
+            most,
+        }
+    }
+
+    fn account(&self, address: Address) -> Option<Option<AccountInfo>> {
+        self.values.lock().account(address)
+    }
+
+    fn slot(&self, address: Address, slot: U256) -> Option<U256> {
+        self.values.lock().slot(address, slot)
+    }
+
+    fn holds(&self, key: &StateKey) -> bool {
+        let values = self.values.lock();
+        match key {
+            StateKey::Account(address) => values.accounts.contains_key(address),
+            StateKey::Slot(address, slot) => values.slots.contains_key(&(*address, *slot)),
+        }
+    }
+
+    fn add(&self, new: &Values) {
+        let mut values = self.values.lock();
+        for (address, account) in &new.accounts {
+            if values.len() >= self.most {
+                return;
+            }
+            values.accounts.insert(*address, account.clone());
+        }
+        for (key, value) in &new.slots {
+            if values.len() >= self.most {
+                return;
+            }
+            values.slots.insert(*key, *value);
+        }
+    }
+}
+
+/// Whether the slot at `index` of `keys` is the first of its contract in a row. The newest clear of
+/// the contract is read before it, once for all of them.
+fn starts_contract(keys: &[StateKey], index: usize) -> bool {
+    let contract = |key: &StateKey| match key {
+        StateKey::Slot(address, _) => Some(*address),
+        StateKey::Account(_) => None,
+    };
+    let before = index
+        .checked_sub(1)
+        .and_then(|index| contract(&keys[index]));
+    contract(&keys[index]) != before
+}
+
+/// Decodes the newest `STORAGE` row of a slot, given the newest `ACCOUNT_CLEAR` row of its contract.
+fn decode_slot(clear: &Rows, slot: &Rows) -> Result<U256, Malformed> {
+    let clear = clear.first();
+    let clear = clear.map(|(key, value)| schema::decode_account_clear(key, value));
+    let clear = clear.transpose()?;
+    let Some((key, value)) = slot.first() else {
+        return Ok(U256::ZERO);
+    };
+    if let Some((cleared, strict_before)) = clear {
+        let written = schema::decode_storage_height(key)?;
+        if written < cleared || (written == cleared && !strict_before) {
+            return Ok(U256::ZERO);
+        }
+    }
+    schema::decode_storage(value)
+}
 
 /// An `evm2` [`AsyncDatabase`] pinned to the post-state of published block `block`.
 ///
 /// Obtain one from [`Reader::at`](crate::Reader::at) or
 /// [`Reader::at_latest`](crate::Reader::at_latest). Because every query scans only
 /// `0..=self.block`, subsequent blocks published while a call is running never bleed into reads
-/// made through this handle. Every read goes to a Store replica that has the block.
+/// made through this handle. Every read goes to a Store replica that has the block, unless the value
+/// was read at the block before and is still in memory.
 #[derive(Clone, Debug)]
 pub struct HistoricalDatabase {
     snapshot: Snapshot,
     block: u64,
+    map: Arc<StateMap>,
 }
 
 impl HistoricalDatabase {
     /// `block` must be at or below the head of `snapshot`.
-    pub(crate) const fn new(snapshot: Snapshot, block: u64) -> Self {
-        Self { snapshot, block }
+    pub(crate) fn new(snapshot: Snapshot, block: u64) -> Self {
+        let head = snapshot.head();
+        let map = if block == head.number {
+            Arc::clone(&head.state)
+        } else {
+            Arc::default()
+        };
+        Self {
+            snapshot,
+            block,
+            map,
+        }
+    }
+
+    pub(crate) const fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
     }
 
     /// Block height whose post-state this database observes.
@@ -49,17 +202,98 @@ impl HistoricalDatabase {
         self.block
     }
 
+    /// Whether `key` is in memory.
+    pub(crate) fn holds(&self, key: &StateKey) -> bool {
+        self.map.holds(key)
+    }
+
+    /// The account at `address` from memory, or `None` if it has to be read.
+    pub(crate) fn held_account(&self, address: Address) -> Option<Option<AccountInfo>> {
+        self.map.account(address)
+    }
+
+    /// A slot from memory, or `None` if it has to be read.
+    pub(crate) fn held_slot(&self, address: Address, slot: U256) -> Option<U256> {
+        self.map.slot(address, slot)
+    }
+
+    /// The ranges to read for `keys`, for [`Self::keep`].
+    pub(crate) fn ranges(&self, keys: &[StateKey]) -> Vec<RangeManyRange> {
+        let mut ranges = Vec::with_capacity(keys.len().saturating_add(1));
+        for (index, key) in keys.iter().enumerate() {
+            match *key {
+                StateKey::Account(address) => ranges.push(last_row_range(
+                    schema::account(address, 0),
+                    schema::account(address, self.block),
+                )),
+                StateKey::Slot(address, slot) => {
+                    if starts_contract(keys, index) {
+                        ranges.push(last_row_range(
+                            schema::account_clear(address, 0),
+                            schema::account_clear(address, self.block),
+                        ));
+                    }
+                    ranges.push(last_row_range(
+                        schema::storage(address, slot, 0),
+                        schema::storage(address, slot, self.block),
+                    ));
+                }
+            }
+        }
+        ranges
+    }
+
+    /// Decodes the rows of [`Self::ranges`] for the same `keys`, and keeps the values in memory.
+    /// Also returns the first error. The key of a malformed row is left out.
+    pub(crate) fn keep(
+        &self,
+        keys: &[StateKey],
+        rows: Vec<Rows>,
+    ) -> (Values, Result<(), Malformed>) {
+        let mut rows = rows.into_iter();
+        let mut next = || rows.next().unwrap_or_default();
+        let mut values = Values::default();
+        let mut clear = Rows::new();
+        let mut result = Ok(());
+        for (index, key) in keys.iter().enumerate() {
+            let decoded = match *key {
+                StateKey::Account(address) => {
+                    let row = next().into_iter().next();
+                    let account = row.map(|(_, value)| schema::decode_account(&value));
+                    account.transpose().map(|account| {
+                        values.accounts.insert(address, account.flatten());
+                    })
+                }
+                StateKey::Slot(address, slot) => {
+                    if starts_contract(keys, index) {
+                        clear = next();
+                    }
+                    decode_slot(&clear, &next()).map(|value| {
+                        values.slots.insert((address, slot), value);
+                    })
+                }
+            };
+            result = result.and(decoded);
+        }
+        self.map.add(&values);
+        (values, result)
+    }
+
+    /// Reads `keys` from the Store in one request, and keeps the values in memory.
+    async fn load(&self, keys: &[StateKey]) -> Result<Values, ReadError> {
+        let rows = self.snapshot.ranges(&self.ranges(keys)).await?;
+        let (values, result) = self.keep(keys, rows);
+        result?;
+        Ok(values)
+    }
+
     /// Account state at `self.block`, or `None` if absent/deleted.
     pub async fn account(&self, address: Address) -> Result<Option<AccountInfo>, ReadError> {
-        let range = last_row_range(
-            schema::account(address, 0),
-            schema::account(address, self.block),
-        );
-        let rows = self.snapshot.ranges(&[range]).await?;
-        match rows.iter().flatten().next() {
-            Some((_, value)) => Ok(schema::decode_account(value)?),
-            None => Ok(None),
+        if let Some(account) = self.held_account(address) {
+            return Ok(account);
         }
+        let values = self.load(&[StateKey::Account(address)]).await?;
+        Ok(values.account(address).flatten())
     }
 
     /// Storage value of `slot` at `self.block` (`0` if untouched, cleared, or account deleted).
@@ -68,79 +302,90 @@ impl HistoricalDatabase {
         Ok(values[0])
     }
 
-    /// Batched storage read for `slots` of `address` at `self.block`, in request order.
+    /// Storage values of `slots` of `address` at `self.block`, in request order. Those that are not
+    /// in memory are read in one request.
     pub async fn storage_many(
         &self,
         address: Address,
         slots: &[U256],
     ) -> Result<Vec<U256>, ReadError> {
-        if slots.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut ranges = Vec::with_capacity(slots.len().saturating_add(1));
-        ranges.push(last_row_range(
-            schema::account_clear(address, 0),
-            schema::account_clear(address, self.block),
-        ));
-        ranges.extend(slots.iter().map(|&slot| {
-            last_row_range(
-                schema::storage(address, slot, 0),
-                schema::storage(address, slot, self.block),
-            )
-        }));
-        let rows = self.snapshot.ranges(&ranges).await?;
-
-        let mut rows = rows.into_iter().map(|range| range.into_iter().next());
-        let clear = rows
-            .next()
-            .flatten()
-            .map(|(key, value)| schema::decode_account_clear(&key, &value))
-            .transpose()?;
-        rows.map(|row| {
-            let Some((key, value)) = row else {
-                return Ok(U256::ZERO);
-            };
-            if let Some((cleared, strict_before)) = clear {
-                let written = schema::decode_storage_height(&key)?;
-                if written < cleared || (written == cleared && !strict_before) {
-                    return Ok(U256::ZERO);
-                }
-            }
-            Ok(schema::decode_storage(&value)?)
-        })
-        .collect()
+        let held: Vec<_> = slots
+            .iter()
+            .map(|slot| self.held_slot(address, *slot))
+            .collect();
+        let missing: Vec<_> = slots
+            .iter()
+            .zip(&held)
+            .filter(|(_, held)| held.is_none())
+            .map(|(slot, _)| StateKey::Slot(address, *slot))
+            .collect();
+        let read = if missing.is_empty() {
+            Values::default()
+        } else {
+            self.load(&missing).await?
+        };
+        let values = slots.iter().zip(held).map(|(slot, held)| {
+            held.or_else(|| read.slot(address, *slot))
+                .unwrap_or_default()
+        });
+        Ok(values.collect())
     }
 
     /// Contract bytecode by hash. Empty code hash and zero hash return empty bytes.
     pub async fn code_by_hash(&self, code_hash: B256) -> Result<Bytes, ReadError> {
+        if let Some(held) = self.held_code(code_hash) {
+            return Ok(held);
+        }
+        let mut found = self.load_codes(&[code_hash]).await?;
+        found
+            .pop()
+            .map_or(Err(ReadError::MissingCode(code_hash)), |(_, code)| code)
+    }
+
+    /// Bytecode that needs no request, or `None` if it has to be read.
+    pub(crate) fn held_code(&self, code_hash: B256) -> Option<Bytes> {
         if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
-            return Ok(Bytes::new());
+            return Some(Bytes::new());
         }
+        self.snapshot.reader().cached_code(&code_hash)
+    }
+
+    /// Reads bytecode from the Store in one request, and caches it. Code that is missing or wrong has
+    /// an error of its own.
+    pub(crate) async fn load_codes(
+        &self,
+        hashes: &[B256],
+    ) -> Result<Vec<(B256, Result<Bytes, ReadError>)>, ReadError> {
         let reader = self.snapshot.reader();
-        if let Some(cached) = reader.cached_code(&code_hash) {
-            return Ok(cached);
-        }
         let chain_key = schema::meta_chain();
-        let code_key = schema::code(code_hash);
-        let keys = [chain_key.clone(), code_key.clone()];
+        let mut keys = vec![chain_key.clone()];
+        keys.extend(hashes.iter().map(|hash| schema::code(*hash)));
         let mut rows = reader.store().get_many(&keys).await?;
         let marker = rows.remove(&chain_key);
         if reader.verify_chain_marker(marker.as_deref())? == ChainMatch::Uninitialized {
             return Err(self.snapshot.unmarked());
         }
-        let code = rows
-            .remove(&code_key)
-            .map(Bytes::from)
-            .ok_or(ReadError::MissingCode(code_hash))?;
-        let actual = keccak256(&code);
-        if actual != code_hash {
-            return Err(schema::Malformed(format!(
-                "code hash mismatch in store: key {code_hash}, actual {actual}"
-            ))
-            .into());
-        }
-        reader.cache_code(code_hash, code.clone());
-        Ok(code)
+        let codes = hashes.iter().zip(&keys[1..]).map(|(&hash, key)| {
+            let check = |row: bytes::Bytes| {
+                let actual = keccak256(&row);
+                if actual != hash {
+                    return Err(Malformed(format!(
+                        "code hash mismatch in store: key {hash}, actual {actual}"
+                    ))
+                    .into());
+                }
+                // The row is part of a whole frame of the reply, which would stay in memory with it.
+                let code = Bytes::copy_from_slice(&row);
+                reader.cache_code(hash, code.clone());
+                Ok(code)
+            };
+            let row = rows.get(key).cloned();
+            (
+                hash,
+                row.ok_or(ReadError::MissingCode(hash)).and_then(check),
+            )
+        });
+        Ok(codes.collect())
     }
 
     /// Account bytecode at `self.block` (empty for EOAs or absent accounts).
@@ -178,5 +423,57 @@ impl AsyncDatabase for HistoricalDatabase {
 
     async fn get_block_hash(&mut self, number: Word) -> Result<B256, ReadError> {
         self.block_hash(number.saturating_to()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn values(accounts: u8, slots: u8) -> Values {
+        let address = Address::repeat_byte;
+        Values {
+            accounts: (0..accounts).map(|n| (address(n), None)).collect(),
+            slots: (0..slots)
+                .map(|n| ((address(n), U256::ZERO), U256::from(n)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_full_map_keeps_what_it_has() {
+        let map = StateMap::new(3);
+        map.add(&values(2, 0));
+        map.add(&values(2, 9));
+        assert_eq!(map.values.lock().len(), 3);
+        assert!(map.holds(&StateKey::Account(Address::repeat_byte(1))));
+
+        let held: Vec<_> = (0..9)
+            .filter_map(|n| {
+                map.slot(Address::repeat_byte(n), U256::ZERO)
+                    .map(|v| (n, v))
+            })
+            .collect();
+        let [(n, value)] = held[..] else {
+            panic!("one slot fits: {held:?}");
+        };
+        assert_eq!(value, U256::from(n));
+        map.add(&values(9, 9));
+        assert_eq!(map.values.lock().len(), 3);
+        assert_eq!(map.slot(Address::repeat_byte(n), U256::ZERO), Some(value));
+    }
+
+    /// The clear of a contract decides every slot of it, also one that was never written.
+    #[test]
+    fn a_malformed_clear_fails_every_slot() {
+        let address = Address::repeat_byte(1);
+        let row = |key, value: &'static [u8]| vec![(key, bytes::Bytes::from_static(value))];
+        let written = row(schema::storage(address, U256::ZERO, 1), &[7]);
+        assert_eq!(decode_slot(&Rows::new(), &written).unwrap(), U256::from(7));
+        assert_eq!(decode_slot(&Rows::new(), &Rows::new()).unwrap(), U256::ZERO);
+
+        let clear = row(schema::account_clear(address, 1), &[2]);
+        assert!(decode_slot(&clear, &written).is_err());
+        assert!(decode_slot(&clear, &Rows::new()).is_err());
     }
 }

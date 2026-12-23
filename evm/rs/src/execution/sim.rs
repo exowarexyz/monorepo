@@ -3,7 +3,7 @@
 
 use crate::{
     execution::{
-        simpool::{Blocking, Cancel},
+        simpool::{Blocking, Cancel, Seat},
         ExecutionError, ExecutionRules,
     },
     types::BlockRecord,
@@ -31,7 +31,6 @@ use std::{
     collections::HashMap,
     sync::Arc,
 };
-use tokio::runtime::Handle;
 
 /// Geth's `params.CallStipend`, added to the optimistic first gas-estimate probe.
 const CALL_STIPEND: u64 = 2_300;
@@ -511,15 +510,12 @@ pub struct Runner<R: ExecutionRules> {
     pub env: BlockEnv<R::Types>,
     mode: SimMode,
     cancel: Cancel,
+    finished: bool,
 }
 
 impl<R: ExecutionRules> Runner<R> {
-    /// Initializes a runner over `context`.
-    pub fn new<D: AsyncDatabase + 'static>(
-        context: SimContext<D, R>,
-        handle: Handle,
-        cancel: Cancel,
-    ) -> Self {
+    /// Initializes a runner over `context` for the thread that has `seat`.
+    pub fn new<D: AsyncDatabase + 'static>(context: SimContext<D, R>, seat: Seat) -> Self {
         let SimContext {
             state,
             rules,
@@ -528,7 +524,8 @@ impl<R: ExecutionRules> Runner<R> {
             mode,
             cached_block_hash,
         } = context;
-        let db = Db::new(Blocking::new(state, handle, cancel.clone()));
+        let cancel = seat.cancel().clone();
+        let db = Db::new(Blocking::new(state, seat));
         let call_mode = mode == SimMode::Call;
         let cache_key = (TypeId::of::<R>(), TypeId::of::<R::Types>());
         let cached = SIM_EVMS.with(|map| {
@@ -556,6 +553,7 @@ impl<R: ExecutionRules> Runner<R> {
             env,
             mode,
             cancel,
+            finished: false,
         }
     }
 
@@ -577,6 +575,31 @@ impl<R: ExecutionRules> Runner<R> {
     /// Cooperative cancellation token.
     pub const fn cancel(&self) -> &Cancel {
         &self.cancel
+    }
+
+    /// Whether a transaction returned or reverted, and none has failed since. One that halted, for
+    /// example without gas, does not count.
+    pub(crate) const fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Runs `execute`, which executes one transaction and tells whether it returned or reverted.
+    fn execute<T>(
+        &mut self,
+        execute: impl FnOnce(&mut Evm<'static, R::Types>) -> Result<(T, bool), HandlerError>,
+    ) -> Result<T, ExecutionError> {
+        if self.cancel.is_cancelled() {
+            self.finished = false;
+            return Err(ExecutionError::TimedOut);
+        }
+        let executed = execute(self.evm_mut()?);
+        self.finished = match &executed {
+            Ok((_, completed)) => self.finished || *completed,
+            Err(_) => false,
+        };
+        executed
+            .map(|(result, _)| result)
+            .map_err(map_handler_error)
     }
 
     fn evm_mut(&mut self) -> Result<&mut Evm<'static, R::Types>, ExecutionError> {
@@ -624,24 +647,24 @@ impl<R: ExecutionRules> Runner<R> {
         tx: &Recovered<TxEnvelope>,
         inspector: Option<&mut dyn Inspector<R::Types>>,
     ) -> Result<TxResultWithState<R::Types>, ExecutionError> {
-        if self.cancel.is_cancelled() {
-            return Err(ExecutionError::TimedOut);
-        }
-        let evm = self.evm_mut()?;
-        let executed = match inspector {
-            Some(inspector) => evm.transact_with_inspector(tx, inspector),
-            None => evm.transact(tx),
-        }
-        .map_err(map_handler_error)?;
-        Ok(executed.detach())
+        self.execute(|evm| {
+            let executed = match inspector {
+                Some(inspector) => evm.transact_with_inspector(tx, inspector),
+                None => evm.transact(tx),
+            }?
+            .detach();
+            let completed = completed::<R::Types>(&executed.result);
+            Ok((executed, completed))
+        })
     }
 
     /// Calls `tx` without committing state changes (reads remain cached in the overlay).
     pub fn call(&mut self, tx: &Recovered<TxEnvelope>) -> Result<Outcome, ExecutionError> {
-        if self.cancel.is_cancelled() {
-            return Err(ExecutionError::TimedOut);
-        }
-        let result = self.evm_mut()?.call_tx(tx).map_err(map_handler_error)?;
+        let result = self.execute(|evm| {
+            let result = evm.call_tx(tx)?;
+            let completed = completed::<R::Types>(&result);
+            Ok((result, completed))
+        })?;
         Ok(Outcome::from_result::<R::Types>(&result))
     }
 
@@ -694,6 +717,11 @@ impl<R: ExecutionRules> Runner<R> {
         }
         Ok(())
     }
+}
+
+/// Whether a transaction returned or reverted, and did not halt.
+const fn completed<T: evm2::EvmTypesHost>(result: &TxResult<T>) -> bool {
+    result.is_success() || result.is_revert()
 }
 
 impl<R: ExecutionRules> Drop for Runner<R> {

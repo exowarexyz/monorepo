@@ -111,6 +111,11 @@ fn calls(chain: &Chain) -> Vec<Call> {
     let tracer = json!({"tracer": "callTracer"});
     let read = json!({"to": RECREATED});
     let deleted = json!({"to": DELETED});
+    let slots = [1, 2].map(B256::with_last_byte);
+    let listed = json!({"to": RECREATED, "accessList": [
+        {"address": DELETED, "storageKeys": slots},
+        {"address": RECREATED, "storageKeys": slots},
+    ]});
     let mut calls = vec![
         // The head.
         ("eth_blockNumber", json!([])),
@@ -145,6 +150,7 @@ fn calls(chain: &Chain) -> Vec<Call> {
             json!([{"from": WRAPPED, "to": RECREATED}, "latest"]),
         ),
         ("test_context", json!([])),
+        ("eth_call", json!([listed, "latest"])),
         ("eth_estimateGas", json!([deleted, "latest"])),
         ("eth_createAccessList", json!([deleted, "latest"])),
         ("debug_traceCall", json!([read, "latest", tracer])),
@@ -222,14 +228,23 @@ fn publication(chain: &Chain, writer: &Writer, split: bool) -> Vec<StoreWriteBat
     batches
 }
 
-/// Makes one call with cold caches. Returns the answer and the requests it took.
+/// Makes one call with cold caches, or if `warm`, with what the same call has left behind. Then makes
+/// `writes` before a request of the call. Returns the answer and the requests it took.
 async fn record(
     recorder: &Recorder,
     prefix: &str,
     chain: &Chain,
-    (method, params): &Call,
+    ((method, params), warm): &(Call, bool),
+    writes: Option<(usize, Vec<StoreWriteBatch>)>,
 ) -> (Value, Log) {
     let server = server(recorder.space(prefix), chain.id);
+    if *warm {
+        call(&server, method, params.clone()).await;
+        recorder.take(prefix);
+    }
+    if let Some((k, writes)) = writes {
+        recorder.write_before(prefix, k, writes);
+    }
     let answer = call(&server, method, params.clone()).await;
     (answer, recorder.take(prefix))
 }
@@ -245,12 +260,29 @@ async fn answers_are_whole_when_a_block_is_published_during_the_call() {
     // The two answers each call may give, and a run for every request it may make.
     let mut runs = Vec::new();
     let mut base = StoreWriteBatch::new();
-    for (index, call) in calls(chain).into_iter().enumerate() {
-        let (old, before) = record(recorder, "old/", chain, &call).await;
-        let (new, after) = record(recorder, "new/", chain, &call).await;
+    // Only simulated calls remember what they read.
+    let simulated = |(method, _): &Call| {
+        [
+            "eth_call",
+            "eth_estimateGas",
+            "eth_createAccessList",
+            "debug_traceCall",
+            "test_context",
+        ]
+        .contains(method)
+    };
+    let cold = calls(chain).into_iter().map(|call| (call, false));
+    let warm = calls(chain).into_iter().filter(simulated);
+    let calls = cold.chain(warm.map(|call| (call, true)));
+    for (index, call) in calls.enumerate() {
+        let (old, before) = record(recorder, "old/", chain, &call, None).await;
+        let (new, after) = record(recorder, "new/", chain, &call, None).await;
         assert!(new.get("result").is_some(), "{call:?}: {new}");
         assert_ne!(old, new, "{call:?}");
         let most = before.requests.len().max(after.requests.len());
+        // A call that knew nothing of the next block starts over there.
+        let cold = record(recorder, "new/", chain, &(call.0.clone(), false), None).await;
+        let most = most.max(cold.1.requests.len());
         for (split, k) in [false, true]
             .into_iter()
             .flat_map(|split| (1..=most).map(move |k| (split, k)))
@@ -265,8 +297,8 @@ async fn answers_are_whole_when_a_block_is_published_during_the_call() {
 
     let runs = runs.into_iter().map(async |run| {
         let (call, split, k, most, prefix, writer, (old, new)) = run;
-        recorder.write_before(&prefix, k, publication(chain, &writer, split));
-        let (answer, log) = record(recorder, &prefix, chain, &call).await;
+        let writes = Some((k, publication(chain, &writer, split)));
+        let (answer, log) = record(recorder, &prefix, chain, &call, writes).await;
         let requests = log.requests;
 
         let what = format!("{call:?}, k = {k}, split = {split}: {answer}\n{requests:#?}");
