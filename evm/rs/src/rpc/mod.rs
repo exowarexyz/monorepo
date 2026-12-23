@@ -19,6 +19,7 @@ mod server;
 mod subscriptions;
 
 use crate::{
+    blocks::BlockRef,
     execution::{
         sim::{Runner, SimContext},
         simpool::{Cancel, SimPool},
@@ -38,9 +39,9 @@ use crate::{
         subscriptions::Notifications,
     },
     state::HistoricalDatabase,
-    types::BlockRecord,
+    types::{BlockRecord, HeaderRecord},
 };
-use alloy_consensus::{transaction::Recovered, TxEnvelope};
+use alloy_consensus::{transaction::Recovered, Header, TxEnvelope};
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{Address, Bytes, B256};
 use alloy_rpc_types_eth::{EIP1186AccountProofResponse, Filter, SyncStatus};
@@ -174,8 +175,8 @@ pub trait RpcExtensions: Send + Sync + 'static {
     }
 
     /// Value returned by `eth_coinbase`. Defaults to the latest block's `beneficiary`.
-    fn coinbase(&self, head: &BlockRecord) -> Address {
-        head.header.beneficiary
+    fn coinbase(&self, head: &Header) -> Address {
+        head.beneficiary
     }
 }
 
@@ -954,24 +955,39 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         }
     }
 
-    pub(crate) async fn block_by_id(&self, id: BlockId) -> RpcResult<Option<Arc<BlockRecord>>> {
+    /// Header of the published head. `None` before the first block.
+    pub(crate) async fn head_header(&self) -> RpcResult<Option<HeaderRecord>> {
+        let Some(head) = self.published_head().await? else {
+            return Ok(None);
+        };
+        Ok(self.reader.header_by_number(head).await?)
+    }
+
+    /// Suggested tip already computed at `head`.
+    pub(crate) fn cached_tip(&self, head: u64) -> Option<u128> {
+        let cached = *self.tip.lock();
+        cached.filter(|(at, _)| *at == head).map(|(_, tip)| tip)
+    }
+
+    /// Finds the block `id` names, without reading it. A block found by hash may not be published.
+    pub(crate) async fn locate(&self, id: BlockId) -> RpcResult<Option<BlockRef>> {
         match id {
-            BlockId::Hash(hash) => Ok(self
-                .reader
-                .block_by_hash(hash.block_hash)
-                .await?
-                .map(Arc::new)),
+            BlockId::Hash(hash) => Ok(self.reader.find_block(hash.block_hash).await?),
             BlockId::Number(tag) => {
                 let head = self.published_head().await?;
-                let Some(number) = self.resolve_tag(tag, head) else {
-                    return Ok(None);
-                };
-                if head.is_some_and(|h| number > h) {
-                    return Ok(None);
-                }
-                Ok(self.reader.block_by_number(number).await?.map(Arc::new))
+                let number = self.resolve_tag(tag, head);
+                Ok(number
+                    .filter(|number| Some(*number) <= head)
+                    .map(Into::into))
             }
         }
+    }
+
+    pub(crate) async fn block_by_id(&self, id: BlockId) -> RpcResult<Option<Arc<BlockRecord>>> {
+        let Some(at) = self.locate(id).await? else {
+            return Ok(None);
+        };
+        Ok(self.reader.block(at).await?.map(Arc::new))
     }
 
     /// Resolves `id` to its published height and pinned [`HistoricalDatabase`] using only
@@ -1002,36 +1018,24 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         Ok((number, state))
     }
 
-    /// Resolves `id` ONCE and returns both its [`BlockRecord`] and a [`HistoricalDatabase`]
+    /// Resolves `id` ONCE and returns both its [`HeaderRecord`] and a [`HistoricalDatabase`]
     /// pinned to that exact height.
-    pub(crate) async fn at(
-        &self,
-        id: BlockId,
-    ) -> RpcResult<(Arc<BlockRecord>, HistoricalDatabase)> {
-        let block = match id {
-            BlockId::Hash(hash) => self
-                .reader
-                .block_by_hash(hash.block_hash)
-                .await?
-                .map(Arc::new)
-                .ok_or_else(|| RpcError::server(format!("block {} not found", hash.block_hash)))?,
-            BlockId::Number(tag) => {
-                let head = self.published_head().await?;
-                let Some(number) = self.resolve_tag(tag, head) else {
-                    return Err(RpcError::server("block not found"));
-                };
-                if head.is_some_and(|h| number > h) {
-                    return Err(RpcError::server(format!("block {number} not found")));
-                }
-                self.reader
-                    .block_by_number(number)
-                    .await?
-                    .map(Arc::new)
-                    .ok_or_else(|| RpcError::server(format!("block {number} not found")))?
-            }
+    pub(crate) async fn at(&self, id: BlockId) -> RpcResult<(HeaderRecord, HistoricalDatabase)> {
+        let header = match self.locate(id).await? {
+            Some(at) => self.reader.header(at).await?,
+            None => None,
         };
-        let state = self.reader.at_verified(block.number());
-        Ok((block, state))
+        let header = header.ok_or_else(|| {
+            RpcError::server(match id {
+                BlockId::Hash(hash) => format!("block {} not found", hash.block_hash),
+                BlockId::Number(BlockNumberOrTag::Number(number)) => {
+                    format!("block {number} not found")
+                }
+                BlockId::Number(_) => "block not found".to_owned(),
+            })
+        })?;
+        let state = self.reader.at_verified(header.number());
+        Ok((header, state))
     }
 
     pub(crate) async fn simulate<T, F>(

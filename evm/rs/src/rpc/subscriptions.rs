@@ -501,7 +501,7 @@ fn encode(value: &impl Serialize) -> Option<Arc<str>> {
 impl BlockNotes {
     fn header(&self) -> Option<Arc<str>> {
         self.header
-            .get_or_init(|| encode(&convert::header(&self.block)))
+            .get_or_init(|| encode(&convert::header(self.block.as_ref().into())))
             .clone()
     }
 

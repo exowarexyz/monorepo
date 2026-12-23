@@ -9,7 +9,7 @@ pub mod sim;
 pub mod simpool;
 pub mod trace;
 
-use crate::{reader::ReadError, types::BlockRecord};
+use crate::reader::ReadError;
 use alloy_consensus::{Header, Transaction as _, TxEnvelope as ConsensusTxEnvelope};
 use alloy_eips::{
     eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS, eip7840::BlobParams,
@@ -188,10 +188,10 @@ pub trait ExecutionRules: Send + Sync + 'static {
     fn block_env(&self, header: &Header) -> BlockEnv<Self::Types>;
 
     /// Builds the `evm2` [`BlockEnv`] for a `"pending"` call or gas estimate on top of `head`.
-    fn pending_block_env(&self, head: &BlockRecord) -> BlockEnv<Self::Types> {
-        let mut env = self.block_env(&head.header);
-        env.number = U256::from(head.number().saturating_add(1));
-        env.basefee = U256::from(self.next_base_fee(&head.header));
+    fn pending_block_env(&self, head: &Header) -> BlockEnv<Self::Types> {
+        let mut env = self.block_env(head);
+        env.number = U256::from(head.number.saturating_add(1));
+        env.basefee = U256::from(self.next_base_fee(head));
         env
     }
 
@@ -218,8 +218,9 @@ pub trait ExecutionRules: Send + Sync + 'static {
         Version::new(spec).gas_params.get(GasId::TxBaseStipend)
     }
 
-    /// Effective gas price paid by `tx` inside `header` (used by RPC transaction/receipt
-    /// formatting; defaults to the standard Ethereum EIP-1559 / legacy formula).
+    /// Effective gas price paid by `tx` inside `header` (stored with receipts and fees by
+    /// [`PreparedBlock`](crate::PreparedBlock), and used by RPC transaction formatting; defaults to
+    /// the standard Ethereum EIP-1559 / legacy formula).
     fn effective_gas_price(&self, tx: &ConsensusTxEnvelope, header: &Header) -> u128 {
         tx.effective_gas_price(header.base_fee_per_gas)
     }
@@ -233,8 +234,8 @@ pub trait ExecutionRules: Send + Sync + 'static {
         spec_blob_params(spec)
     }
 
-    /// Blob base fee for `header` (used by `eth_blobBaseFee`, `eth_feeHistory`, type-3 receipts,
-    /// and `BlockEnv`).
+    /// Blob base fee for `header` (stored for `eth_feeHistory` and type-3 receipts by
+    /// [`PreparedBlock`](crate::PreparedBlock), and used by `eth_blobBaseFee` and `BlockEnv`).
     fn blob_base_fee(&self, header: &Header) -> u128 {
         let spec = self
             .spec_at(header.number, header.timestamp)
@@ -270,22 +271,14 @@ pub trait ExecutionRules: Send + Sync + 'static {
         params.calc_blob_fee(next_excess)
     }
 
-    /// Blob gas utilization ratio (`blob_gas_used / max_blob_gas_per_block`) for `header`.
-    fn blob_gas_used_ratio(&self, header: &Header) -> f64 {
-        let Some(used) = header.blob_gas_used else {
-            return 0.0;
-        };
+    /// Most blob gas the block of `header` can use (stored for `eth_feeHistory` by
+    /// [`PreparedBlock`](crate::PreparedBlock)).
+    fn blob_gas_limit(&self, header: &Header) -> u64 {
         let spec = self
             .spec_at(header.number, header.timestamp)
             .unwrap_or(SpecId::OSAKA);
-        let max = self
-            .blob_params(spec, header.timestamp)
-            .max_blob_gas_per_block();
-        if max == 0 {
-            0.0
-        } else {
-            (used as f64) / (max as f64)
-        }
+        self.blob_params(spec, header.timestamp)
+            .max_blob_gas_per_block()
     }
 
     /// Constructs a fresh `evm2` [`Evm`] over `database`.
@@ -645,7 +638,8 @@ mod tests {
             assert_eq!(rules.blob_base_fee(&header), price, "{timestamp}");
             assert_eq!(rules.next_blob_base_fee(&header), next, "{timestamp}");
             assert_eq!(rules.block_env(&header).blob_basefee, U256::from(price));
-            assert!((rules.blob_gas_used_ratio(&header) - ratio).abs() < 1e-12);
+            let used = used as f64 / rules.blob_gas_limit(&header) as f64;
+            assert!((used - ratio).abs() < 1e-12);
         }
     }
 

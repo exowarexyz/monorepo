@@ -73,6 +73,8 @@ async fn publish_blocks(
     genesis_batch.commit(client).await?;
 
     // 2. For large blocks spanning multiple Store writes, stage data and split into chunks...
+    //    A transaction or receipt over 8 KiB is a row of its own, of up to 32 MiB, and
+    //    `split` fails on a row over `max_bytes`.
     let mut data_batch = StoreWriteBatch::new();
     writer.stage_block(block, &mut data_batch)?;
     let max_entries = NonZeroUsize::new(10_000).unwrap();
@@ -111,34 +113,43 @@ Store replica can miss a marker committed moments ago, so do not start two
 chains under one prefix at about the same time.
 
 Blocks reach the writer as a `PreparedBlock`, which only a validating
-constructor can build. `PreparedBlock::ethereum(&block, &diff)` takes a
-`BlockRecord` and the `StateDiff` it caused, and checks that:
+constructor can build. `PreparedBlock::ethereum(&block, &diff, &rules)` takes a
+`BlockRecord`, the `StateDiff` it caused, and the chain's `ExecutionRules`, and
+checks that:
 
 - the header hashes to `BlockRecord::hash`
-- there is one sender and one receipt per transaction
+- there is one sender and one receipt per transaction, and the receipt has its type
+- each receipt bloom is all zero or exactly that of its logs
 - the withdrawals match the header's withdrawals root, and are empty without one
 - every transaction is a standard mined EIP-2718 envelope with no trailing bytes
   and no pooled EIP-4844 sidecar
 - every `CodeDiff::hash` is the Keccak-256 hash of its code
+- every row fits the Store's 32 MiB value limit
 
 Transactions and receipts are not compared with their roots in the header.
 Staging a prepared block checks nothing again. The `StateDiff` is stored only as
 state rows. A block that `Reader` returns does not carry it.
 
+Effective gas prices, tips, blob prices, and blob limits are computed with `rules`
+when the block is prepared, and stored. Receipts and fee methods serve the stored
+values, so pass the same rules as the server, and do not change them for blocks
+already stored.
+
 Every key is deterministic from
 `(height, block_hash, tx_hash, log_index, address, slot)`. If a split write is
 interrupted before `stage_head` commits, readers still only see the previous
 complete block; retrying the **same** (byte-identical) finalized block and
-state diff overwrites the exact same keys and produces zero duplicate logs or
+state diff with the same rules overwrites the exact same keys and produces zero duplicate logs or
 rows. (Note: if a producer discards an unpublished block and replaces it with a
 *different* block or state diff at the same height, it must use a fresh Store
 prefix so no orphaned state or index keys from the discarded block remain.)
 
 Every published height `0..=H` must have a `HEAD` marker; use
 `Writer::stage_head_range` when publishing several staged heights in one atomic
-commit. Header and receipt `logs_bloom` fields may either be accurately populated
-or left all-zero (`Bloom::ZERO`, which bypasses bloom pre-filtering); non-zero
-blooms must cover every emitted log.
+commit. A header's `logs_bloom` may be left all-zero (`Bloom::ZERO`, which
+bypasses bloom pre-filtering of WebSocket logs). A non-zero one must cover every
+emitted log, which is not checked. A receipt's bloom is all-zero or exact, and
+anything else is rejected.
 
 ### Store keyspace
 
@@ -149,16 +160,54 @@ family tag:
 | --- | --- | --- | --- |
 | `0x00` | `META` | `0x00 \|\| "chain"` | `format_version (1) \|\| chain_id (8) \|\| genesis_hash (32)` |
 | `0x01` | `HEAD` | `0x01 \|\| kind (1) \|\| height (8)` | `block_hash (32)` (publication marker). The only kind is `0x01`, final and executed |
+| `0x02` | `HEADER` | `0x02 \|\| height (8)` | Header, with the block's hash, size, and transaction count |
 | `0x03` | `BLOCK_HASH` | `0x03 \|\| block_hash (32) \|\| height (8)` | Empty |
 | `0x04` | `TX` | `0x04 \|\| tx_hash (32) \|\| height (8)` | `tx_index (varint) \|\| extension` |
+| `0x05` | `TXS` | `0x05 \|\| height (8) \|\| first_tx_index (4)` | Chunk of transactions with their senders |
+| `0x06` | `ITEM` | `0x06 \|\| kind (1) \|\| height (8) \|\| part (2)` | List that belongs to the block. Kind `0x01` is its transaction hashes, kind `0x02` its withdrawals. `part` is `0` |
+| `0x07` | `EXEC` | `0x07 \|\| height (8)` | Gas and fee totals, then the tip and gas of each transaction |
+| `0x08` | `RECEIPTS` | `0x08 \|\| height (8) \|\| first_tx_index (4)` | Chunk of receipts |
 | `0x0b` | `ACCOUNT` | `0x0b \|\| address (20) \|\| height (8)` | Account state (below), or empty deletion tombstone |
 | `0x0c` | `STORAGE` | `0x0c \|\| address (20) \|\| slot (32) \|\| height (8)` | Minimal big-endian value (empty = zero) |
 | `0x0d` | `ACCOUNT_CLEAR` | `0x0d \|\| address (20) \|\| height (8)` | Empty (`<= height`) or `0x01` (`< height`, same-block recreation) |
 | `0x0e` | `CODE` | `0x0e \|\| code_hash (32)` | Raw contract bytecode |
-| `0xf0` | `BLOCK` | `0xf0 \|\| height (8) \|\| part (2)` | RLP-encoded `BlockRecord` slice (≤ 8 MiB per part) |
 | `0xf1` | `LOG` | `0xf1 \|\| height (8) \|\| log_index (4)` | Packed binary log record |
 | `0xf2` | `LOG_ADDRESS` | `0xf2 \|\| address (20) \|\| height (8) \|\| log_index (4)` | Empty (points to `LOG` row) |
 | `0xf3` | `LOG_TOPIC` | `0xf3 \|\| pos (1) \|\| topic (32) \|\| height (8) \|\| log_index (4)` | Empty (points to `LOG` row) |
+
+The rows of a block are encoded as follows. `time` is a big-endian `u64`. Every
+other number is a varint. Counts, lengths, and the first log index fit 32 bits.
+Tips, gas prices, the blob base fee, and blob gas prices fit 128. The rest fit 64.
+A list is its count, then its entries.
+
+```text
+HEADER            block hash 32 | time 8 | block size | tx count
+                  header length | header RLP
+TXS               list of (sender 20 | tx length | raw tx)
+ITEM hashes       list of (tx hash 32). No row without transactions
+ITEM withdrawals  list of (index | validator index | address 20 | amount)
+                  No row if the header has no withdrawals root
+EXEC              gas used | gas limit | base fee
+                  blob gas used | blob gas limit | blob base fee
+                  list of (tip | gas used | counts for tip suggestions 1)
+RECEIPTS          block hash 32 | time 8 | first log index | gas used before the row
+                  list of receipts
+
+one receipt       flags 1: bit 0 = state root, bit 1 = created, bit 2 = zero bloom
+                  type 1 | status 1, or state root 32 | cumulative gas
+                  tx hash 32 | from 20 | to 20, or the created contract
+                  effective gas price | blob gas used and price, only for type 3
+                  list of (address 20 | list of topics 32 | data length | data)
+                  extension length | extension
+```
+
+`TXS` and `RECEIPTS` split a block by the same rule. A row takes whole entries until
+the next one would bring their encoded size over 8 KiB. Only entries count, not the
+key, the entry count, or the fields before the list. An entry over 8 KiB gets a row
+of its own. The two families need not split at the same transactions.
+
+Receipt blooms are not stored. They are computed from the logs, unless the
+zero-bloom flag is set.
 
 A live account is encoded as:
 
@@ -170,7 +219,7 @@ code hash   32, only if the account has code
 extension   length (varint), then bytes that readers ignore
 ```
 
-The `ACCOUNT` and `TX` extensions are empty. The format version
+The `ACCOUNT`, `TX`, and receipt extensions are empty, and readers ignore them. The format version
 is `0`, which means unstable: rows written by one build may be unreadable by the
 next, even though the version stays the same.
 
@@ -182,12 +231,21 @@ next, even though the version stays the same.
    against the configured `ChainIdentity` and the supported format version. It
    fails with `ReadError::ChainMismatch` or `ReadError::VersionMismatch`.
 2. **Publication gating**: Blocks, hash lookups (`BLOCK_HASH`), transaction
-   lookups (`TX`), log queries (`LOG*`), and historical state (`ACCOUNT`,
+   lookups (`TX`), fees (`EXEC`), log queries (`LOG*`), and historical state (`ACCOUNT`,
    `STORAGE`, `ACCOUNT_CLEAR`) only expose heights at or below the latest
    `HEAD` marker. Data staged by an in-progress split write is invisible until
    its `HEAD` row commits. Account deletions write an `ACCOUNT_CLEAR` watermark, so
    slot reads return zero after a deletion, and recreating an address in a later
    block never resurrects prior storage slots, even without per-slot zero diffs.
+
+Block reads fetch only the rows a method needs, in one request together with the
+block's `HEAD` row. For example, a receipt by hash takes two requests:
+
+```text
+request 1   TX        tx hash, any height          -> height n, index i
+request 2   HEAD      n                            -> n is published
+            RECEIPTS  n, last row that starts <= i -> receipt i
+```
 
 State queries resolve `latest` **once per request** via `Reader::at_latest()` or
 `Reader::at(height)`, returning a `HistoricalDatabase` implementing
@@ -217,7 +275,7 @@ async fn direct_rust_queries(
         .await?;
 
     // 2. Pinned historical state snapshot (implements evm2 AsyncDatabase):
-    let state = reader.at_latest().await?;
+    let (_header, state) = reader.at_latest().await?.ok_or("no blocks published yet")?;
     let _account = state.account(contract).await?;
 
     // 3. Direct in-process simulation & tracing without HTTP overhead:
@@ -246,6 +304,7 @@ Chains customize execution by implementing `ExecutionRules`:
 - `block_env(header)` — block environment construction (e.g. custom `prevrandao`)
 - `next_base_fee(parent)` — next-block base fee rule (standard EIP-1559 by default)
 - `blob_params(spec, timestamp)` — blob target, limit, and price rule. `StandardEvmRules` knows the forks of mainnet, Sepolia, and Hoodi that change only these, and `with_blob_forks` sets those of another chain. Rules that wrap others must pass this method on. With the wrong ones, blob prices are wrong and transactions after a blob transaction do not replay
+- `effective_gas_price(tx, header)`, `blob_base_fee(header)`, `blob_gas_limit(header)` — prices and limits stored with each block when it is prepared
 - `system_calls(header, spec)` — pre-block system transactions (EIP-4788 / EIP-2935 by default)
 - `build_evm` / `configure_evm` — custom transaction handlers, fee/sponsorship `TxHandlerHooks`, and precompiles
 
@@ -384,10 +443,11 @@ async fn commit_finalized_block<X: RpcExtensions>(
     writer: &Writer,
     reader: &Reader,
     rpc: &RpcServer<StandardEvmRules, X>,
+    rules: &StandardEvmRules,
     record: BlockRecord,
     diff: StateDiff,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let block = PreparedBlock::ethereum(&record, &diff)?;
+    let block = PreparedBlock::ethereum(&record, &diff, rules)?;
     let mut batch = StoreWriteBatch::new();
     // Stage EVM rows alongside Simplex / QMDB / application rows in `batch`:
     writer.stage_block_atomic(&block, &mut batch)?;

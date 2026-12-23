@@ -1,11 +1,10 @@
 //! End-to-end integration tests for `exoware-evm` against the in-process Exoware simulator.
 
+mod common;
+
 use alloy_consensus::{
-    constants::EMPTY_WITHDRAWALS,
-    proofs::calculate_withdrawals_root,
-    transaction::{Recovered, SignerRecoverable as _},
-    Eip658Value, Header, Receipt, ReceiptEnvelope, SignableTransaction as _, TxEip1559,
-    TxEnvelope as SignedEnvelope,
+    constants::EMPTY_WITHDRAWALS, proofs::calculate_withdrawals_root, Eip658Value, Header, Receipt,
+    ReceiptEnvelope, SignableTransaction as _, TxEip1559, TxEnvelope as SignedEnvelope,
 };
 use alloy_eips::eip2718::Encodable2718 as _;
 use alloy_primitives::{
@@ -14,22 +13,21 @@ use alloy_primitives::{
 };
 use alloy_rpc_types_eth::{EIP1186AccountProofResponse, Filter};
 use alloy_serde::JsonStorageKey;
-use alloy_signer::SignerSync as _;
 use alloy_signer_local::PrivateKeySigner;
-use alloy_sol_types::{Revert, SolError as _};
+use common::{
+    add_calldata, counter_runtime_bytecode, execute_block_directly, prepare, rules, sign_tx,
+    CHAIN_ID, CONTRACT_ADDR, EVENT_TOPIC,
+};
 use evm2::{
     bytecode::Bytecode,
     env::BlockEnv,
     ethereum::{default_settle_gas, eip1559, eip2930, eip7702, legacy, TxEnvelope},
     evm::{
         handler::{GasSettlement, TxHandlerHooks},
-        AccountInfo, CacheDB, DynDatabase, InMemoryDB,
+        AccountInfo, DynDatabase, InMemoryDB,
     },
     registry::{handler, HandlerResult, TxRegistry},
     BaseEvmTypes, Evm, EvmFeatures, ExecutionConfig, Precompiles, SpecId, TxResult, Version,
-};
-use evm2_inspectors::tracing::{
-    DebugInspector, TracingInspector, TracingInspectorConfig, TransactionContext,
 };
 use exoware_evm::{
     AccountDiff, BlockRecord, ChainIdentity, CodeDiff, ExecutionError, ExecutionRules, Executor,
@@ -48,347 +46,6 @@ use std::{
 };
 use tokio::sync::Mutex;
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
-
-const CHAIN_ID: u64 = 42_161;
-const CONTRACT_ADDR: Address = address!("0x1000000000000000000000000000000000000001");
-const EVENT_TOPIC: B256 = B256::new([0xee; 32]);
-
-/// Hand-assembled EVM runtime bytecode for deterministic end-to-end execution & tracing tests:
-///
-/// - Calldata byte 0 == 0x01:
-///   Loads 32-byte `delta` from calldata[1..33], adds it to SLOAD(0), stores the new sum in
-///   slot 0, emits `LOG2(topic0 = EVENT_TOPIC, topic1 = caller, data = new_sum)`, and returns
-///   the 32-byte `new_sum`.
-/// - Calldata byte 0 == 0x02:
-///   Returns 32-byte SLOAD(0).
-/// - Calldata byte 0 == 0x03:
-///   Reverts with ABI-encoded `Error("boom")`.
-/// - Otherwise: stops with empty return.
-fn counter_runtime_bytecode() -> Bytes {
-    let revert_data = Revert::from("boom").abi_encode();
-    let mut code = Vec::new();
-    let push_u8 = |buf: &mut Vec<u8>, v: u8| {
-        buf.push(0x60);
-        buf.push(v);
-    };
-    let push_u16 = |buf: &mut Vec<u8>, v: u16| {
-        buf.push(0x61);
-        buf.extend_from_slice(&v.to_be_bytes());
-    };
-
-    // selector = byte(0, calldataload(0))
-    push_u8(&mut code, 0x00); // PUSH1 0
-    code.push(0x35); // CALLDATALOAD
-    push_u8(&mut code, 0x00); // PUSH1 0
-    code.push(0x1a); // BYTE -> selector on stack
-
-    // if selector == 1 -> jump to ADD_LABEL
-    code.push(0x80); // DUP1
-    push_u8(&mut code, 0x01);
-    code.push(0x14); // EQ
-    let add_jump_patch = code.len() + 1;
-    push_u16(&mut code, 0);
-    code.push(0x57); // JUMPI
-
-    // if selector == 2 -> jump to GET_LABEL
-    code.push(0x80); // DUP1
-    push_u8(&mut code, 0x02);
-    code.push(0x14); // EQ
-    let get_jump_patch = code.len() + 1;
-    push_u16(&mut code, 0);
-    code.push(0x57); // JUMPI
-
-    // if selector == 3 -> jump to REVERT_LABEL
-    push_u8(&mut code, 0x03);
-    code.push(0x14); // EQ
-    let rev_jump_patch = code.len() + 1;
-    push_u16(&mut code, 0);
-    code.push(0x57); // JUMPI
-
-    code.push(0x00); // STOP
-
-    // ADD_LABEL:
-    let add_label = u16::try_from(code.len()).unwrap();
-    code.push(0x5b); // JUMPDEST
-    code.push(0x50); // POP selector
-    push_u8(&mut code, 0x01); // PUSH1 1
-    code.push(0x35); // CALLDATALOAD -> delta
-    push_u8(&mut code, 0x00); // PUSH1 0
-    code.push(0x54); // SLOAD(0)
-    code.push(0x01); // ADD -> new_val
-    code.push(0x80); // DUP1
-    push_u8(&mut code, 0x00); // PUSH1 0
-    code.push(0x55); // SSTORE(0, new_val)
-    code.push(0x80); // DUP1
-    push_u8(&mut code, 0x00); // PUSH1 0
-    code.push(0x52); // MSTORE(0, new_val)
-                     // LOG2(offset=0, size=32, topic0=EVENT_TOPIC, topic1=CALLER)
-    code.push(0x33); // CALLER (topic1)
-    code.push(0x7f); // PUSH32 EVENT_TOPIC (topic0)
-    code.extend_from_slice(EVENT_TOPIC.as_slice());
-    push_u8(&mut code, 0x20); // size = 32
-    push_u8(&mut code, 0x00); // offset = 0
-    code.push(0xa2); // LOG2
-    push_u8(&mut code, 0x20); // size = 32
-    push_u8(&mut code, 0x00); // offset = 0
-    code.push(0xf3); // RETURN
-
-    // GET_LABEL:
-    let get_label = u16::try_from(code.len()).unwrap();
-    code.push(0x5b); // JUMPDEST
-    code.push(0x50); // POP selector
-    push_u8(&mut code, 0x00);
-    code.push(0x54); // SLOAD(0)
-    push_u8(&mut code, 0x00);
-    code.push(0x52); // MSTORE(0, val)
-    push_u8(&mut code, 0x20);
-    push_u8(&mut code, 0x00);
-    code.push(0xf3); // RETURN
-
-    // REVERT_LABEL:
-    let rev_label = u16::try_from(code.len()).unwrap();
-    code.push(0x5b); // JUMPDEST
-    for (i, chunk) in revert_data.chunks(32).enumerate() {
-        let mut word = [0u8; 32];
-        word[..chunk.len()].copy_from_slice(chunk);
-        code.push(0x7f); // PUSH32
-        code.extend_from_slice(&word);
-        push_u8(&mut code, u8::try_from(i * 32).unwrap());
-        code.push(0x52); // MSTORE
-    }
-    push_u8(&mut code, u8::try_from(revert_data.len()).unwrap());
-    push_u8(&mut code, 0x00);
-    code.push(0xfd); // REVERT
-
-    code[add_jump_patch..add_jump_patch + 2].copy_from_slice(&add_label.to_be_bytes());
-    code[get_jump_patch..get_jump_patch + 2].copy_from_slice(&get_label.to_be_bytes());
-    code[rev_jump_patch..rev_jump_patch + 2].copy_from_slice(&rev_label.to_be_bytes());
-
-    Bytes::from(code)
-}
-
-fn add_calldata(delta: u64) -> Bytes {
-    let mut data = vec![0x01];
-    data.extend_from_slice(&U256::from(delta).to_be_bytes::<32>());
-    Bytes::from(data)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sign_tx(
-    signer: &PrivateKeySigner,
-    nonce: u64,
-    to: Address,
-    value: U256,
-    input: Bytes,
-    gas_limit: u64,
-    max_fee_per_gas: u128,
-    max_priority_fee_per_gas: u128,
-) -> (Bytes, B256, Recovered<TxEnvelope>) {
-    let tx = TxEip1559 {
-        chain_id: CHAIN_ID,
-        nonce,
-        gas_limit,
-        max_fee_per_gas,
-        max_priority_fee_per_gas,
-        to: TxKind::Call(to),
-        value,
-        input,
-        ..TxEip1559::default()
-    };
-    let sig = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
-    let signed = SignedEnvelope::from(tx.clone().into_signed(sig));
-    let raw = Bytes::from(signed.encoded_2718());
-    let hash = *signed.tx_hash();
-    let sender = signed.recover_signer().unwrap();
-    let recovered = Recovered::new_unchecked(TxEnvelope::Eip1559(tx), sender);
-    (raw, hash, recovered)
-}
-
-/// Executes a list of transactions directly against an in-memory `evm2` database using `rules`,
-/// returning the resulting [`BlockRecord`], its [`StateDiff`], and direct Geth + Parity traces for
-/// parity checks.
-#[allow(clippy::too_many_arguments)]
-fn execute_block_directly<R: ExecutionRules>(
-    rules: &R,
-    db: &mut InMemoryDB,
-    number: u64,
-    parent_hash: B256,
-    timestamp: u64,
-    beneficiary: Address,
-    base_fee: u64,
-    txs: &[(Bytes, B256, Recovered<TxEnvelope>)],
-) -> (
-    BlockRecord,
-    StateDiff,
-    Vec<alloy_rpc_types_trace::geth::GethTrace>,
-    Vec<alloy_rpc_types_trace::parity::LocalizedTransactionTrace>,
-) {
-    let mut header = Header {
-        number,
-        parent_hash,
-        timestamp,
-        beneficiary,
-        gas_limit: 30_000_000,
-        base_fee_per_gas: Some(base_fee),
-        ..Header::default()
-    };
-    let spec = rules.spec_at(number, timestamp).unwrap();
-    let env = rules.block_env(&header);
-
-    let mut cache = CacheDB::new(db.clone());
-    cache.insert_block_hash(&U256::from(number.saturating_sub(1)), &parent_hash);
-    let mut evm = rules.build_evm(spec, env, cache, false);
-
-    // Apply system calls first, matching replay order.
-    for sys in rules.system_calls(&header, spec) {
-        let res = evm.system_call(sys).unwrap().detach();
-        evm.overlay_db_mut().commit_pending(&res.pending_state);
-    }
-
-    let mut cumulative_gas = 0u64;
-    let mut receipts = Vec::with_capacity(txs.len());
-    let mut block_bloom = Bloom::default();
-    let mut raw_txs = Vec::with_capacity(txs.len());
-    let mut senders = Vec::with_capacity(txs.len());
-    let mut direct_geth_traces = Vec::with_capacity(txs.len());
-    let mut direct_parity_traces = Vec::new();
-
-    for (idx, (raw, tx_hash, recovered)) in txs.iter().enumerate() {
-        let mut geth_insp = DebugInspector::new(
-            alloy_rpc_types_trace::geth::GethDebugTracingOptions::call_tracer(Default::default()),
-        )
-        .unwrap();
-        let mut parity_insp = TracingInspector::new(TracingInspectorConfig::default_parity());
-        let mut combo = (&mut geth_insp, &mut parity_insp);
-        let res = evm
-            .transact_with_inspector(recovered, &mut combo)
-            .unwrap()
-            .detach();
-        let tx_gas = res.result.tx_gas_used();
-        cumulative_gas = cumulative_gas.saturating_add(tx_gas);
-
-        let receipt = Receipt {
-            status: Eip658Value::Eip658(res.result.is_success()),
-            cumulative_gas_used: cumulative_gas,
-            logs: res.result.logs.clone(),
-        }
-        .with_bloom();
-        block_bloom.accrue_bloom(&receipt.logs_bloom);
-        receipts.push(ReceiptEnvelope::Eip1559(receipt));
-        raw_txs.push(raw.clone());
-        senders.push(recovered.signer());
-
-        let geth_trace = geth_insp
-            .get_result::<R::Types>(
-                Some(
-                    TransactionContext::default()
-                        .with_tx_index(idx)
-                        .with_tx_hash(*tx_hash),
-                ),
-                recovered,
-                &env,
-                &res,
-                evm.overlay_db_mut(),
-            )
-            .unwrap();
-        direct_geth_traces.push(geth_trace);
-
-        evm.overlay_db_mut().commit_pending(&res.pending_state);
-        direct_parity_traces.push((idx, *tx_hash, tx_gas, parity_insp));
-    }
-
-    header.gas_used = cumulative_gas;
-    header.logs_bloom = block_bloom;
-    let block_hash = header.hash_slow();
-
-    let mut parity_localized = Vec::new();
-    for (idx, tx_hash, tx_gas, insp) in direct_parity_traces {
-        let info = alloy_rpc_types_eth::TransactionInfo {
-            hash: Some(tx_hash),
-            index: Some(u64::try_from(idx).unwrap()),
-            block_hash: Some(block_hash),
-            block_number: Some(number),
-            base_fee: Some(base_fee),
-            block_timestamp: Some(timestamp),
-        };
-        parity_localized.extend(
-            insp.into_parity_builder()
-                .with_transaction_gas_used(tx_gas)
-                .into_localized_transaction_traces(info),
-        );
-    }
-
-    // Extract StateDiff and apply to caller's InMemoryDB.
-    let overlay = &evm.overlay_db().cache;
-    let mut accounts_diff = Vec::new();
-    let mut storage_diff = Vec::new();
-    let mut code_diff = Vec::new();
-
-    for (&addr, maybe_info) in &overlay.accounts {
-        match maybe_info {
-            Some(info) => {
-                accounts_diff.push(AccountDiff {
-                    address: addr,
-                    exists: true,
-                    balance: info.balance,
-                    nonce: info.nonce,
-                    code_hash: info.code_hash,
-                });
-                if let Some(code) = &info.code {
-                    if !code.is_empty() && !db.cache.contracts.contains_key(&info.code_hash) {
-                        code_diff.push(CodeDiff {
-                            hash: info.code_hash,
-                            code: code.original_bytes(),
-                        });
-                    }
-                }
-            }
-            None => {
-                accounts_diff.push(AccountDiff {
-                    address: addr,
-                    exists: false,
-                    balance: U256::ZERO,
-                    nonce: 0,
-                    code_hash: KECCAK256_EMPTY,
-                });
-            }
-        }
-    }
-    for (&addr, acct_storage) in &overlay.storage {
-        for (&slot, &val) in &acct_storage.slots {
-            storage_diff.push(StorageDiff {
-                address: addr,
-                slot,
-                value: val,
-            });
-        }
-    }
-    for (&hash, bytecode) in &overlay.contracts {
-        if !bytecode.is_empty() && !db.cache.contracts.contains_key(&hash) {
-            code_diff.push(CodeDiff {
-                hash,
-                code: bytecode.original_bytes(),
-            });
-        }
-    }
-    db.cache.merge(overlay.clone());
-
-    let block = BlockRecord {
-        header,
-        hash: block_hash,
-        transactions: raw_txs,
-        senders,
-        receipts,
-        withdrawals: Vec::new(),
-    };
-    let diff = StateDiff {
-        accounts: accounts_diff,
-        storage: storage_diff,
-        code: code_diff,
-        cleared_storage: Vec::new(),
-    };
-    (block, diff, direct_geth_traces, parity_localized)
-}
 
 fn synthetic_block(number: u64, parent_hash: B256, logs: Vec<PrimitiveLog>) -> BlockRecord {
     let mut bloom = Bloom::default();
@@ -428,10 +85,6 @@ fn synthetic_block(number: u64, parent_hash: B256, logs: Vec<PrimitiveLog>) -> B
         vec![Address::repeat_byte(0xa1)],
         vec![ReceiptEnvelope::Eip1559(receipt)],
     )
-}
-
-fn prepare(block: &BlockRecord, diff: &StateDiff) -> PreparedBlock {
-    PreparedBlock::ethereum(block, diff).unwrap()
 }
 
 async fn rpc_post(client: &reqwest::Client, url: &str, body: Value) -> Value {
@@ -1675,6 +1328,9 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
         &[tx],
     );
 
+    let prepare = |block: &BlockRecord, diff: &StateDiff| {
+        PreparedBlock::ethereum(block, diff, &rules).unwrap()
+    };
     writer.stage_genesis(&alloc, &mut batch).unwrap();
     writer
         .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
@@ -2084,7 +1740,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         vec![],
         vec![],
     );
-    assert!(PreparedBlock::ethereum(&bad_code_block, &bad_code_block_diff).is_err());
+    assert!(PreparedBlock::ethereum(&bad_code_block, &bad_code_block_diff, &rules).is_err());
 
     let bad_tx_block = BlockRecord::new(
         Header {
@@ -2102,7 +1758,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
             .with_bloom(),
         )],
     );
-    assert!(PreparedBlock::ethereum(&bad_tx_block, &StateDiff::default()).is_err());
+    assert!(PreparedBlock::ethereum(&bad_tx_block, &StateDiff::default(), &rules).is_err());
 
     // Build genesis + Block 1 (with zeroed blooms!) + Block 2 (with tampered receipt gas!).
     let mut mem_db = InMemoryDB::default();
@@ -2319,9 +1975,9 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
     );
 }
 
-/// 8. Multi-part block (> 8 MiB RLP payload) round-trips across Store parts via Writer + Reader.
+/// 8. A block with a receipt far larger than a chunk round-trips through the Store.
 #[tokio::test(flavor = "multi_thread")]
-async fn multipart_block_over_8mib_round_trips_through_store() {
+async fn block_with_a_9mib_receipt_round_trips_through_store() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let client = StoreClient::new(&url);
     let space = client.prefixed(StoreKeyPrefix::identity());
@@ -2331,7 +1987,6 @@ async fn multipart_block_over_8mib_round_trips_through_store() {
         .await
         .unwrap();
 
-    // 9 MiB log payload forces the RLP-encoded BlockRecord across 2 BLOCK parts (> 8 MiB each).
     let big_log = PrimitiveLog::new_unchecked(
         Address::repeat_byte(0x55),
         vec![B256::repeat_byte(0xaa)],
@@ -2339,7 +1994,6 @@ async fn multipart_block_over_8mib_round_trips_through_store() {
     );
     let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
     let b1 = synthetic_block(1, b0.hash, vec![big_log]);
-    assert!(b1.encode_rlp().len() > 8 * 1024 * 1024);
 
     writer
         .stage_genesis(&BTreeMap::new(), &mut genesis_batch)
@@ -2349,7 +2003,7 @@ async fn multipart_block_over_8mib_round_trips_through_store() {
         .unwrap();
     genesis_batch.commit(&client).await.unwrap();
 
-    // Commit b1 in a separate batch (multi-part block).
+    // Commit b1 in a separate batch.
     let mut b1_batch = StoreWriteBatch::new();
     writer
         .stage_block_atomic(&prepare(&b1, &StateDiff::default()), &mut b1_batch)
@@ -2761,6 +2415,11 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
 ///     WebSocket Origin enforcement, ID-less subscribe notifications, and ordered gap backfill.
 #[tokio::test(flavor = "multi_thread")]
 async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
+    // A Cancun chain prepares its blocks with Cancun rules.
+    let prepare = |block: &BlockRecord, diff: &StateDiff| {
+        let rules = StandardEvmRules::new(CHAIN_ID, ForkSchedule::cancun());
+        PreparedBlock::ethereum(block, diff, &rules).unwrap()
+    };
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let client = StoreClient::new(&url);
     let space = client.prefixed(StoreKeyPrefix::identity());
@@ -3017,8 +2676,8 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
     assert_eq!(blob_fees[0], "0x1");
     let blob_ratios = fh["result"]["blobGasUsedRatio"].as_array().unwrap();
     assert!(
-        blob_ratios[1].as_f64().unwrap() > 0.0,
-        "block 1 had 2 blobs"
+        (blob_ratios[1].as_f64().unwrap() - 2.0 / 6.0).abs() < 1e-12,
+        "block 1 had 2 of at most 6 blobs"
     );
 
     // Cancun eth_call with blobVersionedHashes exposes BLOBHASH(0).
@@ -3336,7 +2995,7 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
         vec![],
     )
     .with_withdrawals(vec![withdrawal]);
-    assert!(PreparedBlock::ethereum(&invalid_w, &StateDiff::default()).is_err());
+    assert!(PreparedBlock::ethereum(&invalid_w, &StateDiff::default(), &rules()).is_err());
 
     writer.stage_genesis(&alloc, &mut batch).unwrap();
     writer

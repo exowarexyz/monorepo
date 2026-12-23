@@ -10,9 +10,9 @@ use crate::{
     schema::{self, Key, Malformed, FORMAT_VERSION},
     state::HistoricalDatabase,
     store::{ConnectError, Store, StoreConfig},
-    types::{BlockRecord, ChainIdentity, TxLocation},
+    types::{ChainIdentity, HeaderRecord},
 };
-use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rpc_types_eth::{Filter, Log};
 use evm2::evm::AccountInfo;
 use exoware_sdk::{
@@ -353,7 +353,7 @@ impl Reader {
     }
 
     /// Row with the highest key in `first..=last`, if any.
-    async fn last_row(
+    pub(crate) async fn last_row(
         &self,
         first: Key,
         last: Key,
@@ -364,7 +364,9 @@ impl Reader {
         Ok(batches.into_iter().flatten().flatten().next())
     }
 
-    pub(crate) fn note_cursor(&self, number: u64) {
+    /// Remembers that block `number` is published as `hash`.
+    pub(crate) fn note_published(&self, number: u64, hash: B256) {
+        self.caches.block_hashes.lock().put(number, hash);
         let _ = self
             .known_cursor
             .try_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
@@ -391,8 +393,7 @@ impl Reader {
         };
         let number = schema::decode_head_height(&key)?;
         let hash = schema::decode_hash(&value, "block hash")?;
-        self.note_cursor(number);
-        self.caches.block_hashes.lock().put(number, hash);
+        self.note_published(number, hash);
         Ok(Some((number, hash)))
     }
 
@@ -464,8 +465,7 @@ impl Reader {
             })
             .await?;
         if let Some(hash) = found {
-            self.note_cursor(number);
-            self.caches.block_hashes.lock().put(number, hash);
+            self.note_published(number, hash);
         }
         Ok(found)
     }
@@ -501,184 +501,14 @@ impl Reader {
             {
                 return Ok(HashMap::new());
             }
-            let mut decoded = Vec::with_capacity(rows.len());
             for (key, value) in rows {
                 let number = schema::decode_head_height(&key)?;
                 let hash = schema::decode_hash(&value, "block hash")?;
-                decoded.push((number, hash));
-            }
-            let mut cache = self.caches.block_hashes.lock();
-            for (number, hash) in decoded {
-                self.note_cursor(number);
-                cache.put(number, hash);
+                self.note_published(number, hash);
                 found.insert(number, hash);
             }
         }
         Ok(found)
-    }
-
-    /// Reads published block `number`, verifying `META/chain`, `HEAD(number)`, and header
-    /// hash integrity. Returns `None` if block `number` has not been published yet.
-    pub async fn block_by_number(&self, number: u64) -> Result<Option<BlockRecord>, ReadError> {
-        let chain_key = schema::meta_chain();
-        let marker = schema::head(number);
-        let first_key = schema::block_part(number, 0);
-        let mut initial = self
-            .store
-            .get_many(&[chain_key.clone(), marker.clone(), first_key.clone()])
-            .await?;
-        if self.verify_chain_marker(initial.remove(&chain_key).as_deref())?
-            == ChainMatch::Uninitialized
-        {
-            return Ok(None);
-        }
-        let Some(indexed) = initial.remove(&marker) else {
-            return Ok(None);
-        };
-        let canonical = schema::decode_hash(&indexed, "block hash")?;
-        self.note_cursor(number);
-        self.caches.block_hashes.lock().put(number, canonical);
-        let Some(part0) = initial.remove(&first_key) else {
-            return Err(Malformed(format!("block {number} is missing part 0")).into());
-        };
-        let block = if part0.len() < schema::BLOCK_PART_BYTES {
-            BlockRecord::decode_rlp(&part0)
-                .map_err(|err| Malformed(format!("block {number} does not decode: {err}")))?
-        } else {
-            let (next, last) = (
-                schema::block_part(number, 1),
-                schema::block_part(number, u16::MAX),
-            );
-            let Some(mut batches) = self
-                .range_many_checked(&[RangeManyRange {
-                    start: next,
-                    end: last,
-                    limit: usize::from(u16::MAX),
-                    mode: RangeMode::Forward,
-                }])
-                .await?
-            else {
-                return Ok(None);
-            };
-            let rows = batches.pop().unwrap_or_default();
-            let total = part0.len().saturating_add(
-                rows.iter()
-                    .map(|(_, part)| part.len())
-                    .fold(0usize, usize::saturating_add),
-            );
-            let mut encoded = Vec::with_capacity(total);
-            encoded.extend_from_slice(&part0);
-            for (part, (key, value)) in (1u16..).zip(&rows) {
-                if *key != schema::block_part(number, part) {
-                    return Err(Malformed(format!("block {number} is missing part {part}")).into());
-                }
-                encoded.extend_from_slice(value);
-            }
-            BlockRecord::decode_rlp(&encoded)
-                .map_err(|err| Malformed(format!("block {number} does not decode: {err}")))?
-        };
-        verify_block(&block, number, canonical)?;
-        Ok(Some(block))
-    }
-
-    /// Number of the published block with Ethereum hash `hash`, if published.
-    ///
-    /// Checks `HEAD(number) == hash` so an unpublished block from an incomplete split write is
-    /// never visible by hash.
-    pub async fn block_number_by_hash(&self, hash: B256) -> Result<Option<u64>, ReadError> {
-        let Some((key, value)) = self
-            .last_row(
-                schema::block_hash(hash, 0),
-                schema::block_hash(hash, u64::MAX),
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let number = schema::decode_block_hash(&key, &value)?;
-        let Some(canonical) = self
-            .row(schema::head(number), |bytes| {
-                schema::decode_hash(bytes, "block hash")
-            })
-            .await?
-        else {
-            return Ok(None);
-        };
-        if canonical != hash {
-            return Ok(None);
-        }
-        self.note_cursor(number);
-        self.caches.block_hashes.lock().put(number, canonical);
-        Ok(Some(number))
-    }
-
-    /// Published block with Ethereum hash `hash`, verified to hash to `hash`.
-    pub async fn block_by_hash(&self, hash: B256) -> Result<Option<BlockRecord>, ReadError> {
-        let Some(number) = self.block_number_by_hash(hash).await? else {
-            return Ok(None);
-        };
-        let Some(block) = self.block_by_number(number).await? else {
-            return Ok(None);
-        };
-        if block.hash != hash {
-            return Err(Malformed(format!(
-                "the store lists block {number} for hash {hash}, which is {}",
-                block.hash
-            ))
-            .into());
-        }
-        Ok(Some(block))
-    }
-
-    /// Location of transaction `hash` if its enclosing block is published.
-    ///
-    /// Checks `HEAD(location.height)` so transactions from an incomplete split write are
-    /// invisible until publication.
-    pub async fn transaction_location(&self, hash: B256) -> Result<Option<TxLocation>, ReadError> {
-        let Some((key, value)) = self
-            .last_row(
-                schema::transaction(hash, 0),
-                schema::transaction(hash, u64::MAX),
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let location = schema::decode_transaction(&key, &value)?;
-        let canonical = self
-            .row(schema::head(location.height), |bytes| {
-                schema::decode_hash(bytes, "block hash")
-            })
-            .await?;
-        Ok(canonical.map(|canonical_hash| {
-            self.note_cursor(location.height);
-            self.caches
-                .block_hashes
-                .lock()
-                .put(location.height, canonical_hash);
-            location
-        }))
-    }
-
-    /// Resolves transaction `hash` to its published `(BlockRecord, tx_index)`, verifying that
-    /// the raw transaction at `tx_index` hashes to `hash`.
-    pub async fn transaction_by_hash(
-        &self,
-        hash: B256,
-    ) -> Result<Option<(BlockRecord, usize)>, ReadError> {
-        let Some(location) = self.transaction_location(hash).await? else {
-            return Ok(None);
-        };
-        let Some(block) = self.block_by_number(location.height).await? else {
-            return Ok(None);
-        };
-        let index = usize::try_from(location.index)
-            .map_err(|_| Malformed(format!("tx index {} overflows usize", location.index)))?;
-        let matches = block
-            .transactions
-            .get(index)
-            .is_some_and(|raw| keccak256(raw) == hash);
-        Ok(matches.then_some((block, index)))
     }
 
     /// Logs in `from..=to` matching `filter`'s addresses and topics, in chain order.
@@ -732,19 +562,19 @@ impl Reader {
         HistoricalDatabase::new(self.clone(), block)
     }
 
-    /// Resolves `latest` once and returns both its [`BlockRecord`] and a [`HistoricalDatabase`]
+    /// Resolves `latest` once and returns both its [`HeaderRecord`] and a [`HistoricalDatabase`]
     /// pinned to that exact height.
     ///
     /// Every read through the returned [`HistoricalDatabase`] sees only state at or below that
     /// height even if newer blocks become published before the call finishes.
-    pub async fn at_latest(&self) -> Result<Option<(BlockRecord, HistoricalDatabase)>, ReadError> {
+    pub async fn at_latest(&self) -> Result<Option<(HeaderRecord, HistoricalDatabase)>, ReadError> {
         let Some((height, _)) = self.published_tip().await? else {
             return Ok(None);
         };
-        let Some(block) = self.block_by_number(height).await? else {
+        let Some(header) = self.header_by_number(height).await? else {
             return Ok(None);
         };
-        Ok(Some((block, self.at_verified(height))))
+        Ok(Some((header, self.at_verified(height))))
     }
 
     /// Account state at published block `block`.
@@ -840,30 +670,17 @@ pub(crate) const fn last_row_range(start: Key, end: Key) -> RangeManyRange {
 }
 
 pub(crate) fn chain_marker_range() -> RangeManyRange {
-    let key = schema::meta_chain();
+    point_range(schema::meta_chain())
+}
+
+/// Range that returns only the row at `key`.
+pub(crate) fn point_range(key: Key) -> RangeManyRange {
     RangeManyRange {
         start: key.clone(),
         end: key,
         limit: 1,
         mode: RangeMode::Forward,
     }
-}
-
-fn verify_block(block: &BlockRecord, number: u64, canonical: B256) -> Result<(), Malformed> {
-    if block.number() != number {
-        return Err(Malformed(format!(
-            "block {number} holds block {}",
-            block.number()
-        )));
-    }
-    let sealed = block.header.hash_slow();
-    if sealed != block.hash || block.hash != canonical {
-        return Err(Malformed(format!(
-            "block {number} does not match its hash: header hashes to {sealed}, record says {}, store lists {canonical}",
-            block.hash
-        )));
-    }
-    block.check_lists()
 }
 
 fn parse_url(raw: &str) -> Option<(String, String, u16)> {

@@ -1,14 +1,17 @@
 //! Validated blocks, encoded as the rows a [`Writer`](crate::Writer) stages.
 
 use crate::{
+    execution::ExecutionRules,
+    rows::{self, Exec, Receipt, ReceiptChunk, Tx, TxChunk, TxFee, TxHashes, Withdrawals},
     schema::{self, Account, Key, LogContext, Malformed, Position},
-    types::{BlockRecord, StateDiff},
+    types::{BlockRecord, HeaderRecord, StateDiff},
 };
-use alloy_consensus::{proofs::calculate_withdrawals_root, TxEnvelope};
+use alloy_consensus::{proofs::calculate_withdrawals_root, Transaction as _, TxEnvelope};
 use alloy_eips::eip2718::Decodable2718 as _;
 use alloy_primitives::{keccak256, Address, B256};
 use bytes::Bytes;
-use commonware_codec::Encode as _;
+use commonware_codec::{DecodeExt as _, Encode as _};
+use exoware_sdk::limits::MAX_VALUE_LEN;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Why a block cannot be stored.
@@ -44,17 +47,26 @@ pub struct PreparedBlock {
 impl PreparedBlock {
     /// Prepares an Ethereum block and the state changes it made.
     ///
+    /// Gas prices, blob prices, and blob limits are computed with the chain's `rules` and stored.
+    /// Readers serve the stored values, so `rules` must not change for blocks already stored.
+    ///
     /// Checks that:
     /// - the header hashes to `block.hash`
-    /// - there is one sender and one receipt per transaction
+    /// - there is one sender and one receipt per transaction, and the receipt has its type
+    /// - each receipt bloom is all zero or exactly that of its logs
     /// - the withdrawals match the header's withdrawals root, and are empty without one
     /// - each transaction is the exact EIP-2718 encoding found in a mined block, without a blob
     ///   sidecar
     /// - each bytecode in `diff` hashes to its code hash
+    /// - every row fits the Store's value limit
     ///
     /// Everything else is trusted. In particular, transactions and receipts are not compared with
     /// their roots in the header.
-    pub fn ethereum(block: &BlockRecord, diff: &StateDiff) -> Result<Self, PrepareError> {
+    pub fn ethereum<R: ExecutionRules>(
+        block: &BlockRecord,
+        diff: &StateDiff,
+        rules: &R,
+    ) -> Result<Self, PrepareError> {
         let number = block.number();
         block.check_lists()?;
         let computed = block.header.hash_slow();
@@ -78,15 +90,32 @@ impl PreparedBlock {
             }
         }
 
-        let tx_hashes = block
-            .transactions
-            .iter()
-            .enumerate()
-            .map(|(index, raw)| {
-                ethereum_tx_hash(raw)
-                    .map_err(|err| Malformed(format!("block {number} tx {index} {err}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let header = &block.header;
+        let base_fee = header.base_fee_per_gas.unwrap_or_default();
+        let mut receipts = Vec::with_capacity(block.receipts.len());
+        let mut fees = Vec::with_capacity(block.receipts.len());
+        for (index, raw) in block.transactions.iter().enumerate() {
+            let invalid = |err| Malformed(format!("block {number} tx {index} {err}"));
+            let tx = ethereum_tx(raw).map_err(invalid)?;
+            let (sender, receipt) = (block.senders[index], &block.receipts[index]);
+            let receipt = Receipt::new(rules, header, &tx, sender, receipt)
+                .map_err(|Malformed(err)| invalid(err))?;
+            fees.push(TxFee {
+                tip: receipt.gas_price.saturating_sub(base_fee.into()),
+                gas_used: block.gas_used(index).unwrap_or_default(),
+                sampled: tx.max_fee_per_gas() != 0,
+            });
+            receipts.push(receipt);
+        }
+        let exec = Exec {
+            gas_used: header.gas_used,
+            gas_limit: header.gas_limit,
+            base_fee,
+            blob_gas_used: header.blob_gas_used.unwrap_or_default(),
+            blob_gas_limit: rules.blob_gas_limit(header),
+            blob_base_fee: rules.blob_base_fee(header),
+            txs: fees,
+        };
 
         for code in &diff.code {
             let actual = keccak256(&code.code);
@@ -98,32 +127,35 @@ impl PreparedBlock {
                 .into());
             }
         }
-        Ok(Self::encode(block, diff, &tx_hashes)?)
+        Ok(Self::encode(block, diff, receipts, &exec)?)
     }
 
     /// Encodes the rows of a checked block. Fails only if the block does not fit the row format.
+    ///
+    /// `receipts` are those of `block` in stored form.
     fn encode(
         block: &BlockRecord,
         diff: &StateDiff,
-        tx_hashes: &[B256],
+        receipts: Vec<Receipt>,
+        exec: &Exec,
     ) -> Result<Self, Malformed> {
         let number = block.number();
         let mut rows = Vec::new();
 
         // Transaction lookups and logs.
         let mut log_index = 0u32;
-        for (tx_index, (&tx_hash, receipt)) in (0u32..).zip(tx_hashes.iter().zip(&block.receipts)) {
+        for (tx_index, receipt) in (0u32..).zip(&receipts) {
             rows.push((
-                schema::transaction(tx_hash, number),
+                schema::transaction(receipt.tx_hash, number),
                 schema::transaction_value(tx_index),
             ));
             let context = LogContext {
                 block_hash: block.hash,
                 timestamp: block.header.timestamp,
-                tx_hash,
+                tx_hash: receipt.tx_hash,
                 tx_index,
             };
-            for log in receipt.logs() {
+            for log in &receipt.inner.logs {
                 let position = Position {
                     number,
                     index: log_index,
@@ -172,19 +204,65 @@ impl PreparedBlock {
             rows.push((schema::code(code.hash), code.code.0.clone()));
         }
 
-        // Block payload and hash lookup.
-        let encoded = Bytes::from(block.encode_rlp());
-        if encoded.len().div_ceil(schema::BLOCK_PART_BYTES) > usize::from(u16::MAX) {
+        // Header and hash lookup. RLP cannot express every combination of optional header fields,
+        // and one it cannot would be unreadable.
+        let header = HeaderRecord::from(block);
+        let value = header.encode();
+        if HeaderRecord::decode(value.clone()).ok().as_ref() != Some(&header) {
             return Err(Malformed(format!(
-                "block {number} encodes to {} bytes, exceeding maximum parts",
-                encoded.len()
+                "block {number} header does not decode from its own encoding"
             )));
         }
-        for (part, slice) in (0u16..).zip(encoded.chunks(schema::BLOCK_PART_BYTES)) {
-            rows.push((schema::block_part(number, part), encoded.slice_ref(slice)));
-        }
+        rows.push((schema::header(number), value));
         rows.push((schema::block_hash(block.hash, number), Bytes::new()));
 
+        // Body.
+        if !receipts.is_empty() {
+            let hashes = receipts.iter().map(|receipt| receipt.tx_hash).collect();
+            rows.push((schema::tx_hashes(number), TxHashes(hashes).encode()));
+        }
+        if block.header.withdrawals_root.is_some() {
+            let withdrawals = Withdrawals(block.withdrawals.clone());
+            rows.push((schema::withdrawals(number), withdrawals.encode()));
+        }
+        let txs = block.transactions.iter().zip(&block.senders);
+        let txs = txs.map(|(raw, &sender)| Tx {
+            sender,
+            raw: raw.clone(),
+        });
+        for (first, txs) in rows::chunk(txs.collect()) {
+            rows.push((schema::txs(number, first), TxChunk(txs).encode()));
+        }
+
+        // Execution results.
+        rows.push((schema::exec(number), exec.encode()));
+        let (mut first_log, mut gas_before) = (0u32, 0u64);
+        for (first, receipts) in rows::chunk(receipts) {
+            let chunk = ReceiptChunk {
+                block_hash: block.hash,
+                timestamp: block.header.timestamp,
+                first_log,
+                gas_before,
+                receipts,
+            };
+            rows.push((schema::receipts(number, first), chunk.encode()));
+            for receipt in chunk.receipts {
+                // Cannot overflow, because the log rows above counted every log in a `u32`.
+                first_log += receipt.inner.logs.len() as u32;
+                gas_before = receipt.inner.cumulative_gas_used;
+            }
+        }
+
+        for (key, value) in &rows {
+            if value.len() > MAX_VALUE_LEN {
+                return Err(Malformed(format!(
+                    "block {number} has a {}-byte row in family {:#04x}, over the limit of \
+                     {MAX_VALUE_LEN}",
+                    value.len(),
+                    key[0]
+                )));
+            }
+        }
         Ok(Self {
             number,
             hash: block.hash,
@@ -207,8 +285,8 @@ impl PreparedBlock {
     }
 }
 
-/// Hash of the mined transaction encoded in exactly `raw`.
-fn ethereum_tx_hash(raw: &[u8]) -> Result<B256, String> {
+/// Decodes a mined transaction encoded in exactly `raw`.
+fn ethereum_tx(raw: &[u8]) -> Result<TxEnvelope, String> {
     let envelope = TxEnvelope::decode_2718_exact(raw)
         .map_err(|err| format!("failed EIP-2718 decoding: {err}"))?;
     if matches!(
@@ -224,13 +302,16 @@ fn ethereum_tx_hash(raw: &[u8]) -> Result<B256, String> {
             envelope.tx_hash()
         ));
     }
-    Ok(hash)
+    Ok(envelope)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::CodeDiff;
+    use crate::{
+        execution::{ExecutionError, ForkSchedule, StandardEvmRules},
+        types::CodeDiff,
+    };
     use alloy_consensus::{
         constants::EMPTY_WITHDRAWALS, Eip658Value, Header, Receipt, ReceiptEnvelope,
         SignableTransaction as _, TxEip1559, TxEip4844, TxEip4844WithSidecar,
@@ -238,7 +319,8 @@ mod tests {
     use alloy_eips::{
         eip2718::Encodable2718 as _, eip4844::BlobTransactionSidecar, eip4895::Withdrawal,
     };
-    use alloy_primitives::{bytes, Log, Signature};
+    use alloy_primitives::{bytes, Bloom, Log, Signature};
+    use evm2::{env::BlockEnv, evm::DynDatabase, BaseEvmTypes, Evm, SpecId};
 
     const WITHDRAWAL: Withdrawal = Withdrawal {
         index: 1,
@@ -246,6 +328,62 @@ mod tests {
         address: Address::repeat_byte(3),
         amount: 4,
     };
+
+    fn prepare(block: &BlockRecord, diff: &StateDiff) -> Result<PreparedBlock, PrepareError> {
+        let rules = StandardEvmRules::new(1, ForkSchedule::osaka());
+        PreparedBlock::ethereum(block, diff, &rules)
+    }
+
+    /// Rules of a chain that sets its own prices and blob limit.
+    struct Priced(StandardEvmRules);
+
+    impl ExecutionRules for Priced {
+        type Types = BaseEvmTypes;
+
+        fn chain_id(&self) -> u64 {
+            self.0.chain_id()
+        }
+
+        fn spec_at(&self, number: u64, timestamp: u64) -> Result<SpecId, ExecutionError> {
+            self.0.spec_at(number, timestamp)
+        }
+
+        fn block_env(&self, header: &Header) -> BlockEnv<BaseEvmTypes> {
+            self.0.block_env(header)
+        }
+
+        fn build_evm<'a>(
+            &self,
+            spec: SpecId,
+            block: BlockEnv<BaseEvmTypes>,
+            database: impl DynDatabase + 'a,
+            call_mode: bool,
+        ) -> Evm<'a, BaseEvmTypes> {
+            self.0.build_evm(spec, block, database, call_mode)
+        }
+
+        fn configure_evm(
+            &self,
+            evm: &mut Evm<'static, BaseEvmTypes>,
+            spec: SpecId,
+            block: BlockEnv<BaseEvmTypes>,
+            call_mode: bool,
+        ) {
+            self.0.configure_evm(evm, spec, block, call_mode);
+        }
+
+        fn effective_gas_price(&self, _: &TxEnvelope, _: &Header) -> u128 {
+            150
+        }
+
+        fn blob_base_fee(&self, _: &Header) -> u128 {
+            9
+        }
+
+        fn blob_gas_limit(&self, _: &Header) -> u64 {
+            77
+        }
+    }
 
     fn raw_tx(tx: impl Into<TxEnvelope>) -> alloy_primitives::Bytes {
         tx.into().encoded_2718().into()
@@ -296,7 +434,7 @@ mod tests {
     fn malformed(change: impl FnOnce(&mut BlockRecord, &mut StateDiff)) -> String {
         let (mut block, mut diff) = valid();
         change(&mut block, &mut diff);
-        match PreparedBlock::ethereum(&block, &diff) {
+        match prepare(&block, &diff) {
             Err(PrepareError::Malformed(Malformed(reason))) => reason,
             other => panic!("expected a malformed block, got {other:?}"),
         }
@@ -305,8 +443,31 @@ mod tests {
     #[test]
     fn valid_block_is_prepared() {
         let (block, diff) = valid();
-        let prepared = PreparedBlock::ethereum(&block, &diff).unwrap();
+        let prepared = prepare(&block, &diff).unwrap();
         assert_eq!((prepared.number(), prepared.hash()), (7, block.hash));
+    }
+
+    #[test]
+    fn prices_come_from_the_rules() {
+        // A blob transaction in a block with a base fee of 1.
+        let (mut block, diff) = valid();
+        block.transactions[0] =
+            raw_tx(TxEip4844::default().into_signed(Signature::test_signature()));
+        block.receipts[0] =
+            ReceiptEnvelope::Eip4844(block.receipts[0].clone().into_receipt().with_bloom());
+        let rules = Priced(StandardEvmRules::new(1, ForkSchedule::osaka()));
+        let prepared = PreparedBlock::ethereum(&block, &diff, &rules).unwrap();
+        let row = |family| {
+            let mut rows = prepared.rows().iter().filter(|(key, _)| key[0] == family);
+            rows.next().unwrap().1.clone()
+        };
+
+        let exec = Exec::decode(row(0x07)).unwrap();
+        assert_eq!((exec.blob_base_fee, exec.blob_gas_limit), (9, 77));
+        assert_eq!(exec.txs[0].tip, 149);
+        let receipt = &ReceiptChunk::decode(row(0x08)).unwrap().receipts[0];
+        assert_eq!(receipt.gas_price, 150);
+        assert_eq!(receipt.blob.map(|blob| blob.price), Some(9));
     }
 
     #[test]
@@ -315,7 +476,7 @@ mod tests {
         let sealed = block.hash;
         block.hash = B256::repeat_byte(9);
         assert!(matches!(
-            PreparedBlock::ethereum(&block, &diff),
+            prepare(&block, &diff),
             Err(PrepareError::HashMismatch { number: 7, computed, claimed })
                 if computed == sealed && claimed == B256::repeat_byte(9)
         ));
@@ -342,7 +503,7 @@ mod tests {
             let (mut block, diff) = valid();
             set_withdrawals_root(&mut block, committed);
             block.withdrawals = withdrawals;
-            match PreparedBlock::ethereum(&block, &diff) {
+            match prepare(&block, &diff) {
                 Ok(_) => assert!(accepted, "accepted {committed:?}"),
                 Err(PrepareError::Malformed(Malformed(reason))) => {
                     assert!(!accepted, "rejected {committed:?}");
@@ -390,7 +551,117 @@ mod tests {
         assert!(sidecar.contains("sidecar"), "{sidecar}");
         let (mut block, diff) = valid();
         block.transactions[0] = mined;
-        assert!(PreparedBlock::ethereum(&block, &diff).is_ok());
+        let ReceiptEnvelope::Eip1559(receipt) = block.receipts[0].clone() else {
+            unreachable!()
+        };
+        block.receipts[0] = ReceiptEnvelope::Eip4844(receipt);
+        assert!(prepare(&block, &diff).is_ok());
+    }
+
+    #[test]
+    fn receipts_must_have_the_type_of_their_transaction() {
+        let reason = malformed(|block, _| {
+            let receipt = block.receipts[0].clone().into_receipt();
+            block.receipts[0] = ReceiptEnvelope::Legacy(receipt.with_bloom());
+        });
+        assert!(reason.contains("tx 0 type"), "{reason}");
+    }
+
+    #[test]
+    fn receipt_blooms_must_be_exact_or_zero() {
+        let log = Log::new_unchecked(Address::ZERO, vec![B256::ZERO], bytes!(""));
+        let with_bloom = |bloom: Bloom| {
+            let mut receipt = receipt(vec![log.clone()]);
+            receipt.as_receipt_with_bloom_mut().unwrap().logs_bloom = bloom;
+            receipt
+        };
+        let exact = *receipt(vec![log.clone()]).logs_bloom();
+        let zero_bloom = |block: &BlockRecord| {
+            let prepared = prepare(block, &StateDiff::default()).unwrap();
+            let mut receipts = prepared.rows().iter().filter(|(key, _)| key[0] == 0x08);
+            let (_, value) = receipts.next().unwrap();
+            ReceiptChunk::decode(value.clone()).unwrap().receipts[0].zero_bloom
+        };
+        for (bloom, flagged) in [(exact, false), (Bloom::ZERO, true)] {
+            let (mut block, _) = valid();
+            block.receipts[0] = with_bloom(bloom);
+            assert_eq!(zero_bloom(&block), flagged);
+        }
+        // Without logs, the zero bloom is the exact one.
+        assert!(!zero_bloom(&valid().0));
+        // Covers the log, but has more bits than its bloom.
+        let reason = malformed(|block, _| {
+            block.receipts[0] = with_bloom(Bloom::repeat_byte(0xff));
+        });
+        assert!(reason.contains("bloom"), "{reason}");
+        // Bits without a log.
+        let reason = malformed(|block, _| {
+            block.receipts[0]
+                .as_receipt_with_bloom_mut()
+                .unwrap()
+                .logs_bloom = exact;
+        });
+        assert!(reason.contains("bloom"), "{reason}");
+    }
+
+    #[test]
+    fn headers_must_survive_their_encoding() {
+        // RLP omits the missing base fee, so the withdrawals root would be read in its place.
+        let reason = malformed(|block, _| {
+            block.header.base_fee_per_gas = None;
+            block.hash = block.header.hash_slow();
+        });
+        assert!(reason.contains("does not decode"), "{reason}");
+    }
+
+    #[test]
+    fn rows_must_fit_the_value_limit() {
+        // The code row is exactly its bytes, so it can sit on the limit.
+        for (len, accepted) in [(MAX_VALUE_LEN, true), (MAX_VALUE_LEN + 1, false)] {
+            let (block, mut diff) = valid();
+            let code = alloy_primitives::Bytes::from(vec![0; len]);
+            diff.code[0] = CodeDiff {
+                hash: keccak256(&code),
+                code,
+            };
+            assert_eq!(prepare(&block, &diff).is_ok(), accepted, "{len}");
+        }
+        // Each log fits a row of its own, but their receipt does not.
+        let log = Log::new_unchecked(Address::ZERO, vec![], vec![0; MAX_VALUE_LEN / 2].into());
+        let reason = malformed(|block, _| block.receipts[0] = receipt(vec![log.clone(), log]));
+        assert!(reason.contains("family 0x08"), "{reason}");
+    }
+
+    /// A block has a hash list only with transactions, and a withdrawals list only with a root.
+    #[test]
+    fn lists_are_stored_only_when_the_block_has_them() {
+        let items = |block: &BlockRecord| {
+            let prepared = prepare(block, &StateDiff::default()).unwrap();
+            let items = prepared.rows().iter().filter(|(key, _)| key[0] == 0x06);
+            items
+                .map(|(key, value)| (key[1], value.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        let empty = |header| BlockRecord::new(header, vec![], vec![], vec![]);
+        assert!(items(&empty(Header::default())).is_empty());
+        let header = Header {
+            base_fee_per_gas: Some(1),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
+            ..Header::default()
+        };
+        assert_eq!(items(&empty(header)), [(2, vec![0])]);
+        let kinds: Vec<_> = items(&valid().0)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert_eq!(kinds, [1, 2]);
+    }
+
+    #[test]
+    fn preparing_twice_gives_the_same_rows() {
+        let (block, diff) = valid();
+        let rows = |()| prepare(&block, &diff).unwrap().rows().to_vec();
+        assert_eq!(rows(()), rows(()));
     }
 
     #[test]
