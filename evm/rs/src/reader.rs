@@ -20,7 +20,7 @@
 use crate::{
     blocks::Rows,
     head::{Head, Memory},
-    logs::{self, BytePool, LogReservation, DEFAULT_LOG_MEMORY_BYTES},
+    logs::{self, LogMemory, DEFAULT_LOG_MEMORY_BYTES},
     schema::{self, Key, Malformed, FORMAT_VERSION},
     state::HistoricalDatabase,
     store::{ConnectError, Store, StoreConfig},
@@ -36,6 +36,7 @@ use foldhash::{HashMap, HashMapExt as _};
 use lru::LruCache;
 use parking_lot::Mutex;
 use std::{net::IpAddr, num::NonZeroUsize, sync::Arc, time::Duration};
+use tokio::time::Instant;
 
 const CODE_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2_047);
 const HASH_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(16_383);
@@ -95,29 +96,27 @@ pub enum ReadError {
         /// Configured result cap.
         max: usize,
     },
-    /// Log query exceeded the response byte cap.
+    /// Log query matched more bytes than allowed, or needs more memory than it may ever hold.
     #[error("query returns more than {max} bytes of logs; narrow the block range or the filter")]
     TooManyBytes {
         /// Configured byte cap.
         max: usize,
     },
-    /// External shared response/batch budget rejected the query.
-    #[error("response exceeds {max} bytes; narrow the request")]
-    ResponseLimit {
-        /// External byte cap.
-        max: usize,
-    },
-    /// No log index narrowed the query under [`MAX_LOG_CANDIDATES`](crate::MAX_LOG_CANDIDATES).
+    /// Log query read [`MAX_LOG_CANDIDATES`](crate::MAX_LOG_CANDIDATES) logs, and there are more.
     #[error(
         "query has to read more than {max} logs to filter them; narrow the block range or the filter"
     )]
     QueryTooBroad {
-        /// Candidate pointer cap.
+        /// Most logs a query may read.
         max: usize,
     },
-    /// Shared log memory pool is transiently full across concurrent queries.
-    #[error("{0}")]
-    InFlight(String),
+    /// Other log queries hold the memory that this one needs. It may succeed later.
+    #[error("server busy: too many log bytes in flight (limit {max}); retry")]
+    InFlight {
+        /// Bytes that all log queries together may hold, or those of one client if its own
+        /// queries hold them.
+        max: usize,
+    },
     /// Referenced contract bytecode is missing from the Store.
     #[error("code {0} is missing from history")]
     MissingCode(B256),
@@ -137,10 +136,7 @@ impl ReadError {
     pub const fn is_limit(&self) -> bool {
         matches!(
             self,
-            Self::TooManyResults { .. }
-                | Self::TooManyBytes { .. }
-                | Self::ResponseLimit { .. }
-                | Self::QueryTooBroad { .. }
+            Self::TooManyResults { .. } | Self::TooManyBytes { .. } | Self::QueryTooBroad { .. }
         )
     }
 }
@@ -178,7 +174,7 @@ pub struct Reader {
     store: Store,
     chain: ChainIdentity,
     pub(crate) log_limits: LogLimits,
-    log_memory: Arc<BytePool>,
+    log_memory: LogMemory,
     caches: Arc<Caches>,
     memory: Arc<Memory>,
 }
@@ -186,8 +182,7 @@ pub struct Reader {
 impl Reader {
     /// Connects to a Store described by `config`, bound to `chain`.
     ///
-    /// Uses a streaming transport that enforces the shared log memory pool at the Connect frame
-    /// layer. Nothing is sent on the network until the first read.
+    /// Nothing is sent on the network until the first read.
     ///
     /// A replica that has not caught up with the head refuses to answer, and is asked again every
     /// 20 ms, for up to 180 ms. The Store client is tuned for that, so write with another one.
@@ -217,7 +212,7 @@ impl Reader {
             store,
             chain,
             log_limits,
-            log_memory: BytePool::new(DEFAULT_LOG_MEMORY_BYTES),
+            log_memory: LogMemory::new(DEFAULT_LOG_MEMORY_BYTES),
             caches: Arc::new(Caches::default()),
             memory: Arc::new(Memory::new(0)),
         }
@@ -266,10 +261,17 @@ impl Reader {
         self
     }
 
-    /// Sets the shared cap on buffered wire frames and decoded logs across concurrent log queries.
+    /// Sets how many bytes the log queries of this handle and later clones may hold together, in
+    /// logs that match and in lists of logs that may. A query that does not get what it needs fails
+    /// with [`ReadError::InFlight`].
+    ///
+    /// The queries of one client of an [`RpcServer`](crate::RpcServer) hold at most half of it
+    /// together, and a client over that half gets the same error. So one query of a client must
+    /// fit the half, or it fails with [`ReadError::TooManyBytes`] each time. The default is enough
+    /// for any query within the default limits of a server.
     #[must_use]
     pub fn with_log_memory(mut self, bytes: usize) -> Self {
-        self.log_memory = BytePool::new(bytes.max(1));
+        self.log_memory = LogMemory::new(bytes);
         self
     }
 
@@ -280,40 +282,17 @@ impl Reader {
         self
     }
 
-    /// Bytes currently reserved in the shared log memory pool.
+    /// Bytes that log queries hold now. See [`Self::with_log_memory`].
     #[must_use]
     pub fn log_memory_used(&self) -> usize {
         self.log_memory.used()
-    }
-
-    /// Peak bytes simultaneously reserved in the shared log memory pool.
-    #[must_use]
-    pub fn log_memory_high_water(&self) -> usize {
-        self.log_memory.high_water()
-    }
-
-    /// Actual buffered and decoded log bytes currently live across concurrent log queries.
-    #[must_use]
-    pub fn log_live_bytes(&self) -> usize {
-        self.log_memory.live()
-    }
-
-    /// Peak actual buffered and decoded log bytes observed simultaneously.
-    #[must_use]
-    pub fn log_peak_live_bytes(&self) -> usize {
-        self.log_memory.peak_live()
-    }
-
-    /// Resets [`Self::log_peak_live_bytes`] to the current live byte count.
-    pub fn reset_log_peak_live_bytes(&self) {
-        self.log_memory.reset_peak_live();
     }
 
     pub(crate) const fn store(&self) -> &Store {
         &self.store
     }
 
-    pub(crate) const fn log_memory(&self) -> &Arc<BytePool> {
+    pub(crate) const fn log_memory(&self) -> &LogMemory {
         &self.log_memory
     }
 
@@ -481,34 +460,9 @@ impl Reader {
         from: u64,
         to: u64,
     ) -> Result<Vec<Log>, ReadError> {
-        logs::get_logs(&self.snapshot_with(to).await?, filter, from, to, None).await
-    }
-
-    /// Like [`Self::get_logs`], also reserving each matching log's estimated JSON bytes through
-    /// `reservation` before decoding.
-    pub async fn get_logs_reserved(
-        &self,
-        filter: &Filter,
-        from: u64,
-        to: u64,
-        reservation: &dyn LogReservation,
-    ) -> Result<Vec<Log>, ReadError> {
         let snapshot = self.snapshot_with(to).await?;
-        logs::get_logs(&snapshot, filter, from, to, Some(reservation)).await
-    }
-
-    /// Zero-allocation check for whether matching logs in `from..=to` exceed `max_results` or
-    /// `max_bytes`.
-    pub async fn logs_exceed_limits(
-        &self,
-        filter: &Filter,
-        from: u64,
-        to: u64,
-        max_results: usize,
-        max_bytes: usize,
-    ) -> Result<bool, ReadError> {
-        let snapshot = self.snapshot_with(to).await?;
-        logs::logs_exceed_limits(&snapshot, filter, from, to, max_results, max_bytes).await
+        let found = logs::get_logs(&snapshot, filter, from, to, None).await?;
+        Ok(found.into_logs())
     }
 
     /// Opens an `evm2` [`HistoricalDatabase`] at the post-state of published block `block`.
@@ -640,6 +594,67 @@ impl Snapshot {
     pub(crate) async fn ranges(&self, ranges: &[RangeManyRange]) -> Result<Vec<Rows>, ReadError> {
         let (_, rows) = self.reader.ranges(ranges).await?;
         rows.ok_or_else(|| self.unmarked())
+    }
+
+    /// Reads `ranges` in one request, and passes each row to `take` as it arrives, with the index of
+    /// its range. The rows of one range are in order. The caller must bound them by the head.
+    ///
+    /// A range is complete only if this returns `Ok`. An error of `take` ends the read, which may
+    /// be before the chain marker is seen.
+    pub(crate) async fn stream_ranges(
+        &self,
+        ranges: &[RangeManyRange],
+        deadline: Instant,
+        mut take: impl FnMut(usize, Key, bytes::Bytes) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let mut all = vec![chain_marker_range()];
+        all.extend_from_slice(ranges);
+        let mut marker = ChainMatch::Uninitialized;
+        let store = &self.reader.store;
+        store
+            .stream_ranges(&all, deadline, |range, rows| {
+                for (key, value) in rows {
+                    match range.checked_sub(1) {
+                        Some(range) => take(range, key, value)?,
+                        None => marker = self.reader.verify_chain_marker(Some(&value))?,
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        self.require_marker(marker)
+    }
+
+    /// Reads `keys` in one request, and passes the value of each to `take` as it arrives, in any
+    /// order. An error of `take` ends the read, which may be before the chain marker is seen.
+    pub(crate) async fn stream_keys(
+        &self,
+        keys: &[Key],
+        deadline: Instant,
+        mut take: impl FnMut(Key, Option<bytes::Bytes>) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let chain_key = schema::meta_chain();
+        let mut all = vec![chain_key.clone()];
+        all.extend_from_slice(keys);
+        let mut marker = ChainMatch::Uninitialized;
+        let store = &self.reader.store;
+        store
+            .stream_keys(&all, deadline, |key, value| {
+                if key != chain_key {
+                    return take(key, value);
+                }
+                marker = self.reader.verify_chain_marker(value.as_deref())?;
+                Ok(())
+            })
+            .await?;
+        self.require_marker(marker)
+    }
+
+    fn require_marker(&self, marker: ChainMatch) -> Result<(), ReadError> {
+        match marker {
+            ChainMatch::Matched => Ok(()),
+            ChainMatch::Uninitialized => Err(self.unmarked()),
+        }
     }
 
     /// Hash of block `number`, if it is published.

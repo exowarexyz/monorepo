@@ -604,6 +604,7 @@ pub fn config() -> RpcConfig {
     RpcConfig {
         rate_limit_per_sec: 0,
         namespaces: NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
+        max_filter_topics: 1_024,
         head_poll_interval: Duration::from_secs(3_600),
         ..RpcConfig::default()
     }
@@ -617,6 +618,58 @@ pub fn builder(
 ) -> RpcBuilder<StandardEvmRules, ReadOnlyExtensions> {
     let reader = Reader::from_store(space, id);
     RpcServer::builder(reader, rules(), ReadOnlyExtensions, config)
+}
+
+/// `wanted` and other values that are in no log, `count` in all. The more alternatives a filter has,
+/// the fewer rows of each a log query reads at first.
+pub fn among<T: From<[u8; N]>, const N: usize>(wanted: T, count: u16) -> Vec<T> {
+    let others = (1..count).map(|other| {
+        let mut bytes = [0x99; N];
+        bytes[..2].copy_from_slice(&other.to_be_bytes());
+        bytes.into()
+    });
+    others.chain([wanted]).collect()
+}
+
+/// A filter over all blocks of a [`Chain`] for each way to look logs up, and the requests it takes
+/// after the head is known.
+pub fn log_filters(chain: &Chain) -> Vec<(Value, Vec<&'static str>)> {
+    let contract = CONTRACT_ADDR;
+    // The contract, and so its topics, have rows in at least two blocks. That is one more than are
+    // read at first of each alternative, if there are this many.
+    let contracts = among(contract, 128);
+    let events = among(EVENT_TOPIC, 32);
+    let callers = among(chain.alice.into_word(), 800);
+    vec![
+        (json!({"fromBlock": "0x0"}), vec!["RECEIPTS"]),
+        (
+            json!({"fromBlock": "0x0", "address": contract}),
+            vec!["LOG_ADDRESS"],
+        ),
+        (
+            json!({"fromBlock": "0x0", "topics": [EVENT_TOPIC]}),
+            vec!["LOG_TOPIC", "LOG_ADDRESS"],
+        ),
+        // All rows of the contract fit.
+        (
+            json!({"fromBlock": "0x0", "address": contract, "topics": [EVENT_TOPIC]}),
+            vec!["LOG_ADDRESS LOG_TOPIC"],
+        ),
+        // Only the list of the event fits.
+        (
+            json!({"fromBlock": "0x0", "address": contracts, "topics": [EVENT_TOPIC]}),
+            vec!["LOG_ADDRESS LOG_TOPIC", "LOG_ADDRESS"],
+        ),
+        // Nothing fits. The query goes on with the addresses, or without any, with one list.
+        (
+            json!({"fromBlock": "0x0", "address": contracts, "topics": [events]}),
+            vec!["LOG_ADDRESS LOG_TOPIC", "LOG_ADDRESS"],
+        ),
+        (
+            json!({"fromBlock": "0x0", "topics": [events, callers]}),
+            vec!["LOG_TOPIC", "LOG_TOPIC", "LOG_ADDRESS"],
+        ),
+    ]
 }
 
 /// A server with cold caches over `space`, which serves every namespace. It has no head task.
@@ -908,6 +961,22 @@ impl Recorder {
             recent_block_bytes: bytes,
             ..config()
         };
+        self.follow_with(prefix, id, head, config).await
+    }
+
+    /// The same with another configuration.
+    pub async fn follow_with(
+        &self,
+        prefix: &str,
+        id: ChainIdentity,
+        head: usize,
+        config: RpcConfig,
+    ) -> (
+        RpcServer<StandardEvmRules>,
+        UnboundedReceiver<Stream>,
+        Stream,
+    ) {
+        let bytes = config.recent_block_bytes;
         let server = builder(self.space(prefix), id, config).build();
         self.follow_server(prefix, server, head, bytes).await
     }
@@ -1124,13 +1193,12 @@ fn describe(path: &str, body: &[u8]) -> (String, StoreRequest) {
             0x07 => "EXEC",
             0x08 if *one => "RECEIPTS:1",
             0x08 => "RECEIPTS",
+            0x09 => "LOG_ADDRESS",
+            0x0a => "LOG_TOPIC",
             0x0b => "ACCOUNT",
             0x0c => "STORAGE",
             0x0d => "ACCOUNT_CLEAR",
             0x0e => "CODE",
-            0xf1 => "LOG",
-            0xf2 => "LOG_ADDRESS",
-            0xf3 => "LOG_TOPIC",
             other => panic!("unknown family {other:#x}"),
         };
         if !reads.contains(&family) {

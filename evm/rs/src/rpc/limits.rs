@@ -1,10 +1,7 @@
 //! Per-client and server-wide JSON-RPC limits: rate limiting, in-flight byte budgets,
 //! connection caps, simulation concurrency, and streaming response serialization budgets.
 
-use crate::{
-    logs::{LogReservation, ReserveRejected},
-    rpc::error::{RpcError, RpcResult},
-};
+use crate::rpc::error::{RpcError, RpcResult};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
@@ -288,6 +285,10 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    pub(crate) const fn amount(&self) -> usize {
+        self.amount
+    }
+
     pub(crate) fn grow(&mut self, extra: usize) -> Result<(), Exhausted> {
         if extra == 0 {
             return Ok(());
@@ -295,6 +296,13 @@ impl Held {
         self.owner.take(self.client, extra)?;
         self.amount = self.amount.saturating_add(extra);
         Ok(())
+    }
+
+    /// Gives back `less` of what is held, or all of it if that is less.
+    pub(crate) fn shrink(&mut self, less: usize) {
+        let less = less.min(self.amount);
+        self.owner.give_back(self.client, less);
+        self.amount -= less;
     }
 }
 
@@ -432,10 +440,6 @@ impl Budget {
         })
     }
 
-    pub(crate) const fn max(&self) -> usize {
-        self.max
-    }
-
     pub(crate) fn remaining(&self) -> usize {
         self.remaining.load(Ordering::Acquire)
     }
@@ -473,21 +477,10 @@ impl Budget {
         suffix: &str,
         credit: usize,
     ) -> RpcResult<(String, usize)> {
-        self.encode_with_credit_and_granted(prefix, value, suffix, credit, 0)
-    }
-
-    pub(crate) fn encode_with_credit_and_granted<T: Serialize + ?Sized>(
-        &self,
-        prefix: &str,
-        value: &T,
-        suffix: &str,
-        credit: usize,
-        granted: usize,
-    ) -> RpcResult<(String, usize)> {
         let mut writer = Limited {
             budget: self,
             buffer: Vec::new(),
-            granted: credit.saturating_add(granted),
+            granted: credit,
             failed: None,
         };
         let written = io::Write::write_all(&mut writer, prefix.as_bytes())
@@ -528,116 +521,6 @@ impl Drop for Budget {
     fn drop(&mut self) {
         self.node
             .give_back(self.client, self.max.saturating_sub(self.remaining()));
-    }
-}
-
-/// Shared byte reservation bridged into [`Reader::get_logs_reserved`](crate::Reader::get_logs_reserved)
-/// so parallel log queries in a batch share one response/client/server memory budget.
-#[derive(Debug)]
-pub(crate) struct LogBudget {
-    budget: Arc<Budget>,
-    credit_loan: AtomicUsize,
-    credit_used: AtomicUsize,
-    reserved: AtomicUsize,
-    credit_return: Option<Arc<AtomicUsize>>,
-}
-
-impl LogBudget {
-    pub(crate) fn with_credit_loan(
-        budget: &Arc<Budget>,
-        loan: usize,
-        credit_return: Arc<AtomicUsize>,
-    ) -> Self {
-        Self {
-            budget: Arc::clone(budget),
-            credit_loan: AtomicUsize::new(loan),
-            credit_used: AtomicUsize::new(0),
-            reserved: AtomicUsize::new(0),
-            credit_return: Some(credit_return),
-        }
-    }
-
-    fn credit_remaining(&self) -> usize {
-        self.credit_loan
-            .load(Ordering::Acquire)
-            .saturating_sub(self.credit_used.load(Ordering::Acquire))
-    }
-
-    pub(crate) fn take_reserved(&self, bytes: usize) -> usize {
-        let mut taken = 0usize;
-        let _ = self
-            .reserved
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                let take = current.min(bytes);
-                taken = take;
-                Some(current.saturating_sub(take))
-            });
-        taken
-    }
-
-    pub(crate) fn reclaim_loan(&self) -> usize {
-        self.credit_used.store(0, Ordering::Release);
-        self.credit_loan.swap(0, Ordering::AcqRel)
-    }
-
-    pub(crate) fn release(&self) {
-        let leftover = self.reserved.swap(0, Ordering::AcqRel);
-        if leftover > 0 {
-            self.budget.give_back(leftover);
-        }
-    }
-}
-
-impl LogReservation for LogBudget {
-    fn reserve(&self, bytes: usize) -> Result<(), ReserveRejected> {
-        let loan = self.credit_loan.load(Ordering::Acquire);
-        let mut from_credit = 0usize;
-        let _ = self
-            .credit_used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                let avail = loan.saturating_sub(used);
-                let take = avail.min(bytes);
-                from_credit = take;
-                Some(used.saturating_add(take))
-            });
-        let extra = bytes.saturating_sub(from_credit);
-        if extra > 0 {
-            if let Err(cause) = self.budget.take(extra) {
-                if from_credit > 0 {
-                    self.credit_used.fetch_sub(from_credit, Ordering::AcqRel);
-                }
-                return Err(match cause {
-                    Exhausted::Response(max) => ReserveRejected::ResponseLimit { max },
-                    Exhausted::Client | Exhausted::Node => {
-                        ReserveRejected::InFlight(RpcError::from(cause).message)
-                    }
-                });
-            }
-            self.reserved.fetch_add(extra, Ordering::AcqRel);
-        }
-        Ok(())
-    }
-
-    fn remaining(&self) -> usize {
-        self.budget
-            .remaining()
-            .saturating_add(self.credit_remaining())
-    }
-
-    fn limit(&self) -> usize {
-        self.budget.max()
-    }
-}
-
-impl Drop for LogBudget {
-    fn drop(&mut self) {
-        self.release();
-        let loan = self.reclaim_loan();
-        if loan > 0 {
-            if let Some(target) = &self.credit_return {
-                target.fetch_add(loan, Ordering::AcqRel);
-            }
-        }
     }
 }
 

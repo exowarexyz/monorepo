@@ -31,6 +31,7 @@ use bytes::Bytes;
 use commonware_codec::{DecodeExt as _, Read};
 use exoware_sdk::{RangeManyRange, RangeMode};
 use std::sync::Arc;
+use tokio::time::Instant;
 
 /// Rows of one range, in key order.
 pub(crate) type Rows = Vec<(Key, Bytes)>;
@@ -221,15 +222,15 @@ fn decode_withdrawals(header: &HeaderRecord, rows: Rows) -> Result<Vec<Withdrawa
     )))
 }
 
-/// Decodes one `RECEIPTS` row of the block published as `hash`.
+/// Decodes one `RECEIPTS` row of block `number`. The row must be of the block with `hash`, if given.
 fn decode_receipt_chunk(
     number: u64,
-    hash: B256,
+    hash: Option<B256>,
     (key, value): (Key, Bytes),
 ) -> Result<Vec<MinedReceipt>, Malformed> {
-    let first = schema::decode_first_index(&key)?;
+    let (_, first) = schema::decode_block_chunk(&key)?;
     let chunk: ReceiptChunk = decode(number, "receipts", value)?;
-    if chunk.block_hash != hash {
+    if let Some(hash) = hash.filter(|hash| *hash != chunk.block_hash) {
         return Err(Malformed(format!(
             "block {number} is published as {hash}, but has receipts of block {}",
             chunk.block_hash
@@ -245,7 +246,7 @@ fn decode_receipt_chunk(
         let logs = receipt.inner.logs.len() as u64;
         let cumulative_gas = receipt.inner.cumulative_gas_used;
         receipts.push(MinedReceipt {
-            block_hash: hash,
+            block_hash: chunk.block_hash,
             number,
             timestamp: chunk.timestamp,
             index,
@@ -259,29 +260,53 @@ fn decode_receipt_chunk(
     Ok(receipts)
 }
 
-/// Decodes every `RECEIPTS` row of the block published as `hash`. Each row must continue where the
-/// one before it ended.
-fn decode_receipts(number: u64, hash: B256, rows: Rows) -> Result<Vec<MinedReceipt>, Malformed> {
-    let mut receipts: Vec<MinedReceipt> = Vec::new();
-    for row in rows {
-        let chunk = decode_receipt_chunk(number, hash, row)?;
-        let expected = receipts.last().map_or((0, 0, 0), |last| {
-            let inner = &last.receipt.inner;
-            (
-                receipts.len(),
-                last.first_log + inner.logs.len() as u64,
-                inner.cumulative_gas_used,
-            )
-        });
-        let found = &chunk[0];
-        let found = (found.index as usize, found.first_log, found.gas_before);
-        if found != expected {
+/// Decodes the `RECEIPTS` rows of one block in order. Each row must continue where the one before it
+/// ended.
+struct ReceiptRows {
+    number: u64,
+    /// Hash of the block. If not known, that of the first row.
+    hash: Option<B256>,
+    /// Receipts and logs in the rows so far, and cumulative gas after them.
+    end: (u64, u64, u64),
+}
+
+impl ReceiptRows {
+    const fn new(number: u64, hash: Option<B256>) -> Self {
+        Self {
+            number,
+            hash,
+            end: (0, 0, 0),
+        }
+    }
+
+    fn decode(&mut self, row: (Key, Bytes)) -> Result<Vec<MinedReceipt>, Malformed> {
+        let chunk = decode_receipt_chunk(self.number, self.hash, row)?;
+        // A row is never empty.
+        let (first, last) = (&chunk[0], &chunk[chunk.len() - 1]);
+        let start = (first.index.into(), first.first_log, first.gas_before);
+        if start != self.end {
             return Err(Malformed(format!(
-                "block {number} has a receipts row that starts at (receipt, log, gas) {found:?}, \
-                 but the one before it ends at {expected:?}"
+                "block {} has a receipts row that starts at (receipt, log, gas) {start:?}, but the \
+                 one before it ends at {:?}",
+                self.number, self.end
             )));
         }
-        receipts.extend(chunk);
+        self.hash = Some(first.block_hash);
+        self.end = (
+            u64::from(last.index) + 1,
+            last.first_log + last.receipt.inner.logs.len() as u64,
+            last.receipt.inner.cumulative_gas_used,
+        );
+        Ok(chunk)
+    }
+}
+
+/// Decodes every `RECEIPTS` row of the block published as `hash`.
+fn decode_receipts(number: u64, hash: B256, rows: Rows) -> Result<Vec<MinedReceipt>, Malformed> {
+    let mut block = ReceiptRows::new(number, Some(hash));
+    let mut receipts = Vec::new();
+    for row in rows {
+        receipts.extend(block.decode(row)?);
     }
     Ok(receipts)
 }
@@ -342,12 +367,12 @@ fn decode_block(number: u64, hash: B256, rows: [Rows; 4]) -> Result<BlockRecord,
 }
 
 /// Checks every row of the block published at `number` as `hash`, which `read` returns by range.
-/// Returns its header and the hashes of its transactions.
+/// Returns its header, the hashes of its transactions, and the number of its logs.
 pub(crate) fn check(
     number: u64,
     hash: B256,
     read: impl Fn(RangeManyRange) -> Rows,
-) -> Result<(HeaderRecord, Vec<B256>), Malformed> {
+) -> Result<(HeaderRecord, Vec<B256>, u64), Malformed> {
     let rows = [
         header_range(number),
         txs_range(number),
@@ -363,7 +388,10 @@ pub(crate) fn check(
     let exec = read(point_range(schema::exec(number)));
     let exec: Exec = decode_row(number, "execution row", exec)?;
     check_count(&body.header, "fees", exec.txs.len())?;
-    Ok((body.header, hashes))
+    let logs = receipts
+        .iter()
+        .map(|mined| mined.receipt.inner.logs.len() as u64);
+    Ok((body.header, hashes, logs.sum()))
 }
 
 /// Decodes transaction `index` from the last `TXS` row that starts at or before it. `None` if the
@@ -375,7 +403,7 @@ fn decode_tx(header: &HeaderRecord, index: u32, rows: Rows) -> Result<Option<Tx>
     }
     let missing = || Malformed(format!("block {number} has no row with tx {index}"));
     let (key, value) = rows.into_iter().next().ok_or_else(missing)?;
-    let first = schema::decode_first_index(&key)?;
+    let (_, first) = schema::decode_block_chunk(&key)?;
     let TxChunk(chunk) = decode(number, "transactions", value)?;
     let offset = index.checked_sub(first).ok_or_else(missing)?;
     let tx = chunk.into_iter().nth(offset as usize);
@@ -391,7 +419,7 @@ fn decode_receipt(
 ) -> Result<MinedReceipt, Malformed> {
     let missing = || Malformed(format!("block {number} has no row with receipt {index}"));
     let row = rows.into_iter().next().ok_or_else(missing)?;
-    let receipt = decode_receipt_chunk(number, hash, row)?
+    let receipt = decode_receipt_chunk(number, Some(hash), row)?
         .into_iter()
         .find(|receipt| receipt.index == index)
         .ok_or_else(missing)?;
@@ -645,6 +673,27 @@ impl Snapshot {
             return Ok(None);
         };
         Ok(Some(decode_receipts(at.number, hash, rows)?))
+    }
+
+    /// Reads the receipts of blocks `from..=to` from the Store in one request. Passes those of each row
+    /// to `take` as they arrive, in chain order.
+    pub(crate) async fn stream_receipts(
+        &self,
+        from: u64,
+        to: u64,
+        deadline: Instant,
+        mut take: impl FnMut(Vec<MinedReceipt>) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let range = all_rows(schema::receipts(from, 0), schema::receipts(to, u32::MAX));
+        let mut block = ReceiptRows::new(from, None);
+        self.stream_ranges(&[range], deadline, |_, key, value| {
+            let (number, _) = schema::decode_block_chunk(&key)?;
+            if number != block.number {
+                block = ReceiptRows::new(number, None);
+            }
+            take(block.decode((key, value))?)
+        })
+        .await
     }
 
     /// Reads a block's header and its transaction `index`, if it has that many.

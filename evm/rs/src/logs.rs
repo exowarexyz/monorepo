@@ -1,1606 +1,1581 @@
-//! Multi-index `eth_getLogs` query planner with bounded memory and streaming frame budgets.
+//! Log queries.
 //!
-//! Each log is indexed in `LOG` (primary), `LOG_ADDRESS` (by emitter address), and `LOG_TOPIC`
-//! (by topic position `0..=3` and topic hash). Because every key ends with the big-endian
-//! `(block_number, log_index)` position, any single address or topic value over a block range
-//! scans as one ordered contiguous range of pointers.
+//! `LOG_ADDRESS` rows hold whole logs, in chain order for each contract. `LOG_TOPIC` rows list where
+//! in them the logs with a topic are. The Store limits a range by rows, and says that a range is
+//! complete only when the whole reply ends. So a query with several constraints first reads the
+//! start of each range, with few rows for those whose rows are large:
 //!
-//! Queries probe constrained dimensions, drive from the smallest complete dimension (intersecting
-//! with all other complete dimensions), or fall back to the highest-selectivity dimension (with
-//! one fallback to address if a topic overflows), then stream and verify matching `LOG` rows.
+//! ```text
+//! filter                request 1               request 2             request 3
+//! few blocks, in memory -
+//! addresses             their rows
+//! nothing               every RECEIPTS row
+//! one topic             its list                rows it names
+//! more than one         start of each range
+//!   all addresses fit     -> filter them
+//!   a topic list fits     -> join the lists     rows they name
+//!   nothing fits          -> the shortest is
+//!     the addresses                             rest of their rows
+//!     a topic list                              rest of the list      rows it names
+//! ```
+//!
+//! A log is left out only because a complete list does not have it, or because the log itself does
+//! not match. A list that was cut says nothing about the logs after the cut.
+//!
+//! All paths collect logs in the same way, so the limits on results, bytes, and shared memory are
+//! the same for all of them.
 
 use crate::{
-    reader::{chain_marker_range, ChainMatch, LogLimits, ReadError, Reader, Snapshot},
-    schema::{self, Key, Malformed, Position, RawLogSize},
-    store::{LogFrameBudget, TransportOverflow, ACTIVE_LOG_FRAME_BUDGET},
+    blocks::{BlockRef, MinedReceipt},
+    reader::{LogLimits, ReadError, Reader, Snapshot},
+    recent::Block,
+    rows::{AddressLogs, TopicLogs},
+    rpc::limits::{ClientKey, Exhausted, Held, PerClient},
+    schema::{self, Key, Malformed},
+    types::log_json_bytes,
 };
+use alloy_primitives::{Address, Bytes, Log as PrimitiveLog, B256};
 use alloy_rpc_types_eth::{Filter, Log};
-use bytes::Bytes;
-use exoware_sdk::{RangeManyRange, RangeMode};
-use foldhash::{HashSet, HashSetExt as _};
-use futures::{StreamExt as _, TryStreamExt as _};
-use parking_lot::Mutex;
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+use commonware_codec::DecodeExt as _;
+use exoware_sdk::{
+    limits::{MAX_GET_MANY_KEYS, MAX_RANGE_MANY_RANGES},
+    RangeManyRange, RangeMode,
 };
-use tokio::{sync::Notify, time::Instant};
+use foldhash::{HashMap, HashMapExt as _};
+use std::{
+    collections::hash_map::Entry,
+    mem::{size_of, size_of_val},
+    slice,
+    sync::Arc,
+};
+use tokio::time::Instant;
 
 /// Default maximum logs returned by one `eth_getLogs` query.
 pub const MAX_LOG_RESULTS: usize = 10_000;
 /// Default maximum estimated JSON bytes returned by one `eth_getLogs` query.
 pub const MAX_LOG_BYTES: usize = 25 * 1024 * 1024;
-/// Default shared cap on buffered wire frames and decoded logs across concurrent queries on one
-/// [`Reader`].
+/// Default bytes that all log queries on one [`Reader`] may hold together.
 pub const DEFAULT_LOG_MEMORY_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum candidate log pointers scanned before refusing a query as too broad.
+/// Most logs that a query reads in the rows of its addresses, or that the topic list it follows
+/// names, to find the ones that match. The rows that a list names are read whole. A query without
+/// an address or a topic scans receipts, and each receipt counts too.
 pub const MAX_LOG_CANDIDATES: usize = 100_000;
 
-const PROBE_ROWS: usize = 1_024;
-const MAX_PROBE_ROWS: usize = 16_384;
-const MAX_ALTERNATIVES: usize = 256;
-const RANGE_CONCURRENCY: usize = 16;
-const FETCH_ROWS: usize = 64;
-const FETCH_CONCURRENCY: usize = 4;
-const LOG_FRAME_ROWS: usize = 8;
-const LARGE_LOG_ESTIMATE: usize = 512 * 1024;
-const MIN_ROW_ESTIMATE: usize = 16 * 1024;
+/// Most logs and receipts that a query with an address or a topic filters in memory, about eight
+/// blocks of mainnet. It has to decode all of them, and the rows of the Store lead to its logs. So
+/// with more, asking the Store is faster.
+const MAX_FILTERED: usize = 10_000;
 
-/// External byte reservation hook for a log query (for example, an RPC response/batch budget).
+/// Most alternatives for the addresses, or for one topic position, that are looked up. The five of
+/// them and the chain marker must fit one request. A filter with more is checked on each log.
+const MAX_ALTERNATIVES: usize = (MAX_RANGE_MANY_RANGES - 1) / 5;
+
+/// How much a query reads before it has to decide.
 ///
-/// Called with the estimated JSON byte cost of each matching log *before* copying its payload
-/// into a decoded [`Log`]. Returning `Err` aborts the query immediately.
-pub trait LogReservation: Send + Sync {
-    /// Reserves `bytes` for one matching log before copying its payload.
-    fn reserve(&self, bytes: usize) -> Result<(), ReserveRejected>;
-
-    /// Upper bound on bytes that may still be reserved.
-    fn remaining(&self) -> usize;
-
-    /// Total cap of the external reservation.
-    fn limit(&self) -> usize;
+/// Rows are for one part of the filter: the addresses, or one topic position. Its alternatives share
+/// them, but each gets at least one. Each also gets one more, which tells whether there are more.
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    /// Rows of whole logs, about 4 KiB each.
+    address_rows: usize,
+    /// Rows for topic position 0. It is mostly the event signature, and a common event has hundreds
+    /// of logs in every block, so these rows are large.
+    event_rows: usize,
+    /// The same for a filter with addresses, whose rows are more likely to be the ones that fit.
+    event_rows_with_address: usize,
+    /// Rows for each other topic position. Most topics there are in few logs of a block.
+    topic_rows: usize,
+    candidates: usize,
+    /// See [`MAX_FILTERED`].
+    filtered: usize,
 }
 
-/// Why an external [`LogReservation`] rejected a log.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReserveRejected {
-    /// The query or response exceeded its own byte cap.
-    ResponseLimit {
-        /// Configured cap in bytes.
-        max: usize,
-    },
-    /// Transient per-client or server-wide in-flight memory pressure.
-    InFlight(String),
+const BOUNDS: Bounds = Bounds {
+    address_rows: 128,
+    event_rows: 32,
+    event_rows_with_address: 8,
+    topic_rows: 1_024,
+    candidates: MAX_LOG_CANDIDATES,
+    filtered: MAX_FILTERED,
+};
+
+/// How a query found its logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// Filtered the receipts of blocks in memory.
+    Memory,
+    /// Filtered every receipt.
+    Receipts,
+    /// Read every row of the addresses at once.
+    Addresses,
+    /// Read the only topic list, then the rows it names.
+    List,
+    /// Read the start of each range, and all rows of the addresses were there.
+    AddressesFit,
+    /// Joined the lists that were complete, then read the rows they name.
+    Join,
+    /// Nothing was complete. Read the rest of the addresses.
+    RestOfAddresses,
+    /// Nothing was complete. Read the rest of one list, then the rows it names.
+    RestOfList,
 }
 
-#[derive(Debug)]
-pub(crate) struct BytePool {
-    cap: usize,
-    used: AtomicUsize,
-    high_water: AtomicUsize,
-    live: AtomicUsize,
-    peak_live: AtomicUsize,
-    observed_row: AtomicUsize,
-    freed: Notify,
+/// Memory that the log queries of one reader share, in bytes. The queries of one client hold at
+/// most half of it, so that one client leaves the other half to the others.
+#[derive(Clone, Debug)]
+pub(crate) struct LogMemory {
+    pool: Arc<PerClient>,
+    size: usize,
+    /// What the queries of one client may hold together.
+    share: usize,
 }
 
-impl BytePool {
-    pub(crate) fn new(cap: usize) -> Arc<Self> {
-        let cap = cap.max(1);
-        Arc::new(Self {
-            cap,
-            used: AtomicUsize::new(0),
-            high_water: AtomicUsize::new(0),
-            live: AtomicUsize::new(0),
-            peak_live: AtomicUsize::new(0),
-            observed_row: AtomicUsize::new(
-                LARGE_LOG_ESTIMATE.min(cap).max(MIN_ROW_ESTIMATE.min(cap)),
-            ),
-            freed: Notify::new(),
-        })
-    }
-
-    pub(crate) const fn cap(&self) -> usize {
-        self.cap
+impl LogMemory {
+    pub(crate) fn new(bytes: usize) -> Self {
+        let size = bytes.max(1);
+        let share = size / 2;
+        Self {
+            pool: PerClient::new(share, size),
+            size,
+            share,
+        }
     }
 
     pub(crate) fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
+        self.pool.used()
     }
 
-    pub(crate) fn high_water(&self) -> usize {
-        self.high_water.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn live(&self) -> usize {
-        self.live.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn peak_live(&self) -> usize {
-        self.peak_live.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn reset_peak_live(&self) {
-        self.peak_live
-            .store(self.live.load(Ordering::Acquire), Ordering::Release);
-    }
-
-    pub(crate) fn add_live(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
+    /// Most that a query of `client` may ever hold, or one without a client.
+    const fn most(&self, client: Option<ClientKey>) -> usize {
+        match client {
+            Some(_) => self.share,
+            None => self.size,
         }
-        let prev = self.live.fetch_add(bytes, Ordering::AcqRel);
-        self.peak_live
-            .fetch_max(prev.saturating_add(bytes), Ordering::AcqRel);
     }
+}
 
-    pub(crate) fn sub_live(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
+/// The logs a query found, within its limits.
+///
+/// It holds shared memory for them until it is dropped, and for the topic lists read on the way.
+#[derive(Debug)]
+pub(crate) struct Found {
+    logs: Vec<Log>,
+    json_bytes: usize,
+    limits: LogLimits,
+    memory: LogMemory,
+    /// Who asked, if it is a client of a server.
+    client: Option<ClientKey>,
+    held: Option<Held>,
+}
+
+impl Found {
+    fn new(reader: &Reader, client: Option<ClientKey>) -> Self {
+        Self {
+            logs: Vec::new(),
+            json_bytes: 0,
+            limits: reader.log_limits,
+            memory: reader.log_memory().clone(),
+            client,
+            held: None,
         }
-        let _ = self
-            .live
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                Some(current.saturating_sub(bytes))
-            });
     }
 
-    fn estimated_row_bytes(&self) -> usize {
-        self.observed_row.load(Ordering::Relaxed)
+    pub(crate) fn logs(&self) -> &[Log] {
+        &self.logs
     }
 
-    pub(crate) fn observe_row_bytes(&self, bytes: usize) {
-        let sample = bytes.max(MIN_ROW_ESTIMATE);
-        let _ = self
-            .observed_row
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
-                let next = if sample >= prev {
-                    sample
-                } else {
-                    prev.saturating_sub(prev.saturating_sub(sample) / 16)
-                        .max(MIN_ROW_ESTIMATE)
-                };
-                Some(next)
-            });
+    pub(crate) fn into_logs(self) -> Vec<Log> {
+        self.logs
     }
 
-    fn try_take(&self, bytes: usize) -> bool {
-        if bytes == 0 {
-            return true;
+    /// Takes shared memory. Fails for good if the query alone needs more than it may ever hold,
+    /// and for now if other queries hold what it needs.
+    fn hold(&mut self, bytes: usize) -> Result<(), ReadError> {
+        let max = self.memory.most(self.client);
+        let held = self.held.as_ref().map_or(0, Held::amount);
+        if held.saturating_add(bytes) > max {
+            return Err(ReadError::TooManyBytes { max });
         }
-        let Ok(prev) = self
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current
-                    .checked_add(bytes)
-                    .filter(|total| *total <= self.cap)
-            })
-        else {
-            return false;
+        let taken = match &mut self.held {
+            Some(held) => held.grow(bytes),
+            None => {
+                let held = self.memory.pool.hold(self.client, bytes);
+                held.map(|held| self.held = Some(held))
+            }
         };
-        self.high_water
-            .fetch_max(prev.saturating_add(bytes), Ordering::AcqRel);
-        true
-    }
-
-    fn release(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        let _ = self
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                Some(current.saturating_sub(bytes))
-            });
-        self.freed.notify_waiters();
-    }
-
-    fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<BytePermit> {
-        self.try_take(bytes).then(|| BytePermit {
-            pool: Arc::clone(self),
-            bytes,
+        taken.map_err(|cause| {
+            let max = match cause {
+                Exhausted::Client => max,
+                Exhausted::Node | Exhausted::Response(_) => self.memory.size,
+            };
+            ReadError::InFlight { max }
         })
     }
 
-    async fn wait_reserve(self: &Arc<Self>, bytes: usize) -> Option<BytePermit> {
-        if bytes > self.cap {
-            return None;
-        }
-        loop {
-            let notified = self.freed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(permit) = self.try_reserve(bytes) {
-                return Some(permit);
-            }
-            notified.await;
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct BytePermit {
-    pool: Arc<BytePool>,
-    bytes: usize,
-}
-
-impl BytePermit {
-    pub(crate) fn empty(pool: &Arc<BytePool>) -> Self {
-        Self {
-            pool: Arc::clone(pool),
-            bytes: 0,
+    /// Gives shared memory back.
+    fn release(&mut self, bytes: usize) {
+        if let Some(held) = &mut self.held {
+            held.shrink(bytes);
         }
     }
 
-    pub(crate) const fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub(crate) fn try_grow(&mut self, extra: usize) -> bool {
-        if !self.pool.try_take(extra) {
-            return false;
-        }
-        self.bytes = self.bytes.saturating_add(extra);
-        true
-    }
-
-    pub(crate) fn shrink(&mut self, to: usize) {
-        if let Some(excess) = self.bytes.checked_sub(to) {
-            if excess > 0 {
-                self.pool.release(excess);
-                self.bytes = to;
-            }
+    const fn too_many(&self) -> ReadError {
+        ReadError::TooManyResults {
+            max: self.limits.results,
         }
     }
 
-    pub(crate) fn resize(&mut self, target: usize) -> bool {
-        if target <= self.bytes {
-            self.shrink(target);
-            true
-        } else {
-            self.try_grow(target.saturating_sub(self.bytes))
+    /// Adds a log that matches.
+    fn add(&mut self, mut log: Log) -> Result<(), ReadError> {
+        if self.logs.len() >= self.limits.results {
+            return Err(self.too_many());
         }
-    }
-
-    pub(crate) fn split(&mut self, amount: usize) -> Self {
-        let moved = self.bytes.min(amount);
-        self.bytes = self.bytes.saturating_sub(moved);
-        Self {
-            pool: Arc::clone(&self.pool),
-            bytes: moved,
-        }
-    }
-
-    fn absorb(&mut self, mut other: Self) {
-        debug_assert!(Arc::ptr_eq(&self.pool, &other.pool));
-        self.bytes = self.bytes.saturating_add(other.bytes);
-        other.bytes = 0;
-    }
-}
-
-impl Drop for BytePermit {
-    fn drop(&mut self) {
-        self.pool.release(self.bytes);
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct LiveBytesGuard {
-    pool: Arc<BytePool>,
-    bytes: usize,
-}
-
-impl LiveBytesGuard {
-    pub(crate) fn empty(pool: &Arc<BytePool>) -> Self {
-        Self {
-            pool: Arc::clone(pool),
-            bytes: 0,
-        }
-    }
-
-    pub(crate) const fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub(crate) fn take(&mut self) -> Self {
-        let moved = self.bytes;
-        self.bytes = 0;
-        Self {
-            pool: Arc::clone(&self.pool),
-            bytes: moved,
-        }
-    }
-
-    pub(crate) fn add(&mut self, extra: usize) {
-        if extra > 0 {
-            self.pool.add_live(extra);
-            self.bytes = self.bytes.saturating_add(extra);
-        }
-    }
-
-    pub(crate) fn sub(&mut self, amount: usize) {
-        let drop_bytes = self.bytes.min(amount);
-        if drop_bytes > 0 {
-            self.bytes = self.bytes.saturating_sub(drop_bytes);
-            self.pool.sub_live(drop_bytes);
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.sub(self.bytes);
-    }
-
-    pub(crate) fn transfer_to(&mut self, other: &mut Self, amount: usize) {
-        debug_assert!(Arc::ptr_eq(&self.pool, &other.pool));
-        let moved = self.bytes.min(amount);
-        self.bytes = self.bytes.saturating_sub(moved);
-        other.bytes = other.bytes.saturating_add(moved);
-    }
-
-    fn absorb(&mut self, mut other: Self) {
-        debug_assert!(Arc::ptr_eq(&self.pool, &other.pool));
-        self.bytes = self.bytes.saturating_add(other.bytes);
-        other.bytes = 0;
-    }
-}
-
-impl Drop for LiveBytesGuard {
-    fn drop(&mut self) {
-        self.pool.sub_live(self.bytes);
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LogMode {
-    Collect,
-    CountOnly,
-}
-
-struct Dimension {
-    ranges: Vec<(Key, Key)>,
-    rank: u8,
-}
-
-struct Probed {
-    positions: Vec<Position>,
-    complete: bool,
-}
-
-#[derive(Clone, Debug)]
-enum LimitAbort {
-    TooManyResults(usize),
-    TooManyBytes(usize),
-    FrameTooLarge(usize),
-    ResponseLimit(usize),
-    InFlight(String),
-}
-
-impl LimitAbort {
-    fn into_error(self) -> ReadError {
-        match self {
-            Self::TooManyResults(max) => ReadError::TooManyResults { max },
-            Self::TooManyBytes(max) | Self::FrameTooLarge(max) => ReadError::TooManyBytes { max },
-            Self::ResponseLimit(max) => ReadError::ResponseLimit { max },
-            Self::InFlight(msg) => ReadError::InFlight(msg),
-        }
-    }
-
-    const fn is_query_limit(&self) -> bool {
-        matches!(self, Self::TooManyResults(_) | Self::TooManyBytes(_))
-    }
-}
-
-struct QueryBudget<'a> {
-    limits: LogLimits,
-    memory: &'a Arc<BytePool>,
-    external: Option<&'a dyn LogReservation>,
-    results: AtomicUsize,
-    json_bytes: AtomicUsize,
-    aborted: AtomicBool,
-    confirmed_abort: AtomicBool,
-    confirmed_query_limit: AtomicBool,
-    first_abort: Mutex<Option<LimitAbort>>,
-}
-
-impl<'a> QueryBudget<'a> {
-    fn new(
-        limits: LogLimits,
-        memory: &'a Arc<BytePool>,
-        external: Option<&'a dyn LogReservation>,
-    ) -> Self {
-        Self {
-            limits,
-            memory,
-            external,
-            results: AtomicUsize::new(0),
-            json_bytes: AtomicUsize::new(0),
-            aborted: AtomicBool::new(false),
-            confirmed_abort: AtomicBool::new(false),
-            confirmed_query_limit: AtomicBool::new(false),
-            first_abort: Mutex::new(None),
-        }
-    }
-
-    fn is_aborted(&self) -> bool {
-        self.aborted.load(Ordering::Acquire)
-    }
-
-    fn is_confirmed_aborted(&self) -> bool {
-        self.confirmed_abort.load(Ordering::Acquire)
-    }
-
-    fn exceeded_query_limits(&self) -> bool {
-        self.first_abort
-            .lock()
-            .as_ref()
-            .is_some_and(LimitAbort::is_query_limit)
-    }
-
-    fn query_limit_confirmed(&self) -> bool {
-        self.confirmed_query_limit.load(Ordering::Acquire)
-    }
-
-    fn confirm_abort(&self, err: &ReadError) {
-        match err {
-            ReadError::TooManyResults { max } => {
-                let _ = self.record_abort(LimitAbort::TooManyResults(*max));
-                self.confirmed_abort.store(true, Ordering::Release);
-                if self.exceeded_query_limits() {
-                    self.confirmed_query_limit.store(true, Ordering::Release);
-                }
-            }
-            ReadError::TooManyBytes { max } => {
-                let is_query_limit = {
-                    let mut slot = self.first_abort.lock();
-                    slot.get_or_insert(LimitAbort::TooManyBytes(*max))
-                        .is_query_limit()
-                };
-                self.aborted.store(true, Ordering::Release);
-                self.confirmed_abort.store(true, Ordering::Release);
-                if is_query_limit {
-                    self.confirmed_query_limit.store(true, Ordering::Release);
-                }
-            }
-            ReadError::ResponseLimit { max } => {
-                let _ = self.record_abort(LimitAbort::ResponseLimit(*max));
-                self.confirmed_abort.store(true, Ordering::Release);
-            }
-            ReadError::InFlight(msg) => {
-                let _ = self.record_abort(LimitAbort::InFlight(msg.clone()));
-                self.confirmed_abort.store(true, Ordering::Release);
-            }
-            ReadError::ChainMismatch { .. }
-            | ReadError::VersionMismatch { .. }
-            | ReadError::NotAvailable { .. }
-            | ReadError::QueryTooBroad { .. }
-            | ReadError::MissingCode(_)
-            | ReadError::Malformed(_)
-            | ReadError::Store(_)
-            | ReadError::Transport(_) => {
-                if self.is_aborted() {
-                    self.confirmed_abort.store(true, Ordering::Release);
-                }
-            }
-        }
-    }
-
-    fn record_abort(&self, abort: LimitAbort) -> ReadError {
-        let mut slot = self.first_abort.lock();
-        let chosen = slot.get_or_insert(abort).clone();
-        self.aborted.store(true, Ordering::Release);
-        chosen.into_error()
-    }
-
-    fn abort_error(&self) -> ReadError {
-        self.first_abort.lock().clone().map_or(
-            ReadError::TooManyBytes {
+        self.json_bytes = self.json_bytes.saturating_add(log_json_bytes(&log.inner));
+        if self.json_bytes > self.limits.bytes {
+            return Err(ReadError::TooManyBytes {
                 max: self.limits.bytes,
-            },
-            LimitAbort::into_error,
-        )
-    }
-
-    fn in_flight_error(&self) -> ReadError {
-        let max = self.memory.cap();
-        self.record_abort(LimitAbort::InFlight(format!(
-            "server busy: too many log bytes in flight (limit {max}); retry"
-        )))
-    }
-
-    fn remaining_bytes(&self) -> usize {
-        let query_rem = self
-            .limits
-            .bytes
-            .saturating_sub(self.json_bytes.load(Ordering::Acquire));
-        self.external
-            .map_or(query_rem, |ext| query_rem.min(ext.remaining()))
-    }
-
-    fn effective_cap(&self) -> usize {
-        self.remaining_bytes().min(self.memory.cap())
-    }
-
-    fn commit_verified_counts(&self, results: usize, json_bytes: usize) -> Result<(), ReadError> {
-        if self.is_confirmed_aborted() {
-            return Err(self.abort_error());
+            });
         }
-        if results > 0 {
-            let count = self
-                .results
-                .fetch_add(results, Ordering::AcqRel)
-                .saturating_add(results);
-            if count > self.limits.results {
-                let err = self.record_abort(LimitAbort::TooManyResults(self.limits.results));
-                self.confirm_abort(&err);
-                return Err(err);
-            }
-        }
-        if json_bytes > 0 {
-            let prev = self.json_bytes.fetch_add(json_bytes, Ordering::AcqRel);
-            if prev.saturating_add(json_bytes) > self.limits.bytes {
-                let err = self.record_abort(LimitAbort::TooManyBytes(self.limits.bytes));
-                self.confirm_abort(&err);
-                return Err(err);
-            }
-        }
+        self.hold(held_bytes(&log))?;
+        // The data is part of a whole frame of the reply, which would stay in memory with it.
+        let data = &mut log.inner.data;
+        data.data = Bytes::copy_from_slice(&data.data);
+        self.logs.push(log);
         Ok(())
     }
 
-    fn reserve_external(&self, json_bytes: usize) -> Result<(), ReadError> {
-        if json_bytes == 0 {
-            return Ok(());
-        }
-        if let Some(ext) = self.external {
-            if let Err(rejected) = ext.reserve(json_bytes) {
-                let abort = match rejected {
-                    ReserveRejected::ResponseLimit { max } => LimitAbort::ResponseLimit(max),
-                    ReserveRejected::InFlight(msg) => LimitAbort::InFlight(msg),
-                };
-                let err = self.record_abort(abort);
-                self.confirm_abort(&err);
-                return Err(err);
-            }
-        }
-        Ok(())
-    }
-
-    fn reserve_count(&self, size: RawLogSize) -> Result<(), ReadError> {
-        if self.is_aborted() {
-            return Err(self.abort_error());
-        }
-        let count = self
-            .results
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
-        if count > self.limits.results {
-            return Err(self.record_abort(LimitAbort::TooManyResults(self.limits.results)));
-        }
-        let prev = self.json_bytes.fetch_add(size.json_bytes, Ordering::AcqRel);
-        if prev.saturating_add(size.json_bytes) > self.limits.bytes {
-            return Err(self.record_abort(LimitAbort::TooManyBytes(self.limits.bytes)));
-        }
-        Ok(())
-    }
-
-    fn reserve_match(
-        &self,
-        size: RawLogSize,
-        decoded_permit: &mut BytePermit,
-        decoded_live: &mut LiveBytesGuard,
+    fn add_receipts(
+        &mut self,
+        filter: &Filter,
+        receipts: Vec<MinedReceipt>,
     ) -> Result<(), ReadError> {
-        self.reserve_count(size)?;
-        if !decoded_permit.try_grow(size.decoded_bytes) {
-            if decoded_permit.bytes().saturating_add(size.decoded_bytes) > self.memory.cap() {
-                let max = self.limits.bytes.min(self.memory.cap());
-                return Err(self.record_abort(LimitAbort::FrameTooLarge(max)));
-            }
-            return Err(self.in_flight_error());
-        }
-        decoded_live.add(size.decoded_bytes);
-        if let Some(ext) = self.external {
-            if let Err(rejected) = ext.reserve(size.json_bytes) {
-                let abort = match rejected {
-                    ReserveRejected::ResponseLimit { max } => LimitAbort::ResponseLimit(max),
-                    ReserveRejected::InFlight(msg) => LimitAbort::InFlight(msg),
-                };
-                return Err(self.record_abort(abort));
-            }
+        let logs = receipts.into_iter().flat_map(receipt_logs);
+        for log in logs.filter(|log| filter.matches(&log.inner)) {
+            self.add(log)?;
         }
         Ok(())
     }
-}
 
-fn classify_stream_error(
-    err: exoware_sdk::ClientError,
-    frame_budget: &LogFrameBudget,
-    budget: &QueryBudget<'_>,
-    decoded_bytes: usize,
-) -> ReadError {
-    match frame_budget.overflow() {
-        Some(TransportOverflow::CompressedFrame) => {
-            ReadError::Store(exoware_sdk::ClientError::WireFormat(
-                "received compressed log frame despite identity encoding".into(),
-            ))
-        }
-        Some(TransportOverflow::PoolExhausted { frame_bytes }) => {
-            let self_bytes = decoded_bytes
-                .saturating_add(frame_budget.retained_bytes())
-                .saturating_add(frame_bytes);
-            if self_bytes > budget.memory.cap() {
-                let max = budget.limits.bytes.min(budget.memory.cap());
-                budget.record_abort(LimitAbort::FrameTooLarge(max))
-            } else {
-                budget.in_flight_error()
-            }
-        }
-        None => ReadError::Store(err),
+    /// Forgets the logs, which will be found again, and gives their memory back. Keeps the memory
+    /// of the topic lists.
+    fn clear(&mut self) {
+        self.release(self.logs.iter().map(held_bytes).sum());
+        // Not `clear`, which would keep the buffer.
+        self.logs = Vec::new();
+        self.json_bytes = 0;
+    }
+
+    /// Puts logs that arrived by contract in chain order.
+    fn sort(&mut self) {
+        self.logs
+            .sort_unstable_by_key(|log| (log.block_number, log.log_index));
     }
 }
 
-fn log_frame_rows(effective_cap: usize) -> usize {
-    const TWO_LARGE_LOGS: usize = LARGE_LOG_ESTIMATE * 2;
-    (effective_cap / TWO_LARGE_LOGS).clamp(1, LOG_FRAME_ROWS)
+/// Shared memory that a found log takes.
+fn held_bytes(log: &Log) -> usize {
+    let data = &log.inner.data;
+    size_of::<Log>() + size_of_val(data.topics()) + data.data.len()
 }
 
-fn prefetch_allowance(memory: &BytePool, frame_rows: usize, min_row: usize) -> usize {
-    let cap = memory.cap();
-    let max_share = (cap / 2).max(1).min(cap);
-    let per_row = memory
-        .estimated_row_bytes()
-        .max(min_row)
-        .max(MIN_ROW_ESTIMATE)
-        .max(1);
-    frame_rows.saturating_mul(per_row).min(max_share)
+/// The transaction that emitted some logs, and its place in the chain.
+pub(crate) struct Emitter {
+    pub(crate) block_hash: B256,
+    pub(crate) block_number: u64,
+    pub(crate) timestamp: u64,
+    pub(crate) tx_hash: B256,
+    pub(crate) tx_index: u64,
 }
 
-/// Reads the logs of blocks `from..=to`. Fails if `to` is above the head of `snapshot`.
+impl From<&MinedReceipt> for Emitter {
+    fn from(mined: &MinedReceipt) -> Self {
+        Self {
+            block_hash: mined.block_hash,
+            block_number: mined.number,
+            timestamp: mined.timestamp,
+            tx_hash: mined.receipt.tx_hash,
+            tx_index: mined.index.into(),
+        }
+    }
+}
+
+impl Emitter {
+    /// Builds the RPC [`Log`] at `index` in the block.
+    pub(crate) const fn log(&self, index: u64, inner: PrimitiveLog) -> Log {
+        Log {
+            inner,
+            block_hash: Some(self.block_hash),
+            block_number: Some(self.block_number),
+            block_timestamp: Some(self.timestamp),
+            transaction_hash: Some(self.tx_hash),
+            transaction_index: Some(self.tx_index),
+            log_index: Some(index),
+            removed: false,
+        }
+    }
+}
+
+/// Every RPC [`Log`] of a receipt, in order.
+pub(crate) fn receipt_logs(mined: MinedReceipt) -> impl Iterator<Item = Log> {
+    let emitter = Emitter::from(&mined);
+    let logs = (mined.first_log..).zip(mined.receipt.inner.logs);
+    logs.map(move |(index, log)| emitter.log(index, log))
+}
+
+/// Reads the logs of blocks `from..=to` that match the addresses and topics of `filter`, in chain
+/// order, for `client` if a client of a server asked. Fails if `to` is above the head of
+/// `snapshot`.
 pub(crate) async fn get_logs(
     snapshot: &Snapshot,
     filter: &Filter,
     from: u64,
     to: u64,
-    reservation: Option<&dyn LogReservation>,
-) -> Result<Vec<Log>, ReadError> {
-    snapshot.require(to)?;
+    client: Option<ClientKey>,
+) -> Result<Found, ReadError> {
     if from > to {
-        return Ok(Vec::new());
+        return Ok(Found::new(snapshot.reader(), client));
     }
-    let reader = snapshot.reader();
-    let deadline = reader.store().read_deadline();
-    let budget = QueryBudget::new(reader.log_limits, reader.log_memory(), reservation);
-    let span = (
-        Position {
-            number: from,
-            index: 0,
-        },
-        Position {
-            number: to,
-            index: u32::MAX,
-        },
-    );
-    let dims = dimensions(filter, span);
-    if dims.is_empty() {
-        return scan(reader, filter, span, &budget, LogMode::Collect, deadline).await;
-    }
-    let cands = candidates(reader, &dims, to, deadline).await?;
-    if cands.is_empty() {
-        return Ok(Vec::new());
-    }
-    fetch(reader, filter, cands, &budget, LogMode::Collect, deadline).await
+    let (found, plan) = search(snapshot, filter, (from, to), BOUNDS, client).await?;
+    tracing::debug!(?plan, from, to, logs = found.logs.len(), "log query");
+    Ok(found)
 }
 
-pub(crate) async fn logs_exceed_limits(
+/// Reads the logs of one block that match the addresses and topics of `filter`. `None` if the block
+/// is not published.
+pub(crate) async fn block_logs(
     snapshot: &Snapshot,
     filter: &Filter,
+    at: BlockRef,
+    client: Option<ClientKey>,
+) -> Result<Option<Found>, ReadError> {
+    let Some(receipts) = snapshot.receipts(at).await? else {
+        return Ok(None);
+    };
+    let mut found = Found::new(snapshot.reader(), client);
+    found.add_receipts(filter, receipts)?;
+    Ok(Some(found))
+}
+
+async fn search(
+    snapshot: &Snapshot,
+    filter: &Filter,
+    (from, to): (u64, u64),
+    bounds: Bounds,
+    client: Option<ClientKey>,
+) -> Result<(Found, Plan), ReadError> {
+    snapshot.require(to)?;
+    let mut query = Query {
+        snapshot,
+        filter,
+        from,
+        to,
+        bounds,
+        deadline: snapshot.reader().store().read_deadline(),
+        topics: filter.topics.iter().filter(|t| !t.is_empty()).count(),
+        found: Found::new(snapshot.reader(), client),
+    };
+    let plan = query.run().await?;
+    query.found.sort();
+    Ok((query.found, plan))
+}
+
+/// Decodes a `LOG_ADDRESS` row. Returns its block and its logs, which are in order.
+fn address_logs(
+    key: &Key,
+    value: bytes::Bytes,
+) -> Result<(u64, impl ExactSizeIterator<Item = Log>), Malformed> {
+    let (address, number, first) = schema::decode_log_address(key)?;
+    let malformed = |err| Malformed(format!("logs of {address} in block {number}: {err}"));
+    let row = AddressLogs::decode(value).map_err(|err| malformed(err.to_string()))?;
+    let found = row.logs[0].index;
+    if found != first {
+        let err = format!("the row for log {first} starts at log {found}");
+        return Err(malformed(err));
+    }
+    let logs = row.logs.into_iter().map(move |log| {
+        let emitter = Emitter {
+            block_hash: row.block_hash,
+            block_number: number,
+            timestamp: row.timestamp,
+            tx_hash: log.tx_hash,
+            tx_index: log.tx_index.into(),
+        };
+        let data = log.data;
+        emitter.log(log.index.into(), PrimitiveLog { address, data })
+    });
+    Ok((number, logs))
+}
+
+/// A log that a topic list names.
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    number: u64,
+    index: u32,
+    address: Address,
+    /// First log index of its `LOG_ADDRESS` row.
+    first: u32,
+}
+
+impl Candidate {
+    const fn place(&self) -> (u64, u32) {
+        (self.number, self.index)
+    }
+}
+
+/// The logs that are in all of `lists`, in chain order.
+fn join(lists: impl Iterator<Item = Vec<Candidate>>) -> Vec<Candidate> {
+    let mut lists: Vec<_> = lists.collect();
+    for list in &mut lists {
+        list.sort_unstable_by_key(Candidate::place);
+    }
+    lists.sort_by_key(Vec::len);
+    let mut lists = lists.into_iter();
+    let mut joined = lists.next().unwrap_or_default();
+    for list in lists {
+        joined.retain(|log| {
+            let found = list.binary_search_by_key(&log.place(), Candidate::place);
+            found.is_ok()
+        });
+    }
+    joined
+}
+
+/// One alternative of a [`Part`], and how far its rows were read.
+#[derive(Clone, Debug)]
+struct Alternative {
+    /// Where to go on.
+    start: Key,
+    end: Key,
+    /// Logs in the rows that were read.
+    read: usize,
+    /// Block of the last row that was read.
+    reached: u64,
+    complete: bool,
+}
+
+/// The addresses of a filter, or its topics at one position.
+#[derive(Clone, Debug)]
+struct Part {
+    /// `None` for the addresses.
+    position: Option<usize>,
+    alternatives: Vec<Alternative>,
+    /// Logs in the rows that were read.
+    read: usize,
+    /// The logs that the topic rows name, without those of contracts the filter does not have.
+    /// Empty for addresses, whose rows hold the logs, and for a part that is too long.
+    listed: Vec<Candidate>,
+    /// The rows have more logs than a query may read, so the part is of no use.
+    too_long: bool,
+}
+
+impl Part {
+    fn new(position: Option<usize>, ranges: impl Iterator<Item = (Key, Key)>) -> Self {
+        let alternatives = ranges.map(|(start, end)| Alternative {
+            start,
+            end,
+            read: 0,
+            reached: 0,
+            complete: false,
+        });
+        Self {
+            position,
+            alternatives: alternatives.collect(),
+            read: 0,
+            listed: Vec::new(),
+            too_long: false,
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.too_long && self.alternatives.iter().all(|range| range.complete)
+    }
+
+    /// Adds the logs that a `LOG_TOPIC` row names, unless the rows then name more than `max`. It
+    /// first calls `hold` with the number of logs to add. Returns the block of the row, and how many
+    /// logs it names with those of other contracts.
+    fn list(
+        &mut self,
+        filter: &Filter,
+        (key, value): (&Key, bytes::Bytes),
+        max: usize,
+        hold: impl FnOnce(usize) -> Result<(), ReadError>,
+    ) -> Result<(u64, usize), ReadError> {
+        let number = schema::decode_log_topic(key)?;
+        let TopicLogs(mut groups) = TopicLogs::decode(value)
+            .map_err(|err| Malformed(format!("topic list of block {number}: {err}")))?;
+        let logs: usize = groups.iter().map(|group| group.logs.len()).sum();
+        if !self.too_long && self.read.saturating_add(logs) <= max {
+            groups.retain(|group| filter.matches_address(group.address));
+            hold(groups.iter().map(|group| group.logs.len()).sum())?;
+            self.listed.extend(groups.into_iter().flat_map(|group| {
+                let candidate = move |index| Candidate {
+                    number,
+                    index,
+                    address: group.address,
+                    first: group.first,
+                };
+                group.logs.into_iter().map(candidate)
+            }));
+        }
+        Ok((number, logs))
+    }
+
+    /// About how many logs the rows of blocks `from..=to` have, if the blocks that were not read are
+    /// like those that were.
+    fn estimate(&self, from: u64, to: u64) -> u128 {
+        let logs = self.alternatives.iter().map(|range| {
+            let read = range.read as u128;
+            if range.complete {
+                return read;
+            }
+            let blocks = |last: u64| u128::from(last - from) + 1;
+            read * blocks(to) / blocks(range.reached)
+        });
+        logs.sum()
+    }
+}
+
+/// A search for the logs of blocks `from..=to`.
+struct Query<'a> {
+    snapshot: &'a Snapshot,
+    filter: &'a Filter,
     from: u64,
     to: u64,
-    max_results: usize,
-    max_bytes: usize,
-) -> Result<bool, ReadError> {
-    snapshot.require(to)?;
-    if from > to {
-        return Ok(false);
-    }
-    let reader = snapshot.reader();
-    let deadline = reader.store().read_deadline();
-    let budget = QueryBudget::new(
-        LogLimits {
-            results: max_results,
-            bytes: max_bytes,
-        },
-        reader.log_memory(),
-        None,
-    );
-    let span = (
-        Position {
-            number: from,
-            index: 0,
-        },
-        Position {
-            number: to,
-            index: u32::MAX,
-        },
-    );
-    let dims = dimensions(filter, span);
-    let result = if dims.is_empty() {
-        scan(reader, filter, span, &budget, LogMode::CountOnly, deadline)
-            .await
-            .map(|_| ())
-    } else {
-        let cands = candidates(reader, &dims, to, deadline).await?;
-        if cands.is_empty() {
-            return Ok(false);
-        }
-        fetch(reader, filter, cands, &budget, LogMode::CountOnly, deadline)
-            .await
-            .map(|_| ())
-    };
-    match result {
-        Ok(()) => Ok(false),
-        Err(ReadError::TooManyResults { .. } | ReadError::TooManyBytes { .. })
-            if budget.query_limit_confirmed() =>
-        {
-            Ok(true)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-fn dimensions(filter: &Filter, (first, last): (Position, Position)) -> Vec<Dimension> {
-    let mut dims = Vec::new();
-    if !filter.address.is_empty() && filter.address.len() <= MAX_ALTERNATIVES {
-        let ranges = filter
-            .address
-            .iter()
-            .map(|address| {
-                (
-                    schema::log_address(*address, first),
-                    schema::log_address(*address, last),
-                )
-            })
-            .collect();
-        dims.push(Dimension { ranges, rank: 1 });
-    }
-    for (slot, topics) in (0u8..).zip(&filter.topics) {
-        if topics.is_empty() || topics.len() > MAX_ALTERNATIVES {
-            continue;
-        }
-        let ranges = topics
-            .iter()
-            .map(|topic| {
-                (
-                    schema::log_topic(slot, *topic, first),
-                    schema::log_topic(slot, *topic, last),
-                )
-            })
-            .collect();
-        let rank = if slot == 0 { 0 } else { slot.saturating_add(1) };
-        dims.push(Dimension { ranges, rank });
-    }
-    dims
-}
-
-fn verify_chain_range(reader: &Reader, rows: Vec<(Key, Bytes)>, to: u64) -> Result<(), ReadError> {
-    if rows.len() > 1 {
-        return Err(Malformed(format!("chain marker range returned {} rows", rows.len())).into());
-    }
-    let marker = rows.into_iter().next().map(|(_, value)| value);
-    if reader.verify_chain_marker(marker.as_deref())? == ChainMatch::Uninitialized {
-        return Err(ReadError::NotAvailable {
-            block: to,
-            published: None,
-        });
-    }
-    Ok(())
-}
-
-async fn pointers(
-    reader: &Reader,
-    ranges: &[(Key, Key)],
-    budget: usize,
-    to: u64,
+    bounds: Bounds,
+    /// For all of its requests.
     deadline: Instant,
-) -> Result<Probed, ReadError> {
-    let read = AtomicUsize::new(0);
-    let reads: Vec<_> = ranges
-        .iter()
-        .map(|(start, end)| pointers_of(reader, start, end, budget, to, &read, deadline))
-        .collect();
-    let found: Vec<Vec<Position>> = futures::stream::iter(reads)
-        .buffer_unordered(RANGE_CONCURRENCY)
-        .try_collect()
-        .await?;
-    let complete = read.load(Ordering::Relaxed) <= budget;
-    Ok(Probed {
-        positions: found.into_iter().flatten().collect(),
-        complete,
-    })
+    /// Number of topic positions that the filter constrains.
+    topics: usize,
+    found: Found,
 }
 
-async fn pointers_of(
-    reader: &Reader,
-    start: &Key,
-    end: &Key,
-    budget: usize,
-    to: u64,
-    read: &AtomicUsize,
-    deadline: Instant,
-) -> Result<Vec<Position>, ReadError> {
-    let mut positions = Vec::new();
-    if read.load(Ordering::Relaxed) > budget {
-        return Ok(positions);
-    }
-    let ranges = [
-        chain_marker_range(),
-        RangeManyRange {
-            start: start.clone(),
-            end: end.clone(),
-            limit: budget.saturating_add(1),
-            mode: RangeMode::Forward,
-        },
-    ];
-    let mut stream = reader
-        .store()
-        .range_many_stream_framed_until(&ranges, 4_096, deadline)
-        .await?;
-    let mut chain_checked = false;
-    let mut over_budget = false;
-    while let Some(chunk) = stream.next_chunk().await? {
-        let (marker_rows, data_rows) = split_two_range_chunk(chunk.results)?;
-        if let Some(rows) = marker_rows {
-            verify_chain_range(reader, rows, to)?;
-            chain_checked = true;
-        }
-        if !over_budget && !data_rows.is_empty() {
-            let count = data_rows.len();
-            for (key, _) in &data_rows {
-                positions.push(schema::decode_position(key)?);
-            }
-            let before = read.fetch_add(count, Ordering::Relaxed);
-            if before.saturating_add(count) > budget {
-                over_budget = true;
-            }
-        }
-        if over_budget && chain_checked {
-            break;
-        }
-    }
-    if !chain_checked {
-        return Err(Malformed(
-            "range_many stream ended without reporting chain marker range".into(),
-        )
-        .into());
-    }
-    Ok(positions)
-}
-
-type TwoRangeChunk = (Option<Vec<(Key, Bytes)>>, Vec<(Key, Bytes)>);
-
-fn split_two_range_chunk(
-    results: Vec<(usize, Vec<(Key, Bytes)>)>,
-) -> Result<TwoRangeChunk, ReadError> {
-    let mut marker = None;
-    let mut data = Vec::new();
-    for (range_idx, rows) in results {
-        match range_idx {
-            0 => match &mut marker {
-                None => marker = Some(rows),
-                Some(existing) => existing.extend(rows),
-            },
-            1 => {
-                if data.is_empty() {
-                    data = rows;
-                } else {
-                    data.extend(rows);
-                }
-            }
-            other => {
-                return Err(Malformed(format!(
-                    "range_many returned unexpected range index {other}"
-                ))
-                .into());
-            }
-        }
-    }
-    Ok((marker, data))
-}
-
-async fn candidates(
-    reader: &Reader,
-    dims: &[Dimension],
-    to: u64,
-    deadline: Instant,
-) -> Result<Vec<Position>, ReadError> {
-    if let [only] = dims {
-        let all = pointers(reader, &only.ranges, MAX_LOG_CANDIDATES, to, deadline).await?;
-        if !all.complete {
-            return Err(ReadError::QueryTooBroad {
-                max: MAX_LOG_CANDIDATES,
-            });
-        }
-        let mut positions = all.positions;
-        if only.ranges.len() > 1 {
-            positions.sort_unstable();
-            positions.dedup();
-        }
-        return Ok(positions);
-    }
-    let probes = futures::future::try_join_all(dims.iter().map(|dimension| {
-        let budget = PROBE_ROWS
-            .saturating_mul(dimension.ranges.len())
-            .min(MAX_PROBE_ROWS);
-        pointers(reader, &dimension.ranges, budget, to, deadline)
-    }))
-    .await?;
-    let smallest_idx = probes
-        .iter()
-        .enumerate()
-        .filter(|(_, probe)| probe.complete)
-        .min_by_key(|(_, probe)| probe.positions.len())
-        .map(|(idx, _)| idx);
-    let mut positions = if let Some(idx) = smallest_idx {
-        intersect_probes(probes, idx)
-    } else {
-        drop(probes);
-        fallback_candidates(reader, dims, to, deadline).await?
-    };
-    positions.sort_unstable();
-    positions.dedup();
-    Ok(positions)
-}
-
-async fn fallback_candidates(
-    reader: &Reader,
-    dims: &[Dimension],
-    to: u64,
-    deadline: Instant,
-) -> Result<Vec<Position>, ReadError> {
-    let mut ordered: Vec<&Dimension> = dims.iter().collect();
-    ordered.sort_by_key(|a| std::cmp::Reverse(a.rank));
-    for dim in ordered {
-        let all = pointers(reader, &dim.ranges, MAX_LOG_CANDIDATES, to, deadline).await?;
-        if all.complete {
-            return Ok(all.positions);
-        }
-    }
-    Err(ReadError::QueryTooBroad {
-        max: MAX_LOG_CANDIDATES,
-    })
-}
-
-fn intersect_probes(mut probes: Vec<Probed>, smallest_idx: usize) -> Vec<Position> {
-    let mut positions = probes
-        .get_mut(smallest_idx)
-        .map_or_else(Vec::new, |p| std::mem::take(&mut p.positions));
-    if positions.is_empty() {
-        return positions;
-    }
-    for (idx, other) in probes.into_iter().enumerate() {
-        if idx == smallest_idx || !other.complete {
-            continue;
-        }
-        let mut held = HashSet::with_capacity(positions.len());
-        held.extend(positions.iter().copied());
-        let mut next = Vec::with_capacity(positions.len().min(other.positions.len()));
-        for pos in other.positions {
-            if held.contains(&pos) {
-                next.push(pos);
-            }
-        }
-        positions = next;
-        if positions.is_empty() {
-            break;
-        }
-    }
-    positions
-}
-
-struct FetchedChunk {
-    logs: Vec<Log>,
-    permit: BytePermit,
-    live: LiveBytesGuard,
-    max_row_bytes: usize,
-}
-
-async fn fetch(
-    reader: &Reader,
-    filter: &Filter,
-    positions: Vec<Position>,
-    budget: &QueryBudget<'_>,
-    mode: LogMode,
-    deadline: Instant,
-) -> Result<Vec<Log>, ReadError> {
-    if positions.is_empty() {
-        return Ok(Vec::new());
-    }
-    let first_frame = log_frame_rows(budget.effective_cap());
-    let first_rows = first_frame
-        .saturating_mul(4)
-        .clamp(4, FETCH_ROWS)
-        .min(positions.len());
-    let (first, rest) = positions.split_at(first_rows);
-    let initial = wait_stream_permit(budget, first_frame, deadline).await?;
-    let first_batch = fetch_chunk(
-        reader,
-        filter,
-        first,
-        first_frame,
-        budget,
-        mode,
-        Some(initial),
-        0,
-        deadline,
-    )
-    .await?;
-    let mut logs = first_batch.logs;
-    let mut held_permit = first_batch.permit;
-    let mut held_live = first_batch.live;
-    if rest.is_empty() {
-        return Ok(logs);
-    }
-    let (chunk_rows, frame_rows, concurrency) = plan_rest(budget, first_batch.max_row_bytes);
-    let min_row = first_batch.max_row_bytes;
-    let reads: Vec<_> = rest
-        .chunks(chunk_rows)
-        .map(|chunk| {
-            fetch_chunk(
-                reader, filter, chunk, frame_rows, budget, mode, None, min_row, deadline,
-            )
-        })
-        .collect();
-    let mut batches = futures::stream::iter(reads).buffered(concurrency);
-    while let Some(batch) = batches.try_next().await? {
-        held_permit.absorb(batch.permit);
-        held_live.absorb(batch.live);
-        logs.extend(batch.logs);
-    }
-    Ok(logs)
-}
-
-fn plan_rest(budget: &QueryBudget<'_>, first_max_row: usize) -> (usize, usize, usize) {
-    let effective = budget.effective_cap();
-    let frame_rows = log_frame_rows(effective);
-    let row_scale = first_max_row
-        .max(budget.memory.estimated_row_bytes())
-        .max(LARGE_LOG_ESTIMATE);
-    let pipeline_budget = row_scale
-        .saturating_mul(frame_rows)
-        .saturating_mul(FETCH_CONCURRENCY);
-    if effective < LARGE_LOG_ESTIMATE.saturating_mul(4) || pipeline_budget > effective {
-        let chunk_rows = frame_rows.saturating_mul(4).clamp(1, FETCH_ROWS);
-        (chunk_rows, frame_rows, 1)
-    } else {
-        (FETCH_ROWS, frame_rows, FETCH_CONCURRENCY)
-    }
-}
-
-async fn wait_stream_permit(
-    budget: &QueryBudget<'_>,
-    frame_rows: usize,
-    deadline: Instant,
-) -> Result<BytePermit, ReadError> {
-    let allowance = prefetch_allowance(budget.memory, frame_rows, 0);
-    tokio::time::timeout_at(deadline, budget.memory.wait_reserve(allowance))
-        .await
-        .map_err(|_| {
-            ReadError::Store(exoware_sdk::ClientError::Rpc(Box::new(
-                exoware_sdk::ConnectError::deadline_exceeded(
-                    "log query timed out waiting for memory budget",
-                ),
-            )))
-        })?
-        .ok_or_else(|| budget.in_flight_error())
-}
-
-struct FetchChunkState {
-    decoded_permit: BytePermit,
-    decoded_live: LiveBytesGuard,
-    decoded: Vec<(Position, Log)>,
-    seen: Vec<bool>,
-    seen_count: usize,
-    max_row_bytes: usize,
-    chain_checked: bool,
-    unverified_results: usize,
-    unverified_json_bytes: usize,
-    deferred_err: Option<ReadError>,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn fetch_chunk(
-    reader: &Reader,
-    filter: &Filter,
-    positions: &[Position],
-    frame_rows: usize,
-    budget: &QueryBudget<'_>,
-    mode: LogMode,
-    initial_permit: Option<BytePermit>,
-    min_row: usize,
-    deadline: Instant,
-) -> Result<FetchedChunk, ReadError> {
-    if budget.is_confirmed_aborted() {
-        return Err(budget.abort_error());
-    }
-    let permit = if let Some(permit) = initial_permit {
-        permit
-    } else {
-        let allowance = prefetch_allowance(budget.memory, frame_rows, min_row);
-        budget
-            .memory
-            .try_reserve(allowance)
-            .ok_or_else(|| budget.in_flight_error())?
-    };
-    let frame_budget = LogFrameBudget::new(budget.memory, permit);
-    let chain_key = schema::meta_chain();
-    let mut keys: Vec<Key> = Vec::with_capacity(positions.len().saturating_add(1));
-    keys.push(chain_key.clone());
-    keys.extend(positions.iter().map(|position| schema::log(*position)));
-    let mut stream = ACTIVE_LOG_FRAME_BUDGET
-        .scope(
-            Arc::clone(&frame_budget),
-            reader
-                .store()
-                .get_many_stream_until(&keys, frame_rows, deadline),
-        )
-        .await
-        .map_err(|err| classify_stream_error(err, &frame_budget, budget, 0))?;
-    let mut state = FetchChunkState {
-        decoded_permit: BytePermit::empty(budget.memory),
-        decoded_live: LiveBytesGuard::empty(budget.memory),
-        decoded: Vec::new(),
-        seen: vec![false; positions.len()],
-        seen_count: 0,
-        max_row_bytes: min_row,
-        chain_checked: false,
-        unverified_results: 0,
-        unverified_json_bytes: 0,
-        deferred_err: None,
-    };
-    while let Some(chunk) = stream.next_chunk().await.map_err(|err| {
-        classify_stream_error(err, &frame_budget, budget, state.decoded_permit.bytes())
-    })? {
-        process_get_many_chunk(
-            reader,
-            filter,
-            positions,
-            &chain_key,
-            chunk.entries,
-            budget,
-            mode,
-            &mut state,
-        )?;
-        if state.chain_checked {
-            if let Some(err) = state.deferred_err.take() {
-                budget.confirm_abort(&err);
-                return Err(err);
-            }
-            if budget.is_confirmed_aborted() {
-                return Err(budget.abort_error());
-            }
-        }
-        let next_allowance = if state.seen_count >= positions.len() && state.chain_checked {
-            1_024usize.min(
-                budget
-                    .memory
-                    .cap()
-                    .saturating_sub(state.decoded_permit.bytes()),
-            )
+impl Query<'_> {
+    /// The blocks from memory, if all are there and have no more than a query may read: their logs,
+    /// and with `scan`, which is for a query that filters every receipt, their receipts too. With
+    /// more, the Store answers or refuses. So memory answers nothing that the Store would refuse as
+    /// too broad. Without `scan`, the Store also answers if it is faster.
+    fn recent(&self, scan: bool) -> Option<Vec<Arc<Block>>> {
+        let blocks = self.snapshot.recent_blocks(self.from, self.to)?;
+        let logs: u64 = blocks.iter().map(|block| block.logs()).sum();
+        let receipts: usize = blocks.iter().map(|block| block.tx_hashes().len()).sum();
+        let all = logs + receipts as u64;
+        let Bounds {
+            candidates,
+            filtered,
+            ..
+        } = self.bounds;
+        let few = if scan {
+            all <= candidates as u64
         } else {
-            prefetch_allowance(budget.memory, frame_rows, state.max_row_bytes).min(
-                budget
-                    .memory
-                    .cap()
-                    .saturating_sub(state.decoded_permit.bytes()),
-            )
+            logs <= candidates as u64 && all <= filtered as u64
         };
-        frame_budget.release_frame(next_allowance);
+        few.then_some(blocks)
     }
-    drop(stream);
-    drop(frame_budget);
-    if !state.chain_checked && reader.verify_chain_marker(None)? == ChainMatch::Uninitialized {
-        return Err(ReadError::NotAvailable {
-            block: positions.last().map_or(0, |position| position.number),
-            published: None,
-        });
-    }
-    if let Some(err) = state.deferred_err {
-        budget.confirm_abort(&err);
-        return Err(err);
-    }
-    check_all_seen(positions, &state.seen)?;
-    if !state.decoded.windows(2).all(|w| w[0].0 <= w[1].0) {
-        state.decoded.sort_unstable_by_key(|(pos, _)| *pos);
-    }
-    let logs = state.decoded.into_iter().map(|(_, log)| log).collect();
-    Ok(FetchedChunk {
-        logs,
-        permit: state.decoded_permit,
-        live: state.decoded_live,
-        max_row_bytes: state.max_row_bytes,
-    })
-}
 
-#[allow(clippy::too_many_arguments)]
-fn process_get_many_chunk(
-    reader: &Reader,
-    filter: &Filter,
-    positions: &[Position],
-    chain_key: &Key,
-    entries: Vec<(Key, Option<Bytes>)>,
-    budget: &QueryBudget<'_>,
-    mode: LogMode,
-    state: &mut FetchChunkState,
-) -> Result<(), ReadError> {
-    let was_checked = state.chain_checked;
-    let log_entries = extract_chain_and_logs(
-        reader,
-        positions,
-        chain_key,
-        entries,
-        &mut state.chain_checked,
-    )?;
-    if !was_checked && state.chain_checked {
-        if let Some(err) = state.deferred_err.take() {
-            budget.confirm_abort(&err);
-            return Err(err);
+    async fn run(&mut self) -> Result<Plan, ReadError> {
+        let mut parts = self.parts();
+        if let Some(blocks) = self.recent(parts.is_empty()) {
+            for block in blocks {
+                // Decoding many blocks in a row would hold up other requests.
+                tokio::task::yield_now().await;
+                self.found.add_receipts(self.filter, block.receipts()?)?;
+            }
+            return Ok(Plan::Memory);
         }
-        let pending_results = std::mem::take(&mut state.unverified_results);
-        let pending_bytes = std::mem::take(&mut state.unverified_json_bytes);
-        if pending_results > 0 || pending_bytes > 0 {
-            budget.commit_verified_counts(pending_results, pending_bytes)?;
-            if mode == LogMode::Collect {
-                budget.reserve_external(pending_bytes)?;
+
+        if parts.is_empty() {
+            self.scan().await?;
+            return Ok(Plan::Receipts);
+        }
+        // The only part is needed whole, so there is nothing to decide.
+        if let [part] = &mut parts[..] {
+            self.read_rest(part).await?;
+            if part.position.is_none() {
+                return Ok(Plan::Addresses);
+            }
+            self.fetch(parts).await?;
+            return Ok(Plan::List);
+        }
+
+        // Read the start of each range. This filters the logs of the addresses as they arrive.
+        let bounds = self.bounds;
+        let by_address = parts[0].position.is_none();
+        let rows = |part: &Part| match part.position {
+            None => bounds.address_rows,
+            Some(0) if by_address => bounds.event_rows_with_address,
+            Some(0) => bounds.event_rows,
+            Some(_) => bounds.topic_rows,
+        };
+        self.read(&mut parts, rows).await?;
+        if by_address && parts[0].is_complete() {
+            return Ok(Plan::AddressesFit);
+        }
+
+        // Every log that matches is in each complete list.
+        if parts.iter().any(Part::is_complete) {
+            parts.retain(Part::is_complete);
+            self.found.clear();
+            self.fetch(parts).await?;
+            return Ok(Plan::Join);
+        }
+
+        // Go on with what looks shortest. A part that is too long is the last choice.
+        parts.sort_by_key(|part| (part.too_long, part.estimate(self.from, self.to)));
+        parts.truncate(1);
+        let shortest = &mut parts[0];
+        if shortest.position.is_none() {
+            self.read_rest(shortest).await?;
+            return Ok(Plan::RestOfAddresses);
+        }
+        self.found.clear();
+        self.read_rest(shortest).await?;
+        self.fetch(parts).await?;
+        Ok(Plan::RestOfList)
+    }
+
+    /// The parts of the filter that can be looked up, addresses first.
+    fn parts(&self) -> Vec<Part> {
+        let (from, to) = (self.from, self.to);
+        let mut parts = Vec::new();
+        let addresses = &self.filter.address;
+        if (1..=MAX_ALTERNATIVES).contains(&addresses.len()) {
+            let range = |address: &Address| {
+                let start = schema::log_address(*address, from, 0);
+                (start, schema::log_address(*address, to, u32::MAX))
+            };
+            parts.push(Part::new(None, addresses.iter().map(range)));
+        }
+        for (position, topics) in self.filter.topics.iter().enumerate() {
+            if (1..=MAX_ALTERNATIVES).contains(&topics.len()) {
+                let key = |topic: &B256, number| schema::log_topic(position as u8, *topic, number);
+                let ranges = topics
+                    .iter()
+                    .map(|topic| (key(topic, from), key(topic, to)));
+                parts.push(Part::new(Some(position), ranges));
             }
         }
+        parts
     }
-    if state.deferred_err.is_some() || log_entries.is_empty() {
-        return Ok(());
-    }
-    match consume_get_many_frame(filter, positions, log_entries, budget, mode, state) {
-        Ok(frame_max) => {
-            state.max_row_bytes = state.max_row_bytes.max(frame_max);
-            Ok(())
-        }
-        Err(err) if state.chain_checked => {
-            budget.confirm_abort(&err);
-            Err(err)
-        }
-        Err(err) => {
-            state.deferred_err = Some(err);
-            Ok(())
-        }
-    }
-}
 
-fn extract_chain_and_logs(
-    reader: &Reader,
-    positions: &[Position],
-    chain_key: &Key,
-    entries: Vec<(Key, Option<Bytes>)>,
-    chain_checked: &mut bool,
-) -> Result<Vec<(Key, Option<Bytes>)>, ReadError> {
-    let mut log_entries = Vec::with_capacity(entries.len());
-    let mut saw_marker = false;
-    let mut marker_bytes = None;
-    for (key, value) in entries {
-        if key == *chain_key {
-            saw_marker = true;
-            marker_bytes = value;
-        } else {
-            log_entries.push((key, value));
-        }
+    /// Filters every receipt.
+    async fn scan(&mut self) -> Result<(), ReadError> {
+        let (filter, found, max) = (self.filter, &mut self.found, self.bounds.candidates);
+        let mut read = 0;
+        let take = |receipts: Vec<MinedReceipt>| {
+            let logs = receipts.iter().map(|mined| mined.receipt.inner.logs.len());
+            read += receipts.len() + logs.sum::<usize>();
+            found.add_receipts(filter, receipts)?;
+            if read > max {
+                return Err(ReadError::QueryTooBroad { max });
+            }
+            Ok(())
+        };
+        self.snapshot
+            .stream_receipts(self.from, self.to, self.deadline, take)
+            .await
     }
-    if saw_marker {
-        if reader.verify_chain_marker(marker_bytes.as_deref())? == ChainMatch::Uninitialized {
-            return Err(ReadError::NotAvailable {
-                block: positions.last().map_or(0, |position| position.number),
-                published: None,
-            });
-        }
-        *chain_checked = true;
-    }
-    Ok(log_entries)
-}
 
-fn consume_get_many_frame(
-    filter: &Filter,
-    positions: &[Position],
-    entries: Vec<(Key, Option<Bytes>)>,
-    budget: &QueryBudget<'_>,
-    mode: LogMode,
-    state: &mut FetchChunkState,
-) -> Result<usize, ReadError> {
-    let mut max_row_bytes = 0usize;
-    for (key, value) in entries {
-        let position = schema::decode_position(&key)?;
-        let idx = positions.binary_search(&position).map_err(|_| {
-            Malformed(format!(
-                "unexpected log {} of block {} in get_many response",
-                position.index, position.number
-            ))
-        })?;
-        let slot = state
-            .seen
-            .get_mut(idx)
-            .ok_or_else(|| Malformed("log position index out of range".into()))?;
-        if *slot {
-            return Err(Malformed(format!(
-                "duplicate log {} of block {} in get_many response",
-                position.index, position.number
-            ))
-            .into());
+    /// Reads all rows of `part` that were not read yet.
+    async fn read_rest(&mut self, part: &mut Part) -> Result<(), ReadError> {
+        let max = self.bounds.candidates;
+        if part.too_long {
+            return Err(ReadError::QueryTooBroad { max });
         }
-        *slot = true;
-        state.seen_count = state.seen_count.saturating_add(1);
-        let raw = value.ok_or_else(|| {
-            Malformed(format!(
-                "log {} of block {} is indexed but missing",
-                position.index, position.number
-            ))
-        })?;
-        let row_bytes = key.len().saturating_add(raw.len());
-        budget.memory.observe_row_bytes(row_bytes);
-        max_row_bytes = max_row_bytes.max(row_bytes);
-        if let Some(size) = schema::match_raw_log(filter, &raw)? {
-            if state.chain_checked {
-                match mode {
-                    LogMode::Collect => {
-                        budget.reserve_match(
-                            size,
-                            &mut state.decoded_permit,
-                            &mut state.decoded_live,
-                        )?;
-                        state
-                            .decoded
-                            .push((position, schema::decode_log(position, &raw)?));
-                    }
-                    LogMode::CountOnly => budget.commit_verified_counts(1, size.json_bytes)?,
+        // Every row has a log, so these are all rows, or the query fails.
+        let alternatives = part.alternatives.len();
+        self.read(slice::from_mut(part), |_| max.saturating_mul(alternatives))
+            .await
+    }
+
+    /// Reads more rows of each of `parts`, in one request. Adds the logs in address rows that match
+    /// to what was found, and lists those that topic rows name.
+    ///
+    /// Each alternative of a part gets its share of the `rows` for the part, and one more, which
+    /// tells whether there are more. Fails if the only part is too long.
+    async fn read(
+        &mut self,
+        parts: &mut [Part],
+        rows: impl Fn(&Part) -> usize,
+    ) -> Result<(), ReadError> {
+        let mut ranges = Vec::new();
+        let mut owners = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let share = (rows(part) / part.alternatives.len()).max(1);
+            for (alternative, range) in part.alternatives.iter().enumerate() {
+                if !range.complete {
+                    ranges.push(RangeManyRange {
+                        start: range.start.clone(),
+                        end: range.end.clone(),
+                        limit: share + 1,
+                        mode: RangeMode::Forward,
+                    });
+                    owners.push((index, alternative));
                 }
+            }
+        }
+
+        let (filter, found, max) = (self.filter, &mut self.found, self.bounds.candidates);
+        let alone = parts.len() == 1;
+        let exact = self.topics == 1;
+        // Rows of each range.
+        let mut read = vec![0; ranges.len()];
+        let take = |range: usize, key: Key, value| {
+            let (part, alternative) = owners[range];
+            let part = &mut parts[part];
+            let (number, logs) = if part.position.is_none() {
+                let (number, logs) = address_logs(&key, value)?;
+                let count = logs.len();
+                for log in logs.filter(|log| filter.matches(&log.inner)) {
+                    found.add(log)?;
+                }
+                (number, count)
             } else {
-                record_unverified_match(position, &raw, size, budget, mode, state)?;
-            }
-        }
-    }
-    Ok(max_row_bytes)
-}
-
-fn record_unverified_match(
-    position: Position,
-    raw: &Bytes,
-    size: RawLogSize,
-    budget: &QueryBudget<'_>,
-    mode: LogMode,
-    state: &mut FetchChunkState,
-) -> Result<(), ReadError> {
-    state.unverified_results = state.unverified_results.saturating_add(1);
-    state.unverified_json_bytes = state.unverified_json_bytes.saturating_add(size.json_bytes);
-    if state.unverified_results > budget.limits.results {
-        return Err(ReadError::TooManyResults {
-            max: budget.limits.results,
-        });
-    }
-    if state.unverified_json_bytes > budget.limits.bytes {
-        return Err(ReadError::TooManyBytes {
-            max: budget.limits.bytes,
-        });
-    }
-    if mode != LogMode::Collect {
-        return Ok(());
-    }
-    if !state.decoded_permit.try_grow(size.decoded_bytes) {
-        if state
-            .decoded_permit
-            .bytes()
-            .saturating_add(size.decoded_bytes)
-            > budget.memory.cap()
-        {
-            let max = budget.limits.bytes.min(budget.memory.cap());
-            return Err(ReadError::TooManyBytes { max });
-        }
-        let max = budget.memory.cap();
-        return Err(ReadError::InFlight(format!(
-            "server busy: too many log bytes in flight (limit {max}); retry"
-        )));
-    }
-    state.decoded_live.add(size.decoded_bytes);
-    if let Some(ext) = budget.external {
-        if state.unverified_json_bytes > ext.remaining() {
-            return Err(ReadError::ResponseLimit { max: ext.limit() });
-        }
-    }
-    state
-        .decoded
-        .push((position, schema::decode_log(position, raw)?));
-    Ok(())
-}
-
-fn check_all_seen(positions: &[Position], seen: &[bool]) -> Result<(), ReadError> {
-    for (position, was_seen) in positions.iter().zip(seen) {
-        if !was_seen {
-            return Err(Malformed(format!(
-                "log {} of block {} is indexed but missing",
-                position.index, position.number
-            ))
-            .into());
-        }
-    }
-    Ok(())
-}
-
-struct ScanState {
-    decoded_permit: BytePermit,
-    decoded_live: LiveBytesGuard,
-    logs: Vec<Log>,
-    read: usize,
-    max_row_bytes: usize,
-    chain_checked: bool,
-    deferred_err: Option<ReadError>,
-}
-
-async fn scan(
-    reader: &Reader,
-    filter: &Filter,
-    (first, last): (Position, Position),
-    budget: &QueryBudget<'_>,
-    mode: LogMode,
-    deadline: Instant,
-) -> Result<Vec<Log>, ReadError> {
-    let unfiltered = filter.address.is_empty() && !filter.has_topics();
-    let cap = if unfiltered {
-        budget.limits.results.min(MAX_LOG_CANDIDATES)
-    } else {
-        MAX_LOG_CANDIDATES
-    };
-    let frame_rows = log_frame_rows(budget.effective_cap());
-    let initial = wait_stream_permit(budget, frame_rows, deadline).await?;
-    let frame_budget = LogFrameBudget::new(budget.memory, initial);
-    let ranges = [
-        chain_marker_range(),
-        RangeManyRange {
-            start: schema::log(first),
-            end: schema::log(last),
-            limit: cap.saturating_add(1),
-            mode: RangeMode::Forward,
-        },
-    ];
-    let mut stream = ACTIVE_LOG_FRAME_BUDGET
-        .scope(
-            Arc::clone(&frame_budget),
-            reader
-                .store()
-                .range_many_stream_framed_until(&ranges, frame_rows, deadline),
-        )
-        .await
-        .map_err(|err| classify_stream_error(err, &frame_budget, budget, 0))?;
-    let mut state = ScanState {
-        decoded_permit: BytePermit::empty(budget.memory),
-        decoded_live: LiveBytesGuard::empty(budget.memory),
-        logs: Vec::new(),
-        read: 0,
-        max_row_bytes: 0,
-        chain_checked: false,
-        deferred_err: None,
-    };
-    while let Some(chunk) = stream.next_chunk().await.map_err(|err| {
-        classify_stream_error(err, &frame_budget, budget, state.decoded_permit.bytes())
-    })? {
-        let updated_ranges = non_empty_range_indices(&chunk.results);
-        frame_budget.commit_range_many_frame(&updated_ranges);
-        process_scan_chunk(
-            reader,
-            filter,
-            last.number,
-            unfiltered,
-            budget,
-            mode,
-            chunk.results,
-            &mut state,
-        )?;
-        if state.chain_checked {
-            if let Some(err) = state.deferred_err.take() {
-                budget.confirm_abort(&err);
-                return Err(err);
-            }
-        }
-        let headroom = budget
-            .memory
-            .cap()
-            .saturating_sub(state.decoded_permit.bytes())
-            .saturating_sub(frame_budget.retained_bytes());
-        let next_allowance =
-            prefetch_allowance(budget.memory, frame_rows, state.max_row_bytes).min(headroom);
-        frame_budget.prepare_next_frame(next_allowance);
-    }
-    drop(stream);
-    drop(frame_budget);
-    if !state.chain_checked {
-        return Err(Malformed(
-            "range_many stream ended without reporting chain marker range".into(),
-        )
-        .into());
-    }
-    if let Some(err) = state.deferred_err {
-        budget.confirm_abort(&err);
-        return Err(err);
-    }
-    Ok(state.logs)
-}
-
-fn non_empty_range_indices(results: &[(usize, Vec<(Key, Bytes)>)]) -> Vec<usize> {
-    results
-        .iter()
-        .filter_map(|(range_idx, rows)| (!rows.is_empty()).then_some(*range_idx))
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn process_scan_chunk(
-    reader: &Reader,
-    filter: &Filter,
-    to: u64,
-    unfiltered: bool,
-    budget: &QueryBudget<'_>,
-    mode: LogMode,
-    results: Vec<(usize, Vec<(Key, Bytes)>)>,
-    state: &mut ScanState,
-) -> Result<(), ReadError> {
-    let (marker_rows, log_rows) = split_two_range_chunk(results)?;
-    if let Some(rows) = marker_rows {
-        verify_chain_range(reader, rows, to)?;
-        state.chain_checked = true;
-    }
-    if state.deferred_err.is_some() || log_rows.is_empty() {
-        return Ok(());
-    }
-    let outcome = consume_scan_rows(filter, unfiltered, log_rows, budget, mode, state);
-    match outcome {
-        Ok(()) => Ok(()),
-        Err(err) if state.chain_checked => {
-            budget.confirm_abort(&err);
-            Err(err)
-        }
-        Err(err) => {
-            state.deferred_err = Some(err);
-            Ok(())
-        }
-    }
-}
-
-fn consume_scan_rows(
-    filter: &Filter,
-    unfiltered: bool,
-    rows: Vec<(Key, Bytes)>,
-    budget: &QueryBudget<'_>,
-    mode: LogMode,
-    state: &mut ScanState,
-) -> Result<(), ReadError> {
-    state.read = state.read.saturating_add(rows.len());
-    if unfiltered && state.read > budget.limits.results {
-        return Err(budget.record_abort(LimitAbort::TooManyResults(budget.limits.results)));
-    }
-    if state.read > MAX_LOG_CANDIDATES {
-        return Err(ReadError::QueryTooBroad {
-            max: MAX_LOG_CANDIDATES,
-        });
-    }
-    for (key, value) in rows {
-        let row_bytes = key.len().saturating_add(value.len());
-        budget.memory.observe_row_bytes(row_bytes);
-        state.max_row_bytes = state.max_row_bytes.max(row_bytes);
-        if let Some(size) = schema::match_raw_log(filter, &value)? {
-            match mode {
-                LogMode::Collect => {
-                    budget.reserve_match(
-                        size,
-                        &mut state.decoded_permit,
-                        &mut state.decoded_live,
-                    )?;
-                    state
-                        .logs
-                        .push(schema::decode_log(schema::decode_position(&key)?, &value)?);
+                let hold = |logs| found.hold(size_of::<Candidate>() * logs);
+                let row = part.list(filter, (&key, value), max, hold)?;
+                // Each listed log matches if the filter has no other topic.
+                if exact && part.listed.len() > found.limits.results {
+                    return Err(found.too_many());
                 }
-                LogMode::CountOnly => budget.reserve_count(size)?,
+                row
+            };
+            read[range] += 1;
+
+            part.read += logs;
+            let range = &mut part.alternatives[alternative];
+            range.read += logs;
+            range.reached = number;
+            // The smallest key after this one. It is a copy, because the key is a part of its
+            // frame, which would stay in memory with it.
+            range.start = [&key[..], &[0]].concat().into();
+            if part.read > max {
+                if alone {
+                    return Err(ReadError::QueryTooBroad { max });
+                }
+                part.too_long = true;
+                found.release(size_of::<Candidate>() * part.listed.len());
+                part.listed = Vec::new();
+            }
+            Ok(())
+        };
+        self.snapshot
+            .stream_ranges(&ranges, self.deadline, take)
+            .await?;
+
+        for ((range, rows), (part, alternative)) in ranges.iter().zip(read).zip(owners) {
+            parts[part].alternatives[alternative].complete = rows < range.limit;
+        }
+        Ok(())
+    }
+
+    /// Reads the logs that all of `parts` list, which must be complete, and adds those that match.
+    async fn fetch(&mut self, parts: Vec<Part>) -> Result<(), ReadError> {
+        let positions: Vec<_> = parts.iter().filter_map(|part| part.position).collect();
+        let candidates = join(parts.into_iter().map(|part| part.listed));
+        // Each candidate matches if no topic is left to check.
+        if positions.len() == self.topics && candidates.len() > self.found.limits.results {
+            return Err(self.found.too_many());
+        }
+
+        let mut rows: HashMap<Key, Vec<u64>> = HashMap::new();
+        let mut keys = Vec::new();
+        for log in candidates {
+            let key = schema::log_address(log.address, log.number, log.first);
+            let logs = match rows.entry(key) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    keys.push(entry.key().clone());
+                    entry.insert(Vec::new())
+                }
+            };
+            logs.push(log.index.into());
+        }
+
+        let (filter, found) = (self.filter, &mut self.found);
+        let mut take = |key: Key, value| {
+            let unlisted = || Malformed(format!("unexpected row {key:?}"));
+            let wanted = rows.remove(&key).ok_or_else(unlisted)?;
+            let mut wanted = wanted.into_iter().peekable();
+            let missing = |index| Malformed(format!("listed log {index} is not in row {key:?}"));
+            if let Some(value) = value {
+                for log in address_logs(&key, value)?.1 {
+                    if wanted
+                        .next_if(|index| log.log_index == Some(*index))
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    let listed = |&position: &usize| {
+                        let topic = log.inner.topics().get(position);
+                        topic.is_some_and(|topic| filter.topics[position].matches(topic))
+                    };
+                    if !positions.iter().all(listed) {
+                        let err = format!("a log in row {key:?} is listed for another topic");
+                        return Err(Malformed(err).into());
+                    }
+                    if filter.matches(&log.inner) {
+                        found.add(log)?;
+                    }
+                }
+            }
+            wanted
+                .next()
+                .map_or(Ok(()), |index| Err(missing(index).into()))
+        };
+        for keys in keys.chunks(MAX_GET_MANY_KEYS - 1) {
+            self.snapshot
+                .stream_keys(keys, self.deadline, &mut take)
+                .await?;
+        }
+        rows.keys().next().map_or(Ok(()), |key| {
+            Err(Malformed(format!("no answer for row {key:?}")).into())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        blocks::Loaded,
+        head::{self, Feed},
+        prepared::PreparedBlock,
+        recent::tests::prepared_with,
+        rows::TopicGroup,
+        types::{BlockRecord, ChainIdentity},
+        Writer,
+    };
+    use alloy_primitives::keccak256;
+    use alloy_rpc_types_eth::Topic;
+    use commonware_codec::Encode as _;
+    use exoware_sdk::{StoreClient, StoreKeyPrefix, StoreWriteBatch};
+    use rand::{rngs::StdRng, seq::IndexedRandom as _, RngExt as _, SeedableRng as _};
+    use std::collections::BTreeSet;
+
+    const A: Address = Address::repeat_byte(0xa0);
+    const B: Address = Address::repeat_byte(0xb0);
+    const X: B256 = B256::repeat_byte(1);
+    const Y: B256 = B256::repeat_byte(2);
+
+    fn log(address: Address, topics: &[B256], data: usize) -> PrimitiveLog {
+        PrimitiveLog::new_unchecked(address, topics.to_vec(), vec![0xda; data].into())
+    }
+
+    /// Published blocks, and a reader that has none of them in memory.
+    struct Chain {
+        records: Vec<BlockRecord>,
+        prepared: Vec<PreparedBlock>,
+        client: StoreClient,
+        reader: Reader,
+        /// Sequence of the write that published the blocks.
+        sequence: u64,
+    }
+
+    impl Chain {
+        /// Writes one block for each entry of `blocks`, which has the logs of each transaction.
+        async fn new(url: &str, blocks: Vec<Vec<Vec<PrimitiveLog>>>) -> Self {
+            let client = StoreClient::new(url);
+            let space = client.prefixed(StoreKeyPrefix::identity());
+            let id = ChainIdentity::new(1, B256::ZERO);
+            let mut batch = StoreWriteBatch::new();
+            let writer = Writer::create(space.clone(), id, &mut batch).await.unwrap();
+            let blocks = (0u64..).zip(blocks);
+            let blocks = blocks.map(|(number, logs)| prepared_with(number, number * 1_000, logs));
+            let (records, prepared): (Vec<_>, Vec<_>) = blocks.unzip();
+            for block in &prepared {
+                writer.stage_block_atomic(block, &mut batch).unwrap();
+            }
+            let sequence = batch.commit(&client).await.unwrap();
+            let reader = Reader::from_store(space, id);
+            reader.advance_min_sequence(sequence);
+            Self {
+                records,
+                prepared,
+                client,
+                reader,
+                sequence,
+            }
+        }
+
+        /// A reader with every block in memory.
+        fn in_memory(&self) -> Reader {
+            let reader = self.reader.clone().with_memory(usize::MAX);
+            for block in &self.prepared {
+                let block = Block::prepared(block).unwrap();
+                let block = Loaded::Whole(Arc::new(block));
+                head::install(&reader, &Feed::default(), self.sequence, block);
+            }
+            reader
+        }
+
+        /// The logs of blocks `from..=to` that `matches` picks, straight from the receipts.
+        fn scan(
+            &self,
+            (from, to): (u64, u64),
+            matches: impl Fn(&PrimitiveLog) -> bool,
+        ) -> Vec<Log> {
+            let mut found = Vec::new();
+            for block in &self.records[from as usize..=to as usize] {
+                let mut log_index = 0;
+                for (tx, receipt) in block.receipts.iter().enumerate() {
+                    for inner in receipt.logs() {
+                        if matches(inner) {
+                            found.push(Log {
+                                inner: inner.clone(),
+                                block_hash: Some(block.hash),
+                                block_number: Some(block.number()),
+                                block_timestamp: Some(block.header.timestamp),
+                                transaction_hash: Some(keccak256(&block.transactions[tx])),
+                                transaction_index: Some(tx as u64),
+                                log_index: Some(log_index),
+                                removed: false,
+                            });
+                        }
+                        log_index += 1;
+                    }
+                }
+            }
+            found
+        }
+
+        fn last(&self) -> u64 {
+            self.records.len() as u64 - 1
+        }
+
+        /// Writes `rows` over those of the chain.
+        async fn overwrite(&self, rows: Vec<(Key, bytes::Bytes)>) {
+            let mut batch = StoreWriteBatch::new();
+            for (key, value) in rows {
+                let space = self.reader.prefixed_store();
+                batch.push(space, &key, value).unwrap();
+            }
+            let sequence = batch.commit(&self.client).await.unwrap();
+            self.reader.advance_min_sequence(sequence);
+        }
+    }
+
+    async fn run(
+        reader: &Reader,
+        filter: &Filter,
+        range: (u64, u64),
+        bounds: Bounds,
+    ) -> Result<(Found, Plan), ReadError> {
+        let snapshot = reader.snapshot_with(range.1).await.unwrap();
+        search(&snapshot, filter, range, bounds, None).await
+    }
+
+    fn filter(addresses: &[Address], topics: [&[B256]; 4]) -> Filter {
+        Filter {
+            address: addresses.to_vec().into(),
+            topics: topics.map(|topics| Topic::from(topics.to_vec())),
+            ..Filter::default()
+        }
+    }
+
+    /// Random filters over random blocks find what a scan of the receipts finds, however the logs
+    /// are looked up, and are refused if there is one log or one byte too many.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_plan_finds_what_a_scan_finds() {
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        let mut rng = StdRng::seed_from_u64(4);
+        let addresses: Vec<_> = (0..5).map(Address::repeat_byte).collect();
+        let topics: Vec<_> = (0..6).map(B256::repeat_byte).collect();
+
+        // Contract 0 emits half of the logs and contract 4 nearly none, and likewise for topics. The
+        // last topic is in no log. Some blocks have rows cut at the target, and a few logs are over
+        // it.
+        let blocks = (0..60).map(|_| {
+            let transactions = rng.random_range(0..4);
+            let transactions = (0..transactions).map(|_| {
+                let logs = rng.random_range(0..8);
+                let logs = (0..logs).map(|_| {
+                    let mut skewed = |len: usize| {
+                        let picked = rng.random_range(0..len) * rng.random_range(0..2);
+                        picked.min(rng.random_range(0..len))
+                    };
+                    let address = addresses[skewed(5)];
+                    let count = skewed(5).max(skewed(5));
+                    let topics: Vec<_> = (0..count).map(|_| topics[skewed(5)]).collect();
+                    let data = [0, 32, 900, 5_000][skewed(4)];
+                    log(address, &topics, data)
+                });
+                logs.collect()
+            });
+            transactions.collect()
+        });
+        let chain = Chain::new(&url, blocks.collect()).await;
+        let memory = chain.in_memory();
+        let rows = |tag| {
+            let rows = chain.prepared.iter().flat_map(|block| block.rows());
+            rows.filter(move |(key, _)| key[0] == tag).count()
+        };
+        let contracts: BTreeSet<_> = chain
+            .scan((0, chain.last()), |_| true)
+            .iter()
+            .map(|log| (log.address(), log.block_number))
+            .collect();
+        assert!(rows(9) > contracts.len(), "no contract has two rows");
+
+        let mut plans = Vec::new();
+        for case in 0..600 {
+            let mut pick = |all: &[B256], chance: f64| -> Vec<B256> {
+                let count = if rng.random_bool(chance) {
+                    rng.random_range(1..=3)
+                } else {
+                    0
+                };
+                all.sample(&mut rng, count).copied().collect()
+            };
+            let wanted = [0.6, 0.4, 0.2, 0.1].map(|chance| pick(&topics, chance));
+            let count = [0, 0, 1, 1, 2, 5][rng.random_range(0..6)];
+            let from_any: Vec<_> = addresses.sample(&mut rng, count).copied().collect();
+            let filter = filter(&from_any, wanted.each_ref().map(Vec::as_slice));
+            let from = rng.random_range(0..=chain.last());
+            let range = (from, rng.random_range(from..=chain.last()));
+            let bounds = Bounds {
+                address_rows: rng.random_range(1..30),
+                event_rows: rng.random_range(1..30),
+                event_rows_with_address: rng.random_range(1..30),
+                topic_rows: rng.random_range(1..30),
+                candidates: 10_000,
+                filtered: 10_000,
+            };
+            let expected = chain.scan(range, |log| {
+                let topics = log.topics();
+                let has = |(position, wanted): (usize, &Vec<B256>)| {
+                    wanted.is_empty() || topics.get(position).is_some_and(|t| wanted.contains(t))
+                };
+                (from_any.is_empty() || from_any.contains(&log.address))
+                    && wanted.iter().enumerate().all(has)
+            });
+            let bytes = expected.iter().map(|log| log_json_bytes(&log.inner));
+            let (count, bytes) = (expected.len(), bytes.sum::<usize>());
+
+            for reader in [&chain.reader, &memory] {
+                let exact = reader.clone().with_log_limits(count, bytes);
+                let (found, plan) = run(&exact, &filter, range, bounds).await.unwrap();
+                assert_eq!(
+                    found.logs, expected,
+                    "{case}: {plan:?} {filter:?} {range:?}"
+                );
+                plans.push(plan);
+                if count == 0 {
+                    continue;
+                }
+                let fewer = reader.clone().with_log_limits(count - 1, bytes);
+                let err = run(&fewer, &filter, range, bounds).await.unwrap_err();
+                let max = count - 1;
+                assert!(
+                    matches!(err, ReadError::TooManyResults { max: found } if found == max),
+                    "{case}: {plan:?} {err}"
+                );
+                let shorter = reader.clone().with_log_limits(count, bytes - 1);
+                let err = run(&shorter, &filter, range, bounds).await.unwrap_err();
+                let max = bytes - 1;
+                assert!(
+                    matches!(err, ReadError::TooManyBytes { max: found } if found == max),
+                    "{case}: {plan:?} {err}"
+                );
+            }
+        }
+        for plan in [
+            Plan::Memory,
+            Plan::Receipts,
+            Plan::Addresses,
+            Plan::List,
+            Plan::AddressesFit,
+            Plan::Join,
+            Plan::RestOfAddresses,
+            Plan::RestOfList,
+        ] {
+            let count = plans.iter().filter(|found| **found == plan).count();
+            assert!(count >= 10, "{plan:?} ran {count} times");
+        }
+        assert_eq!(chain.reader.log_memory_used(), 0);
+        assert_eq!(memory.log_memory_used(), 0);
+    }
+
+    /// A query is refused once it had to read more logs than allowed, unless it is short in another
+    /// way. Blocks in memory with more are looked up like all others, so memory refuses nothing
+    /// that the Store answers, and answers nothing that the Store refuses.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn candidates_are_limited() {
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        // Four blocks with one transaction, whose three logs are by `A`, by `B`, and by `B` again.
+        let logs = vec![log(A, &[X], 0), log(B, &[X, Y], 0), log(B, &[X], 0)];
+        let chain = Chain::new(&url, vec![vec![logs]; 4]).await;
+        let memory = chain.in_memory();
+        let with = |candidates| Bounds {
+            address_rows: 1,
+            event_rows: 1,
+            event_rows_with_address: 1,
+            topic_rows: 1,
+            candidates,
+            filtered: MAX_FILTERED,
+        };
+        let none: &[B256] = &[];
+        for (filter, reads, logs, plan) in [
+            // Four receipts and twelve logs.
+            (filter(&[], [none; 4]), 16, 12, Plan::Receipts),
+            (filter(&[B], [none; 4]), 8, 8, Plan::Addresses),
+            (filter(&[], [&[X], none, none, none]), 12, 12, Plan::List),
+            // The addresses have four logs, and the list has all twelve.
+            (
+                filter(&[A], [&[X], none, none, none]),
+                4,
+                4,
+                Plan::RestOfAddresses,
+            ),
+            // The first list has twelve logs, and the second has four.
+            (
+                filter(&[], [&[X], &[Y], none, none]),
+                4,
+                4,
+                Plan::RestOfList,
+            ),
+        ] {
+            // Memory has twelve logs, and four receipts for a query that filters every receipt.
+            let held = if plan == Plan::Receipts { 16 } else { 12 };
+            for (reader, in_memory) in [(&chain.reader, false), (&memory, true)] {
+                let found = run(reader, &filter, (0, 3), with(reads)).await;
+                let (found, by) = found.unwrap();
+                assert_eq!(found.logs.len(), logs, "{plan:?}");
+                let expected = if in_memory && reads >= held {
+                    Plan::Memory
+                } else {
+                    plan
+                };
+                assert_eq!(by, expected);
+                let max = reads - 1;
+                let err = run(reader, &filter, (0, 3), with(max)).await.unwrap_err();
+                assert!(
+                    matches!(err, ReadError::QueryTooBroad { max: found } if found == max),
+                    "{plan:?}: {err}"
+                );
+            }
+        }
+
+        // The list is too long to be of use, but the addresses fit.
+        let long = filter(&[A], [&[X], none, none, none]);
+        let bounds = Bounds {
+            address_rows: 4,
+            event_rows_with_address: 4,
+            ..with(4)
+        };
+        let (found, plan) = run(&chain.reader, &long, (0, 3), bounds).await.unwrap();
+        assert_eq!((found.logs.len(), plan), (4, Plan::AddressesFit));
+
+        // The first list was read to its end, but is too long to exclude a log. The second is not.
+        let both = filter(&[], [&[X], &[Y], none, none]);
+        let bounds = Bounds {
+            event_rows: 4,
+            ..with(4)
+        };
+        let alone = chain
+            .reader
+            .clone()
+            .with_log_memory(DEFAULT_LOG_MEMORY_BYTES);
+        let (found, plan) = run(&alone, &both, (0, 3), bounds).await.unwrap();
+        assert_eq!((found.logs.len(), plan), (4, Plan::RestOfList));
+        // It holds its four logs of two topics and their list, and nothing of the other list.
+        let held = 4 * (size_of::<Log>() + 64 + size_of::<Candidate>());
+        assert_eq!(alone.log_memory_used(), held);
+
+        // A list with more results than allowed is refused before it is read to its end.
+        let few = chain.reader.clone().with_log_limits(5, MAX_LOG_BYTES);
+        let list = filter(&[], [&[X], none, none, none]);
+        let err = run(&few, &list, (0, 3), with(11)).await.unwrap_err();
+        assert!(matches!(err, ReadError::TooManyResults { max: 5 }), "{err}");
+
+        // Twelve logs are in memory.
+        for (candidates, expected) in [(12, Plan::Memory), (11, Plan::Addresses)] {
+            let filter = filter(&[A], [none; 4]);
+            let (found, plan) = run(&memory, &filter, (0, 3), with(candidates))
+                .await
+                .unwrap();
+            assert_eq!((found.logs.len(), plan), (4, expected));
+        }
+
+        // So are four receipts, and a query that looks up its logs decodes both.
+        let some = filter(&[A], [none; 4]);
+        let all = filter(&[], [none; 4]);
+        for (filter, filtered, expected) in [
+            (&some, 16, Plan::Memory),
+            (&some, 15, Plan::Addresses),
+            (&all, 15, Plan::Memory),
+        ] {
+            let bounds = Bounds {
+                filtered,
+                ..with(16)
+            };
+            let (_, plan) = run(&memory, filter, (0, 3), bounds).await.unwrap();
+            assert_eq!(plan, expected);
+        }
+    }
+
+    /// Logs that a query forgets take no memory any more, counted or not.
+    #[tokio::test]
+    async fn forgotten_logs_are_freed() {
+        let space = StoreClient::new("http://127.0.0.1:9").prefixed(StoreKeyPrefix::identity());
+        let reader = Reader::from_store(space, ChainIdentity::new(1, B256::ZERO));
+        let mut found = Found::new(&reader, None);
+        let emitter = Emitter {
+            block_hash: X,
+            block_number: 0,
+            timestamp: 0,
+            tx_hash: X,
+            tx_index: 0,
+        };
+        found.add(emitter.log(0, log(A, &[X], 100))).unwrap();
+        assert_eq!(reader.log_memory_used(), size_of::<Log>() + 32 + 100);
+        found.clear();
+        assert_eq!((found.logs.capacity(), reader.log_memory_used()), (0, 0));
+    }
+
+    /// A row that takes a list over what a query may read is counted, but its logs are not listed.
+    #[test]
+    fn a_list_is_no_longer_than_a_query_may_read() {
+        let group = TopicGroup {
+            address: A,
+            first: 0,
+            logs: vec![0, 1, 2],
+        };
+        let key = schema::log_topic(0, X, 7);
+        let value = TopicLogs(vec![group]).encode();
+        let any = Filter::default();
+        let mut part = Part::new(Some(0), std::iter::empty());
+        // One log was read before, so these three are over a limit of three.
+        part.read = 1;
+        let mut held = Vec::new();
+        let mut list = |part: &mut Part, max| {
+            let hold = |logs| {
+                held.push(logs);
+                Ok(())
+            };
+            part.list(&any, (&key, value.clone()), max, hold).unwrap()
+        };
+        assert_eq!(list(&mut part, 3), (7, 3));
+        assert!(part.listed.is_empty());
+        assert_eq!(list(&mut part, 4), (7, 3));
+        assert_eq!(part.listed.len(), 3);
+        assert_eq!(held, [3]);
+
+        // Nothing is listed if the memory for it is refused.
+        let refuse = |_| Err(ReadError::InFlight { max: 0 });
+        let refused = part.list(&any, (&key, value), 4, refuse);
+        assert!(matches!(refused, Err(ReadError::InFlight { .. })));
+        assert_eq!(part.listed.len(), 3);
+    }
+
+    /// The part that looks shortest is read to its end, unless it is known to be too long.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_shortest_part_is_continued() {
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        let none: &[B256] = &[];
+        let by_both = filter(&[A], [&[X], none, none, none]);
+        let bounds = |candidates| Bounds {
+            address_rows: 1,
+            event_rows: 1,
+            event_rows_with_address: 1,
+            topic_rows: 1,
+            candidates,
+            filtered: MAX_FILTERED,
+        };
+        // `A` has two rows in block 4 and no log after it. `X` is in one more log of each later block.
+        // Counted from block 4, the rows of `A` that were read stand for eight logs, and the list
+        // for six.
+        let large = vec![log(A, &[X], 5_000), log(A, &[X], 5_000)];
+        let mut blocks = vec![vec![]; 4];
+        blocks.push(vec![large.clone()]);
+        blocks.extend(vec![vec![vec![log(B, &[X], 0)]]; 3]);
+        let chain = Chain::new(&url, blocks).await;
+        let (found, plan) = run(&chain.reader, &by_both, (4, 7), bounds(100))
+            .await
+            .unwrap();
+        assert_eq!((found.logs.len(), plan), (2, Plan::RestOfList));
+
+        // The whole list was read, and has twelve logs, which are too many. The two rows of `A`
+        // that were read stand for twenty logs, but it has three.
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        let mut blocks = vec![vec![large]];
+        blocks.extend(vec![vec![vec![log(B, &[X], 0)]]; 8]);
+        blocks.push(vec![vec![log(B, &[X], 0), log(A, &[X], 0)]]);
+        let chain = Chain::new(&url, blocks).await;
+        let wide = |candidates| Bounds {
+            event_rows_with_address: 16,
+            ..bounds(candidates)
+        };
+        let (found, plan) = run(&chain.reader, &by_both, (0, 9), wide(10))
+            .await
+            .unwrap();
+        assert_eq!((found.logs.len(), plan), (3, Plan::RestOfAddresses));
+        let err = run(&chain.reader, &by_both, (0, 9), wide(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ReadError::QueryTooBroad { max: 2 }), "{err}");
+    }
+
+    /// Queries share memory for the logs they hold, from the Store and from memory alike.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queries_share_memory() {
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        let logs = vec![log(A, &[X], 100); 3];
+        let chain = Chain::new(&url, vec![vec![logs]; 2]).await;
+        let size = 6 * (size_of::<Log>() + 32 + 100);
+        let filter = filter(&[A], [&[]; 4]);
+        for reader in [&chain.reader, &chain.in_memory()] {
+            // One byte short for one query, which can never succeed.
+            let max = size - 1;
+            let small = reader.clone().with_log_memory(max);
+            let err = run(&small, &filter, (0, 1), BOUNDS).await.unwrap_err();
+            assert!(
+                matches!(err, ReadError::TooManyBytes { max: found } if found == max),
+                "{err}"
+            );
+            assert_eq!(small.log_memory_used(), 0);
+
+            // Enough for one at a time.
+            let max = size * 2 - 1;
+            let shared = reader.clone().with_log_memory(max);
+            let (first, _) = run(&shared, &filter, (0, 1), BOUNDS).await.unwrap();
+            assert_eq!(shared.log_memory_used(), size);
+            let err = run(&shared, &filter, (0, 1), BOUNDS).await.unwrap_err();
+            assert!(
+                matches!(err, ReadError::InFlight { max: found } if found == max),
+                "{err}"
+            );
+            assert_eq!(shared.log_memory_used(), size);
+            drop(first);
+            let (found, _) = run(&shared, &filter, (0, 1), BOUNDS).await.unwrap();
+            assert_eq!(found.logs.len(), 6);
+        }
+
+        // A query from the Store also holds the list of a topic, and each log once, however often
+        // it was read.
+        let none: &[B256] = &[];
+        let by_topic = self::filter(&[], [&[X], none, none, none]);
+        let by_both = self::filter(&[A], [&[X], none, none, none]);
+        let cut = Bounds {
+            address_rows: 1,
+            ..BOUNDS
+        };
+        let max = size + 6 * size_of::<Candidate>();
+        for (filter, bounds, plan) in [
+            (&by_topic, BOUNDS, Plan::List),
+            (&by_both, BOUNDS, Plan::AddressesFit),
+            (&by_both, cut, Plan::Join),
+        ] {
+            let enough = chain.reader.clone().with_log_memory(max);
+            let (found, by) = run(&enough, filter, (0, 1), bounds).await.unwrap();
+            assert_eq!((found.logs.len(), by), (6, plan));
+            assert_eq!(enough.log_memory_used(), max, "{plan:?}");
+            let short = chain.reader.clone().with_log_memory(max - 1);
+            let err = run(&short, filter, (0, 1), bounds).await.unwrap_err();
+            let max = max - 1;
+            assert!(
+                matches!(err, ReadError::TooManyBytes { max: found } if found == max),
+                "{plan:?}: {err}"
+            );
+        }
+    }
+
+    /// The queries of one client hold at most half of the shared memory together. Other clients,
+    /// and queries without a client, have the rest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_holds_at_most_half_of_the_memory() {
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        let logs = vec![log(A, &[X], 100); 3];
+        let chain = Chain::new(&url, vec![vec![logs]; 2]).await;
+        let size = 6 * (size_of::<Log>() + 32 + 100);
+        let filter = filter(&[A], [&[]; 4]);
+        let [first, second] = [1, 2].map(|last| ClientKey::of([10, 0, 0, last].into()));
+        let ask = async |reader: &Reader, client: Option<ClientKey>| {
+            let snapshot = reader.snapshot_with(1).await.unwrap();
+            let found = search(&snapshot, &filter, (0, 1), BOUNDS, client).await;
+            found.map(|(found, _)| found)
+        };
+        for reader in [&chain.reader, &chain.in_memory()] {
+            // One query is half of the memory.
+            let shared = reader.clone().with_log_memory(2 * size);
+            let held = ask(&shared, Some(first)).await.unwrap();
+            let err = ask(&shared, Some(first)).await.unwrap_err();
+            assert!(
+                matches!(err, ReadError::InFlight { max } if max == size),
+                "{err}"
+            );
+            assert_eq!(shared.log_memory_used(), size);
+
+            // Another client has the other half. Then nothing is left.
+            let other = ask(&shared, Some(second)).await.unwrap();
+            let err = ask(&shared, None).await.unwrap_err();
+            assert!(
+                matches!(err, ReadError::InFlight { max } if max == 2 * size),
+                "{err}"
+            );
+            drop(held);
+            assert_eq!(ask(&shared, Some(first)).await.unwrap().logs.len(), 6);
+            drop(other);
+            assert_eq!(shared.log_memory_used(), 0);
+
+            // A query that needs more than the half never succeeds for a client.
+            let small = reader.clone().with_log_memory(2 * size - 2);
+            let err = ask(&small, Some(first)).await.unwrap_err();
+            let max = size - 1;
+            assert!(
+                matches!(err, ReadError::TooManyBytes { max: found } if found == max),
+                "{err}"
+            );
+            assert_eq!(ask(&small, None).await.unwrap().logs.len(), 6);
+        }
+    }
+
+    /// A query within the default limits fits the half of the default memory that one client may
+    /// hold. It holds a list of as many logs as it may read for each topic position, and its logs.
+    /// Half of the JSON bytes counted for a log cover all that it holds but its fixed size over 200
+    /// bytes.
+    #[test]
+    fn a_query_within_the_default_limits_fits_a_client() {
+        let lists = schema::MAX_TOPICS * MAX_LOG_CANDIDATES * size_of::<Candidate>();
+        let fixed = size_of::<Log>().saturating_sub(200);
+        let logs = MAX_LOG_BYTES / 2 + MAX_LOG_RESULTS * fixed;
+        let client = ClientKey::of([10, 0, 0, 1].into());
+        let share = LogMemory::new(DEFAULT_LOG_MEMORY_BYTES).most(Some(client));
+        assert!(lists + logs <= share, "{lists} + {logs} > {share}");
+    }
+
+    /// A filter with more alternatives than one request can look up is checked on each log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn filters_can_have_any_number_of_alternatives() {
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        let logs = vec![
+            log(A, &[X], 0),
+            log(B, &[Y, X], 0),
+            log(A, &[Y], 0),
+            log(B, &[X, X], 0),
+        ];
+        let chain = Chain::new(&url, vec![vec![logs]]).await;
+        let topics = |count: u64| -> Vec<B256> {
+            let others = (1..count).map(|n| B256::left_padding_from(&n.to_be_bytes()));
+            others.chain([Y]).collect()
+        };
+        let addresses = |count: u64| -> Vec<Address> {
+            let others = (1..count).map(|n| Address::left_padding_from(&n.to_be_bytes()));
+            others.chain([A]).collect()
+        };
+        let most = MAX_ALTERNATIVES as u64;
+        let (all, over) = (topics(most), topics(most + 1));
+        for (addresses, topics, found, plan) in [
+            // As many ranges as one request can have, one short of the marker.
+            (addresses(most), [&all[..]; 4], vec![], Plan::AddressesFit),
+            (
+                addresses(most),
+                [&all, &[], &[], &[]],
+                vec![2],
+                Plan::AddressesFit,
+            ),
+            (
+                addresses(most + 1),
+                [&all, &[], &[], &[]],
+                vec![2],
+                Plan::List,
+            ),
+            (
+                addresses(most),
+                [&over, &[], &[], &[]],
+                vec![2],
+                Plan::Addresses,
+            ),
+            (vec![], [&over, &[], &[], &[]], vec![1, 2], Plan::Receipts),
+            (vec![], [&over, &[X], &[], &[]], vec![1], Plan::List),
+        ] {
+            // No more results are allowed than there are. A list that also has logs which the part
+            // that is not looked up excludes does not tell how many there are.
+            let reader = chain
+                .reader
+                .clone()
+                .with_log_limits(found.len(), MAX_LOG_BYTES);
+            let filter = filter(&addresses, topics);
+            let (logs, by) = run(&reader, &filter, (0, 0), BOUNDS).await.unwrap();
+            let logs: Vec<_> = logs.logs.iter().filter_map(|log| log.log_index).collect();
+            assert_eq!((logs, by), (found, plan));
+        }
+    }
+
+    /// A list that names a log which is not where it says is an error, never a missing result.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wrong_rows_are_malformed() {
+        let list = |address, first, index| {
+            let logs = vec![index];
+            let group = TopicGroup {
+                address,
+                first,
+                logs,
+            };
+            (schema::log_topic(0, X, 0), TopicLogs(vec![group]).encode())
+        };
+        let by_topic = filter(&[], [&[X], &[], &[], &[]]);
+        let by_address = filter(&[A], [&[]; 4]);
+        let logs = vec![log(A, &[X], 0), log(B, &[Y], 0), log(A, &[Y], 0)];
+        for (what, wrong, filter) in [
+            ("no such row", list(A, 1, 1), &by_topic),
+            ("a row of another contract", list(B, 1, 1), &by_topic),
+            ("no such log", list(A, 0, 1), &by_topic),
+            ("a log after the last", list(A, 0, 3), &by_topic),
+            ("a log with another topic", list(A, 0, 2), &by_topic),
+            (
+                "an empty list",
+                (schema::log_topic(0, X, 0), bytes::Bytes::from_static(&[0])),
+                &by_topic,
+            ),
+            (
+                "a truncated row",
+                (
+                    schema::log_address(A, 0, 0),
+                    bytes::Bytes::from_static(&[0; 40]),
+                ),
+                &by_address,
+            ),
+        ] {
+            let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+            let chain = Chain::new(&url, vec![vec![logs.clone()]]).await;
+            assert!(run(&chain.reader, filter, (0, 0), BOUNDS).await.is_ok());
+            chain.overwrite(vec![wrong]).await;
+            let result = run(&chain.reader, filter, (0, 0), BOUNDS).await;
+            assert!(
+                matches!(result, Err(ReadError::Malformed(_))),
+                "{what}: {result:?}"
+            );
+        }
+
+        // A row under the key of another first log.
+        let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+        let chain = Chain::new(&url, vec![vec![logs]]).await;
+        let mut rows = chain.prepared[0].rows().iter();
+        let (_, value) = rows.find(|(key, _)| key[0] == 9).unwrap();
+        let moved = (schema::log_address(A, 0, 1), value.clone());
+        chain.overwrite(vec![moved]).await;
+        let result = run(&chain.reader, &by_address, (0, 0), BOUNDS).await;
+        assert!(matches!(result, Err(ReadError::Malformed(_))), "{result:?}");
+    }
+
+    /// The size counted for a log covers its JSON and a comma, so logs within the byte limit fit the
+    /// response.
+    #[test]
+    fn logs_are_no_larger_than_counted() {
+        for topics in 0..=4 {
+            for data in [0, 1, 1_000] {
+                let log = Log {
+                    block_hash: Some(X),
+                    block_number: Some(u64::MAX >> 8),
+                    block_timestamp: Some(u64::MAX >> 8),
+                    transaction_hash: Some(X),
+                    transaction_index: Some(u32::MAX.into()),
+                    log_index: Some(u32::MAX.into()),
+                    inner: log(A, &vec![X; topics], data),
+                    removed: false,
+                };
+                let json = serde_json::to_string(&log).unwrap();
+                assert!(json.len() < log_json_bytes(&log.inner), "{json}");
             }
         }
     }
-    Ok(())
 }

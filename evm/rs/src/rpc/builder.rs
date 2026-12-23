@@ -442,11 +442,8 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcBuilder<R, X> {
 
     /// Finalizes the builder into an immutable [`RpcServer`].
     pub fn build(self) -> RpcServer<R, X> {
-        let reader = self
-            .reader
-            .with_log_limits(self.config.max_log_results, self.config.max_response_bytes);
         let inner = Inner::with_methods(
-            reader,
+            self.reader,
             self.rules,
             self.extensions,
             self.config,

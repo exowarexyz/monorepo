@@ -20,6 +20,7 @@ use std::{collections::BTreeMap, mem::size_of, sync::Arc};
 pub(crate) struct Block {
     header: HeaderRecord,
     tx_hashes: Vec<B256>,
+    logs: u64,
     /// In key order.
     rows: Vec<(Key, Bytes)>,
 }
@@ -28,10 +29,11 @@ impl Block {
     /// Checks `rows`, which must be all rows of the block published at `number` as `hash`.
     pub(crate) fn new(number: u64, hash: B256, mut rows: Rows) -> Result<Self, Malformed> {
         rows.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        let (header, tx_hashes) = blocks::check(number, hash, |range| select(&rows, &range))?;
+        let (header, tx_hashes, logs) = blocks::check(number, hash, |range| select(&rows, &range))?;
         Ok(Self {
             header,
             tx_hashes,
+            logs,
             rows,
         })
     }
@@ -58,6 +60,11 @@ impl Block {
     /// Hash of each transaction, in block order.
     pub(crate) fn tx_hashes(&self) -> &[B256] {
         &self.tx_hashes
+    }
+
+    /// Number of logs in the block.
+    pub(crate) const fn logs(&self) -> u64 {
+        self.logs
     }
 
     /// Rows of `range`, as the Store returns them.
@@ -199,7 +206,7 @@ impl Recent {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         execution::{ForkSchedule, StandardEvmRules},
@@ -217,19 +224,30 @@ mod tests {
     /// A block with `count` transactions, whose nonces start at `nonce`. The receipt of the
     /// transaction at index `i` has `i % 3` logs.
     fn prepared(number: u64, nonce: u64, count: u64) -> (BlockRecord, PreparedBlock) {
+        let log = Log::new_unchecked(Address::ZERO, vec![B256::ZERO], vec![1; 200].into());
+        let logs = (0..count).map(|index| vec![log.clone(); index as usize % 3]);
+        prepared_with(number, nonce, logs.collect())
+    }
+
+    /// A block with one transaction for each entry of `logs`, which emitted these logs. The nonces of
+    /// the transactions start at `nonce`.
+    pub(crate) fn prepared_with(
+        number: u64,
+        nonce: u64,
+        logs: Vec<Vec<Log>>,
+    ) -> (BlockRecord, PreparedBlock) {
         let (mut txs, mut receipts) = (Vec::new(), Vec::new());
-        for index in 0..count {
+        for (index, logs) in (0u64..).zip(logs) {
             let tx = TxLegacy {
                 nonce: nonce + index,
                 ..TxLegacy::default()
             };
             let tx = TxEnvelope::from(tx.into_signed(Signature::test_signature()));
             txs.push(tx.encoded_2718().into());
-            let log = Log::new_unchecked(Address::ZERO, vec![B256::ZERO], vec![1; 200].into());
             let receipt = Receipt {
                 status: true.into(),
                 cumulative_gas_used: 1_000 * (index + 1),
-                logs: vec![log; index as usize % 3],
+                logs,
             };
             receipts.push(ReceiptEnvelope::Legacy(receipt.with_bloom()));
         }
@@ -285,7 +303,7 @@ mod tests {
             slice::from_ref(second)
         );
         let start = schema::receipts(7, 0);
-        let before = schema::decode_first_index(second).unwrap() - 1;
+        let before = schema::decode_block_chunk(second).unwrap().1 - 1;
         let range = last_row_range(start, schema::receipts(7, before));
         assert_eq!(keys(block.range(&range)), slice::from_ref(first));
         // Rows of other blocks.
@@ -310,6 +328,7 @@ mod tests {
             assert_eq!(block.receipt(hash).unwrap(), Some(receipt));
         }
         assert_eq!(block.receipt(record.hash).unwrap(), None);
+        assert_eq!(block.logs(), logs);
     }
 
     /// Any row that is missing or from another block fails the check.
