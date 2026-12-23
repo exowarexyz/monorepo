@@ -2,17 +2,27 @@
 
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::B256;
+use axum::{
+    http::{header, StatusCode},
+    response::IntoResponse,
+    routing::get,
+    Router,
+};
 use clap::Parser;
 use exoware_evm::{
     parse_spec_id, ChainIdentity, ForkSchedule, Reader, RpcConfig, RpcServer, StandardEvmRules,
     StoreConfig, DEFAULT_CODE_CACHE_BYTES, DEFAULT_LOG_MEMORY_BYTES, DEFAULT_READ_CONCURRENCY,
     PUBLIC_NAMESPACES,
 };
+use prometheus_client::{encoding::text, registry::Registry};
 use std::{
     collections::BTreeSet,
+    future::IntoFuture as _,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
+use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -130,6 +140,27 @@ struct Cli {
     /// Memory for contract code, in bytes (0 = keep none).
     #[arg(long, env = "EVM_RPC_CODE_CACHE_BYTES", default_value_t = DEFAULT_CODE_CACHE_BYTES)]
     code_cache_bytes: usize,
+
+    /// Address to serve Prometheus metrics on, at `GET /metrics` (default: not served). Anyone who
+    /// can reach it can read them.
+    #[arg(long, env = "EVM_RPC_METRICS_ADDR")]
+    metrics_addr: Option<SocketAddr>,
+}
+
+/// Serves `registry` at `GET /metrics`.
+fn metrics_router(registry: Registry) -> Router {
+    let registry = Arc::new(registry);
+    let scrape = move || async move {
+        let mut body = String::new();
+        match text::encode(&mut body, &registry) {
+            Ok(()) => {
+                let content = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+                ([(header::CONTENT_TYPE, content)], body).into_response()
+            }
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    };
+    Router::new().route("/metrics", get(scrape))
 }
 
 fn parse_blob_fork(fork: &str) -> Result<(u64, BlobParams), String> {
@@ -209,6 +240,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let server = RpcServer::new(reader, rules, config);
     let addr = SocketAddr::from((cli.host, cli.port));
+    if let Some(addr) = cli.metrics_addr {
+        let listener = TcpListener::bind(addr).await?;
+        tracing::info!(local = %listener.local_addr()?, "evm-rpc metrics listening");
+        let mut registry = Registry::with_prefix("evm_rpc");
+        server.register_metrics(&mut registry);
+        // Serves until the process ends.
+        tokio::spawn(axum::serve(listener, metrics_router(registry)).into_future());
+    }
     let (_, serve_fut) = server.bind(addr).await?;
     tokio::select! {
         res = serve_fut => { res?; }

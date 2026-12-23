@@ -3,7 +3,10 @@
 
 use crate::{
     execution::simpool::Share,
-    rpc::error::{RpcError, RpcResult},
+    rpc::{
+        error::{RpcError, RpcResult},
+        metrics::Limit,
+    },
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -421,17 +424,20 @@ pub(crate) enum Exhausted {
 
 impl From<Exhausted> for RpcError {
     fn from(cause: Exhausted) -> Self {
-        Self::limit(match cause {
-            Exhausted::Response(max) => {
-                format!("response exceeds {max} bytes; narrow the request")
-            }
-            Exhausted::Client => {
-                "too many large requests and responses in flight for this client; read the responses and retry".into()
-            }
-            Exhausted::Node => {
-                "server busy: too many large requests and responses in flight; retry".into()
-            }
-        })
+        match cause {
+            Exhausted::Response(max) => Self::refused(
+                Limit::ResponseBytes,
+                format!("response exceeds {max} bytes; narrow the request"),
+            ),
+            Exhausted::Client => Self::refused(
+                Limit::InFlightBytes,
+                "too many large requests and responses in flight for this client; read the responses and retry",
+            ),
+            Exhausted::Node => Self::refused(
+                Limit::InFlightBytes,
+                "server busy: too many large requests and responses in flight; retry",
+            ),
+        }
     }
 }
 

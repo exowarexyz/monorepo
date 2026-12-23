@@ -4,6 +4,7 @@
 use crate::rpc::{
     error::{RpcError, RpcResult},
     limits::{ClientKey, Shares},
+    metrics::Limit,
 };
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::Filter;
@@ -122,10 +123,14 @@ impl Filters {
         let mut table = self.table.lock();
         self.sweep(&mut table);
         if table.filters.len() >= self.max {
-            return Err(RpcError::limit("too many installed filters"));
+            return Err(RpcError::refused(
+                Limit::Filters,
+                "too many installed filters",
+            ));
         }
         if owner.is_some_and(|owner| !table.per_owner.take(owner, 1, self.max_per_owner)) {
-            return Err(RpcError::limit(
+            return Err(RpcError::refused(
+                Limit::Filters,
                 "too many installed filters for this client; uninstall some",
             ));
         }

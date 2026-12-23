@@ -16,6 +16,7 @@ mod blocks;
 pub mod execution;
 mod head;
 pub mod logs;
+mod metrics;
 pub mod prepared;
 pub mod reader;
 mod recent;

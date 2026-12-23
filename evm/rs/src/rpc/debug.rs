@@ -13,6 +13,7 @@ use crate::{
         error::{RpcError, RpcResult},
         eth::{find_transaction, of_block, simulate_call},
         height,
+        metrics::Limit,
         params::{one, parse},
         Elements, Inner, Payload, Request, RpcExtensions,
     },
@@ -183,7 +184,7 @@ fn no_result(err: &DebugInspectorError) -> String {
 
 fn untraceable(error: String) -> RpcError {
     if error == TOO_LARGE {
-        RpcError::limit(error)
+        RpcError::refused(Limit::ResponseBytes, error)
     } else {
         RpcError::server(error)
     }
@@ -541,7 +542,7 @@ async fn trace_block_parity<R: ExecutionRules, X: RpcExtensions>(
                 if let Err((error, err)) = written {
                     sink.out.rollback(mark);
                     return Err(if error == TOO_LARGE || is_response_overflow(&err) {
-                        RpcError::limit(TOO_LARGE)
+                        RpcError::refused(Limit::ResponseBytes, TOO_LARGE)
                     } else {
                         err
                     });
@@ -592,10 +593,13 @@ async fn trace_filter<R: ExecutionRules, X: RpcExtensions>(
         return Err(RpcError::invalid_params("invalid block range params"));
     }
     if to.saturating_sub(from) >= node.config.max_trace_blocks {
-        return Err(RpcError::limit(format!(
-            "trace_filter is limited to {} blocks",
-            node.config.max_trace_blocks
-        )));
+        return Err(RpcError::refused(
+            Limit::TraceBlocks,
+            format!(
+                "trace_filter is limited to {} blocks",
+                node.config.max_trace_blocks
+            ),
+        ));
     }
     let mut sink = ParitySink::new(req)?;
     sink.matcher = Some(filter.matcher());
@@ -622,7 +626,8 @@ async fn trace_filter<R: ExecutionRules, X: RpcExtensions>(
             .await
             .map_err(|err| {
                 if err.message == TOO_LARGE {
-                    return RpcError::limit(
+                    return RpcError::refused(
+                        Limit::ResponseBytes,
                         "trace_filter result exceeds the response size limit; page with after and count, or narrow the range",
                     );
                 }
@@ -656,7 +661,7 @@ async fn trace_call<R: ExecutionRules, X: RpcExtensions>(
         let ran = runner.run(&tx, Some(&mut inspector));
         let result = ran.map_err(|err| {
             if hit_record_limit(&err) {
-                RpcError::limit(TOO_LARGE)
+                RpcError::refused(Limit::ResponseBytes, TOO_LARGE)
             } else {
                 RpcError::from(err)
             }

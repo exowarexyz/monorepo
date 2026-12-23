@@ -77,7 +77,7 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
     ///
     /// Each of its calls finds a head of its own, which may be newer than that of the request. To
     /// read more at the block of the request, use [`Self::state_at`], or pass the reader a number
-    /// from [`Self::head`].
+    /// from [`Self::head`]. The metrics do not count its Store requests for the request.
     pub fn reader(&self) -> &Reader {
         &self.inner.reader
     }

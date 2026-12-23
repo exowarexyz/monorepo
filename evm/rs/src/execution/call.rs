@@ -87,6 +87,7 @@ use crate::{
         simpool::{DbError, Seat, Share, SimPool},
         ExecutionError, ExecutionRules,
     },
+    metrics::Histogram,
     reader::{point_range, ReadError, Snapshot},
     schema,
     state::{HistoricalDatabase, StateKey, Values},
@@ -186,7 +187,8 @@ pub(crate) struct CallMemory {
     hints: Mutex<LruCache<Function, Arc<Hint>>>,
     calls: AtomicU64,
     requests: AtomicU64,
-    runs: AtomicU64,
+    /// Runs of each call. Not of replays, and not of calls that ended before their first run.
+    runs: Histogram<MAX_ROUNDS>,
     rounds: AtomicU64,
     held: AtomicU64,
     first: AtomicU64,
@@ -199,7 +201,8 @@ impl Default for CallMemory {
             hints: Mutex::new(LruCache::new(MAX_HINTS)),
             calls: AtomicU64::new(0),
             requests: AtomicU64::new(0),
-            runs: AtomicU64::new(0),
+            // A call with more runs than these has one more.
+            runs: Histogram::new([1, 2, 3, 4, 5, 6, 7, 8]),
             rounds: AtomicU64::new(0),
             held: AtomicU64::new(0),
             first: AtomicU64::new(0),
@@ -214,7 +217,7 @@ impl CallMemory {
         CallReads {
             calls: read(&self.calls),
             requests: read(&self.requests),
-            runs: read(&self.runs),
+            runs: self.runs.sum(),
             rounds: read(&self.rounds),
             held: read(&self.held),
             first: read(&self.first),
@@ -222,11 +225,17 @@ impl CallMemory {
         }
     }
 
+    pub(crate) const fn runs(&self) -> &Histogram<MAX_ROUNDS> {
+        &self.runs
+    }
+
     fn add(&self, reads: &CallReads) {
+        if reads.runs > 0 {
+            self.runs.observe(reads.runs);
+        }
         for (total, new) in [
             (&self.calls, reads.calls),
             (&self.requests, reads.requests),
-            (&self.runs, reads.runs),
             (&self.rounds, reads.rounds),
             (&self.held, reads.held),
             (&self.first, reads.first),
@@ -287,10 +296,20 @@ impl Known {
     }
 }
 
+/// How many values came from each [`Source`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Sources {
+    held: u64,
+    first: u64,
+    single: u64,
+}
+
 /// The real values that a run was given so far.
 #[derive(Debug, Default)]
 struct Reads {
-    counts: CallReads,
+    /// Accounts and slots.
+    state: Sources,
+    code: Sources,
     hint: Hint,
     /// Code hashes of the accounts in `hint`, and of the sender and the target.
     hashes: Vec<(Address, B256)>,
@@ -304,18 +323,20 @@ enum Source {
     Single,
 }
 
-impl Reads {
+impl Sources {
     const fn count(&mut self, source: Source) {
         let count = match source {
-            Source::Held => &mut self.counts.held,
-            Source::First => &mut self.counts.first,
-            Source::Single => &mut self.counts.single,
+            Source::Held => &mut self.held,
+            Source::First => &mut self.first,
+            Source::Single => &mut self.single,
         };
         *count += 1;
     }
+}
 
+impl Reads {
     fn key(&mut self, key: StateKey, source: Source) {
-        self.count(source);
+        self.state.count(source);
         if self.hint.keys.len() < MAX_HINTED_KEYS {
             self.hint.keys.push(key);
         }
@@ -330,7 +351,7 @@ impl Reads {
     }
 
     fn code(&mut self, code_hash: B256, source: Source) {
-        self.count(source);
+        self.code.count(source);
         let with_code = self.hashes.iter().filter(|(_, hash)| *hash == code_hash);
         self.hint
             .code
@@ -580,17 +601,19 @@ impl Drop for Shared {
             run, runs, rounds, ..
         } = self.progress.get_mut();
         // A run that got a placeholder was dropped, and so is what it read.
-        let counts = if run.noted.is_empty() {
-            run.reads.counts
+        let (state, code) = if run.noted.is_empty() {
+            (run.reads.state, run.reads.code)
         } else {
-            CallReads::default()
+            Default::default()
         };
         let reads = CallReads {
             calls: 1,
             requests: snapshot.requests() - self.requests,
             runs: *runs,
             rounds: *rounds,
-            ..counts
+            held: state.held + code.held,
+            first: state.first + code.first,
+            single: state.single + code.single,
         };
         tracing::debug!(
             requests = reads.requests,
@@ -601,7 +624,11 @@ impl Drop for Shared {
             single = reads.single,
             "state reads of a simulation"
         );
-        snapshot.reader().calls().add(&reads);
+        // The state counts each value that was read alone when it is asked for it.
+        self.state.count_lookups(state.held, state.first);
+        let reader = snapshot.reader();
+        reader.code_lookups().add(code.held, code.first);
+        reader.calls().add(&reads);
     }
 }
 
@@ -1186,8 +1213,13 @@ mod tests {
         assert_eq!(reads.hint.keys.len(), MAX_HINTED_KEYS);
         assert_eq!(reads.hint.keys[1], StateKey::Account(Address::ZERO));
         assert_eq!(reads.hint.code, [CONTRACT]);
-        let counts = reads.counts;
-        assert_eq!((counts.first, counts.held, counts.single), (1, 1, 101));
+        let Sources {
+            held,
+            first,
+            single,
+        } = reads.state;
+        assert_eq!((held, first, single), (0, 1, 101));
+        assert_eq!(reads.code.held, 1);
 
         let memory = CallMemory::default();
         for n in 0..=MAX_HINTS.get() as u64 {
