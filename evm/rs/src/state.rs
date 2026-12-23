@@ -188,7 +188,7 @@ pub struct HistoricalDatabase {
 }
 
 impl HistoricalDatabase {
-    /// `block` must be at or below the head of `snapshot`.
+    /// `block` must be published at `snapshot`, or be the one before the first available block.
     pub(crate) fn new(snapshot: Snapshot, block: u64) -> Self {
         let head = snapshot.head();
         let map = if block == head.number {
@@ -235,12 +235,14 @@ impl HistoricalDatabase {
         self.map.slot(address, slot)
     }
 
-    /// A block hash that needs no request, or `None` if it has to be read.
-    pub(crate) fn held_block_hash(&self, number: u64) -> Option<B256> {
+    /// A block hash that needs no request, or `None` if it has to be read. Fails if the block is before
+    /// the first available one.
+    pub(crate) fn held_block_hash(&self, number: u64) -> Result<Option<B256>, ReadError> {
         if number > self.block {
-            return Some(B256::ZERO);
+            return Ok(Some(B256::ZERO));
         }
-        self.snapshot.held_hash(number)
+        self.snapshot.require(number)?;
+        Ok(self.snapshot.held_hash(number))
     }
 
     /// The ranges to read for `keys`, for [`Self::keep`].
@@ -430,9 +432,11 @@ impl HistoricalDatabase {
         }
     }
 
-    /// Block hash of `number`, or `B256::ZERO` for heights above `self.block` or missing.
+    /// Block hash of `number`, or `B256::ZERO` for heights above `self.block`. Fails with
+    /// [`ReadError::BeforeFirst`] for a block below the first available one, whose hash is not zero but
+    /// unknown.
     pub async fn block_hash(&self, number: u64) -> Result<B256, ReadError> {
-        if let Some(held) = self.held_block_hash(number) {
+        if let Some(held) = self.held_block_hash(number)? {
             return Ok(held);
         }
         let hash = self.snapshot.block_hash(number).await?;

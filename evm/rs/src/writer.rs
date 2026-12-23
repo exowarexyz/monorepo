@@ -176,7 +176,7 @@ impl Writer {
     /// `alloc` must be the whole state before the first block that is written. What it lacks reads
     /// as zero, without an error.
     ///
-    /// Readers see none of it until block 0 is published, so a large allocation can span
+    /// Readers see none of it until the first block is published, so a large allocation can span
     /// multiple Store writes.
     pub fn stage_genesis(
         &self,
@@ -239,9 +239,11 @@ impl Writer {
 
     /// Stages the `HEAD` publication marker for `height` -> `hash`.
     ///
-    /// Every published block `0..=H` must have its own `HEAD` row committed once its data rows
-    /// are complete. When publishing multiple staged blocks in one atomic commit, use
-    /// [`Self::stage_head_range`] so every height in the range receives its marker together.
+    /// Every block from the first one to the newest must have its own `HEAD` row committed once its
+    /// data rows are complete. The first one is block 0, or the one after the state that the chain
+    /// starts from. Readers remember it, so never publish a block below it later. When publishing
+    /// multiple staged blocks in one atomic commit, use [`Self::stage_head_range`] so every height in
+    /// the range receives its marker together.
     pub fn stage_head(
         &self,
         height: u64,

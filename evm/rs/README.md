@@ -120,8 +120,7 @@ are two ways to start:
 - **Genesis:** pass the whole genesis allocation to `Writer::stage_genesis`, and write every
   block.
 - **Snapshot:** pass the whole state after some block `S` instead, and write every block from
-  `S + 1`. Do not serve queries for earlier blocks. Their blocks and logs are missing, and
-  state queries for them silently get the values of the snapshot.
+  `S + 1`. Queries for earlier blocks are [refused](#the-first-available-block).
 
 Blocks reach the writer as a `PreparedBlock`, which only a validating
 constructor can build. `PreparedBlock::ethereum(&block, &diff, &rules)` takes a
@@ -162,7 +161,9 @@ orphaned state or index keys from the discarded block remain.)
 Every height from `0`, or from `S + 1` after a snapshot, up to the newest one must have a
 `HEAD` marker; use
 `Writer::stage_head_range` when publishing several staged heights in one atomic
-commit. A header's `logs_bloom` may be left all-zero (`Bloom::ZERO`, which
+commit. Never publish a block below the first one later, because readers remember it.
+
+A header's `logs_bloom` may be left all-zero (`Bloom::ZERO`, which
 bypasses bloom pre-filtering of WebSocket logs). A non-zero one must cover every
 emitted log, which is not checked. A receipt's bloom is all-zero or exact, and
 anything else is rejected.
@@ -407,6 +408,34 @@ async fn direct_rust_queries(
     Ok(())
 }
 ```
+
+#### The first available block
+
+A chain that started from a snapshot after block `S` has no blocks up to `S`, and its state rows
+hold the values after `S` for all of them. So a query that names such a block by number fails with
+`ReadError::BeforeFirst`, which says which block is the first. Over JSON-RPC this is error `4444`,
+as in Geth. For example, with `S` = 1,000 and the head at 1,500:
+
+```text
+state, call, block, receipts, count, or trace at 900        4444
+logs or traces of a range from 900, or such a filter        4444
+`earliest`                                                  block 1,001
+fee history that reaches below 1,001                        starts at 1,001
+trace of block 1,001                                        answered, on the state after 1,000
+BLOCKHASH of 900 in a call at 1,100                         the call fails with 4444
+a block or transaction up to 1,000 by its hash              not found
+```
+
+The last one is not an error of its own, because the Store cannot tell such a hash from one that
+does not exist. A contract can ask for the hashes of the last 256 blocks, so only calls and traces
+soon after the snapshot can fail for that reason. A call can bring the hashes along as a block
+override.
+
+A [handler of your own](#overriding-built-in-methods-and-adding-custom-methods-optional) gets the
+same error from its context.
+
+The first block is the lowest one with a `HEAD` row. It is read once, in the same request as the
+first head, so this costs no request. A chain from genesis starts at block 0, and refuses nothing.
 
 ### Execution and custom chain rules
 
@@ -756,10 +785,10 @@ By default they are not served. The JSON-RPC port never serves them. The names s
 - The Store requests of a handler of your own count for its request, except those that it makes
   through `ctx.reader()`.
 - A request that its client gave up on counts with the time and the Store requests until then, but
-  not as failed. Neither does an answer that is right to be an error, such as a call that reverts or
-  wrong parameters. A refused request has not failed. If the rate limit refused it, or it was
-  refused before it was read, it has no duration either. An error that is too long to send is
-  refused as well, whatever it counted as.
+  not as failed. Neither does an answer that is right to be an error, such as a call that reverts,
+  wrong parameters, or a block before the first available one. A refused request has not failed. If
+  the rate limit refused it, or it was refused before it was read, it has no duration either. An error
+  that is too long to send is refused as well, whatever it counted as.
 - The time of a Store request starts when `--store-read-concurrency` lets it. The requests of the head
   task count too, but its reads of blocks are no lookups.
 - A limit has one label for all clients and for one client. `log_memory` is `--log-memory-bytes`, and
@@ -820,7 +849,7 @@ Ethereum JSON-RPC method lists.
 | `eth_getTransactionByBlockHashAndIndex` | Supported | |
 | `eth_getTransactionByBlockNumberAndIndex` | Supported | |
 | `eth_getTransactionReceipt` | Supported | |
-| `eth_getUncleCountByBlockNumber` | Supported | Returns `0x0` for published blocks, `null` otherwise |
+| `eth_getUncleCountByBlockNumber` | Supported | Returns `0x0` for published blocks, `null` for later ones |
 | `eth_getUncleCountByBlockHash` | Supported | Returns `0x0` for published blocks, `null` otherwise |
 | `eth_getUncleByBlockNumberAndIndex` | Supported | Returns `null` |
 | `eth_getUncleByBlockHashAndIndex` | Supported | Returns `null` |
@@ -918,6 +947,7 @@ Geth tracing (`debug_trace*`) is powered by `evm2-inspectors::DebugInspector`:
 | `-32005` | Limit exceeded (rate limit, response/in-flight byte cap, log/trace range or result cap, filter/subscription cap, busy simulation pool) |
 | `3` | Execution reverted (`message` includes decoded `Error(string)` / `Panic(uint256)` when present; `data` holds raw `0x`-prefixed revert bytes) |
 | `4` | `eth_sendRawTransactionSync` timed out waiting for receipt (EIP-7966) |
+| `4444` | The block is before the [first available one](#the-first-available-block) |
 
 ## Default operational limits
 

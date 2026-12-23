@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! request   META | HEAD n | the rows this query needs
-//! HEAD n    missing         not published
+//! HEAD n    before the first one that is available: an error, and no request
+//!           missing         not published
 //!           another hash    not the block that was asked for
 //!           else            every row must be there and agree with it
 //! ```
@@ -455,13 +456,13 @@ impl Block {
 }
 
 impl Snapshot {
-    /// Block `number` from memory, if it is there and at or below the head.
+    /// Block `number` from memory, if it is there and published.
     pub(crate) fn recent(&self, number: u64) -> Option<Arc<Block>> {
         self.require(number).ok()?;
         self.reader().memory().block(number)
     }
 
-    /// Blocks `from..=to` from memory, if all of them are there and at or below the head.
+    /// Blocks `from..=to` from memory, if all of them are there and published.
     pub(crate) fn recent_blocks(&self, from: u64, to: u64) -> Option<Vec<Arc<Block>>> {
         self.require(to).ok()?;
         self.reader().memory().blocks(from, to)
@@ -472,7 +473,7 @@ impl Snapshot {
         self.reader().memory().lookups().count(held);
     }
 
-    /// [`Self::recent`] for a request, which counts as a lookup unless `number` is above the head.
+    /// [`Self::recent`] for a request, which counts as a lookup if `number` is published.
     fn look_up(&self, number: u64) -> Option<Arc<Block>> {
         self.require(number).ok()?;
         let held = self.reader().memory().block(number);
@@ -505,7 +506,8 @@ impl Snapshot {
     }
 
     /// Reads `ranges` from the Store in one request with the `HEAD` row of `at`. They may span
-    /// earlier blocks. Returns the same as [`Self::rows_of`].
+    /// earlier blocks. Returns the same as [`Self::rows_of`]. Fails if `at` is before the first
+    /// available block.
     async fn stored_rows<const N: usize>(
         &self,
         at: BlockRef,
@@ -527,7 +529,7 @@ impl Snapshot {
         ranges: Vec<RangeManyRange>,
     ) -> Result<Option<(B256, Vec<Rows>)>, ReadError> {
         let number = at.number;
-        if number > self.head().number {
+        if !self.has(number)? {
             return Ok(None);
         }
         let mut all = vec![point_range(schema::head(number))];
@@ -617,10 +619,11 @@ impl Snapshot {
         Ok(Some(schema::decode_transaction(&key, &value)?))
     }
 
-    /// Whether `at` is published. Only a block named by hash has to be read.
+    /// Whether `at` is published. Only a block named by hash has to be read. Fails if `at` is before
+    /// the first available block.
     pub(crate) async fn is_published(&self, at: BlockRef) -> Result<bool, ReadError> {
         if at.hash.is_none() {
-            return Ok(at.number <= self.head().number);
+            return self.has(at.number);
         }
         Ok(self.block_hash(at.number).await? == at.hash)
     }
@@ -849,7 +852,8 @@ impl Snapshot {
 }
 
 impl Reader {
-    /// Header of published block `number`, or `None` if it is not published.
+    /// Header of block `number`, or `None` if it is not published yet. Fails with
+    /// [`ReadError::BeforeFirst`] if it is below the first available block.
     pub async fn header_by_number(&self, number: u64) -> Result<Option<HeaderRecord>, ReadError> {
         match self.snapshot().await? {
             Some(snapshot) => snapshot.header(number.into()).await,
@@ -857,8 +861,8 @@ impl Reader {
         }
     }
 
-    /// Reads published block `number` with its transactions, receipts, and withdrawals, or `None`
-    /// if it is not published.
+    /// Reads block `number` with its transactions, receipts, and withdrawals, or `None` if it is not
+    /// published yet. Fails with [`ReadError::BeforeFirst`] if it is below the first available block.
     pub async fn block_by_number(&self, number: u64) -> Result<Option<BlockRecord>, ReadError> {
         match self.snapshot().await? {
             Some(snapshot) => snapshot.block(number.into()).await,
@@ -866,7 +870,8 @@ impl Reader {
         }
     }
 
-    /// Published block with Ethereum hash `hash`, verified to hash to `hash`.
+    /// Published block with Ethereum hash `hash`, verified to hash to `hash`. `None` also for a block
+    /// below the first available one, which the Store does not know.
     pub async fn block_by_hash(&self, hash: B256) -> Result<Option<BlockRecord>, ReadError> {
         let Some(snapshot) = self.snapshot().await? else {
             return Ok(None);
