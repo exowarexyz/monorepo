@@ -5,7 +5,8 @@ use alloy_primitives::B256;
 use clap::Parser;
 use exoware_evm::{
     parse_spec_id, ChainIdentity, ForkSchedule, Reader, RpcConfig, RpcServer, StandardEvmRules,
-    StoreConfig, PUBLIC_NAMESPACES,
+    StoreConfig, DEFAULT_CODE_CACHE_BYTES, DEFAULT_LOG_MEMORY_BYTES, DEFAULT_READ_CONCURRENCY,
+    PUBLIC_NAMESPACES,
 };
 use std::{
     collections::BTreeSet,
@@ -103,6 +104,32 @@ struct Cli {
     /// Memory for recent blocks, in bytes (0 = keep none).
     #[arg(long, env = "EVM_RPC_RECENT_BLOCK_BYTES", default_value_t = 64 * 1024 * 1024)]
     recent_block_bytes: usize,
+
+    /// Maximum calls and traces that use the CPU at once (default: half of the cores, from 2 to 32).
+    #[arg(long, env = "EVM_RPC_MAX_SIMULATIONS")]
+    max_simulations: Option<usize>,
+
+    /// Maximum threads for calls and traces, most of which wait for the Store (default: 8 for each
+    /// of --max-simulations, up to 256). Never fewer than --max-simulations.
+    #[arg(long, env = "EVM_RPC_MAX_SIMULATION_THREADS")]
+    max_simulation_threads: Option<usize>,
+
+    /// Maximum calls and traces one client has at once. Further ones wait (default: a quarter of the
+    /// threads). A client alone uses every free CPU slot. Clients that wait for one take turns.
+    #[arg(long, env = "EVM_RPC_MAX_SIMULATIONS_PER_CLIENT")]
+    max_simulations_per_client: Option<usize>,
+
+    /// Maximum Store reads in flight.
+    #[arg(long, env = "EVM_RPC_STORE_READ_CONCURRENCY", default_value_t = DEFAULT_READ_CONCURRENCY)]
+    store_read_concurrency: usize,
+
+    /// Memory for the logs that running queries have found, in bytes.
+    #[arg(long, env = "EVM_RPC_LOG_MEMORY_BYTES", default_value_t = DEFAULT_LOG_MEMORY_BYTES)]
+    log_memory_bytes: usize,
+
+    /// Memory for contract code, in bytes (0 = keep none).
+    #[arg(long, env = "EVM_RPC_CODE_CACHE_BYTES", default_value_t = DEFAULT_CODE_CACHE_BYTES)]
+    code_cache_bytes: usize,
 }
 
 fn parse_blob_fork(fork: &str) -> Result<(u64, BlobParams), String> {
@@ -141,7 +168,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Reader::check_transport(&store_config, cli.allow_insecure_store).await?;
 
     let chain = ChainIdentity::new(cli.chain_id, cli.genesis_hash);
-    let reader = Reader::connect(&store_config, chain)?;
+    let reader = Reader::connect(&store_config, chain)?
+        .with_read_concurrency(cli.store_read_concurrency)
+        .with_log_memory(cli.log_memory_bytes)
+        .with_code_cache(cli.code_cache_bytes);
     reader.check_chain().await?;
     let mut rules = StandardEvmRules::new(cli.chain_id, ForkSchedule::fixed(spec));
     if let Some(forks) = cli.blob_forks {
@@ -158,7 +188,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None => PUBLIC_NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
     };
 
-    let config = RpcConfig {
+    let mut config = RpcConfig {
         namespaces,
         trust_forwarded_for: cli.trust_forwarded_for,
         cors_origins: cli.cors_origins,
@@ -171,6 +201,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         recent_block_bytes: cli.recent_block_bytes,
         ..RpcConfig::default()
     };
+    let cpus = cli.max_simulations.unwrap_or(config.max_simulations);
+    config = config.with_simulations(cpus, cli.max_simulation_threads);
+    if let Some(calls) = cli.max_simulations_per_client {
+        config.max_simulations_per_client = calls;
+    }
 
     let server = RpcServer::new(reader, rules, config);
     let addr = SocketAddr::from((cli.host, cli.port));

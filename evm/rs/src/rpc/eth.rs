@@ -8,7 +8,8 @@
 use crate::{
     blocks::{BlockRef, MinedReceipt},
     execution::{
-        sim::{compute_access_list, estimate_gas, CallTx, Outcome, Runner, SimContext, SimMode},
+        call::Call,
+        sim::{compute_access_list, estimate_gas, CallTx, Outcome, Runner},
         ExecutionError, ExecutionRules,
     },
     logs,
@@ -22,7 +23,7 @@ use crate::{
         height,
         limits::Exhausted,
         params::{none, one, parse},
-        ExtensionError, Inner, Payload, Request, RpcExtensions,
+        unknown_block, ExtensionError, Inner, Payload, Request, RpcExtensions,
     },
     types::HeaderRecord,
 };
@@ -1010,70 +1011,31 @@ async fn new_logs<R: ExecutionRules, X: RpcExtensions>(
     }
 }
 
-pub(crate) async fn call_context<R: ExecutionRules, X: RpcExtensions>(
-    node: &Inner<R, X>,
-    req: &Request,
-    block_id: BlockId,
-    overrides: Option<&BlockOverrides>,
-) -> RpcResult<SimContext<crate::HistoricalDatabase, R>> {
-    let (block, state) = node.at(req, block_id).await?;
-    let mut cached_block_hash = None;
-    let (env, default_height, default_time) =
-        if matches!(block_id, BlockId::Number(BlockNumberOrTag::Pending)) {
-            let env = node.rules.pending_block_env(&block.header);
-            cached_block_hash = Some((block.number(), block.hash));
-            let height = u64::try_from(env.number).unwrap_or(block.number().saturating_add(1));
-            let time = u64::try_from(env.timestamp).unwrap_or(block.header.timestamp);
-            (env, height, time)
-        } else {
-            (
-                node.rules.block_env(&block.header),
-                block.number(),
-                block.header.timestamp,
-            )
-        };
-    let spec_number = if let Some(number) = overrides.and_then(|o| o.number) {
-        u64::try_from(number)
-            .map_err(|_| RpcError::invalid_params("block number override exceeds u64"))?
-    } else {
-        default_height
-    };
-    let spec_time = overrides.and_then(|o| o.time).unwrap_or(default_time);
-    let spec = node.rules.spec_at(spec_number, spec_time)?;
-    Ok(SimContext {
-        state,
-        rules: Arc::clone(&node.rules),
-        spec,
-        env,
-        mode: SimMode::Call,
-        cached_block_hash,
-    })
-}
-
-pub(crate) async fn simulate_call<R: ExecutionRules, X: RpcExtensions>(
+pub(crate) async fn simulate_call<R: ExecutionRules, X: RpcExtensions, T: Send + 'static>(
     node: &Inner<R, X>,
     req: &Request,
     request: TransactionRequest,
     block: BlockId,
-    state: Option<StateOverride>,
-    overrides: Option<Box<BlockOverrides>>,
-    run: impl FnOnce(&Request, &mut Runner<R>, CallTx) -> RpcResult<Payload> + Send + 'static,
-) -> RpcResult<Payload> {
-    let context = call_context(node, req, block, overrides.as_deref()).await?;
-    let gas_cap = node
-        .config
-        .gas_cap
-        .min(node.rules.tx_gas_limit_cap(context.spec));
-    node.simulate(req, context, move |req, mut runner| {
-        if let Some(state) = &state {
-            runner.apply_state_overrides(state)?;
-        }
-        if let Some(overrides) = &overrides {
-            runner.apply_block_overrides(overrides)?;
-        }
-        let call = CallTx::new(request, runner.chain_id(), gas_cap, runner.db_mut()?)?
-            .with_spec(runner.spec());
-        run(req, &mut runner, call)
+    state_overrides: Option<StateOverride>,
+    block_overrides: Option<Box<BlockOverrides>>,
+    run: impl FnOnce(&Request, &mut Runner<R>, CallTx) -> RpcResult<T> + Send + 'static,
+) -> RpcResult<T> {
+    let not_found = || unknown_block(block);
+    let snapshot = node.snapshot(req).await?.ok_or_else(not_found)?;
+    let at = node.locate(&snapshot, block).await?.ok_or_else(not_found)?;
+    let call = Call {
+        request,
+        state_overrides,
+        block_overrides,
+        pending: block.is_pending(),
+        gas_cap: node.config.gas_cap,
+    };
+    let prepare = Box::pin(async {
+        let ready = call.prepare(&snapshot, at, &node.rules).await?;
+        ready.ok_or_else(not_found)
+    });
+    node.simulate(req, prepare, move |req, call, seat| {
+        call.run(seat, |runner, tx| run(req, runner, tx))
     })
     .await
 }

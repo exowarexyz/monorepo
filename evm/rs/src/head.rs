@@ -36,6 +36,7 @@
 //! ```text
 //! state            changed by                             rule
 //! head             the task, `RpcServer::notify_block`    only while the task runs, never backwards
+//! state at a head  requests at that head                 what the Store returned, until it is full
 //! recent blocks    the same, backfill, and start-up       published blocks only
 //! next to tell     whoever has that block                 under a lock, in order, each block once
 //! ```
@@ -51,6 +52,7 @@ use crate::{
     reader::{ReadError, Reader, Snapshot},
     recent::{Block, Recent},
     schema::{self, Malformed},
+    state::StateMap,
     types::{HeaderRecord, TxLocation},
 };
 use alloy_primitives::B256;
@@ -79,7 +81,7 @@ const FIRST_RETRY: Duration = Duration::from_millis(50);
 const MAX_RETRY: Duration = Duration::from_secs(2);
 
 /// A published block that requests answer at.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Head {
     pub(crate) number: u64,
     pub(crate) hash: B256,
@@ -87,6 +89,8 @@ pub(crate) struct Head {
     pub(crate) sequence: u64,
     /// `None` if the head was looked up for one request, which may not need it.
     pub(crate) header: Option<HeaderRecord>,
+    /// Accounts and slots that requests at this head have read. Empty at first, and gone with it.
+    pub(crate) state: Arc<StateMap>,
 }
 
 #[derive(Debug, Default)]
@@ -360,6 +364,7 @@ pub(crate) fn install(reader: &Reader, feed: &Feed, sequence: u64, loaded: Loade
         hash: header.hash,
         sequence,
         header: Some(header),
+        state: Arc::default(),
     };
     // The first head that is held is not news. Every block after it is.
     let held = memory.hold(head, || feed.start(number.saturating_add(1)));
@@ -465,6 +470,7 @@ impl Follower {
                 hash: schema::decode_hash(hash, "block hash")?,
                 sequence: batch.sequence_number,
                 header: None,
+                state: Arc::default(),
             };
             // A lookup made from now on must not find an older head, and take it for the newest.
             self.reader.advance_min_sequence(head.sequence);
@@ -625,6 +631,7 @@ mod tests {
             hash: B256::with_last_byte(number as u8),
             sequence: number,
             header: None,
+            state: Arc::default(),
         }
     }
 
