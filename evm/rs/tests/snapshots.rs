@@ -36,18 +36,27 @@ type Call = (&'static str, Value);
 /// the built-in method then reads.
 const WRAPPED: Address = Address::repeat_byte(0xaa);
 
-/// Init code that returns `own`, followed by what `contract` returns.
-fn append(own: [B256; 2], contract: Address) -> Bytes {
+/// Init code that returns `words`, what each of `contracts` returns, and the balance of `account`.
+fn create(words: &[B256], contracts: &[Address], account: Address) -> Bytes {
     let mut code = Vec::new();
-    for (at, word) in [(0x00, own[0]), (0x20, own[1])] {
+    let mut size = 0;
+    for word in words {
         code.push(0x7f);
         code.extend(word);
-        code.extend([0x60, at, 0x52]);
+        code.extend([0x60, size, 0x52]);
+        size += 0x20;
     }
-    // Calls the contract, and copies the four words that it returned to the end.
-    code.extend(bytes!("5f5f5f5f73"));
-    code.extend(contract);
-    code.extend(bytes!("5afa503d5f60403e60c05ff3"));
+    // The size so far stays on the stack.
+    code.extend([0x60, size]);
+    for contract in contracts {
+        // Calls it, copies what it returned to the end, and adds its size.
+        code.extend(bytes!("5f5f5f5f73"));
+        code.extend(contract);
+        code.extend(bytes!("5afa503d5f823e3d01"));
+    }
+    code.push(0x73);
+    code.extend(account);
+    code.extend(bytes!("3181526020015ff3"));
     code.into()
 }
 
@@ -73,7 +82,7 @@ fn server_with(
                 let (_, database) = ctx.state_at(BlockId::latest()).await?;
                 let slot = database.storage(CONTRACT_ADDR, U256::ZERO).await?;
                 tx.to = Some(TxKind::Create);
-                tx.input = append([slot.into(), head.hash], RECREATED).into();
+                tx.input = create(&[slot.into(), head.hash], &[RECREATED], BOB).into();
                 Ok(Override::Rewrite((tx, block, state, overrides)))
             },
         )
@@ -111,6 +120,21 @@ fn calls(chain: &Chain) -> Vec<Call> {
     let tracer = json!({"tracer": "callTracer"});
     let read = json!({"to": RECREATED});
     let deleted = json!({"to": DELETED});
+    // Creates a contract whose code is what both contracts return, one after the other, and the balance
+    // of an account. The call runs more than once, for it first misses the contracts and the account,
+    // and then their slots and the hash of the parent block.
+    let both = json!({"data": create(&[], &[DELETED, RECREATED], BOB)});
+    let changed =
+        json!({ RECREATED.to_string(): {"balance": "0x1"}, BOB.to_string(): {"nonce": "0x1"} });
+    // Creates a contract from the hash of block 3 and the balance of an account, in a block whose
+    // number is said to be 16. A call at block 2 gets no hash.
+    let ahead = [
+        &bytes!("6003405f5273")[..],
+        &BOB[..],
+        &bytes!("3160205260405ff3"),
+    ]
+    .concat();
+    let ahead = json!({"data": Bytes::from(ahead)});
     let slots = [1, 2].map(B256::with_last_byte);
     let listed = json!({"to": RECREATED, "accessList": [
         {"address": DELETED, "storageKeys": slots},
@@ -151,6 +175,12 @@ fn calls(chain: &Chain) -> Vec<Call> {
         ),
         ("test_context", json!([])),
         ("eth_call", json!([listed, "latest"])),
+        ("eth_call", json!([both, "latest"])),
+        ("eth_call", json!([both, "latest", changed])),
+        ("eth_call", json!([ahead, "latest", {}, {"number": "0x10"}])),
+        ("eth_estimateGas", json!([both, "latest"])),
+        ("eth_createAccessList", json!([both, "latest"])),
+        ("debug_traceCall", json!([both, "latest", tracer])),
         ("eth_estimateGas", json!([deleted, "latest"])),
         ("eth_createAccessList", json!([deleted, "latest"])),
         ("debug_traceCall", json!([read, "latest", tracer])),

@@ -20,9 +20,10 @@
 //!
 //! ```text
 //! held                          from                     until
-//! 1 the client's call permit    before it reads state    the thread is done with the call
-//! 2 the client's queue place    before the queue         a thread starts the call
-//! 3 a thread                    the queue                the call returns or panics
+//! 1 the client's call permit    before it reads state    it has ended, and no thread runs it
+//! 2 the client's queue place    before the queue         a thread starts the run
+//!   a place in the pool         its first run, with 2    it has ended, and no thread runs it
+//! 3 a thread                    the queue                the run returns or panics
 //! 4 the client's place in line  before it waits for 5    it has 5, or gives up the wait
 //! 5 a CPU slot                  its turn in the line     a Store read has to wait, or the end
 //!   a Store read permit         the read                 the read returns or is dropped
@@ -33,6 +34,14 @@
 //! and there is no circle of waits. Threads never wait for 2, which calls hold that wait for a
 //! thread. Every wait also ends when the request is dropped or its deadline passes. All of these are
 //! guards, so a return, an error, and a panic give them back.
+//!
+//! A pool has one place for each thread and each queue slot. Nobody waits for a place: a simulation
+//! that finds none at its first run is refused as busy. So no more simulations than that have a
+//! thread, are in the queue, or are between two runs, and each run finds a thread or room in the
+//! queue.
+//!
+//! A call that runs again when it has read what it missed starts at 2 each time, with the place it
+//! has. In between it has only 1 and that place, and a Store read permit while it reads.
 //!
 //! The limits on 2 and 4 bound what a client with many calls costs the only call of another. Its
 //! waiting calls take threads, but only its share of the places in the queue and in the line. Slots
@@ -98,7 +107,7 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 /// Why submitting a job to [`SimPool`] was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PoolError {
-    /// All threads and queue slots are occupied.
+    /// Every place is taken. A pool has one for each thread and each queue slot.
     #[error("server busy: too many simulations in flight; retry")]
     Busy,
     /// Pool is shutting down.
@@ -121,7 +130,6 @@ struct Shared {
     state: Mutex<State>,
     work: Condvar,
     max_threads: usize,
-    max_queue: usize,
 }
 
 struct PoolOwner {
@@ -172,6 +180,13 @@ impl Share {
     }
 }
 
+/// A place in a pool. A simulation has one from its first run until it has ended and no thread runs
+/// it any more, also while it has no thread between two runs.
+#[derive(Clone, Debug)]
+pub(crate) struct Place {
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
 /// Bounded thread pool for EVM simulations and block replay tracing.
 ///
 /// Cheap to clone; worker threads shut down only when the last [`SimPool`] handle is dropped.
@@ -179,14 +194,16 @@ impl Share {
 pub struct SimPool {
     owner: Arc<PoolOwner>,
     cpu: Arc<Semaphore>,
+    /// One for each thread and each queue slot.
+    places: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for SimPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SimPool")
             .field("free_cpus", &self.cpu.available_permits())
+            .field("free_places", &self.places.available_permits())
             .field("max_threads", &self.owner.shared.max_threads)
-            .field("max_queue", &self.owner.shared.max_queue)
             .finish()
     }
 }
@@ -195,26 +212,34 @@ impl SimPool {
     /// Creates a pool of at most `threads` threads with `queue` waiting slots.
     ///
     /// At most `cpus` threads use the CPU at once. The others wait for the Store, or for their turn.
+    /// At most `threads + queue` simulations have a thread, are in the queue, or are between two runs.
     pub fn new(cpus: usize, threads: usize, queue: usize) -> Self {
+        let threads = threads.max(1);
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             work: Condvar::new(),
-            max_threads: threads.max(1),
-            max_queue: queue,
+            max_threads: threads,
         });
+        let places = threads.saturating_add(queue).min(Semaphore::MAX_PERMITS);
         Self {
             owner: Arc::new(PoolOwner { shared }),
             cpu: Arc::new(Semaphore::new(cpus.clamp(1, Semaphore::MAX_PERMITS))),
+            places: Arc::new(Semaphore::new(places)),
         }
     }
 
     /// Runs `job` on a thread once it has a CPU slot, within the `share` of a client if there is one.
-    /// Fails at `deadline`, or if all threads and queue slots are occupied.
+    /// Fails at `deadline`, or as busy if the simulation has no place yet and the pool has none left.
+    ///
+    /// A simulation that may run again keeps its place in `kept` between its runs. Its first run puts
+    /// it there. Without `kept`, only the job has the place. A job has it until its thread is done
+    /// with it.
     ///
     /// When it fails or is dropped, the job is taken out of the queue, or cancelled if it runs. What
     /// the job holds is dropped by the time its thread takes another one.
     pub(crate) async fn run<T, E>(
         &self,
+        kept: Option<&mut Option<Place>>,
         share: Option<Share>,
         deadline: Instant,
         job: impl FnOnce(Seat) -> Result<T, E> + Send + 'static,
@@ -226,9 +251,21 @@ impl SimPool {
         let cancel = Cancel::new(deadline);
         let abandoned = cancel.on_drop();
         let run = async {
-            let place = match &share {
+            let of_client = match &share {
                 Some(share) => Arc::clone(&share.queue).acquire_owned().await.ok(),
                 None => None,
+            };
+            // A first run takes its place only now, so that the calls of a client that wait for its
+            // queue place have none.
+            let held = match kept.as_deref() {
+                Some(Some(place)) => place.clone(),
+                _ => {
+                    let place = self.enter().map_err(ExecutionError::from)?;
+                    if let Some(kept) = kept {
+                        *kept = Some(place.clone());
+                    }
+                    place
+                }
             };
             let mut seat = Seat {
                 cpu: Some(CpuSlot {
@@ -240,9 +277,15 @@ impl SimPool {
             };
             let (done, result) = oneshot::channel();
             let job: Job = Box::new(move || {
-                drop(place);
-                if seat.start().is_ok() {
-                    let _ = done.send(job(seat));
+                drop(of_client);
+                let result = {
+                    // Given back before the caller knows that the job has ended, also by a panic. So
+                    // its next simulation finds the place.
+                    let _held = held;
+                    seat.start().is_ok().then(|| job(seat))
+                };
+                if let Some(result) = result {
+                    let _ = done.send(result);
                 }
             });
             // Leaves the queue if this future is dropped.
@@ -262,19 +305,25 @@ impl SimPool {
         }
     }
 
-    /// Submits `job` or fails immediately if all threads and queue slots are occupied.
+    /// Takes a place, or fails if all of them are taken.
+    fn enter(&self) -> Result<Place, PoolError> {
+        let place = Arc::clone(&self.places).try_acquire_owned();
+        // The places are never closed.
+        let place = place.map_err(|_| PoolError::Busy)?;
+        Ok(Place {
+            _permit: Arc::new(place),
+        })
+    }
+
+    /// Submits `job`, which has a place. So it finds a thread, or room in the queue. Fails only if
+    /// the pool is closed, or has no thread and cannot start one.
     fn submit(&self, job: Job) -> Result<Queued, PoolError> {
         let shared = &self.owner.shared;
         let mut state = shared.state.lock();
         if state.closed {
             return Err(PoolError::Closed);
         }
-        let waiting = state.queue.len().saturating_sub(state.idle);
-        let idle_thread = state.idle > state.queue.len();
         let can_spawn = state.threads < shared.max_threads;
-        if !can_spawn && !idle_thread && waiting >= shared.max_queue {
-            return Err(PoolError::Busy);
-        }
         let spawn_thread = can_spawn && state.idle <= state.queue.len();
         if spawn_thread {
             state.threads = state.threads.saturating_add(1);
@@ -568,12 +617,13 @@ mod tests {
         result.unwrap_or_else(|_| panic!("timed out: {what}"));
     }
 
-    /// Whether `pool` has no job, and nobody holds a CPU slot.
-    fn is_idle(pool: &SimPool, cpus: usize) -> bool {
+    /// Whether `pool` has no job, and nobody holds one of its CPU slots or places.
+    fn is_idle(pool: &SimPool, cpus: usize, places: usize) -> bool {
         let state = pool.owner.shared.state.lock();
         state.queue.is_empty()
             && state.idle == state.threads
             && pool.cpu.available_permits() == cpus
+            && pool.places.available_permits() == places
     }
 
     /// Calls that read once, then run until the test lets them end.
@@ -679,7 +729,7 @@ mod tests {
     ) -> JoinHandle<Outcome> {
         let (pool, share) = (pool.clone(), share.cloned());
         let deadline = Instant::now() + within;
-        tokio::spawn(async move { pool.run(share, deadline, job).await })
+        tokio::spawn(async move { pool.run(None, share, deadline, job).await })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -697,7 +747,57 @@ mod tests {
             end.send(()).unwrap();
             call.await.unwrap().unwrap();
         }
-        until("the pool is idle", || is_idle(&pool, 1)).await;
+        until("the pool is idle", || is_idle(&pool, 1, 2)).await;
+    }
+
+    /// A simulation keeps its place while it has no thread between two runs. So others are refused
+    /// as if it had one, and it is not when it runs again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_place_is_kept_between_runs() {
+        let pool = SimPool::new(1, 1, 1);
+        let (calls, end) = Calls::new();
+        let deadline = Instant::now() + MINUTE;
+        let mut place = None;
+        end.send(()).unwrap();
+        let first = pool.run(Some(&mut place), None, deadline, calls.job(false));
+        let first: Outcome = first.await;
+        first.unwrap();
+        assert_eq!(pool.places.available_permits(), 1);
+
+        let second = start(&pool, None, MINUTE, calls.job(false));
+        until("the second simulation runs", || calls.running() == 1).await;
+        let third = start(&pool, None, MINUTE, calls.job(false)).await.unwrap();
+        assert!(matches!(third, Err(ExecutionError::Pool(PoolError::Busy))));
+
+        // The first one waits for the thread again, in the queue.
+        let again = tokio::spawn({
+            let (pool, job) = (pool.clone(), calls.job(false));
+            async move { pool.run(Some(&mut place), None, deadline, job).await }
+        });
+        let queued = || pool.owner.shared.state.lock().queue.len() == 1;
+        until("the first simulation is queued", queued).await;
+        assert_eq!(pool.places.available_permits(), 0);
+        for call in [second, again] {
+            end.send(()).unwrap();
+            call.await.unwrap().unwrap();
+        }
+        until("the pool is idle", || is_idle(&pool, 1, 2)).await;
+    }
+
+    /// A simulation that runs once has its place only as long as a thread or the queue has its job,
+    /// whenever its caller asks for the result.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_single_run_leaves_no_place_with_its_caller() {
+        let pool = SimPool::new(1, 1, 0);
+        let (calls, end) = Calls::new();
+        let deadline = Instant::now() + MINUTE;
+        let mut run = Box::pin(pool.run(None, None, deadline, calls.job(false)));
+        assert!(futures::poll!(&mut run).is_pending());
+        until("the simulation runs", || calls.running() == 1).await;
+        end.send(()).unwrap();
+        until("the pool is idle", || is_idle(&pool, 1, 1)).await;
+        let outcome: Outcome = run.await;
+        outcome.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -738,7 +838,7 @@ mod tests {
             call.await.unwrap().unwrap();
         }
         assert_eq!(calls.most.load(Ordering::SeqCst), 2);
-        until("the pool is idle", || is_idle(&pool, 2)).await;
+        until("the pool is idle", || is_idle(&pool, 2, CALLS)).await;
     }
 
     /// The reads that memory answers do not cost a call its turn.
@@ -792,7 +892,7 @@ mod tests {
             let reading = start(&pool, None, within, calls.job(true));
             until("a call reads", || calls.waiting() == 1).await;
             stop(reading).await;
-            until("the pool is idle", || is_idle(&pool, 1)).await;
+            until("the pool is idle", || is_idle(&pool, 1, 3)).await;
             assert_eq!(calls.reads.available_permits(), READS);
 
             // For the first slot, for one after a read, and in the queue.
@@ -820,7 +920,7 @@ mod tests {
             assert_eq!((calls.running(), pool.cpu.available_permits()), (1, 0));
             end.send(()).unwrap();
             busy.await.unwrap().unwrap();
-            until("the pool is idle", || is_idle(&pool, 1)).await;
+            until("the pool is idle", || is_idle(&pool, 1, 3)).await;
             assert_eq!(calls.most.load(Ordering::SeqCst), 1);
         }
     }
@@ -842,7 +942,7 @@ mod tests {
             });
             let result = call.await.unwrap();
             assert!(matches!(result, Err(ExecutionError::Internal(_))));
-            until("the pool is idle", || is_idle(&pool, 1)).await;
+            until("the pool is idle", || is_idle(&pool, 1, 1)).await;
             let free = (
                 share.queue.available_permits(),
                 share.line.available_permits(),
@@ -888,7 +988,7 @@ mod tests {
             call.await.unwrap().unwrap();
         }
         assert_eq!(many.most.load(Ordering::SeqCst), 2);
-        until("the pool is idle", || is_idle(&pool, 2)).await;
+        until("the pool is idle", || is_idle(&pool, 2, 5)).await;
     }
 
     /// Slots go to the line in order, and a client has no more calls in it than it has places. So

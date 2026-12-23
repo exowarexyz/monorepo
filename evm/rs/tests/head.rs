@@ -208,7 +208,7 @@ async fn requests_with_a_held_head() {
         (
             "eth_call",
             json!([read, "latest"]),
-            vec!["ACCOUNT", "CODE", slot, slot],
+            vec!["ACCOUNT", "CODE", slot],
         ),
         (
             "eth_estimateGas",

@@ -21,7 +21,7 @@ use crate::{
         error::{RpcError, RpcResult, LIMIT_EXCEEDED, METHOD_NOT_FOUND, SYNC_TIMEOUT},
         filters::{Kind, Poll},
         height,
-        limits::Exhausted,
+        limits::{ClientPermit, Exhausted},
         params::{none, one, parse},
         unknown_block, ExtensionError, Inner, Payload, Request, RpcExtensions,
     },
@@ -1018,7 +1018,7 @@ pub(crate) async fn simulate_call<R: ExecutionRules, X: RpcExtensions, T: Send +
     block: BlockId,
     state_overrides: Option<StateOverride>,
     block_overrides: Option<Box<BlockOverrides>>,
-    run: impl FnOnce(&Request, &mut Runner<R>, CallTx) -> RpcResult<T> + Send + 'static,
+    run: impl Fn(&Request, &mut Runner<R>, CallTx) -> RpcResult<T> + Send + Sync + 'static,
 ) -> RpcResult<T> {
     let not_found = || unknown_block(block);
     let snapshot = node.snapshot(req).await?.ok_or_else(not_found)?;
@@ -1034,10 +1034,15 @@ pub(crate) async fn simulate_call<R: ExecutionRules, X: RpcExtensions, T: Send +
         let ready = call.prepare(&snapshot, at, &node.rules).await?;
         ready.ok_or_else(not_found)
     });
-    node.simulate(req, prepare, move |req, call, seat| {
-        call.run(seat, |runner, tx| run(req, runner, tx))
-    })
-    .await
+    let (permit, call) = node.admit(req, prepare).await?;
+    let share = permit.as_ref().map(ClientPermit::share);
+    let request = req.clone();
+    let run = move |runner: &mut Runner<R>, tx: CallTx| {
+        // Held as long as anyone has this closure: the call, and a thread that still runs it.
+        let _permit = &permit;
+        run(&request, runner, tx)
+    };
+    call.run(&node.simulations, share, req.deadline, run).await
 }
 
 async fn create_access_list<R: ExecutionRules, X: RpcExtensions>(

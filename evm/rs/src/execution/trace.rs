@@ -154,7 +154,7 @@ impl<R: ExecutionRules> Executor<R> {
         block: u64,
         state_overrides: Option<StateOverride>,
         block_overrides: Option<BlockOverrides>,
-        run: impl FnOnce(&mut Runner<R>, CallTx) -> Result<T, ExecutionError> + Send + 'static,
+        run: impl Fn(&mut Runner<R>, CallTx) -> Result<T, ExecutionError> + Send + Sync + 'static,
     ) -> Result<T, ExecutionError> {
         let snapshot = self.reader.snapshot_with(block).await?;
         let call = Call {
@@ -171,8 +171,7 @@ impl<R: ExecutionRules> Executor<R> {
             block,
             published: Some(snapshot.head().number),
         })?;
-        let job = move |seat| ready.run(seat, run);
-        self.pool.run(None, deadline, job).await
+        ready.run(&self.pool, None, deadline, run).await
     }
 
     /// Runs `job` on the state before `block`. It may replay the first `txs` transactions.
@@ -186,7 +185,7 @@ impl<R: ExecutionRules> Executor<R> {
         let context = Box::pin(call::replay(snapshot, &self.rules, &block, txs));
         let context = Self::first(deadline, context).await?;
         let job = move |seat| job(block, Runner::new(context, seat));
-        self.pool.run(None, deadline, job).await
+        self.pool.run(None, None, deadline, job).await
     }
 
     /// Simulates `request` at published `block_number` (`eth_call`).
@@ -274,7 +273,7 @@ impl<R: ExecutionRules> Executor<R> {
         let max_trace_bytes = self.max_trace_bytes;
         let run = move |runner: &mut Runner<R>, call: CallTx| {
             let tx = call.build(call.gas())?;
-            let mut inspector = bounded_geth_inspector(tracing, max_trace_bytes)?;
+            let mut inspector = bounded_geth_inspector(tracing.clone(), max_trace_bytes)?;
             let result = runner.run(&tx, Some(&mut inspector))?;
             let env = runner.env;
             inspector

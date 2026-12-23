@@ -28,7 +28,7 @@
 //!
 //! The next head starts with an empty map, so no value outlives the block it was read at. Only what
 //! the Store returned goes in. The overrides and writes of a call stay in the overlay of its EVM,
-//! which is above this database.
+//! which is above this database, and so do the placeholders that a call may run with.
 
 use crate::{
     blocks::Rows,
@@ -50,7 +50,7 @@ use std::sync::Arc;
 const MAX_MAP_VALUES: usize = 100_000;
 
 /// An account, or one slot of a contract. Accounts come first in order, then slots by contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum StateKey {
     Account(Address),
     Slot(Address, U256),
@@ -76,6 +76,11 @@ impl Values {
 
     fn len(&self) -> usize {
         self.accounts.len() + self.slots.len()
+    }
+
+    pub(crate) fn extend(&mut self, more: Self) {
+        self.accounts.extend(more.accounts);
+        self.slots.extend(more.slots);
     }
 }
 
@@ -215,6 +220,14 @@ impl HistoricalDatabase {
     /// A slot from memory, or `None` if it has to be read.
     pub(crate) fn held_slot(&self, address: Address, slot: U256) -> Option<U256> {
         self.map.slot(address, slot)
+    }
+
+    /// A block hash that needs no request, or `None` if it has to be read.
+    pub(crate) fn held_block_hash(&self, number: u64) -> Option<B256> {
+        if number > self.block {
+            return Some(B256::ZERO);
+        }
+        self.snapshot.held_hash(number)
     }
 
     /// The ranges to read for `keys`, for [`Self::keep`].
@@ -398,8 +411,8 @@ impl HistoricalDatabase {
 
     /// Block hash of `number`, or `B256::ZERO` for heights above `self.block` or missing.
     pub async fn block_hash(&self, number: u64) -> Result<B256, ReadError> {
-        if number > self.block {
-            return Ok(B256::ZERO);
+        if let Some(held) = self.held_block_hash(number) {
+            return Ok(held);
         }
         let hash = self.snapshot.block_hash(number).await?;
         Ok(hash.unwrap_or(B256::ZERO))
