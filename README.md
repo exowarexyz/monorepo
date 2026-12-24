@@ -14,6 +14,7 @@ _Primitives are designed for production use. If you find an exploit, please refe
 * [qmdb](./qmdb/README.md): Authenticated Commonware QMDB uploads and proof queries through Exoware.
 * [simplex](./simplex/README.md): Commonware Simplex artifact upload helpers backed by the Exoware API.
 * [sql](./sql/README.md): SQL engine backed by the Exoware API.
+* [evm](./evm/README.md): EVM history writer, reader, execution engine, and Ethereum JSON-RPC server backed by the Exoware Store.
 
 ## Components
 
