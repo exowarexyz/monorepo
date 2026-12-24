@@ -36,7 +36,8 @@ pub use logs::{
 };
 pub use reader::{ChainMatch, ReadError, Reader};
 pub use rpc::{
-    ExtensionError, PoolContent, ReadOnlyExtensions, RpcConfig, RpcError, RpcExtensions, RpcResult,
+    Builtin, ExtensionError, MethodContext, MethodSpec, Override, PoolContent, ReadOnlyExtensions,
+    RpcBuilder, RpcConfig, RpcError, RpcExtensions, RpcMethod, RpcModule, RpcParams, RpcResult,
     RpcServer, NAMESPACES, PUBLIC_NAMESPACES,
 };
 pub use schema::Malformed;

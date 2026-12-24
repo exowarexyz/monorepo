@@ -535,7 +535,7 @@ async fn code_at<R: ExecutionRules, X: RpcExtensions>(
         .original_bytes())
 }
 
-async fn head_block<R: ExecutionRules, X: RpcExtensions>(
+pub(crate) async fn head_block<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
 ) -> RpcResult<Arc<BlockRecord>> {
     let Some(head) = node.published_head().await? else {
@@ -1144,7 +1144,7 @@ async fn new_logs<R: ExecutionRules, X: RpcExtensions>(
     }
 }
 
-async fn call_context<R: ExecutionRules, X: RpcExtensions>(
+pub(crate) async fn call_context<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     block_id: BlockId,
     overrides: Option<&BlockOverrides>,

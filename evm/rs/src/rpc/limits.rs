@@ -45,36 +45,10 @@ impl std::fmt::Display for ClientKey {
 
 /// Rate-limit cost weight for one JSON-RPC method call.
 pub(crate) fn weight(method: &str) -> u32 {
-    match method {
-        "eth_call" => 5,
-        "eth_estimateGas"
-        | "eth_createAccessList"
-        | "eth_getLogs"
-        | "eth_getFilterLogs"
-        | "eth_feeHistory"
-        | "eth_getProof"
-        | "txpool_contentFrom" => 10,
-        "eth_getBlockByNumber"
-        | "eth_getBlockByHash"
-        | "eth_sendRawTransaction"
-        | "eth_sendRawTransactionSync"
-        | "eth_getFilterChanges"
-        | "eth_newFilter"
-        | "eth_newBlockFilter"
-        | "eth_newPendingTransactionFilter"
-        | "eth_subscribe"
-        | "debug_getRawBlock"
-        | "debug_getRawReceipts" => 2,
-        "eth_getBlockReceipts" => 3,
-        "debug_traceTransaction" | "debug_traceCall" | "trace_transaction" => 20,
-        "debug_traceBlockByNumber"
-        | "debug_traceBlockByHash"
-        | "trace_block"
-        | "txpool_content"
-        | "txpool_inspect" => 50,
-        "trace_filter" => 100,
-        _ => 1,
+    if method == "eth_subscribe" {
+        return 2;
     }
+    crate::rpc::methods::builtin_weight(method).unwrap_or(1)
 }
 
 const BODY_BYTES_PER_UNIT: usize = 32 * 1024;

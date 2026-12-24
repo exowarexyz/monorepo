@@ -5,7 +5,7 @@ use crate::{
     rpc::{
         error::{RpcError, RpcResult, INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR},
         error_response, eth,
-        limits::{body_cost, weight, Budget, ClientKey, Exhausted, PerClient},
+        limits::{body_cost, Budget, ClientKey, Exhausted, PerClient},
         listener::{Guarded, Peer, WRITE_STALL},
         subscriptions::{self, BytesGuard, Out, Outbox, ReplyGuard, Subscriptions},
         Payload, Request, RpcExtensions, RpcServer, Slot,
@@ -23,6 +23,7 @@ use axum::{
     Router,
 };
 use futures::{
+    future::BoxFuture,
     stream::{SplitSink, SplitStream},
     SinkExt as _, Stream, StreamExt as _,
 };
@@ -573,7 +574,7 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
             return Some(request.error(&error));
         };
         let cost = if self.inner.serves(&method) {
-            weight(&method)
+            self.inner.method_cost(&method)
         } else {
             1
         };
@@ -623,12 +624,16 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
                     .and_then(|removed| request.result(&removed))
             }
             _ => {
-                match tokio::time::timeout_at(
-                    request.deadline.into(),
-                    Box::pin(eth::call(&self.inner, request, method, params)),
-                )
-                .await
+                let fut: BoxFuture<'_, RpcResult<Payload>> = if let Some(entry) =
+                    self.inner.custom_methods.get(method)
                 {
+                    let ctx =
+                        crate::rpc::MethodContext::new(Arc::clone(&self.inner), request.clone());
+                    (entry.handler)(ctx, params)
+                } else {
+                    Box::pin(eth::call(&self.inner, request, method, params))
+                };
+                match tokio::time::timeout_at(request.deadline.into(), fut).await {
                     Ok(res) => res,
                     Err(_) => Err(RpcError::timed_out()),
                 }

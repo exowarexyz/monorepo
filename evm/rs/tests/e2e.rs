@@ -3200,3 +3200,260 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
     // Reported RPC block size matches the exact RLP byte length of the consensus block.
     assert_eq!(blk["result"]["size"], format!("{:#x}", raw_bytes.len()));
 }
+
+/// 13. Optional typed JSON-RPC overrides (`.method` / `.wrap`), custom typed & one-liner methods,
+///     `RpcModule` composition, `MethodContext` simulation/state helpers, batch + WS dispatch,
+///     namespace gating, and startup panic guards.
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
+    use exoware_evm::{
+        rpc::methods, MethodContext, Override, ReadOnlyExtensions, RpcBuilder, RpcMethod,
+        RpcModule, PUBLIC_NAMESPACES,
+    };
+
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let client = StoreClient::new(&url);
+    let space = client.prefixed(StoreKeyPrefix::identity());
+
+    let contract = CONTRACT_ADDR;
+    let oracle = Address::repeat_byte(0x99);
+    let mut alloc = BTreeMap::new();
+    alloc.insert(
+        contract,
+        GenesisAccount {
+            nonce: 1,
+            balance: U256::from(10u64),
+            code: counter_runtime_bytecode(),
+            storage: BTreeMap::from([(U256::ZERO, U256::from(42u64))]),
+        },
+    );
+    let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
+    let writer = Writer::new(space.clone(), chain);
+    let reader = Reader::from_store(space, chain);
+
+    let b0 = BlockRecord::new(
+        Header {
+            number: 0,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            ..Header::default()
+        },
+        vec![],
+        vec![],
+        vec![],
+        StateDiff::default(),
+    );
+    let mut batch = StoreWriteBatch::new();
+    writer.stage_genesis(&alloc, &mut batch).unwrap();
+    writer.stage_block_atomic(&b0, &mut batch).unwrap();
+    reader.advance_min_sequence(batch.commit(&client).await.unwrap());
+
+    // 1. Custom typed RpcMethod descriptor with trailing Option<BlockId>.
+    struct MyGetSlot;
+    impl RpcMethod for MyGetSlot {
+        const NAME: &'static str = "mychain_getSlot";
+        const COST: u32 = 2;
+        type Params = (Address, U256, Option<alloy_eips::BlockId>);
+        type Output = U256;
+    }
+
+    // 2. Reusable struct RpcModule.
+    struct FlatTipModule {
+        tip: u64,
+    }
+    impl<R: ExecutionRules, X: RpcExtensions> RpcModule<R, X> for FlatTipModule {
+        fn register(self, b: RpcBuilder<R, X>) -> RpcBuilder<R, X> {
+            b.method(methods::EthGasPrice, move |ctx, ()| async move {
+                let head = ctx.head().await?;
+                Ok(U256::from(ctx.rules().next_base_fee(&head.header)) + U256::from(self.tip))
+            })
+        }
+    }
+
+    // 3. Reusable function RpcModule with conditional `.wrap(methods::EthCall, ...)`.
+    fn oracle_wrap<R: ExecutionRules, X: RpcExtensions>(b: RpcBuilder<R, X>) -> RpcBuilder<R, X> {
+        let oracle_addr = Address::repeat_byte(0x99);
+        let rewrite_trigger = Address::repeat_byte(0x9a);
+        b.wrap(
+            methods::EthCall,
+            move |_ctx, (mut tx, block, state, overrides)| async move {
+                if tx.to == Some(TxKind::Call(oracle_addr)) {
+                    return Ok(Override::Respond(bytes!("deadbeef")));
+                }
+                if tx.to == Some(TxKind::Call(rewrite_trigger)) {
+                    tx.to = Some(TxKind::Call(CONTRACT_ADDR));
+                    tx.input = alloy_rpc_types_eth::TransactionInput::new(bytes!("02"));
+                    return Ok(Override::Rewrite((tx, block, state, overrides)));
+                }
+                Ok(Override::Continue)
+            },
+        )
+    }
+
+    // Startup safety guards: string shadowing a built-in, WS lifecycle, and duplicates panic.
+    let shadow_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = RpcServer::builder(
+            reader.clone(),
+            StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka()),
+            ReadOnlyExtensions,
+            RpcConfig::default(),
+        )
+        .method("eth_gasprice", |_ctx, ()| async move { Ok(U256::ZERO) });
+    }));
+    assert!(shadow_err.is_err(), "string must not shadow built-in");
+
+    let ws_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = RpcServer::builder(
+            reader.clone(),
+            StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka()),
+            ReadOnlyExtensions,
+            RpcConfig::default(),
+        )
+        .method("eth_subscribe", |_ctx, ()| async move { Ok(U256::ZERO) });
+    }));
+    assert!(ws_err.is_err(), "eth_subscribe must be rejected");
+
+    let dup_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = RpcServer::builder(
+            reader.clone(),
+            StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka()),
+            ReadOnlyExtensions,
+            RpcConfig::default(),
+        )
+        .method(
+            methods::EthGasPrice,
+            |_ctx, ()| async move { Ok(U256::ZERO) },
+        )
+        .method(
+            methods::EthGasPrice,
+            |_ctx, ()| async move { Ok(U256::ONE) },
+        );
+    }));
+    assert!(dup_err.is_err(), "duplicate registration must panic");
+
+    // Build server with PUBLIC_NAMESPACES only (debug disabled) + overrides + custom methods.
+    let cfg = RpcConfig {
+        namespaces: PUBLIC_NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
+        ..RpcConfig::default()
+    };
+    let server = RpcServer::builder(
+        reader,
+        StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka()),
+        ReadOnlyExtensions,
+        cfg,
+    )
+    .with(FlatTipModule { tip: 77 })
+    .with(oracle_wrap)
+    .method(
+        MyGetSlot,
+        |ctx: MethodContext<_, _>, (addr, slot, block)| async move {
+            let (_, state) = ctx.state_at(block.unwrap_or_default()).await?;
+            Ok(state.storage(addr, slot).await?)
+        },
+    )
+    .method("mychain_ping", |ctx, ()| async move {
+        let head = ctx.head().await?;
+        Ok(head.number())
+    })
+    .method_cost("mychain_ping", 2)
+    .method("mychain_echo", |_ctx, raw: Value| async move { Ok(raw) })
+    .method("mychain_readCounter", |ctx, ()| async move {
+        let out = ctx
+            .call(
+                alloy_rpc_types_eth::TransactionRequest {
+                    to: Some(TxKind::Call(CONTRACT_ADDR)),
+                    input: alloy_rpc_types_eth::TransactionInput::new(bytes!("02")),
+                    ..Default::default()
+                },
+                alloy_eips::BlockId::latest(),
+                None,
+                None,
+            )
+            .await?;
+        match out {
+            exoware_evm::Outcome::Success { output, .. } => Ok(output),
+            other => Err(exoware_evm::RpcError::server(format!(
+                "unexpected: {other:?}"
+            ))),
+        }
+    })
+    .method(methods::DebugGetRawHeader, |_ctx, (_id,)| async move {
+        Ok(Some(bytes!("aa")))
+    })
+    .build();
+
+    // 1. Overridden eth_gasPrice uses FlatTipModule (empty block 0 decreases base_fee by 12.5% -> 875_000_000 + tip 77).
+    let gp: Value = serde_json::from_str(
+        &server
+            .handle(br#"{"jsonrpc":"2.0","id":1,"method":"eth_gasPrice","params":[]}"#)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gp["result"], format!("{:#x}", 875_000_000u64 + 77));
+
+    // 2. Wrapped eth_call: Respond, Rewrite, and Continue all work in one batch!
+    let batch_req = json!([
+        {"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to": format!("{oracle:#x}")}]},
+        {"jsonrpc":"2.0","id":2,"method":"eth_call","params":[{"to": format!("{:#x}", Address::repeat_byte(0x9a))}]},
+        {"jsonrpc":"2.0","id":3,"method":"eth_call","params":[{"to": format!("{contract:#x}"), "data": "0x02"}, "latest"]},
+        {"jsonrpc":"2.0","id":4,"method":"mychain_getSlot","params":[format!("{contract:#x}"), "0x0"]},
+        {"jsonrpc":"2.0","id":5,"method":"mychain_ping","params":[]},
+        {"jsonrpc":"2.0","id":6,"method":"mychain_echo","params":{"hello": "world"}},
+        {"jsonrpc":"2.0","id":7,"method":"mychain_readCounter","params":[]},
+        {"jsonrpc":"2.0","id":8,"method":"debug_getRawHeader","params":["latest"]}
+    ]);
+    let batch_res: Vec<Value> = serde_json::from_str(
+        &server
+            .handle(&serde_json::to_vec(&batch_req).unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let expected_42 = format!("{:#x}", B256::from(U256::from(42u64)));
+    assert_eq!(batch_res[0]["result"], "0xdeadbeef", "Override::Respond");
+    assert_eq!(batch_res[1]["result"], expected_42, "Override::Rewrite");
+    assert_eq!(batch_res[2]["result"], expected_42, "Override::Continue");
+    assert_eq!(batch_res[3]["result"], "0x2a", "typed custom RpcMethod");
+    assert_eq!(batch_res[4]["result"], 0, "quick custom string method");
+    assert_eq!(batch_res[5]["result"]["hello"], "world", "raw Value params");
+    assert_eq!(
+        batch_res[6]["result"], expected_42,
+        "MethodContext::call on SimPool"
+    );
+    assert_eq!(
+        batch_res[7]["error"]["code"], -32601,
+        "namespace gate still blocks debug_* override when debug namespace is disabled"
+    );
+
+    // Bad params on custom typed method return -32602 automatically.
+    let bad_params: Value = serde_json::from_str(
+        &server
+            .handle(
+                br#"{"jsonrpc":"2.0","id":9,"method":"mychain_getSlot","params":["not-an-addr"]}"#,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bad_params["error"]["code"], -32602);
+
+    // Custom method also works over live WebSocket.
+    let (addr, serve_fut) = server
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let _srv = tokio::spawn(serve_fut);
+    let (mut ws, _) = connect_async(format!("ws://{addr}/")).await.unwrap();
+    ws.send(WsMessage::Text(
+        json!({"jsonrpc":"2.0","id":10,"method":"mychain_getSlot","params":[format!("{contract:#x}"), "0x0"]})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_reply: Value =
+        serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(ws_reply["id"], 10);
+    assert_eq!(ws_reply["result"], "0x2a");
+}

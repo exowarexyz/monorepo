@@ -221,6 +221,76 @@ implement `RpcExtensions` and pass it to `RpcServer::with_extensions(...)`:
 - `supports_proof` / `get_proof` (`eth_getProof` — advertised only when implemented; returns `-32601` by default)
 - `sync_status`, `peer_count`, `coinbase`
 
+### Overriding built-in methods and adding custom methods (optional)
+
+`RpcServer::new` and `RpcServer::with_extensions` work out of the box with zero
+extra wiring. When a chain also wants to **override a built-in Ethereum method**
+or **add its own custom JSON-RPC methods**, use `RpcServer::builder(...)`:
+
+- **Built-in overrides** use zero-sized typed descriptors from
+  `exoware_evm::rpc::methods::*` (`EthGasPrice`, `EthCall`, `EthGetBalance`,
+  `EthGetLogs`, `EthSimulateV1`, …). The compiler enforces the exact wire name,
+  parameter tuple, and return type.
+- **Conditional wrappers** (`.wrap(methods::EthCall, ...)`) return
+  `Override::Respond(value)`, `Override::Continue` (zero re-serialization), or
+  `Override::Rewrite(params)` — with zero `serde_json::Value` boilerplate.
+- **Custom methods** can be added either inline with a `&'static str` name
+  (`.method("mychain_ping", ...)`) or via a reusable typed `impl RpcMethod`.
+- **Reusable bundles** implement `RpcModule<R, X>` (or any closure
+  `FnOnce(RpcBuilder<R, X>) -> RpcBuilder<R, X>`) and compose with `.with(...)`.
+
+```rust,no_run
+use alloy_eips::BlockId;
+use alloy_primitives::{Address, Bytes, TxKind, U256};
+use exoware_evm::{
+    rpc::methods, ExecutionRules, Override, ReadOnlyExtensions, Reader, RpcConfig, RpcMethod,
+    RpcServer, StandardEvmRules,
+};
+
+pub struct MyGetSlot;
+impl RpcMethod for MyGetSlot {
+    const NAME: &'static str = "mychain_getSlot";
+    const COST: u32 = 2;
+    type Params = (Address, U256, Option<BlockId>);
+    type Output = U256;
+}
+
+fn build_custom_rpc(
+    reader: Reader,
+    rules: StandardEvmRules,
+    config: RpcConfig,
+    oracle: Address,
+) -> RpcServer<StandardEvmRules, ReadOnlyExtensions> {
+    RpcServer::builder(reader, rules, ReadOnlyExtensions, config)
+        // 1. Full compile-time typed override of a built-in method:
+        .method(methods::EthGasPrice, |ctx, ()| async move {
+            let head = ctx.head().await?;
+            Ok(U256::from(ctx.rules().next_base_fee(&head.header)) + U256::from(1_000_000_000u64))
+        })
+        // 2. Conditional typed wrapper (zero serde_json::Value):
+        .wrap(methods::EthCall, move |_ctx, (tx, _block, _state, _overrides)| async move {
+            if tx.to == Some(TxKind::Call(oracle)) {
+                return Ok(Override::Respond(Bytes::from_static(b"custom-quote")));
+            }
+            Ok(Override::Continue)
+        })
+        // 3. Custom typed method (trailing Option<BlockId> padded automatically):
+        .method(MyGetSlot, |ctx, (addr, slot, block)| async move {
+            let (_, state) = ctx.state_at(block.unwrap_or_default()).await?;
+            Ok(state.storage(addr, slot).await?)
+        })
+        // 4. Quick custom one-liner:
+        .method("mychain_ping", |ctx, ()| async move {
+            Ok(ctx.head().await?.number())
+        })
+        .build()
+}
+```
+
+All overridden and custom methods automatically run across HTTP single calls,
+HTTP batches, and WebSockets under the same namespace gate (`RpcConfig::namespaces`),
+rate limiter, request timeout, and response byte budget.
+
 ### Integrating with a Commonware node
 
 Because `Writer` never commits on its own and every subsystem uses a disjoint

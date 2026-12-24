@@ -5,6 +5,7 @@
 //! Ethereum-compatible state proofs (`eth_getProof`) via [`RpcExtensions`]. Unsupported methods
 //! return JSON-RPC `-32601`.
 
+mod builder;
 mod convert;
 mod debug;
 pub mod error;
@@ -12,6 +13,7 @@ mod eth;
 mod filters;
 mod limits;
 mod listener;
+pub mod methods;
 mod params;
 mod server;
 mod subscriptions;
@@ -24,12 +26,14 @@ use crate::{
     },
     reader::Reader,
     rpc::{
+        builder::RegisteredMethod,
         error::{
             revert_message, revert_reason_min_bytes, EXECUTION_REVERTED, REVERT_RESPONSE_OVERHEAD,
         },
         filters::Filters,
         limits::{
-            Budget, ClientKey, ClientSemaphores, Exhausted, LogBudget, PerClient, RateLimiter,
+            weight, Budget, ClientKey, ClientSemaphores, Exhausted, LogBudget, PerClient,
+            RateLimiter,
         },
         subscriptions::Notifications,
     },
@@ -41,12 +45,15 @@ use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{Address, Bytes, B256};
 use alloy_rpc_types_eth::{EIP1186AccountProofResponse, Filter, SyncStatus};
 use alloy_serde::JsonStorageKey;
+pub use builder::{MethodContext, MethodSpec, Override, RpcBuilder, RpcModule};
 pub use error::{RpcError, RpcResult};
 use futures::future::BoxFuture;
+pub use methods::{Builtin, RpcMethod};
+pub use params::RpcParams;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -331,24 +338,27 @@ impl<R: ExecutionRules> RpcServer<R, ReadOnlyExtensions> {
 }
 
 impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
+    /// Starts an [`RpcBuilder`] to optionally override built-in JSON-RPC methods or register
+    /// custom methods before building the server.
+    ///
+    /// Use [`Self::new`] or [`Self::with_extensions`] directly if no method overrides or custom
+    /// methods are needed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reader.chain().chain_id != rules.chain_id()`.
+    #[track_caller]
+    pub fn builder(reader: Reader, rules: R, extensions: X, config: RpcConfig) -> RpcBuilder<R, X> {
+        RpcBuilder::new(reader, rules, extensions, config)
+    }
+
     /// Creates a JSON-RPC server with custom [`RpcExtensions`].
     ///
     /// # Panics
     ///
     /// Panics if `reader.chain().chain_id != rules.chain_id()`.
     pub fn with_extensions(reader: Reader, rules: R, extensions: X, config: RpcConfig) -> Self {
-        assert_eq!(
-            reader.chain().chain_id,
-            rules.chain_id(),
-            "Reader chain_id ({}) does not match ExecutionRules chain_id ({})",
-            reader.chain().chain_id,
-            rules.chain_id()
-        );
-        let reader = reader.with_log_limits(config.max_log_results, config.max_response_bytes);
-        let inner = Inner::new(reader, rules, extensions, config);
-        Self {
-            inner: Arc::new(inner),
-        }
+        Self::builder(reader, rules, extensions, config).build()
     }
 
     /// Underlying [`Reader`].
@@ -437,6 +447,7 @@ pub(crate) struct Inner<R: ExecutionRules, X: RpcExtensions> {
     pub(crate) notifications: Notifications,
     pub(crate) tip: Mutex<Option<(u64, u128)>>,
     pub(crate) health_cache: Mutex<Option<(Instant, Option<u64>)>>,
+    pub(crate) custom_methods: HashMap<&'static str, RegisteredMethod<R, X>>,
     simulations: SimPool,
     simulating: Arc<ClientSemaphores>,
     block_feed: broadcast::Sender<Arc<BlockRecord>>,
@@ -808,7 +819,13 @@ impl Drop for Elements {
 }
 
 impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
-    fn new(reader: Reader, rules: R, extensions: X, mut config: RpcConfig) -> Self {
+    pub(crate) fn with_methods(
+        reader: Reader,
+        rules: R,
+        extensions: X,
+        mut config: RpcConfig,
+        custom_methods: HashMap<&'static str, RegisteredMethod<R, X>>,
+    ) -> Self {
         config.max_request_bytes = config.max_request_bytes.max(1024);
         config.max_response_bytes = config.max_response_bytes.max(1024);
         let min_per_client_inflight = config
@@ -863,6 +880,7 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
             notifications: Notifications::default(),
             tip: Mutex::new(None),
             health_cache: Mutex::new(None),
+            custom_methods,
             simulations: SimPool::new(config.max_simulations, config.max_simulation_queue),
             simulating: ClientSemaphores::new(config.max_simulations_per_client),
             block_feed,
@@ -891,6 +909,12 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
                 let _ = self.block_feed.send(block);
             }
         }
+    }
+
+    pub(crate) fn method_cost(&self, method: &str) -> u32 {
+        self.custom_methods
+            .get(method)
+            .map_or_else(|| weight(method), |entry| entry.cost)
     }
 
     pub(crate) fn serves(&self, method: &str) -> bool {
