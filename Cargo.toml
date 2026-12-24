@@ -8,6 +8,7 @@ members = [
     "simplex/rs",
     "simplex/rs/wasm",
     "sql/rs",
+    "evm/rs",
     "integration",
     "validation",
 ]

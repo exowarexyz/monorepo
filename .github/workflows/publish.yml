@@ -64,6 +64,11 @@ jobs:
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    - name: Publish exoware-evm
+      run: cargo publish --manifest-path evm/rs/Cargo.toml
+      continue-on-error: true
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     - name: Install wasm32 target
       run: rustup target add wasm32-unknown-unknown
     - name: Install wasm-pack + wasm-bindgen-cli
