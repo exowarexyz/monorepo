@@ -2620,9 +2620,11 @@ mod tests {
                                     if pass == 0 { maximum256 } else { one256 }.to_vec(),
                                 )
                             }),
-                            (group != 0).then(|| {
-                                StoredValue::Float64(if pass == 0 { -100.0 } else { 100.0 })
-                            }),
+                            (group != 0).then_some(StoredValue::Float64(if pass == 0 {
+                                -100.0
+                            } else {
+                                100.0
+                            })),
                         ],
                     )
                 })

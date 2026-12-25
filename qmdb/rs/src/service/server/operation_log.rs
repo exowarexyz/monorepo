@@ -129,6 +129,8 @@ impl<F: Family> PendingBatches<F> {
         }
     }
 
+    // `VecDeque::len` is const only since Rust 1.101.
+    #[allow(clippy::missing_const_for_fn)]
     fn len(&self) -> usize {
         self.batches.len()
     }
