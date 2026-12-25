@@ -678,9 +678,9 @@ pub(crate) fn decode_base_row(
                 CellValue::Decimal256(i256::from_le_bytes(arr))
             }
             (ColumnKind::Utf8, StoredValue::Utf8(v)) => CellValue::Utf8(v.as_str().to_string()),
-            (ColumnKind::Binary, StoredValue::Bytes(v)) => CellValue::Binary(v.as_slice().to_vec()),
+            (ColumnKind::Binary, StoredValue::Bytes(v)) => CellValue::Binary(v.to_vec()),
             (ColumnKind::FixedSizeBinary(_), StoredValue::Bytes(v)) => {
-                CellValue::FixedSizeBinary(v.as_slice().to_vec())
+                CellValue::FixedSizeBinary(v.to_vec())
             }
             (ColumnKind::List(elem), StoredValue::List(items)) => {
                 let mut cells = Vec::with_capacity(items.len());
