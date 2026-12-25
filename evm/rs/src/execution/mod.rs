@@ -11,7 +11,9 @@ pub mod trace;
 
 use crate::{reader::ReadError, types::BlockRecord};
 use alloy_consensus::{Header, Transaction as _, TxEnvelope as ConsensusTxEnvelope};
-use alloy_eips::{eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS};
+use alloy_eips::{
+    eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS, eip7840::BlobParams,
+};
 use alloy_primitives::{Bytes, U256};
 use evm2::{
     env::BlockEnv,
@@ -20,6 +22,7 @@ use evm2::{
     version::GasId,
     BaseEvmTypes, Evm, EvmFeatures, EvmTypes, ExecutionConfig, Precompiles, SpecId, Version,
 };
+use std::borrow::Cow;
 
 /// Features disabled in call/simulation mode (`eth_call`, `eth_estimateGas`,
 /// `eth_createAccessList`, `debug_traceCall`). Disabling `BLOCK_GAS_LIMIT_CHECK` keeps the
@@ -221,15 +224,13 @@ pub trait ExecutionRules: Send + Sync + 'static {
         tx.effective_gas_price(header.base_fee_per_gas)
     }
 
-    /// Blob fee schedule parameters active at `spec` (defaults to Ethereum Cancun/Prague/Osaka).
-    fn blob_params(&self, spec: SpecId) -> alloy_eips::eip7840::BlobParams {
-        if spec.enables(SpecId::OSAKA) {
-            alloy_eips::eip7840::BlobParams::osaka()
-        } else if spec.enables(SpecId::PRAGUE) {
-            alloy_eips::eip7840::BlobParams::prague()
-        } else {
-            alloy_eips::eip7840::BlobParams::cancun()
-        }
+    /// Blob fee schedule parameters of a block at `spec` and `timestamp`.
+    ///
+    /// Defaults to those that Cancun, Prague, and Osaka set. A chain that changes them between
+    /// hard forks must override this, or its blob prices are wrong and its blocks do not replay.
+    /// Rules that wrap the rules of such a chain must pass this on to them.
+    fn blob_params(&self, spec: SpecId, _timestamp: u64) -> BlobParams {
+        spec_blob_params(spec)
     }
 
     /// Blob base fee for `header` (used by `eth_blobBaseFee`, `eth_feeHistory`, type-3 receipts,
@@ -238,7 +239,9 @@ pub trait ExecutionRules: Send + Sync + 'static {
         let spec = self
             .spec_at(header.number, header.timestamp)
             .unwrap_or(SpecId::OSAKA);
-        header.blob_fee(self.blob_params(spec)).unwrap_or(0)
+        header
+            .blob_fee(self.blob_params(spec, header.timestamp))
+            .unwrap_or(0)
     }
 
     /// Expected blob base fee of the block following `parent` (used by `eth_feeHistory`).
@@ -252,7 +255,7 @@ pub trait ExecutionRules: Send + Sync + 'static {
         if !next_spec.enables(SpecId::CANCUN) {
             return 0;
         }
-        let params = self.blob_params(next_spec);
+        let params = self.blob_params(next_spec, parent.timestamp);
         let next_excess = if next_spec.enables(SpecId::OSAKA) {
             params.next_block_excess_blob_gas_osaka(
                 excess,
@@ -275,7 +278,9 @@ pub trait ExecutionRules: Send + Sync + 'static {
         let spec = self
             .spec_at(header.number, header.timestamp)
             .unwrap_or(SpecId::OSAKA);
-        let max = self.blob_params(spec).max_blob_gas_per_block();
+        let max = self
+            .blob_params(spec, header.timestamp)
+            .max_blob_gas_per_block();
         if max == 0 {
             0.0
         } else {
@@ -368,23 +373,78 @@ pub fn standard_next_base_fee(
     }
 }
 
+/// Blob parameters that the last hard fork up to `spec` set.
+const fn spec_blob_params(spec: SpecId) -> BlobParams {
+    if spec.enables(SpecId::OSAKA) {
+        BlobParams::osaka()
+    } else if spec.enables(SpecId::PRAGUE) {
+        BlobParams::prague()
+    } else {
+        BlobParams::cancun()
+    }
+}
+
+/// Forks of the chain with `chain_id` that change only its blob parameters (EIP-7892), as
+/// `(timestamp, parameters)`. Empty for a chain that is not known here.
+///
+/// The timestamps are those of Geth's `params/chainspecs`.
+const fn known_blob_forks(chain_id: u64) -> &'static [(u64, BlobParams)] {
+    const MAINNET: &[(u64, BlobParams)] = &[
+        (1_765_290_071, BlobParams::bpo1()),
+        (1_767_747_671, BlobParams::bpo2()),
+    ];
+    const SEPOLIA: &[(u64, BlobParams)] = &[
+        (1_761_017_184, BlobParams::bpo1()),
+        (1_761_607_008, BlobParams::bpo2()),
+    ];
+    const HOODI: &[(u64, BlobParams)] = &[
+        (1_762_365_720, BlobParams::bpo1()),
+        (1_762_955_544, BlobParams::bpo2()),
+    ];
+    match chain_id {
+        1 => MAINNET,
+        11_155_111 => SEPOLIA,
+        560_048 => HOODI,
+        _ => &[],
+    }
+}
+
 /// Standard Ethereum [`ExecutionRules`] using `evm2`'s [`BaseEvmTypes`], standard precompiles,
 /// standard EIP-1559 fee calculation, and a configurable [`ForkSchedule`].
 #[derive(Clone, Debug)]
 pub struct StandardEvmRules {
     chain_id: u64,
     forks: ForkSchedule,
+    /// Changes of the blob parameters between hard forks, in the order of their timestamps.
+    blob_forks: Cow<'static, [(u64, BlobParams)]>,
     min_base_fee: u64,
 }
 
 impl StandardEvmRules {
     /// Creates standard Ethereum execution rules for `chain_id` with `forks`.
+    ///
+    /// Knows the forks of mainnet, Sepolia, and Hoodi that change only blob parameters. Any other
+    /// chain with such forks needs [`Self::with_blob_forks`].
     pub const fn new(chain_id: u64, forks: ForkSchedule) -> Self {
         Self {
             chain_id,
             forks,
+            blob_forks: Cow::Borrowed(known_blob_forks(chain_id)),
             min_base_fee: 0,
         }
+    }
+
+    /// Sets the forks that change only blob parameters (EIP-7892), as `(timestamp, parameters)`, in
+    /// any order. Replaces those that are known for the chain.
+    ///
+    /// Osaka brought these forks. A block of an earlier hard fork is in none of them, so a chain that
+    /// has not reached Osaka keeps its parameters, whatever its ID and its clock.
+    #[must_use]
+    pub fn with_blob_forks(mut self, forks: impl IntoIterator<Item = (u64, BlobParams)>) -> Self {
+        let mut forks: Vec<_> = forks.into_iter().collect();
+        forks.sort_by_key(|(timestamp, _)| *timestamp);
+        self.blob_forks = forks.into();
+        self
     }
 
     /// Sets a minimum base fee floor returned by [`ExecutionRules::next_base_fee`].
@@ -415,6 +475,18 @@ impl ExecutionRules for StandardEvmRules {
 
     fn spec_at(&self, number: u64, timestamp: u64) -> Result<SpecId, ExecutionError> {
         Ok(self.forks.spec_at(number, timestamp))
+    }
+
+    fn blob_params(&self, spec: SpecId, timestamp: u64) -> BlobParams {
+        let started = self
+            .blob_forks
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= timestamp);
+        match started {
+            Some((_, params)) if spec.enables(SpecId::OSAKA) => *params,
+            _ => spec_blob_params(spec),
+        }
     }
 
     fn block_env(&self, header: &Header) -> BlockEnv<BaseEvmTypes> {
@@ -522,6 +594,89 @@ mod tests {
             standard_next_base_fee(1_000_000_000, 0, 30_000_000, 950_000_000),
             950_000_000
         );
+    }
+
+    /// Blocks of mainnet around each fork that changed the blob parameters, with the prices and the
+    /// share of the blob limit that its nodes report.
+    #[test]
+    fn blob_prices_follow_the_forks_of_mainnet() {
+        let rules = StandardEvmRules::new(1, ForkSchedule::osaka());
+        // Timestamp, excess and used blob gas, base fee, then its price, the next one, and blobs.
+        let blocks: [([u64; 4], u128, u128, f64); 5] = [
+            (
+                [1_765_290_059, 82_747_184, 917_504, 237_807_771],
+                15_005_645,
+                15_403_588,
+                7.0 / 9.0,
+            ),
+            (
+                [1_765_290_071, 83_053_018, 655_360, 227_355_166],
+                20_973,
+                21_529,
+                5.0 / 15.0,
+            ),
+            (
+                [1_767_747_647, 121_809_838, 917_504, 32_969_686],
+                2_179_614,
+                2_079_307,
+                7.0 / 15.0,
+            ),
+            (
+                [1_767_747_671, 121_416_622, 1_048_576, 32_870_555],
+                32_568,
+                33_557,
+                8.0 / 21.0,
+            ),
+            (
+                [1_798_222_139, 176_660_415, 786_432, 68_856_691],
+                3_682_083,
+                3_765_623,
+                6.0 / 21.0,
+            ),
+        ];
+        for ([timestamp, excess, used, base_fee], price, next, ratio) in blocks {
+            let header = Header {
+                timestamp,
+                excess_blob_gas: Some(excess),
+                blob_gas_used: Some(used),
+                base_fee_per_gas: Some(base_fee),
+                ..Header::default()
+            };
+            assert_eq!(rules.blob_base_fee(&header), price, "{timestamp}");
+            assert_eq!(rules.next_blob_base_fee(&header), next, "{timestamp}");
+            assert_eq!(rules.block_env(&header).blob_basefee, U256::from(price));
+            assert!((rules.blob_gas_used_ratio(&header) - ratio).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn blob_forks_can_be_set() {
+        let params = |rules: &StandardEvmRules, at| rules.blob_params(SpecId::OSAKA, at);
+        let (first, second) = (BlobParams::bpo1(), BlobParams::bpo2());
+
+        let other = StandardEvmRules::new(31_337, ForkSchedule::osaka());
+        assert_eq!(params(&other, u64::MAX), BlobParams::osaka());
+        let other = other.with_blob_forks([(200, second), (100, first)]);
+        assert_eq!(params(&other, 99), BlobParams::osaka());
+        assert_eq!(params(&other, 100), first);
+        assert_eq!(params(&other, 200), second);
+
+        let none = StandardEvmRules::new(1, ForkSchedule::osaka()).with_blob_forks([]);
+        assert_eq!(params(&none, u64::MAX), BlobParams::osaka());
+    }
+
+    /// A chain that has not reached Osaka keeps the parameters of its hard fork, also under the chain
+    /// ID of one whose forks are known, and after their times.
+    #[test]
+    fn blob_forks_start_with_osaka() {
+        for (spec, params) in [
+            (SpecId::CANCUN, BlobParams::cancun()),
+            (SpecId::PRAGUE, BlobParams::prague()),
+            (SpecId::OSAKA, BlobParams::bpo2()),
+        ] {
+            let rules = StandardEvmRules::new(1, ForkSchedule::fixed(spec));
+            assert_eq!(rules.blob_params(spec, u64::MAX), params);
+        }
     }
 
     #[test]
