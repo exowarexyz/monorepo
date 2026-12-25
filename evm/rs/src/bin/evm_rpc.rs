@@ -1,5 +1,6 @@
 //! Standalone Ethereum JSON-RPC server (`evm-rpc`) backed by an Exoware Store.
 
+use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::B256;
 use clap::Parser;
 use exoware_evm::{
@@ -43,6 +44,12 @@ struct Cli {
     /// Active EVM hardfork spec (e.g. osaka, prague, cancun, shanghai, london).
     #[arg(long, env = "EVM_RPC_SPEC", default_value = "osaka")]
     spec: String,
+
+    /// Forks that change only blob parameters, comma-separated, each as
+    /// `timestamp:target:max:update-fraction` (default: those of mainnet, Sepolia, and Hoodi, by
+    /// chain ID, and none for other chains). They need `--spec osaka`.
+    #[arg(long, env = "EVM_RPC_BLOB_FORKS", value_delimiter = ',', value_parser = parse_blob_fork)]
+    blob_forks: Option<Vec<(u64, BlobParams)>>,
 
     /// Address to bind on.
     #[arg(long, env = "EVM_RPC_HOST", default_value = "127.0.0.1")]
@@ -93,6 +100,22 @@ struct Cli {
     head_poll_ms: u64,
 }
 
+fn parse_blob_fork(fork: &str) -> Result<(u64, BlobParams), String> {
+    let numbers: Result<Vec<u64>, _> = fork.split(':').map(|part| part.trim().parse()).collect();
+    match numbers.as_deref() {
+        Ok(&[timestamp, target, max, fraction]) if fraction > 0 && target <= max => {
+            let params = BlobParams {
+                target_blob_count: target,
+                max_blob_count: max,
+                update_fraction: fraction.into(),
+                ..BlobParams::osaka()
+            };
+            Ok((timestamp, params))
+        }
+        _ => Err("want timestamp:target:max:update-fraction, with target up to max".into()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt()
@@ -115,7 +138,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let chain = ChainIdentity::new(cli.chain_id, cli.genesis_hash);
     let reader = Reader::connect(&store_config, chain)?;
     reader.check_chain().await?;
-    let rules = StandardEvmRules::new(cli.chain_id, ForkSchedule::fixed(spec));
+    let mut rules = StandardEvmRules::new(cli.chain_id, ForkSchedule::fixed(spec));
+    if let Some(forks) = cli.blob_forks {
+        rules = rules.with_blob_forks(forks);
+    }
 
     let namespaces: BTreeSet<String> = match cli.namespaces {
         Some(list) => list

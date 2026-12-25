@@ -200,6 +200,7 @@ Chains customize execution by implementing `ExecutionRules`:
 - `spec_at(number, timestamp)` — fork schedule (`ForkSchedule` supports block and timestamp activations through Osaka)
 - `block_env(header)` — block environment construction (e.g. custom `prevrandao`)
 - `next_base_fee(parent)` — next-block base fee rule (standard EIP-1559 by default)
+- `blob_params(spec, timestamp)` — blob target, limit, and price rule. `StandardEvmRules` knows the forks of mainnet, Sepolia, and Hoodi that change only these, and `with_blob_forks` sets those of another chain. Rules that wrap others must pass this method on. With the wrong ones, blob prices are wrong and transactions after a blob transaction do not replay
 - `system_calls(header, spec)` — pre-block system transactions (EIP-4788 / EIP-2935 by default)
 - `build_evm` / `configure_evm` — custom transaction handlers, fee/sponsorship `TxHandlerHooks`, and precompiles
 
@@ -367,6 +368,9 @@ cargo run -p exoware-evm --bin evm-rpc -- \
 Optional flags include `--prefix` (for shared Stores), `--spec` (`osaka`, `prague`,
 `cancun`, etc. — note that `evm-rpc` uses a single fixed spec; chains with
 historical hardfork transitions should wire a `ForkSchedule` in Rust),
+`--blob-forks` (`timestamp:target:max:update-fraction,...`, for a chain other than
+mainnet, Sepolia, and Hoodi that changes its blob parameters between hard forks, which
+needs `--spec osaka`),
 `--namespaces`, `--trust-forwarded-for`, `--cors-origin`,
 `--rate-limit-per-sec`, `--max-log-blocks`, `--max-log-results`,
 `--max-trace-blocks`, `--gas-cap`, and `--head-poll-ms` (every flag also supports
