@@ -1122,17 +1122,18 @@ async fn store_requests_of_every_method() {
     }
 
     // Calls read the header with the sender and the contract, then the contract's code. Then they take
-    // one request for each slot, and for the hash of an older block. A pending call has the hash of
-    // the head.
+    // one request for all slots and the hash of an older block. A pending call has the hash of the
+    // head.
     let read = json!({"to": RECREATED});
     let add = json!({"to": CONTRACT_ADDR, "data": add_calldata(1)});
-    let reads = ["CODE", slot, slot, "HEAD"];
+    let slots_and_hash = &format!("{slot} HEAD")[..];
+    let (reads, without_hash) = (["CODE", slots_and_hash], ["CODE", slot]);
     let known = "HEAD HEADER ACCOUNT";
     let latest = &["TIP", known][..];
     let named = &["TIP", "BLOCK_HASH", known][..];
     for (method, params, block, state) in [
         ("eth_call", json!([read, "latest"]), latest, &reads[..]),
-        ("eth_call", json!([read, "pending"]), latest, &reads[..3]),
+        ("eth_call", json!([read, "pending"]), latest, &without_hash),
         (
             "eth_call",
             json!([read, { "blockHash": hash }]),
@@ -1143,7 +1144,7 @@ async fn store_requests_of_every_method() {
             "eth_estimateGas",
             json!([add, "latest"]),
             latest,
-            &reads[..2],
+            &without_hash,
         ),
         (
             "eth_createAccessList",

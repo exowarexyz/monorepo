@@ -3,6 +3,7 @@
 
 use crate::{
     execution::{
+        call::CallState,
         simpool::{Blocking, Cancel, Seat},
         ExecutionError, ExecutionRules,
     },
@@ -501,7 +502,7 @@ pub struct SimContext<D, R: ExecutionRules> {
 /// Executes transactions over a leased thread-local `evm2` [`Evm`].
 ///
 /// On drop, swaps the database back to [`EmptyDB`] and returns the warmed `Evm` to the worker
-/// thread's cache.
+/// thread's cache, unless a panic unwinds.
 pub struct Runner<R: ExecutionRules> {
     evm: Option<Evm<'static, R::Types>>,
     rules: Arc<R>,
@@ -511,6 +512,8 @@ pub struct Runner<R: ExecutionRules> {
     mode: SimMode,
     cancel: Cancel,
     finished: bool,
+    /// Where to ask whether a value was a placeholder, until a transaction ran without one.
+    guesses: Option<CallState>,
 }
 
 impl<R: ExecutionRules> Runner<R> {
@@ -554,7 +557,25 @@ impl<R: ExecutionRules> Runner<R> {
             mode,
             cancel,
             finished: false,
+            guesses: None,
         }
+    }
+
+    /// Tells that `state`, which this runs on, gives placeholders. Then a transaction that got one,
+    /// or that runs after one was given, fails instead of returning a result. After the first
+    /// transaction that got none, `state` gives no more.
+    pub(crate) fn with_guesses(mut self, state: CallState) -> Self {
+        self.guesses = Some(state);
+        self
+    }
+
+    /// Fails if a value was a placeholder.
+    fn check_guesses(&self) -> Result<(), ExecutionError> {
+        if self.guesses.as_ref().is_some_and(CallState::guessed) {
+            let missing = "a value has to be read first".into();
+            return Err(ExecutionError::Internal(missing));
+        }
+        Ok(())
     }
 
     /// EIP-155 chain ID.
@@ -593,6 +614,10 @@ impl<R: ExecutionRules> Runner<R> {
             return Err(ExecutionError::TimedOut);
         }
         let executed = execute(self.evm_mut()?);
+        self.check_guesses()?;
+        if let Some(state) = self.guesses.take() {
+            state.wait();
+        }
         self.finished = match &executed {
             Ok((_, completed)) => self.finished || *completed,
             Err(_) => false,
@@ -642,11 +667,20 @@ impl<R: ExecutionRules> Runner<R> {
 
     /// Executes `tx` (optionally with an inspector) and returns its result + pending state without
     /// committing to the overlay database.
+    ///
+    /// The inspector sees at most one execution of `tx`, and no placeholder. A call may execute `tx`
+    /// without it first, to find out what it has to read.
     pub fn run(
         &mut self,
         tx: &Recovered<TxEnvelope>,
         inspector: Option<&mut dyn Inspector<R::Types>>,
     ) -> Result<TxResultWithState<R::Types>, ExecutionError> {
+        if inspector.is_some() && self.guesses.is_some() {
+            // If this got no placeholder, the overlay has all that it read, and the run below gives
+            // its own result or error.
+            let _ = self.call(tx);
+            self.check_guesses()?;
+        }
         self.execute(|evm| {
             let executed = match inspector {
                 Some(inspector) => evm.transact_with_inspector(tx, inspector),
@@ -726,6 +760,10 @@ const fn completed<T: evm2::EvmTypesHost>(result: &TxResult<T>) -> bool {
 
 impl<R: ExecutionRules> Drop for Runner<R> {
     fn drop(&mut self) {
+        // A panic may have left the EVM within a frame that is gone.
+        if std::thread::panicking() {
+            return;
+        }
         if let Some(mut evm) = self.evm.take() {
             evm.set_database(EmptyDB::default());
             let cache_key = (TypeId::of::<R>(), TypeId::of::<R::Types>());
@@ -925,7 +963,76 @@ pub fn decode_mined_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
+    use crate::execution::{simpool::DbError, ForkSchedule, StandardEvmRules};
+    use alloy_consensus::{Eip658Value, Header, Receipt, ReceiptEnvelope, ReceiptWithBloom};
+    use evm2::interpreter::Word;
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        time::{Duration, Instant},
+    };
+
+    /// Accounts whose code reads slot 0, which cannot be read without a panic.
+    struct Broken;
+
+    impl AsyncDatabase for Broken {
+        type Error = DbError;
+
+        async fn get_account(&mut self, _: Address) -> Result<Option<AccountInfo>, DbError> {
+            let code = Bytes::from_static(&[0x5f, 0x54]);
+            Ok(Some(AccountInfo {
+                code_hash: keccak256(&code),
+                code: Some(Bytecode::from_stored(code)),
+                ..AccountInfo::default()
+            }))
+        }
+
+        async fn get_code_by_hash(&mut self, _: B256) -> Result<Bytecode, DbError> {
+            Ok(Bytecode::default())
+        }
+
+        async fn get_storage(&mut self, _: Address, _: Word) -> Result<Word, DbError> {
+            panic!("this slot cannot be read");
+        }
+
+        async fn get_block_hash(&mut self, _: Word) -> Result<B256, DbError> {
+            Ok(B256::ZERO)
+        }
+    }
+
+    /// A panic inside the EVM leaves it within a frame that is gone. The next runner of the thread
+    /// gets another EVM, which rules can configure as they like.
+    #[test]
+    fn a_panic_does_not_leave_its_evm_behind() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let rules = Arc::new(StandardEvmRules::new(1, ForkSchedule::osaka()));
+        let runner = || {
+            let context = SimContext {
+                state: Broken,
+                rules: Arc::clone(&rules),
+                spec: SpecId::OSAKA,
+                env: rules.block_env(&Header::default()),
+                mode: SimMode::Call,
+                cached_block_hash: None,
+            };
+            let cancel = Cancel::new(Instant::now() + Duration::from_secs(60));
+            Runner::new(context, Seat::new(runtime.handle().clone(), cancel))
+        };
+        let request = TransactionRequest {
+            to: Some(TxKind::Call(Address::repeat_byte(0x11))),
+            ..Default::default()
+        };
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let mut runner = runner();
+            let tx = CallTx::new(request, 1, 100_000, runner.db_mut().unwrap()).unwrap();
+            runner.call(&tx.build(tx.gas()).unwrap())
+        }));
+        let panic = panic.unwrap_err();
+        let message = panic.downcast_ref::<&str>();
+        assert_eq!(message, Some(&"this slot cannot be read"));
+        // Only an EVM that is in no frame allows this.
+        let mut runner = runner();
+        runner.evm_mut().unwrap().set_initial_call_depth(0);
+    }
 
     #[test]
     fn call_tx_chooses_legacy_pre_london_and_eip4844_with_blob_hashes() {
