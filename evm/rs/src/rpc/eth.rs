@@ -18,10 +18,11 @@ use crate::{
     rows::{Exec, Tx},
     rpc::{
         convert, debug,
-        error::{RpcError, RpcResult, LIMIT_EXCEEDED, METHOD_NOT_FOUND, SYNC_TIMEOUT},
+        error::{Cause, RpcError, RpcResult, LIMIT_EXCEEDED, METHOD_NOT_FOUND, SYNC_TIMEOUT},
         filters::{Kind, Poll},
         height,
         limits::{ClientPermit, Exhausted},
+        metrics::Limit,
         params::{none, one, parse},
         unknown_block, ExtensionError, Inner, Payload, Request, RpcExtensions,
     },
@@ -402,9 +403,10 @@ pub(crate) async fn find_transaction<R: ExecutionRules, X: RpcExtensions>(
 /// transaction was just submitted.
 async fn find_new_receipt<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
+    req: &Request,
     hash: B256,
 ) -> RpcResult<Option<MinedReceipt>> {
-    Ok(match node.reader.snapshot().await? {
+    Ok(match node.new_snapshot(req).await? {
         Some(snapshot) => snapshot.receipt(hash).await?,
         None => None,
     })
@@ -742,7 +744,8 @@ fn with_tx_hash_fitting(req: &Request, err: RpcError, hash: B256) -> RpcError {
     if req.error_fits_reserved(&full) {
         return full;
     }
-    let compact = with_tx_hash(RpcError::new(full.code, "transaction admitted"), hash);
+    let compact = RpcError::new(full.code, "transaction admitted").with_cause(full.cause());
+    let compact = with_tx_hash(compact, hash);
     if req.error_fits_reserved(&compact) {
         compact
     } else {
@@ -770,17 +773,18 @@ fn reserve_sync_error(req: &Request, timeout: Duration) -> RpcResult<()> {
 /// submitted, so that no block is missed between the lookup and the wait.
 async fn wait_included<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
+    req: &Request,
     hash: B256,
     mut blocks: broadcast::Receiver<Arc<Block>>,
 ) -> RpcResult<TransactionReceipt> {
-    let mut found = find_new_receipt(node, hash).await?;
+    let mut found = find_new_receipt(node, req, hash).await?;
     loop {
         if let Some(receipt) = found {
             return Ok(convert::receipt(receipt));
         }
         found = match blocks.recv().await {
             Ok(block) => block.receipt(hash).map_err(ReadError::from)?,
-            Err(RecvError::Lagged(_)) => find_new_receipt(node, hash).await?,
+            Err(RecvError::Lagged(_)) => find_new_receipt(node, req, hash).await?,
             Err(RecvError::Closed) => return Err(RpcError::server("server is shutting down")),
         };
     }
@@ -808,7 +812,7 @@ async fn send_raw_sync<R: ExecutionRules, X: RpcExtensions>(
     let hash = match submit(node, raw).await {
         Ok(hash) => hash,
         Err(err) => {
-            if let Ok(Some(receipt)) = find_new_receipt(node, raw_hash).await {
+            if let Ok(Some(receipt)) = find_new_receipt(node, req, raw_hash).await {
                 return req
                     .result(&convert::receipt(receipt))
                     .map_err(|err| with_tx_hash_fitting(req, err, raw_hash));
@@ -816,7 +820,7 @@ async fn send_raw_sync<R: ExecutionRules, X: RpcExtensions>(
             return Err(err);
         }
     };
-    match tokio::time::timeout_at(give_up.into(), wait_included(node, hash, blocks)).await {
+    match tokio::time::timeout_at(give_up.into(), wait_included(node, req, hash, blocks)).await {
         Ok(Ok(receipt)) => req
             .result(&receipt)
             .map_err(|err| with_tx_hash_fitting(req, err, hash)),
@@ -870,10 +874,13 @@ async fn get_logs<R: ExecutionRules, X: RpcExtensions>(
             if node.config.max_log_blocks > 0
                 && end.saturating_sub(from).saturating_add(1) > node.config.max_log_blocks
             {
-                return Err(RpcError::limit(format!(
-                    "query exceeds max block range {}",
-                    node.config.max_log_blocks
-                )));
+                return Err(RpcError::refused(
+                    Limit::LogBlocks,
+                    format!(
+                        "query exceeds max block range {}",
+                        node.config.max_log_blocks
+                    ),
+                ));
             }
             let found = logs::get_logs(&snapshot, filter, from, end, req.client).await?;
             req.result(found.logs())
@@ -954,10 +961,12 @@ async fn new_blocks<R: ExecutionRules, X: RpcExtensions>(
     Ok(payload)
 }
 
-fn single_block_overflow(block: u64) -> RpcError {
+/// The error if a filter finds more logs in `block` than `cause` allows.
+fn single_block_overflow(block: u64, cause: Cause) -> RpcError {
     RpcError::limit(format!(
         "block {block} alone matches more logs than one response may carry; the filter has moved past it, query it with eth_getLogs and a narrower filter"
     ))
+    .with_cause(cause)
 }
 
 async fn new_logs<R: ExecutionRules, X: RpcExtensions>(
@@ -1002,7 +1011,7 @@ async fn new_logs<R: ExecutionRules, X: RpcExtensions>(
             continue;
         }
         if too_large {
-            let overflow = single_block_overflow(next);
+            let overflow = single_block_overflow(next, err.cause());
             req.reserve_for_error(&overflow)?;
             node.filters.advance(id, end.saturating_add(1));
             return Err(overflow);
@@ -1034,12 +1043,12 @@ pub(crate) async fn simulate_call<R: ExecutionRules, X: RpcExtensions, T: Send +
         let ready = call.prepare(&snapshot, at, &node.rules).await?;
         ready.ok_or_else(not_found)
     });
-    let (permit, call) = node.admit(req, prepare).await?;
+    let (permit, counted, call) = node.admit(req, prepare).await?;
     let share = permit.as_ref().map(ClientPermit::share);
     let request = req.clone();
     let run = move |runner: &mut Runner<R>, tx: CallTx| {
         // Held as long as anyone has this closure: the call, and a thread that still runs it.
-        let _permit = &permit;
+        let _held = (&permit, &counted);
         run(&request, runner, tx)
     };
     call.run(&node.simulations, share, req.deadline, run).await

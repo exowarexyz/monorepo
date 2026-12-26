@@ -49,6 +49,7 @@
 
 use crate::{
     blocks::{Loaded, MAX_KEPT_ROWS},
+    metrics::Lookups,
     reader::{ReadError, Reader, Snapshot},
     recent::{Block, Recent},
     schema::{self, Malformed},
@@ -109,6 +110,7 @@ struct Held {
 pub(crate) struct Memory {
     held: watch::Sender<Held>,
     recent: Mutex<Recent>,
+    lookups: Lookups,
 }
 
 impl fmt::Debug for Memory {
@@ -123,6 +125,7 @@ impl Memory {
         Self {
             held: watch::Sender::default(),
             recent: Mutex::new(Recent::new(limit)),
+            lookups: Lookups::default(),
         }
     }
 
@@ -147,10 +150,15 @@ impl Memory {
         self.held.borrow().head.clone()
     }
 
-    /// The held head's number, and when it last moved or the Store last had no newer one.
-    pub(crate) fn confirmed(&self) -> Option<(u64, Instant)> {
+    /// The held head, and when it last moved or the Store last had no newer one.
+    pub(crate) fn confirmed(&self) -> Option<(Arc<Head>, Instant)> {
         let held = self.held.borrow();
-        Some((held.head.as_ref()?.number, held.confirmed?))
+        Some((held.head.clone()?, held.confirmed?))
+    }
+
+    /// Reads that rows of recent blocks may answer.
+    pub(crate) const fn lookups(&self) -> &Lookups {
+        &self.lookups
     }
 
     /// Picks the head for a request that looked one up because none was held: the held one, if there

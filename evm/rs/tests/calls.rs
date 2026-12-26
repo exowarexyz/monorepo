@@ -16,7 +16,8 @@ use alloy_rpc_types_trace::geth::{
 use alloy_signer::SignerSync as _;
 use alloy_signer_local::PrivateKeySigner;
 use common::{
-    builder, call, config, prepare, rules, space, until, Chain, Recorder, StoreRequest, CHAIN_ID,
+    builder, call, config, prepare, rules, space, until, Chain, Recorder, Scraper, StoreRequest,
+    CHAIN_ID,
 };
 use evm2::{
     bytecode::Bytecode,
@@ -754,6 +755,82 @@ async fn a_call_that_ends_early_frees_everything() {
             recorder.take(PREFIX);
         }
     }
+}
+
+/// The metrics show how often calls run, what they wait for, and what the pool refuses. Whatever ends a
+/// call, it is no longer counted as one that runs or waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_show_in_the_metrics() {
+    const CALLS: &[&str] = &["call", "requests_"];
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let states = puzzles();
+    states
+        .write(&space(&StoreClient::new(&url), PREFIX), 2)
+        .await;
+    let recorder = Recorder::new(&url);
+    let limits = RpcConfig {
+        max_simulation_queue: 1,
+        ..config().with_simulations(1, Some(1))
+    };
+    let (server, _streams, _stream) = recorder.follow_with(PREFIX, states.id, 1, limits).await;
+    let mut metrics = Scraper::new(&server);
+
+    // Eight runs with guesses, and one that reads the other two slots one at a time.
+    let stuck = json!([{"from": SENDER, "to": CHAIN}, "latest"]);
+    let expected = [
+        ("call_runs_count", 1.0),
+        ("call_runs_sum", 9.0),
+        ("call_single_reads_total", 2.0),
+    ];
+    call(&server, "eth_call", stuck.clone()).await;
+    metrics.moved(CALLS, &expected, "a chain of reads");
+    let expected = [("call_runs_count", 1.0), ("call_runs_sum", 1.0)];
+    call(&server, "eth_call", stuck).await;
+    metrics.moved(CALLS, &expected, "the same from memory");
+
+    let state = |metrics: &Scraper| {
+        let now = metrics.scrape();
+        [r#"calls{state="running"}"#, r#"calls{state="waiting"}"#].map(|name| now[name])
+    };
+    let spawn = |params: Value| {
+        let server = server.clone();
+        tokio::spawn(async move { call(&server, "eth_call", params).await })
+    };
+
+    // Two calls that wait for the Store between runs have both places, so a third is refused.
+    recorder.take(PREFIX);
+    let _gate = recorder.hold(PREFIX, |request| request.reads == SLOT);
+    let held: Vec<_> = [1, 2]
+        .map(|user| spawn(json!([ask(TOKEN, user), "latest"])))
+        .into();
+    let slots = |log: &common::Log| log.reads().iter().filter(|r| **r == SLOT).count() == 2;
+    recorder.until(PREFIX, "both calls wait", slots).await;
+    assert_eq!(state(&metrics), [0.0, 2.0]);
+    let reply = call(&server, "eth_call", json!([ask(TOKEN, 3), "latest"])).await;
+    assert_eq!(reply["error"]["code"], -32005, "{reply}");
+    let expected = [
+        (r#"calls{state="waiting"}"#, 2.0),
+        (
+            r#"requests_refused_total{limit="max_simulation_queue"}"#,
+            1.0,
+        ),
+    ];
+    metrics.moved(CALLS, &expected, "a call too many");
+    for call in held {
+        call.abort();
+    }
+    let idle = async || state(&metrics) == [0.0, 0.0];
+    until("no call waits", idle).await;
+
+    // Counts down from a number that it never gets to the end of.
+    let endless = B256::repeat_byte(0xff);
+    let slot = json!({ B256::ZERO.to_string(): endless });
+    let overrides = json!({ COUNTDOWN.to_string(): {"stateDiff": slot} });
+    let endless = spawn(json!([{"from": SENDER, "to": COUNTDOWN}, "latest", overrides]));
+    let runs = async || state(&metrics) == [1.0, 0.0];
+    until("the call runs", runs).await;
+    endless.abort();
+    until("no call runs", idle).await;
 }
 
 /// Every kind of value that a run may have to guess decides the result, and no guess is left in memory

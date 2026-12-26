@@ -5,8 +5,9 @@ use crate::{
     rpc::{
         error::{RpcError, RpcResult, INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR},
         error_response, eth,
-        limits::{body_cost, Budget, ClientKey, Exhausted, PerClient},
+        limits::{body_cost, Budget, ClientKey, Exhausted},
         listener::{Guarded, Peer, WRITE_STALL},
+        metrics::Limit,
         subscriptions::{self, BytesGuard, Out, Outbox, ReplyGuard, Subscriptions},
         Payload, Request, RpcExtensions, RpcServer, Slot,
     },
@@ -244,33 +245,11 @@ struct WsCall<'a> {
 }
 
 fn rate_limited() -> RpcError {
-    RpcError::limit("rate limit exceeded")
+    RpcError::refused(Limit::Rate, "rate limit exceeded")
 }
 
-fn refusal(error: &RpcError) -> String {
-    error_response("null", error)
-}
-
-fn encode_whole_error(
-    budget: &Arc<Budget>,
-    in_flight: &Arc<PerClient>,
-    client: Option<ClientKey>,
-    error: &RpcError,
-) -> Reply {
-    match budget.encode(r#"{"jsonrpc":"2.0","id":null,"error":"#, error, "}") {
-        Ok(text) => Reply {
-            text,
-            bytes: Some(BytesGuard::budget(Arc::clone(budget))),
-        },
-        Err(fallback) => {
-            let text = refusal(&fallback);
-            let bytes = in_flight
-                .hold(client, text.len())
-                .ok()
-                .map(BytesGuard::held);
-            Reply { text, bytes }
-        }
-    }
+fn too_long(max: usize) -> RpcError {
+    RpcError::refused(Limit::RequestBytes, format!("request exceeds {max} bytes"))
 }
 
 fn deadline_in(timeout: Duration) -> Instant {
@@ -370,7 +349,12 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
         let idle = config
             .idle_timeout
             .max(config.request_timeout.saturating_add(WRITE_STALL));
-        let listener = Guarded::new(listener, Arc::clone(&self.inner.connections), idle);
+        let listener = Guarded::new(
+            listener,
+            Arc::clone(&self.inner.connections),
+            Arc::clone(&self.inner.metrics),
+            idle,
+        );
         let service = self.router().into_make_service_with_connect_info::<Peer>();
         let feed = Arc::clone(&self.inner.feed);
         Ok((local, async move {
@@ -396,26 +380,56 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
         let inner = &self.inner;
         let client = Some(ClientKey::of(ip));
         if !inner.limiter.has_credit(client) {
-            return Some(refusal(&rate_limited()));
+            return Some(self.refusal(&rate_limited()));
         }
         if payload.len() > inner.config.max_request_bytes {
             let _ = inner.limiter.charge(client, 1);
-            let max = inner.config.max_request_bytes;
-            return Some(refusal(&RpcError::limit(format!(
-                "request exceeds {max} bytes"
-            ))));
+            return Some(self.refusal(&too_long(inner.config.max_request_bytes)));
         }
         if !inner.limiter.charge(client, body_cost(payload.len())) {
-            return Some(refusal(&rate_limited()));
+            return Some(self.refusal(&rate_limited()));
         }
         let _held = match inner.in_flight.hold(client, held_for(payload.len())) {
             Ok(held) => held,
             Err(cause) => {
                 let _ = inner.limiter.charge(client, 1);
-                return Some(refusal(&cause.into()));
+                return Some(self.refusal(&cause.into()));
             }
         };
         Some(self.answer(payload, client, None).await?.text)
+    }
+
+    /// Encodes the only answer to a request or a batch that is refused before it is read.
+    fn refusal(&self, error: &RpcError) -> String {
+        self.inner.metrics.refuse_with(error);
+        error_response("null", error)
+    }
+
+    fn refuse(&self, status: StatusCode, error: &RpcError) -> Response {
+        plain(status, self.refusal(error))
+    }
+
+    /// Encodes the only answer to a request or a batch that cannot be served.
+    fn whole_error(
+        &self,
+        budget: &Arc<Budget>,
+        client: Option<ClientKey>,
+        error: &RpcError,
+    ) -> Reply {
+        self.inner.metrics.refuse_with(error);
+        match budget.encode(r#"{"jsonrpc":"2.0","id":null,"error":"#, error, "}") {
+            Ok(text) => Reply {
+                text,
+                bytes: Some(BytesGuard::budget(Arc::clone(budget))),
+            },
+            Err(fallback) => {
+                self.inner.metrics.refuse_instead(error, &fallback);
+                let text = error_response("null", &fallback);
+                let bytes = self.inner.in_flight.hold(client, text.len());
+                let bytes = bytes.ok().map(BytesGuard::held);
+                Reply { text, bytes }
+            }
+        }
     }
 
     async fn answer(
@@ -429,14 +443,17 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
         if let Some(count) = exceeds_batch_limit(payload.as_ref(), inner.config.max_batch) {
             drop(payload);
             let err = if inner.limiter.charge(client, 1) {
-                RpcError::limit(format!(
-                    "batch of at least {count} exceeds the limit of {}",
-                    inner.config.max_batch
-                ))
+                RpcError::refused(
+                    Limit::Batch,
+                    format!(
+                        "batch of at least {count} exceeds the limit of {}",
+                        inner.config.max_batch
+                    ),
+                )
             } else {
                 rate_limited()
             };
-            return Some(encode_whole_error(&budget, &inner.in_flight, client, &err));
+            return Some(self.whole_error(&budget, client, &err));
         }
         let value = match serde_json::from_slice(payload.as_ref()) {
             Ok(value) => value,
@@ -447,7 +464,7 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
                 } else {
                     rate_limited()
                 };
-                return Some(encode_whole_error(&budget, &inner.in_flight, client, &err));
+                return Some(self.whole_error(&budget, client, &err));
             }
         };
         drop(payload);
@@ -463,19 +480,22 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
                 } else {
                     rate_limited()
                 };
-                Some(encode_whole_error(&budget, &inner.in_flight, client, &err))
+                Some(self.whole_error(&budget, client, &err))
             }
             Value::Array(items) if items.len() > inner.config.max_batch => {
                 let err = if inner.limiter.charge(client, 1) {
-                    RpcError::limit(format!(
-                        "batch of {} exceeds the limit of {}",
-                        items.len(),
-                        inner.config.max_batch
-                    ))
+                    RpcError::refused(
+                        Limit::Batch,
+                        format!(
+                            "batch of {} exceeds the limit of {}",
+                            items.len(),
+                            inner.config.max_batch
+                        ),
+                    )
                 } else {
                     rate_limited()
                 };
-                Some(encode_whole_error(&budget, &inner.in_flight, client, &err))
+                Some(self.whole_error(&budget, client, &err))
             }
             Value::Array(items) => match self.batch(items, &shared).await {
                 Ok(text) => text.map(|text| Reply {
@@ -484,12 +504,7 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
                 }),
                 Err(cause) => {
                     let _ = inner.limiter.charge(client, 1);
-                    Some(encode_whole_error(
-                        &budget,
-                        &inner.in_flight,
-                        client,
-                        &cause.into(),
-                    ))
+                    Some(self.whole_error(&budget, client, &cause.into()))
                 }
             },
             item @ (Value::Null
@@ -502,12 +517,7 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
                     Ok(prepared) => prepared,
                     Err(cause) => {
                         let _ = inner.limiter.charge(client, 1);
-                        return Some(encode_whole_error(
-                            &budget,
-                            &inner.in_flight,
-                            client,
-                            &cause.into(),
-                        ));
+                        return Some(self.whole_error(&budget, client, &cause.into()));
                     }
                 };
                 let text = Box::pin(self.handle_one(parsed, request, slot, ws)).await;
@@ -581,25 +591,23 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
         _slot: Slot,
         ws: Option<&mut WsCall<'_>>,
     ) -> Option<String> {
-        let ParsedItem::Call { id, method, params } = item else {
-            let ParsedItem::Malformed { error, .. } = item else {
-                return None;
-            };
-            let error = if self.inner.limiter.charge(request.client, 1) {
-                error
-            } else {
-                rate_limited()
-            };
-            return Some(request.error(&error));
+        let inner = &self.inner;
+        let method = match &item {
+            ParsedItem::Call { method, .. } => Some(method.as_str()),
+            ParsedItem::Malformed { .. } => None,
         };
-        let cost = if self.inner.serves(&method) {
-            self.inner.method_cost(&method)
-        } else {
-            1
-        };
-        if !self.inner.limiter.charge(request.client, cost) {
-            return id.is_some().then(|| request.error(&rate_limited()));
+        let known = method.filter(|method| inner.serves(method));
+        let cost = known.map_or(1, |method| inner.method_cost(method));
+        if !inner.limiter.charge(request.client, cost) {
+            inner.metrics.refuse(Limit::Rate);
+            return (!request.is_notification())
+                .then(|| self.item_error(&request, &rate_limited()));
         }
+        let served = inner.metrics.serve(known, &request.store_requests);
+        let (id, method, params) = match item {
+            ParsedItem::Call { id, method, params } => (id, method, params),
+            ParsedItem::Malformed { error, .. } => return Some(self.item_error(&request, &error)),
+        };
         match self.dispatch(&request, &method, params, ws).await? {
             Ok(Payload(text)) if id.is_none() => {
                 request.budget.give_back(text.len());
@@ -611,9 +619,19 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
                     let detail = err.detail.as_deref().unwrap_or_default();
                     tracing::warn!(%method, code = err.code, error = %err.message, detail, "rpc request failed");
                 }
-                id.is_some().then(|| request.error(&err))
+                served.end_with(&err);
+                id.is_some().then(|| self.item_error(&request, &err))
             }
         }
+    }
+
+    /// Encodes the answer `error` to one request, or the refusal if there is no room for it.
+    fn item_error(&self, request: &Request, error: &RpcError) -> String {
+        let (text, refusal) = request.error(error);
+        if let Some(refusal) = refusal {
+            self.inner.metrics.refuse_instead(error, &refusal);
+        }
+        text
     }
 
     async fn dispatch(
@@ -679,10 +697,6 @@ fn plain(status: StatusCode, text: String) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], text).into_response()
 }
 
-fn refuse(status: StatusCode, error: &RpcError) -> Response {
-    plain(status, refusal(error))
-}
-
 struct Chunks {
     rest: Bytes,
     expires: Instant,
@@ -740,22 +754,17 @@ async fn http<R: ExecutionRules, X: RpcExtensions>(
         .map(|ConnectInfo(Peer(addr))| *addr);
     let client = rpc.client_opt(request.headers(), peer);
     if !inner.limiter.has_credit(client) {
-        return refuse(StatusCode::TOO_MANY_REQUESTS, &rate_limited());
+        return rpc.refuse(StatusCode::TOO_MANY_REQUESTS, &rate_limited());
     }
     if !is_json_content_type(request.headers()) {
         let _ = inner.limiter.charge(client, 1);
-        return refuse(
+        return rpc.refuse(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             &RpcError::new(INVALID_REQUEST, "Content-Type must be application/json"),
         );
     }
     let max = inner.config.max_request_bytes;
-    let too_large = || {
-        refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            &RpcError::limit(format!("request exceeds {max} bytes")),
-        )
-    };
+    let too_large = || rpc.refuse(StatusCode::PAYLOAD_TOO_LARGE, &too_long(max));
     let declared = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -769,7 +778,7 @@ async fn http<R: ExecutionRules, X: RpcExtensions>(
         Ok(held) => held,
         Err(cause) => {
             let _ = inner.limiter.charge(client, 1);
-            return refuse(StatusCode::TOO_MANY_REQUESTS, &cause.into());
+            return rpc.refuse(StatusCode::TOO_MANY_REQUESTS, &cause.into());
         }
     };
     let arrives_by = deadline_in(inner.config.request_timeout);
@@ -784,23 +793,25 @@ async fn http<R: ExecutionRules, X: RpcExtensions>(
                 }
                 if let Err(cause) = held.grow(held_for(chunk.len())) {
                     let _ = inner.limiter.charge(client, body_cost(buf.len()).max(1));
-                    return refuse(StatusCode::TOO_MANY_REQUESTS, &cause.into());
+                    return rpc.refuse(StatusCode::TOO_MANY_REQUESTS, &cause.into());
                 }
                 buf.extend_from_slice(&chunk);
             }
             Ok(Some(Err(_))) => {
                 let _ = inner.limiter.charge(client, body_cost(buf.len()).max(1));
-                return too_large();
+                // The body could not be read to its end. No limit has refused it.
+                let text = error_response("null", &too_long(max));
+                return plain(StatusCode::PAYLOAD_TOO_LARGE, text);
             }
             Ok(None) => break Bytes::from(buf),
             Err(_) => {
                 let _ = inner.limiter.charge(client, body_cost(buf.len()).max(1));
-                return refuse(StatusCode::REQUEST_TIMEOUT, &RpcError::timed_out());
+                return rpc.refuse(StatusCode::REQUEST_TIMEOUT, &RpcError::timed_out());
             }
         }
     };
     if !inner.limiter.charge(client, body_cost(body.len())) {
-        return refuse(StatusCode::TOO_MANY_REQUESTS, &rate_limited());
+        return rpc.refuse(StatusCode::TOO_MANY_REQUESTS, &rate_limited());
     }
     let reply = rpc.answer(body, client, None).await;
     drop(held);
@@ -837,7 +848,7 @@ async fn health<R: ExecutionRules, X: RpcExtensions>(
         } else {
             StatusCode::OK
         };
-        return report(status, Some(head), age);
+        return report(status, Some(head.number), age);
     }
 
     // No head is held, so ask the Store, but not for every call.
@@ -868,7 +879,7 @@ async fn websocket<R: ExecutionRules, X: RpcExtensions>(
 ) -> Response {
     let inner = &rpc.inner;
     if !ws_origin_allowed(&headers, &inner.config.cors_origins) {
-        return refuse(
+        return rpc.refuse(
             StatusCode::FORBIDDEN,
             &RpcError::server("WebSocket origin not allowed"),
         );
@@ -878,12 +889,12 @@ async fn websocket<R: ExecutionRules, X: RpcExtensions>(
         peer.map(|axum::Extension(ConnectInfo(Peer(addr)))| addr),
     );
     if !inner.limiter.charge(client, WS_CONNECT_COST) {
-        return refuse(StatusCode::TOO_MANY_REQUESTS, &rate_limited());
+        return rpc.refuse(StatusCode::TOO_MANY_REQUESTS, &rate_limited());
     }
     let Ok(slot) = inner.websockets.hold(client, 1) else {
-        return refuse(
+        return rpc.refuse(
             StatusCode::TOO_MANY_REQUESTS,
-            &RpcError::limit("too many WebSocket connections"),
+            &RpcError::refused(Limit::WebSockets, "too many WebSocket connections"),
         );
     };
     let max = inner.config.max_request_bytes;
@@ -1053,7 +1064,7 @@ async fn ws_message<R: ExecutionRules, X: RpcExtensions>(
         Err(cause) => {
             drop(payload);
             let _ = inner.limiter.charge(client, 1);
-            let text = refusal(&cause.into());
+            let text = rpc.refusal(&cause.into());
             let bytes = inner
                 .in_flight
                 .hold(client, text.len())
@@ -1068,7 +1079,7 @@ async fn ws_message<R: ExecutionRules, X: RpcExtensions>(
     if !inner.limiter.charge(client, body_cost(payload.len())) {
         drop(payload);
         drop(held);
-        let text = refusal(&rate_limited());
+        let text = rpc.refusal(&rate_limited());
         let bytes = inner
             .in_flight
             .hold(client, text.len())

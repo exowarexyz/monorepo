@@ -138,6 +138,11 @@ impl StateMap {
     }
 }
 
+/// Whether an account with `code_hash` has no code.
+fn is_empty_code(code_hash: B256) -> bool {
+    code_hash == KECCAK256_EMPTY || code_hash.is_zero()
+}
+
 /// Whether the slot at `index` of `keys` is the first of its contract in a row. The newest clear of
 /// the contract is read before it, once for all of them.
 fn starts_contract(keys: &[StateKey], index: usize) -> bool {
@@ -210,6 +215,14 @@ impl HistoricalDatabase {
     /// Whether `key` is in memory.
     pub(crate) fn holds(&self, key: &StateKey) -> bool {
         self.map.holds(key)
+    }
+
+    /// Counts accounts and slots that a request used, by whether they were in memory. Only the head
+    /// has a map that requests share, so only there it counts.
+    pub(crate) fn count_lookups(&self, held: u64, read: u64) {
+        if self.block == self.snapshot.head().number {
+            self.snapshot.reader().state_lookups().add(held, read);
+        }
     }
 
     /// The account at `address` from memory, or `None` if it has to be read.
@@ -303,8 +316,10 @@ impl HistoricalDatabase {
     /// Account state at `self.block`, or `None` if absent/deleted.
     pub async fn account(&self, address: Address) -> Result<Option<AccountInfo>, ReadError> {
         if let Some(account) = self.held_account(address) {
+            self.count_lookups(1, 0);
             return Ok(account);
         }
+        self.count_lookups(0, 1);
         let values = self.load(&[StateKey::Account(address)]).await?;
         Ok(values.account(address).flatten())
     }
@@ -332,6 +347,8 @@ impl HistoricalDatabase {
             .filter(|(_, held)| held.is_none())
             .map(|(slot, _)| StateKey::Slot(address, *slot))
             .collect();
+        let read = missing.len();
+        self.count_lookups((slots.len() - read) as u64, read as u64);
         let read = if missing.is_empty() {
             Values::default()
         } else {
@@ -346,7 +363,11 @@ impl HistoricalDatabase {
 
     /// Contract bytecode by hash. Empty code hash and zero hash return empty bytes.
     pub async fn code_by_hash(&self, code_hash: B256) -> Result<Bytes, ReadError> {
-        if let Some(held) = self.held_code(code_hash) {
+        let held = self.held_code(code_hash);
+        if !is_empty_code(code_hash) {
+            self.snapshot.reader().code_lookups().count(held.is_some());
+        }
+        if let Some(held) = held {
             return Ok(held);
         }
         let mut found = self.load_codes(&[code_hash]).await?;
@@ -357,7 +378,7 @@ impl HistoricalDatabase {
 
     /// Bytecode that needs no request, or `None` if it has to be read.
     pub(crate) fn held_code(&self, code_hash: B256) -> Option<Bytes> {
-        if code_hash == KECCAK256_EMPTY || code_hash.is_zero() {
+        if is_empty_code(code_hash) {
             return Some(Bytes::new());
         }
         self.snapshot.reader().cached_code(&code_hash)

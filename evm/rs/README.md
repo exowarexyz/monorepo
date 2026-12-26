@@ -721,11 +721,64 @@ mainnet, Sepolia, and Hoodi that changes its blob parameters between hard forks,
 needs `--spec osaka`),
 `--namespaces`, `--trust-forwarded-for`, `--cors-origin`,
 `--rate-limit-per-sec`, `--max-log-blocks`, `--max-log-results`,
-`--max-trace-blocks`, `--gas-cap`, `--head-poll-ms`, `--recent-block-bytes`, and the
+`--max-trace-blocks`, `--gas-cap`, `--head-poll-ms`, `--recent-block-bytes`,
+`--metrics-addr` [below](#metrics), and the
 flags for calls and memory [below](#limits-for-calls-and-memory) (every
 flag also supports an `EVM_RPC_*` environment variable; run `evm-rpc --help` for the full list).
 On startup, `evm-rpc` verifies the Store's `META/chain` marker, including the format
 version, before binding.
+
+### Metrics
+
+`evm-rpc --metrics-addr 127.0.0.1:9090` serves Prometheus metrics at `GET /metrics` on that address.
+By default they are not served. The JSON-RPC port never serves them. The names start with `evm_rpc_`:
+
+| Question | Metric | Meaning |
+| --- | --- | --- |
+| Is it fast? | `request_duration_seconds{method}` | Histogram of the time until the answer to a request is ready |
+| | `requests_failed_total{method}` | Requests that failed with an internal error, ran past the request timeout or the `timeout` of a tracer, or needed a service that was not available |
+| Why is it slow? | `request_store_requests{method}` | Histogram of the Store requests made for one request |
+| | `store_request_duration_seconds{kind}` | Histogram of the time of a Store request with its retries: `get`, `get_many`, or `range_many` |
+| | `store_requests_failed_total{kind}` | Store requests that failed after all retries |
+| Is it current? | `head_block_number` | Newest block that the server answers at |
+| | `head_block_timestamp_seconds` | Time of that block |
+| | `head_confirmed_age_seconds` | Time since the head moved, or the Store last had no newer one, as in `/health` |
+| Is memory helping? | `memory_lookups_total{memory,result}` | Reads that memory answered (`hit`) or the Store had to (`miss`): recent `blocks`, `state` at the head, and `code` |
+| Are calls struggling? | `call_runs` | Histogram of how often a call ran. More than once means that a run missed values |
+| | `call_single_reads_total` | Values that calls and replays read one at a time |
+| | `calls{state}` | Calls and replays that use the CPU (`running`), or wait for a turn or the Store (`waiting`) |
+| Is it refusing work? | `requests_refused_total{limit}` | Requests and connections refused, by the setting that refused them, such as `max_batch` |
+
+- Each request of a batch counts, from when the server starts on it, and so do requests over a
+  WebSocket. `method` is the name of a built-in method, or of one that you registered with
+  `RpcServer::builder`. It is `other` for every other method, for every method of a namespace that is
+  off, and for a request that names no method. A method has series once somebody has asked for it.
+- The Store requests of a handler of your own count for its request, except those that it makes
+  through `ctx.reader()`.
+- A request that its client gave up on counts with the time and the Store requests until then, but
+  not as failed. Neither does an answer that is right to be an error, such as a call that reverts or
+  wrong parameters. A refused request has not failed. If the rate limit refused it, or it was
+  refused before it was read, it has no duration either. An error that is too long to send is
+  refused as well, whatever it counted as.
+- The time of a Store request starts when `--store-read-concurrency` lets it. The requests of the head
+  task count too, but its reads of blocks are no lookups.
+- A limit has one label for all clients and for one client. `log_memory` is `--log-memory-bytes`, and
+  `max_log_candidates` is the fixed number of logs and receipts that a query may read to find the
+  ones that match. A log query that alone needs more log memory than one client may hold counts
+  for `max_response_bytes`. Not counted are a WebSocket message over `max_request_bytes` and a
+  subscriber over `ws_buffer_bytes`, which close the connection, and a filter over
+  `max_filter_addresses` or `max_filter_topics`, which is answered as wrong parameters.
+- There are no `head_` metrics while the server holds no head.
+
+```text
+99th percentile of latency     histogram_quantile(0.99, sum by (le) (rate(evm_rpc_request_duration_seconds_bucket[5m])))
+head lag in seconds            time() - evm_rpc_head_block_timestamp_seconds
+Store requests per query       sum by (method) (rate(evm_rpc_request_store_requests_sum[5m]))
+                                 / sum by (method) (rate(evm_rpc_request_store_requests_count[5m]))
+```
+
+With the library, `RpcServer::register_metrics` adds the metrics to a registry of your own, under
+any prefix. `registry.sub_registry_with_prefix("evm_rpc")` gives the names above.
 
 ## Ethereum JSON-RPC compatibility matrix
 
