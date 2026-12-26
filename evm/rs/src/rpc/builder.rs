@@ -45,6 +45,9 @@ pub(crate) struct RegisteredMethod<R: ExecutionRules, X: RpcExtensions> {
 /// this, and `eth_sendRawTransactionSync`, which waits for a later block. Each call of a batch has a
 /// head of its own. A context that is kept after its request keeps that head in memory, and the head
 /// task of the server running.
+///
+/// Every method that takes a block fails with `4444` for one before the first available block, like
+/// the built-in methods.
 pub struct MethodContext<R: ExecutionRules, X: RpcExtensions> {
     inner: Arc<Inner<R, X>>,
     request: Request,

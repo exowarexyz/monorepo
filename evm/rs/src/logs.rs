@@ -324,7 +324,7 @@ pub(crate) fn receipt_logs(mined: MinedReceipt) -> impl Iterator<Item = Log> {
 
 /// Reads the logs of blocks `from..=to` that match the addresses and topics of `filter`, in chain
 /// order, for `client` if a client of a server asked. Fails if `to` is above the head of
-/// `snapshot`.
+/// `snapshot`, or `from` is before the first available block.
 pub(crate) async fn get_logs(
     snapshot: &Snapshot,
     filter: &Filter,
@@ -363,6 +363,7 @@ async fn search(
     bounds: Bounds,
     client: Option<ClientKey>,
 ) -> Result<(Found, Plan), ReadError> {
+    snapshot.require(from)?;
     snapshot.require(to)?;
     let mut query = Query {
         snapshot,

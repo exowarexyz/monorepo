@@ -63,6 +63,7 @@ use evm2::{
     bytecode::Bytecode,
     evm::{r#async::AsyncDatabase, AccountInfo, Database},
     interpreter::Word,
+    AnyError, DatabaseError,
 };
 use futures::future::poll_immediate;
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -518,7 +519,7 @@ impl Seat {
         cancel: &Cancel,
         work: impl Future<Output = T>,
     ) -> Result<T, DbError> {
-        let timed_out = || DbError("request timed out".into());
+        let timed_out = || db_error("request timed out");
         if cancel.is_cancelled() {
             return Err(timed_out());
         }
@@ -543,7 +544,7 @@ impl Seat {
     /// Makes a read without a CPU slot, unless it is answered from memory. After a read that failed,
     /// the thread has its slot again, because the caller may go on. It has none after a timeout,
     /// after which every read and every run fails at once.
-    fn read<T, E: std::fmt::Display>(
+    fn read<T, E: std::error::Error + Send + Sync + 'static>(
         &mut self,
         read: impl Future<Output = Result<T, E>>,
     ) -> Result<T, DbError> {
@@ -562,14 +563,18 @@ impl Seat {
             cpu.take().await;
             outcome
         };
-        Self::block_on(&self.handle, &self.cancel, work)?.map_err(|err| DbError(err.to_string()))
+        Self::block_on(&self.handle, &self.cancel, work)?.map_err(|err| DbError::new(err, true))
     }
 }
 
-/// Synchronous database read error produced by [`Blocking`].
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct DbError(pub String);
+/// Synchronous database read error produced by [`Blocking`]. It keeps the error of the database that
+/// is read, which [`DatabaseError::downcast_ref`] returns.
+pub type DbError = DatabaseError;
+
+/// A database error that is only a text.
+pub(crate) fn db_error(text: impl Into<AnyError>) -> DbError {
+    DbError::new(text.into(), true)
+}
 
 /// Adapts an [`AsyncDatabase`] into a synchronous [`Database`] for simulation threads,
 /// honouring [`Cancel`] deadlines and caller disconnects.

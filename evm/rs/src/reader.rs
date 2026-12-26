@@ -16,6 +16,22 @@
 //!
 //! The head comes from memory while a server's head task runs, and from the Store otherwise. The
 //! reads after it are the same.
+//!
+//! # The first available block
+//!
+//! A chain can start from the state after some block `S`. The lowest `HEAD` row is then that of block
+//! `S + 1`, and nothing is ever published below it. It is found together with the first head, and
+//! remembered:
+//!
+//! ```text
+//! block        0 ........ S | S + 1 ........ head | head + 1 ...
+//! has a HEAD   no           | yes                 | not yet
+//! a query      BeforeFirst  | is answered         | finds nothing, or NotAvailable
+//! ```
+//!
+//! The state rows of the start are below `S + 1`, so a range that reads state below it would find them
+//! and return the values after `S` for any earlier block. `Snapshot::has` refuses such a query. Only a
+//! replay of block `S + 1` reads the state after `S`, with `Snapshot::at_parent`.
 
 use crate::{
     blocks::Rows,
@@ -97,6 +113,17 @@ pub enum ReadError {
         block: u64,
         /// Highest published block observed, if any.
         published: Option<u64>,
+    },
+    /// The requested block, or the state after it, is from before the first block that the Store
+    /// has. The chain was started from a later state.
+    #[error(
+        "pruned history unavailable: block {block} is before the first available block {first}"
+    )]
+    BeforeFirst {
+        /// Requested block height.
+        block: u64,
+        /// Lowest published block.
+        first: u64,
     },
     /// Log query matched more results than allowed.
     #[error("query returns more than {max} logs")]
@@ -422,17 +449,29 @@ impl Reader {
             .transpose()
     }
 
-    /// Reads the newest published block, and the sequence it was read at.
+    /// Reads the newest published block, and the sequence it was read at. Reads the lowest one with
+    /// it, unless that is known.
     pub(crate) async fn look_up_head(&self) -> Result<(u64, Option<Head>), ReadError> {
-        let newest = last_row_range(schema::head(0), schema::head(u64::MAX));
-        let (sequence, rows) = self.ranges(&[newest]).await?;
+        let (start, end) = (schema::head(0), schema::head(u64::MAX));
+        let mut ranges = vec![last_row_range(start.clone(), end.clone())];
+        if self.memory.first().is_none() {
+            ranges.push(first_row_range(start, end));
+        }
+        let (sequence, rows) = self.ranges(&ranges).await?;
         // A later lookup must not find an older head.
         self.store.raise_floor(sequence);
-        let Some((key, value)) = rows.into_iter().flatten().flatten().next() else {
+        let mut rows = rows.into_iter().flatten().flatten();
+        let Some((key, value)) = rows.next() else {
             return Ok((sequence, None));
         };
+        let number = schema::decode_head_height(&key)?;
+        let lowest = match rows.next() {
+            Some((key, _)) => schema::decode_head_height(&key)?,
+            None => number,
+        };
         let head = Head {
-            number: schema::decode_head_height(&key)?,
+            number,
+            first: self.memory.learn_first(lowest),
             hash: schema::decode_hash(&value, "block hash")?,
             sequence,
             header: None,
@@ -467,12 +506,18 @@ impl Reader {
         Ok(head.map(|head| Snapshot::pin(reader, head)))
     }
 
-    /// Like [`Self::snapshot`], but fails unless `block` is published.
-    pub(crate) async fn snapshot_with(&self, block: u64) -> Result<Snapshot, ReadError> {
-        let snapshot = self.snapshot().await?.ok_or(ReadError::NotAvailable {
+    /// Like [`Self::snapshot`], but fails if no block is published, and names `block` as the one
+    /// that is missing.
+    pub(crate) async fn snapshot_for(&self, block: u64) -> Result<Snapshot, ReadError> {
+        self.snapshot().await?.ok_or(ReadError::NotAvailable {
             block,
             published: None,
-        })?;
+        })
+    }
+
+    /// Like [`Self::snapshot`], but fails unless `block` is published.
+    pub(crate) async fn snapshot_with(&self, block: u64) -> Result<Snapshot, ReadError> {
+        let snapshot = self.snapshot_for(block).await?;
         snapshot.require(block)?;
         Ok(snapshot)
     }
@@ -534,12 +579,14 @@ impl Reader {
         Ok((sequence, Some(results)))
     }
 
-    /// Fails with [`ReadError::NotAvailable`] unless `block` is at or below the published cursor.
+    /// Fails with [`ReadError::NotAvailable`] if `block` is above the published cursor, and with
+    /// [`ReadError::BeforeFirst`] if it is below the first available block.
     pub async fn ensure_published(&self, block: u64) -> Result<(), ReadError> {
         self.snapshot_with(block).await.map(drop)
     }
 
-    /// Canonical hash of published block `number`, if published.
+    /// Canonical hash of block `number`, or `None` if it is above the published cursor. Fails with
+    /// [`ReadError::BeforeFirst`] if it is below the first available block.
     pub async fn block_hash(&self, number: u64) -> Result<Option<B256>, ReadError> {
         match self.snapshot().await? {
             Some(snapshot) => snapshot.block_hash(number).await,
@@ -547,7 +594,7 @@ impl Reader {
         }
     }
 
-    /// Batched lookup of canonical hashes for `numbers`.
+    /// Batched [`Self::block_hash`]. Leaves out the numbers above the published cursor.
     pub async fn block_hashes(&self, numbers: &[u64]) -> Result<HashMap<u64, B256>, ReadError> {
         match self.snapshot().await? {
             Some(snapshot) => snapshot.block_hashes(numbers).await,
@@ -557,7 +604,8 @@ impl Reader {
 
     /// Logs in `from..=to` matching `filter`'s addresses and topics, in chain order.
     ///
-    /// Fails with [`ReadError::NotAvailable`] if `to` is above the published cursor.
+    /// Fails with [`ReadError::NotAvailable`] if `to` is above the published cursor, and with
+    /// [`ReadError::BeforeFirst`] if `from` is below the first available block.
     pub async fn get_logs(
         &self,
         filter: &Filter,
@@ -571,7 +619,9 @@ impl Reader {
 
     /// Opens an `evm2` [`HistoricalDatabase`] at the post-state of published block `block`.
     ///
-    /// Fails with [`ReadError::NotAvailable`] if `block` is above the published cursor.
+    /// Fails with [`ReadError::NotAvailable`] if `block` is above the published cursor, and with
+    /// [`ReadError::BeforeFirst`] if it is below the first available block. So do the methods below that
+    /// read one value at a block.
     pub async fn at(&self, block: u64) -> Result<HistoricalDatabase, ReadError> {
         self.snapshot_with(block).await?.at(block)
     }
@@ -679,9 +729,22 @@ impl Snapshot {
         self.reader.store.requests()
     }
 
-    /// Fails unless `block` is at or below the head.
+    /// Whether block `number` is published. Fails if it is before the first available block, because
+    /// the chain has it, but the Store does not.
+    pub(crate) fn has(&self, number: u64) -> Result<bool, ReadError> {
+        let first = self.head.first;
+        if number < first {
+            return Err(ReadError::BeforeFirst {
+                block: number,
+                first,
+            });
+        }
+        Ok(number <= self.head.number)
+    }
+
+    /// Fails unless `block` is published.
     pub(crate) fn require(&self, block: u64) -> Result<(), ReadError> {
-        if block <= self.head.number {
+        if self.has(block)? {
             return Ok(());
         }
         Err(ReadError::NotAvailable {
@@ -690,10 +753,20 @@ impl Snapshot {
         })
     }
 
-    /// State after `block`, which must be at or below the head.
+    /// State after `block`, which must be published.
     pub(crate) fn at(&self, block: u64) -> Result<HistoricalDatabase, ReadError> {
         self.require(block)?;
         Ok(HistoricalDatabase::new(self.clone(), block))
+    }
+
+    /// State after `parent`, to replay the block after it. That block must be published, or be the next
+    /// one after the head. The state before the first available block is the one the chain was started
+    /// from.
+    pub(crate) fn at_parent(&self, parent: u64) -> Result<HistoricalDatabase, ReadError> {
+        if !self.has(parent.saturating_add(1))? {
+            self.require(parent)?;
+        }
+        Ok(HistoricalDatabase::new(self.clone(), parent))
     }
 
     /// The error if a reply has no chain marker. It was written before the head, so every replica
@@ -793,12 +866,13 @@ impl Snapshot {
         Ok((number, hash))
     }
 
-    /// Hash of block `number`, if it is published.
+    /// Hash of block `number`, if it is published. Fails if it is before the first available block.
     pub(crate) async fn block_hash(&self, number: u64) -> Result<Option<B256>, ReadError> {
         Ok(self.block_hashes(&[number]).await?.remove(&number))
     }
 
-    /// Hashes of those of `numbers` that are published.
+    /// Hashes of those of `numbers` that are published. Fails if one is before the first available
+    /// block.
     pub(crate) async fn block_hashes(
         &self,
         numbers: &[u64],
@@ -806,7 +880,10 @@ impl Snapshot {
         const FETCH_CHUNK: usize = 256;
         let mut found = HashMap::with_capacity(numbers.len());
         let mut missing = Vec::new();
-        for &number in numbers.iter().filter(|number| **number <= self.head.number) {
+        for &number in numbers {
+            if !self.has(number)? {
+                continue;
+            }
             match self.held_hash(number) {
                 Some(hash) => drop(found.insert(number, hash)),
                 None => missing.push(number),
@@ -874,18 +951,23 @@ pub(crate) const fn last_row_range(start: Key, end: Key) -> RangeManyRange {
     }
 }
 
+/// Range that returns only the row with the lowest key in `start..=end`.
+const fn first_row_range(start: Key, end: Key) -> RangeManyRange {
+    RangeManyRange {
+        start,
+        end,
+        limit: 1,
+        mode: RangeMode::Forward,
+    }
+}
+
 pub(crate) fn chain_marker_range() -> RangeManyRange {
     point_range(schema::meta_chain())
 }
 
 /// Range that returns only the row at `key`.
 pub(crate) fn point_range(key: Key) -> RangeManyRange {
-    RangeManyRange {
-        start: key.clone(),
-        end: key,
-        limit: 1,
-        mode: RangeMode::Forward,
-    }
+    first_row_range(key.clone(), key)
 }
 
 fn parse_url(raw: &str) -> Option<(String, String, u16)> {

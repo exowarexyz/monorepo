@@ -112,8 +112,8 @@ fn server(space: PrefixedStoreClient, id: ChainIdentity) -> RpcServer<StandardEv
     server_with(space, id, config())
 }
 
-/// A call of every method that reads the Store.
-fn calls(chain: &Chain) -> Vec<Call> {
+/// A call of every method that reads the Store, on a chain whose first block is `first`.
+fn calls(chain: &Chain, first: usize) -> Vec<Call> {
     let hash = chain.blocks[3].hash;
     let tx = chain.tx(3, 1);
     let at_hash = json!({ "blockHash": hash });
@@ -222,11 +222,18 @@ fn calls(chain: &Chain) -> Vec<Call> {
         ("debug_traceBlockByHash", json!([hash, tracer])),
         ("trace_block", json!(["latest"])),
         ("trace_transaction", json!([tx])),
-        ("trace_filter", json!([{"fromBlock": "0x1"}])),
+        // From block 1, or from the first one if that is later.
+        (
+            "trace_filter",
+            json!([{"fromBlock": format!("{:#x}", first.max(1))}]),
+        ),
         ("trace_filter", json!([{ "blockHash": hash }])),
     ];
     let filters = log_filters(chain).into_iter();
-    calls.extend(filters.map(|(filter, _)| ("eth_getLogs", json!([filter]))));
+    calls.extend(filters.map(|(mut filter, _)| {
+        filter["fromBlock"] = json!(format!("{first:#x}"));
+        ("eth_getLogs", json!([filter]))
+    }));
     calls
 }
 
@@ -281,11 +288,23 @@ async fn record(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_are_whole_when_a_block_is_published_during_the_call() {
+    whole_answers(0).await;
+}
+
+/// The same on a chain that starts from a snapshot of the state after block 1. Block 2 is the first
+/// available one, so a call at it that needs the hash of block 1 is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_are_whole_on_a_chain_from_a_snapshot() {
+    whole_answers(2).await;
+}
+
+/// Publishes block 3 before every request of every call, on a chain whose first block is `first`.
+async fn whole_answers(first: usize) {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let (client, recorder) = (&StoreClient::new(&url), &Recorder::new(&url));
     let chain = &Chain::new();
-    chain.write(&space(client, "old/"), 3).await;
-    chain.write(&space(client, "new/"), 4).await;
+    chain.write_from(&space(client, "old/"), first, 3).await;
+    chain.write_from(&space(client, "new/"), first, 4).await;
 
     // The two answers each call may give, and a run for every request it may make.
     let mut runs = Vec::new();
@@ -301,8 +320,8 @@ async fn answers_are_whole_when_a_block_is_published_during_the_call() {
         ]
         .contains(method)
     };
-    let cold = calls(chain).into_iter().map(|call| (call, false));
-    let warm = calls(chain).into_iter().filter(simulated);
+    let cold = calls(chain, first).into_iter().map(|call| (call, false));
+    let warm = calls(chain, first).into_iter().filter(simulated);
     let calls = cold.chain(warm.map(|call| (call, true)));
     for (index, call) in calls.enumerate() {
         let (old, before) = record(recorder, "old/", chain, &call, None).await;
@@ -318,7 +337,8 @@ async fn answers_are_whole_when_a_block_is_published_during_the_call() {
             .flat_map(|split| (1..=most).map(move |k| (split, k)))
         {
             let prefix = format!("{index}-{split}-{k}/");
-            let writer = chain.stage(&space(client, &prefix), 3, &mut base).await;
+            let staged = space(client, &prefix);
+            let writer = chain.stage_from(&staged, first, 3, &mut base).await;
             let answers = (old.clone(), new.clone());
             runs.push((call.clone(), split, k, most, prefix, writer, answers));
         }
@@ -368,7 +388,7 @@ async fn a_new_head_does_not_reach_a_running_call() {
     chain.write(&space(client, "new/"), 4).await;
 
     // With every block in memory, and with none.
-    let runs = calls(chain).into_iter().enumerate();
+    let runs = calls(chain, 0).into_iter().enumerate();
     let runs = runs.flat_map(|run| [(run.clone(), 64 << 20), (run, 0)]);
     let runs = runs.map(async |((index, call), bytes)| {
         let what = format!("{call:?}, {bytes} bytes");
@@ -484,7 +504,7 @@ async fn half_written_blocks_are_invisible() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let client = StoreClient::new(&url);
     let chain = Chain::new();
-    let calls = calls(&chain);
+    let calls = calls(&chain, 0);
     chain.write(&space(&client, "new/"), 4).await;
     let new = answers(&space(&client, "new/"), &chain, &calls).await;
 
@@ -522,7 +542,7 @@ async fn warm_servers_follow_the_head() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let client = StoreClient::new(&url);
     let chain = Chain::new();
-    let calls = calls(&chain);
+    let calls = calls(&chain, 0);
     let space = space(&client, "warm/");
     let writer = chain.write(&space, 3).await;
     let server = server(space.clone(), chain.id);
