@@ -1491,7 +1491,7 @@ async fn other_format_versions_fail_closed() {
     let space = client.prefixed(StoreKeyPrefix::identity());
     let chain = ChainIdentity::new(1, B256::repeat_byte(0xaa));
 
-    // Start a valid chain, then replace its marker with one of version 1.
+    // Start a valid chain, then replace its marker with one of version 2.
     let mut batch = StoreWriteBatch::new();
     let writer = Writer::create(space.clone(), chain, &mut batch)
         .await
@@ -1506,7 +1506,7 @@ async fn other_format_versions_fail_closed() {
         .push(
             &space,
             &Key::from_static(b"\x00chain"),
-            b"\x01future".as_slice(),
+            b"\x02future".as_slice(),
         )
         .unwrap();
     let seq = marker.commit(&client).await.unwrap();
@@ -1530,8 +1530,8 @@ async fn other_format_versions_fail_closed() {
             matches!(
                 result,
                 Err(ReadError::VersionMismatch {
-                    found: 1,
-                    supported: 0
+                    found: 2,
+                    supported: 1
                 })
             ),
             "{result:?}"
@@ -1546,8 +1546,8 @@ async fn other_format_versions_fail_closed() {
         assert!(matches!(
             result,
             Err(WriteError::Read(ReadError::VersionMismatch {
-                found: 1,
-                supported: 0
+                found: 2,
+                supported: 1
             }))
         ));
     }
@@ -1993,7 +1993,7 @@ async fn block_with_a_9mib_receipt_round_trips_through_store() {
         Bytes::from(vec![0xab; 9 * 1024 * 1024]),
     );
     let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
-    let b1 = synthetic_block(1, b0.hash, vec![big_log]);
+    let b1 = synthetic_block(1, b0.hash, vec![big_log.clone()]);
 
     writer
         .stage_genesis(&BTreeMap::new(), &mut genesis_batch)
@@ -2015,6 +2015,20 @@ async fn block_with_a_9mib_receipt_round_trips_through_store() {
     assert_eq!(reader.cursor().await.unwrap(), Some(1));
     assert_eq!(reader.block_by_number(1).await.unwrap(), Some(b1.clone()));
     assert_eq!(reader.block_by_hash(b1.hash).await.unwrap(), Some(b1));
+
+    // Its log is found by address, by topic, by both, and by block.
+    for filter in [
+        Filter::new().address(big_log.address),
+        Filter::new().event_signature(big_log.topics()[0]),
+        Filter::new()
+            .address(big_log.address)
+            .event_signature(big_log.topics()[0]),
+        Filter::new(),
+    ] {
+        let found = reader.get_logs(&filter, 0, 1).await.unwrap();
+        let found: Vec<_> = found.into_iter().map(|log| log.inner).collect();
+        assert_eq!(found, std::slice::from_ref(&big_log));
+    }
 }
 
 /// 9. Direct Rust `Executor` API covers call, estimate_gas, create_access_list, and Geth/Parity traces.

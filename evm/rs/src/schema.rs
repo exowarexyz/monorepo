@@ -14,13 +14,12 @@
 //! | `ITEM` (`0x06`) | kind (1) ‖ number (8) ‖ part (2) | a list that belongs to the block. Kind `1` is its transaction hashes, kind `2` its withdrawals |
 //! | `EXEC` (`0x07`) | number (8) | gas and fee totals, then the tip and gas of each transaction |
 //! | `RECEIPTS` (`0x08`) | number (8) ‖ index of the first receipt (4) | chunk of receipts |
+//! | `LOG_ADDRESS` (`0x09`) | address (20) ‖ number (8) ‖ index of the first log (4) | chunk of the contract's logs in the block |
+//! | `LOG_TOPIC` (`0x0a`) | position (1) ‖ topic (32) ‖ number (8) | places of the block's logs with the topic at the position |
 //! | `ACCOUNT` (`0x0b`) | address (20) ‖ number (8) | `Account`, or empty if deleted |
 //! | `STORAGE` (`0x0c`) | address (20) ‖ slot (32) ‖ number (8) | value, or empty if zero |
 //! | `ACCOUNT_CLEAR` (`0x0d`) | address (20) ‖ number (8) | empty (`<= number`) or `0x01` (`< number`, same-block recreation) |
 //! | `CODE` (`0x0e`) | code hash (32) | bytecode |
-//! | `LOG` (`0xf1`) | number (8) ‖ log index (4) | log with block and transaction context |
-//! | `LOG_ADDRESS` (`0xf2`) | address (20) ‖ number (8) ‖ log index (4) | empty |
-//! | `LOG_TOPIC` (`0xf3`) | position (1) ‖ topic (32) ‖ number (8) ‖ log index (4) | empty |
 //!
 //! The only `HEAD` kind is `1`: the block is final and executed.
 //!
@@ -31,14 +30,16 @@
 //! accounts and cleared storage slots are written as empty tombstones so a reverse range read
 //! of one row in `0..=N` always answers the exact state at block `N`.
 //!
+//! A `LOG_TOPIC` position counts from `0`, the event signature in most logs, to `3`. A log is listed
+//! once for each of its topics, so a log without topics is found by its address or by block.
+//!
 //! Extensions are empty. Readers ignore their contents.
 //!
 //! The longest logical key is 61 bytes (`STORAGE`), well under Exoware's 254-byte key limit
 //! even with a deployment prefix.
 
-use crate::types::{log_json_bytes_parts, ChainIdentity, TxLocation};
-use alloy_primitives::{Address, Log as PrimitiveLog, LogData, B256, KECCAK256_EMPTY, U256};
-use alloy_rpc_types_eth::{Filter, Log};
+use crate::types::{ChainIdentity, TxLocation};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
     util::at_least, varint::UInt, Buf, Copying, Decode as _, Encode as _, EncodeSize, Error, Read,
@@ -51,9 +52,8 @@ pub(crate) type Key = exoware_sdk::Key;
 
 /// Version of the row format this build reads and writes, stored in `META/chain`.
 ///
-/// Rows of two versions never share a deployment prefix. Version `0` is unstable:
-/// its layout can change without a new number.
-pub const FORMAT_VERSION: u8 = 0;
+/// Rows of two versions never share a deployment prefix. The layout of a version never changes.
+pub const FORMAT_VERSION: u8 = 1;
 
 const META: u8 = 0x00;
 const HEAD: u8 = 0x01;
@@ -64,13 +64,12 @@ const TXS: u8 = 0x05;
 const ITEM: u8 = 0x06;
 const EXEC: u8 = 0x07;
 const RECEIPTS: u8 = 0x08;
+const LOG_ADDRESS: u8 = 0x09;
+const LOG_TOPIC: u8 = 0x0a;
 const ACCOUNT: u8 = 0x0b;
 const STORAGE: u8 = 0x0c;
 const ACCOUNT_CLEAR: u8 = 0x0d;
 const CODE: u8 = 0x0e;
-const LOG: u8 = 0xf1;
-const LOG_ADDRESS: u8 = 0xf2;
-const LOG_TOPIC: u8 = 0xf3;
 
 /// `HEAD` kind of a final, executed block.
 const EXECUTED: u8 = 1;
@@ -87,23 +86,10 @@ const HAS_CODE: u8 = 1;
 /// Maximum topics an EVM log can carry (`LOG4`).
 pub(crate) const MAX_TOPICS: usize = 4;
 
-/// Width of a [`Position`] suffix on every log key (`u64` block number + `u32` log index).
-const POSITION_BYTES: usize = 12;
-
-/// Byte offset of `address` inside a serialized `LOG` row (`32 + 8 + 32 + 4`).
-const LOG_ADDRESS_OFFSET: usize = 76;
-
 /// A key or value that does not match the schema's wire encoding.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct Malformed(pub String);
-
-/// A log's chain-order position: block number, then zero-based index within the block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Position {
-    pub(crate) number: u64,
-    pub(crate) index: u32,
-}
 
 fn row(fields: &[&[u8]]) -> Bytes {
     let total: usize = fields
@@ -182,26 +168,22 @@ pub(crate) fn transaction(hash: B256, number: u64) -> Key {
     row(&[&[TX], hash.as_slice(), &number.to_be_bytes()])
 }
 
-pub(crate) fn log(at: Position) -> Key {
-    row(&[&[LOG], &at.number.to_be_bytes(), &at.index.to_be_bytes()])
-}
-
-pub(crate) fn log_address(address: Address, at: Position) -> Key {
+/// `first` is the block index of the first log in the row.
+pub(crate) fn log_address(address: Address, number: u64, first: u32) -> Key {
     row(&[
         &[LOG_ADDRESS],
         address.as_slice(),
-        &at.number.to_be_bytes(),
-        &at.index.to_be_bytes(),
+        &number.to_be_bytes(),
+        &first.to_be_bytes(),
     ])
 }
 
-/// `slot` is the topic's position in the log (`0` is the event signature).
-pub(crate) fn log_topic(slot: u8, topic: B256, at: Position) -> Key {
+/// `position` is that of the topic in the log. `0` is the event signature in most logs.
+pub(crate) fn log_topic(position: u8, topic: B256, number: u64) -> Key {
     row(&[
-        &[LOG_TOPIC, slot],
+        &[LOG_TOPIC, position],
         topic.as_slice(),
-        &at.number.to_be_bytes(),
-        &at.index.to_be_bytes(),
+        &number.to_be_bytes(),
     ])
 }
 
@@ -284,12 +266,31 @@ pub(crate) fn decode_block_hash(key: &[u8], value: &[u8]) -> Result<u64, Malform
     decode_height(key, &[BLOCK_HASH], 1 + 32 + 8, "block hash")
 }
 
-/// Reads the first index that ends a `TXS` or `RECEIPTS` key.
-pub(crate) fn decode_first_index(key: &[u8]) -> Result<u32, Malformed> {
+/// Reads the block number and the first index that end the `len`-byte key of a chunk.
+fn decode_chunk(key: &[u8], len: usize) -> Result<(u64, u32), Malformed> {
     key.split_last_chunk()
-        .filter(|_| key.len() == 1 + 8 + 4)
-        .map(|(_, first)| u32::from_be_bytes(*first))
+        .filter(|_| key.len() == len)
+        .and_then(|(rest, first)| {
+            let (_, number) = rest.split_last_chunk()?;
+            Some((u64::from_be_bytes(*number), u32::from_be_bytes(*first)))
+        })
         .ok_or_else(|| Malformed(format!("unexpected chunk key ({} bytes)", key.len())))
+}
+
+/// Reads the block number and the first index of a `TXS` or `RECEIPTS` key.
+pub(crate) fn decode_block_chunk(key: &[u8]) -> Result<(u64, u32), Malformed> {
+    decode_chunk(key, 1 + 8 + 4)
+}
+
+/// Reads the address, the block number, and the first log index of a `LOG_ADDRESS` key.
+pub(crate) fn decode_log_address(key: &[u8]) -> Result<(Address, u64, u32), Malformed> {
+    let (number, first) = decode_chunk(key, 1 + 20 + 8 + 4)?;
+    Ok((Address::from_slice(&key[1..21]), number, first))
+}
+
+/// Reads the block number of a `LOG_TOPIC` key.
+pub(crate) fn decode_log_topic(key: &[u8]) -> Result<u64, Malformed> {
+    decode_height(key, &[LOG_TOPIC], 1 + 1 + 32 + 8, "log topic")
 }
 
 /// `TX` value of the transaction at `index` in its block.
@@ -303,57 +304,6 @@ pub(crate) fn decode_transaction(key: &[u8], value: &[u8]) -> Result<TxLocation,
     let UInt(index) = UInt::read(&mut Copying(value))
         .map_err(|err| Malformed(format!("transaction index: {err}")))?;
     Ok(TxLocation { height, index })
-}
-
-struct Fields<'a> {
-    rest: &'a [u8],
-    what: &'static str,
-}
-
-impl<'a> Fields<'a> {
-    fn all<T>(
-        bytes: &'a [u8],
-        what: &'static str,
-        read: impl FnOnce(&mut Self) -> Result<T, Malformed>,
-    ) -> Result<T, Malformed> {
-        let mut fields = Self { rest: bytes, what };
-        let value = read(&mut fields)?;
-        if fields.rest.is_empty() {
-            Ok(value)
-        } else {
-            Err(Malformed(format!(
-                "{what} has {} trailing bytes",
-                fields.rest.len()
-            )))
-        }
-    }
-
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
-        if self.rest.len() < N {
-            return Err(Malformed(format!(
-                "{} is truncated ({} bytes left, {N} needed)",
-                self.what,
-                self.rest.len()
-            )));
-        }
-        let (head, rest) = self.rest.split_at(N);
-        self.rest = rest;
-        let mut out = [0u8; N];
-        out.copy_from_slice(head);
-        Ok(out)
-    }
-
-    fn u64(&mut self) -> Result<u64, Malformed> {
-        self.take().map(u64::from_be_bytes)
-    }
-
-    fn u32(&mut self) -> Result<u32, Malformed> {
-        self.take().map(u32::from_be_bytes)
-    }
-
-    fn b256(&mut self) -> Result<B256, Malformed> {
-        self.take().map(B256::new)
-    }
 }
 
 pub(crate) fn chain_value(chain: ChainIdentity) -> Bytes {
@@ -376,156 +326,7 @@ pub(crate) fn decode_chain(value: &[u8]) -> Result<ChainIdentity, Malformed> {
 }
 
 pub(crate) fn decode_hash(value: &[u8], what: &'static str) -> Result<B256, Malformed> {
-    Fields::all(value, what, Fields::b256)
-}
-
-pub(crate) fn decode_position(key: &[u8]) -> Result<Position, Malformed> {
-    if key.len() < POSITION_BYTES {
-        return Err(Malformed(format!(
-            "log key is {} bytes, shorter than a position",
-            key.len()
-        )));
-    }
-    let tail = &key[key.len() - POSITION_BYTES..];
-    let mut fields = Fields {
-        rest: tail,
-        what: "log position",
-    };
-    Ok(Position {
-        number: fields.u64()?,
-        index: fields.u32()?,
-    })
-}
-
-/// Denormalized context stored alongside each log row so `eth_getLogs` never joins blocks.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LogContext {
-    pub(crate) block_hash: B256,
-    pub(crate) timestamp: u64,
-    pub(crate) tx_hash: B256,
-    pub(crate) tx_index: u32,
-}
-
-/// `block_hash (32) ‖ timestamp (8) ‖ tx_hash (32) ‖ tx_index (4) ‖ address (20) ‖
-/// topic_count (1) ‖ topics (32 each) ‖ data`.
-pub(crate) fn log_value(context: &LogContext, log: &PrimitiveLog) -> Result<Bytes, Malformed> {
-    let topics = log.topics();
-    let count = u8::try_from(topics.len())
-        .ok()
-        .filter(|count| usize::from(*count) <= MAX_TOPICS)
-        .ok_or_else(|| Malformed(format!("a log has {} topics", topics.len())))?;
-    let total = 32usize
-        .saturating_add(8)
-        .saturating_add(32)
-        .saturating_add(4)
-        .saturating_add(20)
-        .saturating_add(1)
-        .saturating_add(topics.len().saturating_mul(32))
-        .saturating_add(log.data.data.len());
-    let mut out = BytesMut::with_capacity(total);
-    out.put_slice(context.block_hash.as_slice());
-    out.put_slice(&context.timestamp.to_be_bytes());
-    out.put_slice(context.tx_hash.as_slice());
-    out.put_slice(&context.tx_index.to_be_bytes());
-    out.put_slice(log.address.as_slice());
-    out.put_u8(count);
-    for topic in topics {
-        out.put_slice(topic.as_slice());
-    }
-    out.put_slice(&log.data.data);
-    Ok(out.freeze())
-}
-
-/// Size metadata for a serialized log row that matched a filter, computed before allocating
-/// `topics` or copying `data`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RawLogSize {
-    pub(crate) json_bytes: usize,
-    pub(crate) decoded_bytes: usize,
-}
-
-/// Checks whether a serialized log row matches `filter` without allocating `topics` or copying
-/// `data`.
-pub(crate) fn match_raw_log(
-    filter: &Filter,
-    value: &[u8],
-) -> Result<Option<RawLogSize>, Malformed> {
-    let tail = value
-        .get(LOG_ADDRESS_OFFSET..)
-        .ok_or_else(|| Malformed(format!("log is truncated ({} bytes)", value.len())))?;
-    let mut fields = Fields {
-        rest: tail,
-        what: "log",
-    };
-    let address = Address::new(fields.take()?);
-    let [count] = fields.take()?;
-    if usize::from(count) > MAX_TOPICS {
-        return Err(Malformed(format!("a log row claims {count} topics")));
-    }
-    let mut topics = [B256::ZERO; MAX_TOPICS];
-    let mut parsed = 0usize;
-    for slot in topics.iter_mut().take(usize::from(count)) {
-        *slot = fields.b256()?;
-        parsed = parsed.saturating_add(1);
-    }
-    if !filter.address.is_empty() && !filter.address.matches(&address) {
-        return Ok(None);
-    }
-    for (idx, wanted) in filter.topics.iter().enumerate() {
-        if wanted.is_empty() {
-            continue;
-        }
-        let Some(topic) = topics.get(..parsed).and_then(|slice| slice.get(idx)) else {
-            return Ok(None);
-        };
-        if !wanted.matches(topic) {
-            return Ok(None);
-        }
-    }
-    let data_bytes = fields.rest.len();
-    let json_bytes = log_json_bytes_parts(parsed, data_bytes);
-    let decoded_bytes = std::mem::size_of::<Log>()
-        .saturating_add(parsed.saturating_mul(32))
-        .saturating_add(data_bytes);
-    Ok(Some(RawLogSize {
-        json_bytes,
-        decoded_bytes,
-    }))
-}
-
-/// Decodes the RPC [`Log`] at `position` (`removed` is always `false`: stored history is
-/// finalized).
-pub(crate) fn decode_log(position: Position, value: &Bytes) -> Result<Log, Malformed> {
-    let mut fields = Fields {
-        rest: value,
-        what: "log",
-    };
-    let block_hash = fields.b256()?;
-    let timestamp = fields.u64()?;
-    let tx_hash = fields.b256()?;
-    let tx_index = fields.u32()?;
-    let address = Address::new(fields.take()?);
-    let [count] = fields.take()?;
-    if usize::from(count) > MAX_TOPICS {
-        return Err(Malformed(format!("a log row claims {count} topics")));
-    }
-    let topics = (0..count)
-        .map(|_| fields.b256())
-        .collect::<Result<Vec<_>, _>>()?;
-    let data = alloy_primitives::Bytes::copy_from_slice(fields.rest);
-    Ok(Log {
-        inner: PrimitiveLog {
-            address,
-            data: LogData::new_unchecked(topics, data),
-        },
-        block_hash: Some(block_hash),
-        block_number: Some(position.number),
-        block_timestamp: Some(timestamp),
-        transaction_hash: Some(tx_hash),
-        transaction_index: Some(u64::from(tx_index)),
-        log_index: Some(u64::from(position.index)),
-        removed: false,
-    })
+    B256::try_from(value).map_err(|_| Malformed(format!("{what} is {} bytes, not 32", value.len())))
 }
 
 fn trimmed_be(bytes: &[u8; 32]) -> &[u8] {
@@ -669,50 +470,15 @@ pub(crate) fn decode_storage(value: &[u8]) -> Result<U256, Malformed> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::bytes;
     use exoware_sdk::selector::compile_payload_regex;
-
-    const AT: Position = Position {
-        number: 7,
-        index: 3,
-    };
 
     #[test]
     fn keys_sort_by_block_then_index() {
         let address = Address::repeat_byte(1);
-        assert!(
-            log(Position {
-                number: 1,
-                index: 9
-            }) < log(Position {
-                number: 2,
-                index: 0
-            })
-        );
-        assert!(
-            log(Position {
-                number: 2,
-                index: 0
-            }) < log(Position {
-                number: 2,
-                index: 1
-            })
-        );
-        assert!(
-            log_address(
-                address,
-                Position {
-                    number: 255,
-                    index: 0
-                }
-            ) < log_address(
-                address,
-                Position {
-                    number: 256,
-                    index: 0
-                }
-            )
-        );
+        assert!(log_address(address, 1, u32::MAX) < log_address(address, 2, 0));
+        assert!(log_address(address, 1, 255) < log_address(address, 1, 256));
+        assert!(log_topic(1, B256::ZERO, 255) < log_topic(1, B256::ZERO, 256));
+        assert!(log_topic(0, B256::repeat_byte(0xff), u64::MAX) < log_topic(1, B256::ZERO, 0));
         assert!(account(address, 255) < account(address, 256));
         assert!(storage(address, U256::from(1), u64::MAX) < storage(address, U256::from(2), 0));
         assert!(header(255) < header(256));
@@ -724,7 +490,6 @@ mod tests {
         let hash = B256::repeat_byte(2);
         assert!(block_hash(hash, 255) < block_hash(hash, 256));
         assert!(transaction(hash, 255) < transaction(hash, 256));
-        assert!(log_topic(0, B256::repeat_byte(0xff), AT) < log_topic(1, B256::ZERO, AT));
     }
 
     #[test]
@@ -740,88 +505,33 @@ mod tests {
             withdrawals(u64::MAX),
             exec(u64::MAX),
             receipts(u64::MAX, u32::MAX),
+            log_address(Address::repeat_byte(0xff), u64::MAX, u32::MAX),
+            log_topic(3, hash, u64::MAX),
             account(Address::repeat_byte(0xff), u64::MAX),
             storage(Address::repeat_byte(0xff), U256::MAX, u64::MAX),
             account_clear(Address::repeat_byte(0xff), u64::MAX),
             code(hash),
-            log(AT),
-            log_address(Address::repeat_byte(0xff), AT),
-            log_topic(3, hash, AT),
         ];
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(keys.iter().all(|key| key.len() <= 61));
         assert_eq!(
             keys.each_ref().map(|key| key[0]),
             [
-                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0b, 0x0c, 0x0d, 0x0e, 0xf1,
-                0xf2, 0xf3
+                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+                0x0e
             ]
         );
-        assert_eq!(
-            decode_account_clear(&account_clear(Address::repeat_byte(1), 99), &[]).unwrap(),
-            (99, false)
-        );
-        assert_eq!(
-            decode_account_clear(
-                &account_clear(Address::repeat_byte(1), 99),
-                &account_clear_value(true)
-            )
-            .unwrap(),
-            (99, true)
-        );
-        assert_eq!(
-            decode_storage_height(&storage(Address::repeat_byte(1), U256::from(2), 77)).unwrap(),
-            77
-        );
-    }
-
-    #[test]
-    fn positions_decode_from_every_log_key() {
-        for key in [
-            log(AT),
-            log_address(Address::repeat_byte(2), AT),
-            log_topic(2, B256::repeat_byte(3), AT),
-        ] {
-            assert_eq!(decode_position(&key).unwrap(), AT);
-        }
-        assert!(decode_position(&[1, 2, 3]).is_err());
-    }
-
-    #[test]
-    fn logs_round_trip_with_every_topic_count() {
-        let context = LogContext {
-            block_hash: B256::repeat_byte(1),
-            timestamp: 99,
-            tx_hash: B256::repeat_byte(2),
-            tx_index: 5,
-        };
-        for count in 0..=4u8 {
-            let topics = (0..count).map(B256::with_last_byte).collect();
-            let inner =
-                PrimitiveLog::new_unchecked(Address::repeat_byte(9), topics, bytes!("c0ffee"));
-            let decoded = decode_log(AT, &log_value(&context, &inner).unwrap()).unwrap();
-            assert_eq!(decoded.inner, inner);
-            assert_eq!(decoded.block_number, Some(7));
-            assert_eq!(decoded.log_index, Some(3));
-            assert_eq!(decoded.block_hash, Some(context.block_hash));
-            assert_eq!(decoded.block_timestamp, Some(99));
-            assert_eq!(decoded.transaction_hash, Some(context.tx_hash));
-            assert_eq!(decoded.transaction_index, Some(5));
-        }
-        let five = PrimitiveLog::new_unchecked(Address::ZERO, vec![B256::ZERO; 5], bytes!(""));
-        assert!(log_value(&context, &five).is_err());
-        assert!(decode_log(AT, &Bytes::from_static(&[0; 10])).is_err());
     }
 
     #[test]
     fn chain_marker_layout() {
         let chain = ChainIdentity::new(0x0102, B256::repeat_byte(0xab));
         let value = chain_value(chain);
-        let mut expected = vec![0, 0, 0, 0, 0, 0, 0, 1, 2];
+        let mut expected = vec![1, 0, 0, 0, 0, 0, 0, 1, 2];
         expected.extend([0xab; 32]);
         assert_eq!(meta_chain().as_ref(), b"\x00chain");
         assert_eq!(value.as_ref(), expected);
-        assert_eq!(decode_version(&value).unwrap(), 0);
+        assert_eq!(decode_version(&value).unwrap(), 1);
         assert_eq!(decode_chain(&value).unwrap(), chain);
 
         assert!(decode_version(&[]).is_err());
@@ -881,10 +591,66 @@ mod tests {
         assert_eq!(exec(258).as_ref(), with(&[7], &[]));
         assert_eq!(receipts(258, 0x0304).as_ref(), with(&[8], &[0, 0, 3, 4]));
 
-        assert_eq!(decode_first_index(&txs(258, 0x0304)).unwrap(), 0x0304);
-        assert_eq!(decode_first_index(&receipts(258, 9)).unwrap(), 9);
-        assert!(decode_first_index(&exec(258)).is_err());
-        assert!(decode_first_index(&[]).is_err());
+        assert_eq!(
+            decode_block_chunk(&txs(258, 0x0304)).unwrap(),
+            (258, 0x0304)
+        );
+        assert_eq!(decode_block_chunk(&receipts(258, 9)).unwrap(), (258, 9));
+        assert!(decode_block_chunk(&exec(258)).is_err());
+        assert!(decode_block_chunk(&[]).is_err());
+    }
+
+    #[test]
+    fn log_layouts() {
+        let address = Address::repeat_byte(0xab);
+        let mut expected = vec![9];
+        expected.extend([0xab; 20]);
+        expected.extend([0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 3, 4]);
+        let key = log_address(address, 258, 0x0304);
+        assert_eq!(key.as_ref(), expected);
+        assert_eq!(decode_log_address(&key).unwrap(), (address, 258, 0x0304));
+        assert!(decode_log_address(&key[..32]).is_err());
+
+        let mut expected = vec![10, 2];
+        expected.extend([0xcd; 32]);
+        expected.extend([0, 0, 0, 0, 0, 0, 1, 2]);
+        let key = log_topic(2, B256::repeat_byte(0xcd), 258);
+        assert_eq!(key.as_ref(), expected);
+        assert_eq!(decode_log_topic(&key).unwrap(), 258);
+        assert!(decode_log_topic(&key[..41]).is_err());
+        assert!(decode_log_topic(&log_address(address, 258, 0)).is_err());
+    }
+
+    #[test]
+    fn state_layouts() {
+        let address = Address::repeat_byte(0xab);
+        let number = [0, 0, 0, 0, 0, 0, 1, 2];
+        let with = |tag: u8, end: &[u8]| [&[tag][..], &[0xab; 20], end].concat();
+        let mut slot = [0; 40];
+        slot[30..32].copy_from_slice(&[3, 4]);
+        slot[32..].copy_from_slice(&number);
+        assert_eq!(account(address, 258).as_ref(), with(11, &number));
+        assert_eq!(
+            storage(address, U256::from(0x0304), 258).as_ref(),
+            with(12, &slot)
+        );
+        assert_eq!(account_clear(address, 258).as_ref(), with(13, &number));
+        let hash = B256::repeat_byte(0xcd);
+        assert_eq!(code(hash).as_ref(), [&[14][..], &[0xcd; 32]].concat());
+        assert_eq!(
+            decode_storage_height(&storage(address, U256::MAX, 258)).unwrap(),
+            258
+        );
+
+        assert!(storage_value(&U256::ZERO).is_empty());
+        assert_eq!(storage_value(&U256::from(0x0100)).as_ref(), [1, 0]);
+
+        let key = account_clear(address, 258);
+        for (strict, value) in [(false, &[][..]), (true, &[1])] {
+            assert_eq!(account_clear_value(strict).as_ref(), value);
+            assert_eq!(decode_account_clear(&key, value).unwrap(), (258, strict));
+        }
+        assert!(decode_account_clear(&key, &[2]).is_err());
     }
 
     #[test]
@@ -919,7 +685,8 @@ mod tests {
             decode_transaction(&expected, &[5, 0xff, 0xff]).unwrap(),
             location(5)
         );
-        // Empty, truncated, and too large for an index.
+        // Longer than it has to be, empty, truncated, and too large for an index.
+        assert!(decode_transaction(&expected, &[0x80, 0]).is_err());
         assert!(decode_transaction(&expected, &[]).is_err());
         assert!(decode_transaction(&expected, &[0xac]).is_err());
         assert!(decode_transaction(&expected, &[0xff, 0xff, 0xff, 0xff, 0x1f]).is_err());

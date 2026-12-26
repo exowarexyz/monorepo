@@ -20,13 +20,15 @@ use alloy_primitives::{
 };
 use alloy_rpc_types_eth::{Block, BlockTransactions, Log, Transaction, TransactionReceipt};
 use common::{
-    add_calldata, builder, call, config, prepare, server, space, until, Chain, Recorder, Ws,
-    BLOB_FORK, BOB, CHAIN_ID, CONTRACT_ADDR, EVENT_TOPIC, RECREATED,
+    add_calldata, builder, call, config, log_filters, prepare, rules, server, space, until, Chain,
+    Recorder, Ws, BLOB_FORK, BOB, CHAIN_ID, CONTRACT_ADDR, RECREATED,
 };
-use exoware_evm::{BlockRecord, ChainIdentity, ReadError, Reader, StateDiff, Writer};
+use exoware_evm::{
+    BlockRecord, ChainIdentity, ReadError, Reader, RpcConfig, RpcServer, StateDiff, Writer,
+};
 use exoware_sdk::{Key, PrefixedStoreClient, StoreClient, StoreKeyPrefix, StoreWriteBatch};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::IpAddr};
 
 const TXS: u8 = 0x05;
 const RECEIPTS: u8 = 0x08;
@@ -1106,26 +1108,17 @@ async fn store_requests_of_every_method() {
             by_hash.clone(),
             vec!["TIP", "BLOCK_HASH", "HEAD RECEIPTS"],
         ),
-        (
-            "eth_getLogs",
-            json!([{"fromBlock": "0x0"}]),
-            vec!["TIP", "LOG"],
-        ),
-        (
-            "eth_getLogs",
-            json!([{"fromBlock": "0x0", "address": CONTRACT_ADDR}]),
-            vec!["TIP", "LOG_ADDRESS", "LOG"],
-        ),
-        (
-            "eth_getLogs",
-            json!([{"fromBlock": "0x0", "address": CONTRACT_ADDR, "topics": [EVENT_TOPIC]}]),
-            vec!["TIP", "LOG_ADDRESS", "LOG_TOPIC", "LOG"],
-        ),
         ("eth_newBlockFilter", json!([]), vec!["TIP"]),
         ("eth_newFilter", json!([{}]), vec!["TIP"]),
     ] {
         let found = requests(method, params.clone()).await;
         assert_eq!(found.reads(), expected, "{method} {params}");
+    }
+
+    for (filter, expected) in log_filters(&chain) {
+        let found = requests("eth_getLogs", json!([filter])).await;
+        let expected = [&["TIP"], &expected[..]].concat();
+        assert_eq!(found.reads(), expected, "{filter}");
     }
 
     // Calls read a header, then one request for each piece of state: the sender, the contract, its
@@ -1223,4 +1216,171 @@ async fn store_requests_of_every_method() {
         ]
         .concat()
     );
+}
+
+/// A log query fails if one of its replies has no chain marker, whichever it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn log_queries_need_the_marker_in_every_reply() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let chain = Chain::new();
+    chain
+        .write(&space(&StoreClient::new(&url), "chain/"), 4)
+        .await;
+    let recorder = Recorder::new(&url);
+    for (filter, reads) in log_filters(&chain) {
+        // The first request is for the head.
+        for unmarked in 1..=reads.len() {
+            let mut sent = 0;
+            recorder.unmark("chain/", move |_| {
+                sent += 1;
+                sent - 1 == unmarked
+            });
+            let server = server(recorder.space("chain/"), chain.id);
+            let reply = call(&server, "eth_getLogs", json!([filter])).await;
+            assert!(reply.get("error").is_some(), "{filter}: {reply}");
+            let sent = recorder.take("chain/").requests.len();
+            assert_eq!(sent, unmarked + 1, "{filter}");
+        }
+    }
+}
+
+/// The log queries of one client hold at most half of the log memory, however it asks for logs. A
+/// call without a client has all of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_gets_half_of_the_log_memory() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let chain = Chain::new();
+    let space = space(&StoreClient::new(&url), "chain/");
+    chain.write(&space, 4).await;
+
+    // What the logs of block 3 take: a fixed size, their topics, and their data.
+    let by_number = json!([{"fromBlock": "0x3"}]);
+    let logs = call(
+        &server(space.clone(), chain.id),
+        "eth_getLogs",
+        by_number.clone(),
+    )
+    .await;
+    let held = |log: &Value| {
+        let topics = log["topics"].as_array().unwrap().len();
+        let data = (log["data"].as_str().unwrap().len() - 2) / 2;
+        size_of::<Log>() + 32 * topics + data
+    };
+    let need: usize = logs["result"].as_array().unwrap().iter().map(held).sum();
+
+    // One byte short of the half for a client.
+    let reader = Reader::from_store(space, chain.id).with_log_memory(2 * need - 2);
+    let server = RpcServer::new(reader, rules(), config());
+    let client = IpAddr::from([10, 0, 0, 1]);
+    let ask = async |method: &str, params: Value, from: Option<IpAddr>| {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let request = request.to_string();
+        let reply = match from {
+            Some(ip) => server.handle_from(request.as_bytes(), ip).await,
+            None => server.handle(request.as_bytes()).await,
+        };
+        serde_json::from_str::<Value>(&reply.unwrap()).unwrap()
+    };
+    let by_hash = json!([{ "blockHash": chain.blocks[3].hash }]);
+    for params in [by_number.clone(), by_hash] {
+        let reply = ask("eth_getLogs", params.clone(), None).await;
+        assert_eq!(reply["result"], logs["result"], "{params}");
+        let reply = ask("eth_getLogs", params.clone(), Some(client)).await;
+        let message = format!("query returns more than {} bytes of logs", need - 1);
+        let found = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(found.starts_with(&message), "{params}: {reply}");
+    }
+    for from in [None, Some(client)] {
+        let id = ask("eth_newFilter", by_number.clone(), from).await["result"].clone();
+        let reply = ask("eth_getFilterChanges", json!([id]), from).await;
+        match from {
+            None => assert_eq!(reply["result"], logs["result"]),
+            Some(_) => assert_eq!(reply["error"]["code"], -32005, "{reply}"),
+        }
+    }
+}
+
+/// Requests of log queries over 300 blocks, after the one for the head.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_requests_of_log_queries() {
+    const BUSY: Address = Address::repeat_byte(0xb1);
+    const QUIET: Address = Address::repeat_byte(0xb2);
+    const COMMON: B256 = B256::repeat_byte(0xc1);
+    const SPARSE: B256 = B256::repeat_byte(0xc2);
+    const RARE: B256 = B256::repeat_byte(0xc3);
+    const ABSENT: B256 = B256::repeat_byte(0xc4);
+    let blocks: Vec<_> = (0..300)
+        .map(|number| {
+            let log = |address, topics: &[B256]| {
+                PrimitiveLog::new_unchecked(address, topics.to_vec(), Bytes::new())
+            };
+            let mut logs = vec![log(BUSY, &[COMMON])];
+            if number % 10 == 0 {
+                logs.push(log(BUSY, &[SPARSE]));
+            }
+            if number % 100 == 7 {
+                logs.push(log(BUSY, &[COMMON, RARE]));
+                logs.push(log(QUIET, &[COMMON]));
+            }
+            let header = Header {
+                number,
+                ..Header::default()
+            };
+            let tx = tx(TxType::Legacy, number, TxKind::Call(BOB), 0);
+            block(header, vec![mined(tx, logs)], vec![])
+        })
+        .collect();
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    write(&space(&StoreClient::new(&url), "logs/"), &blocks).await;
+    let recorder = Recorder::new(&url);
+    let ask = async |filter: &Value, max_log_results| {
+        let config = RpcConfig {
+            max_log_results,
+            ..config()
+        };
+        let reader = Reader::from_store(recorder.space("logs/"), chain_id());
+        let server = RpcServer::new(reader, rules(), config);
+        let reply = call(&server, "eth_getLogs", json!([filter])).await;
+        let log = recorder.take("logs/");
+        let reads: Vec<_> = log.reads().into_iter().map(str::to_owned).collect();
+        assert_eq!(reads[0], "TIP");
+        (reply, reads[1..].to_vec())
+    };
+
+    // The last column is the number of requests it takes to refuse one log fewer. A complete topic
+    // list tells before any log is read, if the filter has no other topic.
+    let (rows, list, both) = ("LOG_ADDRESS", "LOG_TOPIC", "LOG_ADDRESS LOG_TOPIC");
+    for (address, topics, logs, expected, refused) in [
+        // A quiet contract.
+        (json!(QUIET), json!([]), 3, vec![rows], 1),
+        (json!(QUIET), json!([COMMON]), 3, vec![both], 1),
+        // A busy contract, with a rare topic, with one that it always has, and with one that has
+        // more rows than are read at first, but fewer than the contract.
+        (json!(BUSY), json!([]), 333, vec![rows], 1),
+        (json!(BUSY), json!([null, RARE]), 3, vec![both, rows], 1),
+        (json!(BUSY), json!([COMMON]), 303, vec![both, rows], 2),
+        (json!(BUSY), json!([SPARSE]), 30, vec![both, list, rows], 2),
+        // Topics alone.
+        (json!([]), json!([COMMON]), 306, vec![list, rows], 1),
+        (json!([]), json!([COMMON, RARE]), 3, vec![list, rows], 2),
+        // Nothing matches.
+        (json!(BOB), json!([]), 0, vec![rows], 0),
+        (json!([]), json!([ABSENT]), 0, vec![list], 0),
+        (json!(BUSY), json!([null, ABSENT]), 0, vec![both], 0),
+        (json!(QUIET), json!([null, RARE]), 0, vec![both], 0),
+        // Everything.
+        (json!([]), json!([]), 336, vec!["RECEIPTS"], 1),
+    ] {
+        let filter = json!({"fromBlock": "0x0", "address": address, "topics": topics});
+        let (reply, reads) = ask(&filter, logs).await;
+        let found = reply["result"].as_array().map(Vec::len);
+        assert_eq!(found, Some(logs), "{filter}");
+        assert_eq!(reads, expected, "{filter}");
+        if logs > 0 {
+            let (reply, reads) = ask(&filter, logs - 1).await;
+            let message = format!("query returns more than {} logs", logs - 1);
+            assert_eq!(reply["error"]["message"], message, "{filter}");
+            assert_eq!(reads, expected[..refused], "{filter}");
+        }
+    }
 }

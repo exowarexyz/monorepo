@@ -35,10 +35,7 @@ pub use execution::{
     trace::Executor,
     ExecutionError, ExecutionRules, ForkActivation, ForkSchedule, StandardEvmRules,
 };
-pub use logs::{
-    LogReservation, ReserveRejected, DEFAULT_LOG_MEMORY_BYTES, MAX_LOG_BYTES, MAX_LOG_CANDIDATES,
-    MAX_LOG_RESULTS,
-};
+pub use logs::{DEFAULT_LOG_MEMORY_BYTES, MAX_LOG_BYTES, MAX_LOG_CANDIDATES, MAX_LOG_RESULTS};
 pub use prepared::{PrepareError, PreparedBlock};
 pub use reader::{ChainMatch, ReadError, Reader};
 pub use rpc::{

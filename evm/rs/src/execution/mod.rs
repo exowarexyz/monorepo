@@ -234,7 +234,7 @@ pub trait ExecutionRules: Send + Sync + 'static {
         spec_blob_params(spec)
     }
 
-    /// Blob base fee for `header` (stored for `eth_feeHistory` and type-3 receipts by
+    /// Blob base fee for `header` (stored for `eth_feeHistory` and blob receipts by
     /// [`PreparedBlock`](crate::PreparedBlock), and used by `eth_blobBaseFee` and `BlockEnv`).
     fn blob_base_fee(&self, header: &Header) -> u128 {
         let spec = self

@@ -73,8 +73,8 @@ async fn publish_blocks(
     genesis_batch.commit(client).await?;
 
     // 2. For large blocks spanning multiple Store writes, stage data and split into chunks...
-    //    A transaction or receipt over 8 KiB is a row of its own, of up to 32 MiB, and
-    //    `split` fails on a row over `max_bytes`.
+    //    A transaction or receipt over 8 KiB, or a log over 4 KiB, is a row of its own, of up
+    //    to 32 MiB, and `split` fails on a row over `max_bytes`.
     let mut data_batch = StoreWriteBatch::new();
     writer.stage_block(block, &mut data_batch)?;
     let max_entries = NonZeroUsize::new(10_000).unwrap();
@@ -112,6 +112,17 @@ together with, any other row. The check is a read, not a lock, and a lagging
 Store replica can miss a marker committed moments ago, so do not start two
 chains under one prefix at about the same time.
 
+The state must be complete from the start. A value without a row reads as zero, as empty
+code, or as an account that does not exist, and nothing tells it from one that was never
+loaded. So a call that needs a missing value returns a wrong result, without an error. There
+are two ways to start:
+
+- **Genesis:** pass the whole genesis allocation to `Writer::stage_genesis`, and write every
+  block.
+- **Snapshot:** pass the whole state after some block `S` instead, and write every block from
+  `S + 1`. Do not serve queries for earlier blocks. Their blocks and logs are missing, and
+  state queries for them silently get the values of the snapshot.
+
 Blocks reach the writer as a `PreparedBlock`, which only a validating
 constructor can build. `PreparedBlock::ethereum(&block, &diff, &rules)` takes a
 `BlockRecord`, the `StateDiff` it caused, and the chain's `ExecutionRules`, and
@@ -124,6 +135,10 @@ checks that:
 - every transaction is a standard mined EIP-2718 envelope with no trailing bytes
   and no pooled EIP-4844 sidecar
 - every `CodeDiff::hash` is the Keccak-256 hash of its code
+- no transaction is in the block twice, and the diff has one entry for an account and one for
+  a slot, so that no key is written twice with different values
+- the diff of block 0 is empty, because the state of block 0 is the allocation that
+  `Writer::stage_genesis` writes
 - every row fits the Store's 32 MiB value limit
 
 Transactions and receipts are not compared with their roots in the header.
@@ -135,16 +150,17 @@ when the block is prepared, and stored. Receipts and fee methods serve the store
 values, so pass the same rules as the server, and do not change them for blocks
 already stored.
 
-Every key is deterministic from
-`(height, block_hash, tx_hash, log_index, address, slot)`. If a split write is
-interrupted before `stage_head` commits, readers still only see the previous
-complete block; retrying the **same** (byte-identical) finalized block and
-state diff with the same rules overwrites the exact same keys and produces zero duplicate logs or
-rows. (Note: if a producer discards an unpublished block and replaces it with a
-*different* block or state diff at the same height, it must use a fresh Store
-prefix so no orphaned state or index keys from the discarded block remain.)
+Every key and value is deterministic from the block, its state diff, and the
+rules. If a split write is interrupted before `stage_head` commits, readers
+still only see the previous complete block; retrying the **same**
+(byte-identical) finalized block and state diff with the same rules overwrites
+the exact same keys and produces zero duplicate logs or rows. (Note: if a
+producer discards an unpublished block and replaces it with a *different* block
+or state diff at the same height, it must use a fresh Store prefix so no
+orphaned state or index keys from the discarded block remain.)
 
-Every published height `0..=H` must have a `HEAD` marker; use
+Every height from `0`, or from `S + 1` after a snapshot, up to the newest one must have a
+`HEAD` marker; use
 `Writer::stage_head_range` when publishing several staged heights in one atomic
 commit. A header's `logs_bloom` may be left all-zero (`Bloom::ZERO`, which
 bypasses bloom pre-filtering of WebSocket logs). A non-zero one must cover every
@@ -153,8 +169,12 @@ anything else is rejected.
 
 ### Store keyspace
 
+This is format version `1`, and it is stable: its keys, values, orders, and row sizes never
+change. A build with another format has another version, refuses this one, and needs another
+prefix.
+
 All keys live under the caller's `StoreKeyPrefix` and begin with a single-byte
-family tag:
+family tag. `META` is written once. Every other row belongs to one block, except `CODE`:
 
 | Tag | Family | Key layout (big-endian integers) | Value |
 | --- | --- | --- | --- |
@@ -167,22 +187,34 @@ family tag:
 | `0x06` | `ITEM` | `0x06 \|\| kind (1) \|\| height (8) \|\| part (2)` | List that belongs to the block. Kind `0x01` is its transaction hashes, kind `0x02` its withdrawals. `part` is `0` |
 | `0x07` | `EXEC` | `0x07 \|\| height (8)` | Gas and fee totals, then the tip and gas of each transaction |
 | `0x08` | `RECEIPTS` | `0x08 \|\| height (8) \|\| first_tx_index (4)` | Chunk of receipts |
+| `0x09` | `LOG_ADDRESS` | `0x09 \|\| address (20) \|\| height (8) \|\| first_log_index (4)` | Chunk of the contract's logs in the block |
+| `0x0a` | `LOG_TOPIC` | `0x0a \|\| position (1) \|\| topic (32) \|\| height (8)` | Where the block's logs with the topic at the position are in `LOG_ADDRESS` |
 | `0x0b` | `ACCOUNT` | `0x0b \|\| address (20) \|\| height (8)` | Account state (below), or empty deletion tombstone |
 | `0x0c` | `STORAGE` | `0x0c \|\| address (20) \|\| slot (32) \|\| height (8)` | Minimal big-endian value (empty = zero) |
 | `0x0d` | `ACCOUNT_CLEAR` | `0x0d \|\| address (20) \|\| height (8)` | Empty (`<= height`) or `0x01` (`< height`, same-block recreation) |
 | `0x0e` | `CODE` | `0x0e \|\| code_hash (32)` | Raw contract bytecode |
-| `0xf1` | `LOG` | `0xf1 \|\| height (8) \|\| log_index (4)` | Packed binary log record |
-| `0xf2` | `LOG_ADDRESS` | `0xf2 \|\| address (20) \|\| height (8) \|\| log_index (4)` | Empty (points to `LOG` row) |
-| `0xf3` | `LOG_TOPIC` | `0xf3 \|\| pos (1) \|\| topic (32) \|\| height (8) \|\| log_index (4)` | Empty (points to `LOG` row) |
 
-The rows of a block are encoded as follows. `time` is a big-endian `u64`. Every
-other number is a varint. Counts, lengths, and the first log index fit 32 bits.
-Tips, gas prices, the blob base fee, and blob gas prices fit 128. The rest fit 64.
-A list is its count, then its entries.
+Logs, transactions, and receipts are numbered from `0` in their block, and rows
+list them in that order. `position` is `0` to `3`. Every block has one `HEAD`, `HEADER`,
+`BLOCK_HASH`, and `EXEC` row. It has a `TX` row for each transaction, a `LOG_ADDRESS` row
+for each contract that emitted a log, or several, and a `LOG_TOPIC` row for each topic at
+each position. A block without transactions has no `TXS` and no `RECEIPTS` row. State rows
+are written for what the block changed. The genesis hash in `META` is the one of the
+`ChainIdentity`, which need not be the hash of block 0.
+
+The values are encoded as follows. A number after a field is its width in bytes. `time` is the
+block's timestamp as a big-endian `u64`, and so is the chain id in `META`. Every other number
+without a width is a varint: seven bits a byte from the low end, with the top bit set on all
+bytes but the last, and as short as possible. Counts, lengths, and the indexes of transactions
+and logs fit 32 bits. Tips, effective gas prices, the blob base fee, and blob gas prices fit
+128. The rest fit 64, among them the base fee, the block size, and the numbers of a withdrawal.
+A status and the byte that says whether a tip counts are `0` or `1`. Bit 0 of a flags byte is
+its lowest. A list is its count, then its entries. Nothing follows the last field.
 
 ```text
 HEADER            block hash 32 | time 8 | block size | tx count
                   header length | header RLP
+TX                tx index | extension, to the end of the value
 TXS               list of (sender 20 | tx length | raw tx)
 ITEM hashes       list of (tx hash 32). No row without transactions
 ITEM withdrawals  list of (index | validator index | address 20 | amount)
@@ -192,36 +224,72 @@ EXEC              gas used | gas limit | base fee
                   list of (tip | gas used | counts for tip suggestions 1)
 RECEIPTS          block hash 32 | time 8 | first log index | gas used before the row
                   list of receipts
+LOG_ADDRESS       block hash 32 | time 8
+                  list of (log index | tx index | tx hash 32
+                           | list of topics 32 | data length | data)
+LOG_TOPIC         list of (address 20 | first log index of a LOG_ADDRESS row
+                           | list of log indexes, as differences)
 
-one receipt       flags 1: bit 0 = state root, bit 1 = created, bit 2 = zero bloom
+one receipt       flags 1: bit 0 = state root, bit 1 = created, bit 2 = zero bloom,
+                           bit 3 = blob
                   type 1 | status 1, or state root 32 | cumulative gas
                   tx hash 32 | from 20 | to 20, or the created contract
-                  effective gas price | blob gas used and price, only for type 3
+                  effective gas price | blob gas used and price, only with bit 3
                   list of (address 20 | list of topics 32 | data length | data)
+                  extension length | extension
+
+live account      flags 1: bit 0 = has code
+                  nonce | balance length | balance, big-endian without leading zeros
+                  code hash 32, only if the account has code
                   extension length | extension
 ```
 
-`TXS` and `RECEIPTS` split a block by the same rule. A row takes whole entries until
-the next one would bring their encoded size over 8 KiB. Only entries count, not the
-key, the entry count, or the fields before the list. An entry over 8 KiB gets a row
-of its own. The two families need not split at the same transactions.
+Bits of a flag byte that are not listed are `0`. The block hash is the Keccak-256 hash of the
+header RLP. The block size is that of the whole block in RLP, with an empty list of uncles. The
+raw transaction is the EIP-2718 encoding found in the block, and its hash is the Keccak-256 hash
+of that. The type of a receipt is that of its transaction, which is `0` for a legacy one. A
+status of `1` is success. The created contract is the one that the sender and its nonce give,
+also if the creation failed. The first log index of a `RECEIPTS` row is the number of logs in
+the receipts before it, and the gas used before the row is the cumulative gas of the receipt
+before it. In `EXEC`, a tip is the effective gas price above the base fee, gas is that of the
+transaction alone, and a tip counts unless the fee cap is zero. The base fee and the blob gas
+used are `0` if the header has none. The blob gas limit and the blob base fee are what the
+chain's rules give for the block. The `TX`, receipt, and account extensions are empty, and
+readers ignore what is in them. Receipt blooms are not stored. They are computed from the
+logs, unless the zero-bloom flag is set. That flag says that the receipt has logs, but its
+bloom is all zero. The blob flag says that the transaction carries blobs, whatever its type.
 
-Receipt blooms are not stored. They are computed from the logs, unless the
-zero-bloom flag is set.
+The state at a block is in the newest row of each key at or below it. An account is its newest
+`ACCOUNT` row, and does not exist if that row is empty or there is none. A slot is its newest
+`STORAGE` row, and zero if there is none. It is also zero if the newest `ACCOUNT_CLEAR` row of
+its address is of a later block than that row, or of the same block and empty.
 
-A live account is encoded as:
+`TXS` and `RECEIPTS` split a block, and `LOG_ADDRESS` splits the logs of one contract in a
+block, by the same rule. A row takes whole entries until the next one would bring their
+encoded size over the target, which is 8 KiB for `TXS` and `RECEIPTS` and 4 KiB for
+`LOG_ADDRESS`. Only entries count, not the key, the entry count, or the fields before the
+list. An entry over the target gets a row of its own. `TXS` and `RECEIPTS` need not split at
+the same transactions.
+
+A `LOG_TOPIC` row lists a log once for each topic that the log has at the position. It has one
+group for each `LOG_ADDRESS` row with a log that it lists, in order of the bytes of the address
+and then of the first log index, which with the block is the rest of that row's key. The first
+log index in a group is stored as the difference to the first one of that `LOG_ADDRESS` row,
+and each later one as the difference to the one before it. For example, a topic at position 0
+in logs 300, 301, and 505 of a contract, whose row starts at log 300, and in log 507, which is
+second in the row after it:
 
 ```text
-flags       1, bit 0 = has code
-nonce       varint
-balance     length (1), then big-endian without leading zeros
-code hash   32, only if the account has code
-extension   length (varint), then bytes that readers ignore
+address | 300 | 3 logs: 0, 1, 204
+address | 506 | 1 log: 1
 ```
 
-The `ACCOUNT`, `TX`, and receipt extensions are empty, and readers ignore them. The format version
-is `0`, which means unstable: rows written by one build may be unreadable by the
-next, even though the version stays the same.
+A reader of version 1 never reads a `HEAD` or `ITEM` row of another kind, an `ITEM` row of a
+part other than `0`, or a row of another tag, and it skips the extensions. So a later writer can
+add those without a new version. `HEAD` kinds `0x00` and `0x02` to `0x04`, `ITEM` kinds from
+`0x03`, and the tags `0x10` and `0x20` to `0x2f` are kept for that. A reader rejects a row with a
+flag bit or a transaction type that it does not know, so these cannot carry new data to readers
+that are in use.
 
 ### Reader and `latest` consistency
 
@@ -231,7 +299,7 @@ next, even though the version stays the same.
    against the configured `ChainIdentity` and the supported format version. It
    fails with `ReadError::ChainMismatch` or `ReadError::VersionMismatch`.
 2. **Publication gating**: Blocks, hash lookups (`BLOCK_HASH`), transaction
-   lookups (`TX`), fees (`EXEC`), log queries (`LOG*`), and historical state (`ACCOUNT`,
+   lookups (`TX`), fees (`EXEC`), log queries (`LOG_*`), and historical state (`ACCOUNT`,
    `STORAGE`, `ACCOUNT_CLEAR`) only expose heights at or below the latest
    `HEAD` marker. Data staged by an in-progress split write is invisible until
    its `HEAD` row commits. Account deletions write an `ACCOUNT_CLEAR` watermark, so
@@ -271,10 +339,37 @@ your own. `Reader::from_store` keeps the settings of the client you pass in. Wit
 SDK's standard `RetryConfig`, such a read waits the whole second, so lower
 `initial_backoff` and `max_backoff` if your replicas can lag.
 
-Log queries use a multi-index planner that probes `LOG_ADDRESS`, `LOG_TOPIC`,
-and `LOG` ranges, chooses the narrowest index or intersects selective indexes,
-filters zero-copy on raw Store frames, and streams results under strict memory
-and result caps.
+Log queries take one to three requests after the head is known, and one more if a topic list
+names more than 65,535 rows. The Store limits a range by rows and does not say how many there
+are, so a filter with several constraints first reads the start of each range in one request:
+
+```text
+filter              request 1               request 2             request 3
+addresses           their rows
+nothing             every RECEIPTS row
+one topic           its list                rows it names
+more than one       start of each range
+  all address rows fit
+  a topic list fits                         rows that all of them name
+  nothing fits                              rest of the shortest  rows it names, if it is
+                                                                  a topic list
+```
+
+Logs of one block by its hash are filtered from its receipts, however many it has.
+
+A query is refused if more than `max_log_results` logs or `max_response_bytes` bytes match,
+or if it has to read more than 100,000 logs to find them: in the rows of its addresses, or in
+the topic list that it follows. It then reads the rows that the list names, each of about
+4 KiB or of one larger log. A query without an address or a topic counts receipts too. A
+complete topic list tells the number of logs, so a query that is too large is often refused
+before it reads any. The logs that the queries of a server found and the topic lists that they
+read together take up to 64 MiB (`Reader::with_log_memory`), and a query that needs more than
+is left fails with an error that says to retry. The queries of one client take at most half of
+it, and get that error if they need more, so one client leaves the other half to the others.
+One query within the default limits always fits that half. With less memory, or larger
+responses, a query of a client that alone needs more than the half is refused each time.
+Replies of the Store are not counted while they are read. The limits below say what they can
+take.
 
 ```rust,no_run
 use alloy_primitives::Address;
@@ -287,7 +382,7 @@ async fn direct_rust_queries(
     contract: Address,
     tx_request: TransactionRequest,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Multi-index log queries directly against Exoware Store:
+    // 1. Log queries directly against Exoware Store:
     let logs = reader
         .get_logs(&Filter::new().address(contract), 0, 1_000)
         .await?;
@@ -350,11 +445,13 @@ missed are loaded behind the head, and WebSocket clients still hear of every blo
 and in order.
 
 Requests about recent blocks need no Store request: blocks, headers, transactions,
-receipts, their raw forms, logs by block hash, logs of a range that is all in memory,
-filter polls, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory` over blocks in
-memory, and `BLOCKHASH`. Anything not in memory is read from the Store, so memory never
-decides that a block or transaction does not exist. `recent_block_bytes` limits the
-memory. A block with more than 1,024 rows of transactions or of receipts is not kept.
+receipts, their raw forms, logs by block hash, logs of a few blocks, filter polls, `eth_gasPrice`,
+`eth_maxPriorityFeePerGas`, `eth_feeHistory` over blocks in memory, and `BLOCKHASH`.
+A log query without an address or a topic can span all blocks in memory. One with them asks the
+Store if the blocks have more than 10,000 logs and receipts, because the Store finds its logs
+faster. Anything not in memory is read from the Store, so memory never decides that a block or
+transaction does not exist. `recent_block_bytes` limits the memory. A block with more than
+1,024 rows of transactions or of receipts is not kept.
 
 `RpcServer::bind` and `serve` start the task, and accept connections once it knows the
 head, or that no block is published yet. Until then connections wait, for as long as the
@@ -601,7 +698,7 @@ Ethereum JSON-RPC method lists.
 | `eth_call` | Supported | Supports `StateOverride` and `BlockOverrides`; returns code `3` with decoded revert reason + raw bytes |
 | `eth_estimateGas` | Supported | Supports `StateOverride` and `BlockOverrides` |
 | `eth_createAccessList` | Supported | Supports `StateOverride` |
-| `eth_getLogs` | Supported | Multi-index planner (`LOG`, `LOG_ADDRESS`, `LOG_TOPIC`), `blockHash` or range |
+| `eth_getLogs` | Supported | By address, topics, or both, for a range or a `blockHash` |
 | `eth_newFilter` | Supported | Polled log filter with idle timeout |
 | `eth_newBlockFilter` | Supported | Polled new-block hash filter |
 | `eth_uninstallFilter` | Supported | |
@@ -715,6 +812,21 @@ All limits are configurable through `RpcConfig`:
 | `max_simulations` | `(cores / 2).clamp(2, 32)` | Concurrent simulation worker threads (`max_simulation_queue` equals `max_simulations`) |
 | `head_poll_interval` | `2s` | How often to ask the Store for the newest block, next to the subscription. The longest `latest` can lag while the subscription is stalled |
 | `recent_block_bytes` | `64 MiB` | Memory for the rows of recent blocks (`0` = none) |
+
+Two limits are set on the `Reader`, and `evm-rpc` runs with their defaults:
+`Reader::with_read_concurrency` (32 Store reads at once) and `Reader::with_log_memory`
+(64 MiB). No limit counts the bytes of a reply of the Store while it is read. They are bounded
+by what is read at once:
+
+```text
+reads at once   x   what a read holds of its reply
+32                  logs of a range   one frame of up to 1,024 rows: about 4 MiB of full rows
+                                      of logs or 8 MiB of receipts, more with larger logs or
+                                      long topic lists, and never more than about 16 MiB, or
+                                      one row, which can be 32 MiB
+                    other reads       all of it: the rows of one block, as for logs by block
+                                      hash, or one row for each key or range
+```
 
 ## Status
 

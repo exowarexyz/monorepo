@@ -181,12 +181,8 @@ async fn requests_with_a_held_head() {
         ),
         // Logs.
         ("eth_getLogs", by_hash, vec!["BLOCK_HASH", receipts]),
-        ("eth_getLogs", ranged, vec!["LOG"]),
-        (
-            "eth_getLogs",
-            filtered,
-            vec!["LOG_ADDRESS", "LOG_TOPIC", "LOG"],
-        ),
+        ("eth_getLogs", ranged, vec!["RECEIPTS"]),
+        ("eth_getLogs", filtered, vec!["LOG_ADDRESS LOG_TOPIC"]),
         ("eth_getLogs", absent, vec!["LOG_ADDRESS"]),
     ];
     // Neither server has state in memory.
@@ -241,6 +237,118 @@ async fn requests_with_a_held_head() {
             assert_eq!(answer, call(&bare, method, params.clone()).await, "{what}");
         }
     }
+}
+
+/// A filter goes past a block with more logs than a reply may have, and says so once. Blocks in memory
+/// are not read for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn filters_pass_over_blocks_with_too_many_logs() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let chain = Chain::new();
+    publish(&url, &chain, 0, 4).await;
+    let recorder = Recorder::new(&url);
+    for bytes in [MEMORY, 0] {
+        let config = RpcConfig {
+            max_log_results: 1,
+            recent_block_bytes: bytes,
+            ..config()
+        };
+        let follow = recorder.follow_with(PREFIX, chain.id, 3, config);
+        let (server, _streams, _stream) = follow.await;
+        let from_first = json!([{"fromBlock": "0x1"}]);
+        let id = call(&server, "eth_newFilter", from_first).await["result"].clone();
+        let poll = async || call(&server, "eth_getFilterChanges", json!([id])).await;
+
+        // Blocks 1 and 3 have two logs, and block 2 has one.
+        for number in [1, 2, 3] {
+            let reply = poll().await;
+            if number == 2 {
+                let logs = reply["result"].as_array().unwrap();
+                assert_eq!(logs.len(), 1, "{reply}");
+                assert_eq!(logs[0]["blockNumber"], "0x2");
+            } else {
+                let error = &reply["error"];
+                assert_eq!(error["code"], -32005, "{reply}");
+                let message = error["message"].as_str().unwrap();
+                let start = format!("block {number} alone matches more logs");
+                assert!(message.starts_with(&start), "{message}");
+            }
+        }
+        assert_eq!(poll().await["result"], json!([]));
+        assert_eq!(recorder.take(PREFIX).requests.is_empty(), bytes > 0);
+    }
+}
+
+/// A range of as many blocks as allowed is answered, and of one more is refused, from memory and
+/// from the Store alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn log_ranges_are_limited() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let chain = Chain::new();
+    publish(&url, &chain, 0, 4).await;
+    let recorder = Recorder::new(&url);
+    for bytes in [MEMORY, 0] {
+        let config = RpcConfig {
+            max_log_blocks: 2,
+            recent_block_bytes: bytes,
+            ..config()
+        };
+        let follow = recorder.follow_with(PREFIX, chain.id, 3, config);
+        let (server, _streams, _stream) = follow.await;
+        let ask = async |from: &str| {
+            let filter = json!([{ "fromBlock": from }]);
+            call(&server, "eth_getLogs", filter).await
+        };
+        // Block 2 has one log, and block 3 has two.
+        let logs = ask("0x2").await["result"].as_array().map(Vec::len);
+        assert_eq!(logs, Some(3));
+        let reply = ask("0x1").await;
+        assert_eq!(reply["error"]["code"], -32005, "{reply}");
+        let message = "query exceeds max block range 2";
+        assert_eq!(reply["error"]["message"], message);
+    }
+}
+
+/// A block whose logs do not fit next to the other replies of a batch is reported by the next poll.
+#[tokio::test(flavor = "multi_thread")]
+async fn filters_keep_blocks_that_a_batch_has_no_room_for() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let chain = Chain::new();
+    publish(&url, &chain, 0, 2).await;
+    let config = RpcConfig {
+        // Block 1 has two logs of about 600 bytes.
+        max_response_bytes: 1_800,
+        ..config()
+    };
+    let reader = Reader::from_store(space(&StoreClient::new(&url), PREFIX), chain.id);
+    let server = RpcServer::new(reader, rules(), config);
+    let mut filters = Vec::new();
+    for _ in 0..2 {
+        let from_first = json!([{"fromBlock": "0x1"}]);
+        filters.push(call(&server, "eth_newFilter", from_first).await["result"].clone());
+    }
+    let polls: Vec<_> = filters
+        .iter()
+        .map(|id| json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getFilterChanges", "params": [id]}))
+        .collect();
+    let replies = server.handle(json!(polls).to_string().as_bytes()).await;
+    let replies: Vec<Value> = serde_json::from_str(&replies.unwrap()).unwrap();
+    assert_eq!(replies.len(), 2);
+
+    let mut refused = 0;
+    for (id, reply) in filters.iter().zip(&replies) {
+        let next = call(&server, "eth_getFilterChanges", json!([id])).await;
+        let left = next["result"].as_array().unwrap().len();
+        match reply["result"].as_array() {
+            Some(logs) => assert_eq!((logs.len(), left), (2, 0)),
+            None => {
+                assert_eq!(reply["error"]["code"], -32005, "{reply}");
+                assert_eq!(left, 2, "{next}");
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!(refused, 1, "{replies:?}");
 }
 
 /// Filters report new blocks and logs from memory.
@@ -769,7 +877,11 @@ async fn a_gap_in_memory_falls_back_to_the_store() {
         ),
         ("eth_feeHistory", json!(["0x2", "latest", [50.0]]), vec![]),
         ("eth_gasPrice", json!([]), vec![fees]),
-        ("eth_getLogs", json!([{"fromBlock": "0x0"}]), vec!["LOG"]),
+        (
+            "eth_getLogs",
+            json!([{"fromBlock": "0x0"}]),
+            vec!["RECEIPTS"],
+        ),
         ("eth_getLogs", json!([{"fromBlock": "0x2"}]), vec![]),
         // Not in memory does not mean unknown, and unknown takes a request to tell.
         (

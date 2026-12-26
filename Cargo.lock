@@ -4094,7 +4094,6 @@ dependencies = [
  "parking_lot 0.12.5",
  "rand 0.10.2",
  "reqwest",
- "rustls-platform-verifier",
  "serde",
  "serde_json",
  "thiserror",
