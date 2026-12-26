@@ -502,10 +502,15 @@ impl Budget {
             failed,
             ..
         } = writer;
-        if let Err(err) = written {
+        let error = match (failed, written) {
+            (Some(cause), _) => Some(RpcError::from(cause)),
+            (None, Err(err)) => Some(RpcError::internal(err)),
+            (None, Ok(())) => None,
+        };
+        if let Some(error) = error {
             let refund = buffer.len().saturating_add(leftover).saturating_sub(credit);
             self.give_back(refund);
-            return Err(failed.map_or_else(|| RpcError::internal(err), RpcError::from));
+            return Err(error);
         }
         let keep = buffer.len().max(credit);
         let excess = buffer.len().saturating_add(leftover).saturating_sub(keep);
@@ -636,6 +641,12 @@ impl Drop for LogBudget {
     }
 }
 
+/// Writer of a reply that takes its bytes from `budget`.
+///
+/// A write never fails. Once the budget has no more, `failed` says why, and all that follows is
+/// discarded. Whoever reads `buffer` must check it. The error of a write would not do: the hex
+/// encoder of `Bytes` drops it and goes on, which leaves a gap in the text of a reply that then
+/// passes for complete.
 struct Limited<'a> {
     budget: &'a Budget,
     buffer: Vec<u8>,
@@ -645,6 +656,9 @@ struct Limited<'a> {
 
 impl io::Write for Limited<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.failed.is_some() {
+            return Ok(buf.len());
+        }
         let missing = buf.len().saturating_sub(self.granted);
         if missing > 0 {
             let grant = missing.max(GRANT);
@@ -653,11 +667,13 @@ impl io::Write for Limited<'_> {
                 .take(grant)
                 .map(|()| grant)
                 .or_else(|_| self.budget.take(missing).map(|()| missing));
-            let taken = taken.map_err(|cause| {
-                self.failed = Some(cause);
-                io::Error::other("response budget exhausted")
-            })?;
-            self.granted = self.granted.saturating_add(taken);
+            match taken {
+                Ok(taken) => self.granted = self.granted.saturating_add(taken),
+                Err(cause) => {
+                    self.failed = Some(cause);
+                    return Ok(buf.len());
+                }
+            }
         }
         self.granted = self.granted.saturating_sub(buf.len());
         self.buffer.extend_from_slice(buf);
@@ -672,6 +688,8 @@ impl io::Write for Limited<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::error::LIMIT_EXCEEDED;
+    use alloy_primitives::Bytes;
     use std::net::Ipv4Addr;
 
     #[test]
@@ -681,6 +699,29 @@ mod tests {
         assert!(limiter.charge(client, 7));
         assert!(limiter.charge(client, 3));
         assert!(!limiter.charge(client, 1));
+    }
+
+    /// Hex data does not get a gap where the budget ran out.
+    #[test]
+    fn a_reply_that_does_not_fit_is_an_error() {
+        let node = PerClient::in_flight(1 << 20, 1 << 20);
+        let budget = Budget::new(100_000, &node, None);
+        let fits = Bytes::from(vec![0xab; 40_000]);
+        let reply = format!(r#"{{"result":"0x{}"}}"#, "ab".repeat(40_000));
+        let encoded = budget.encode(r#"{"result":"#, &fits, "}").unwrap();
+        assert_eq!(encoded, reply);
+        budget.give_back(reply.len());
+
+        for size in [50_000, 60_000, 500_000] {
+            let large = Bytes::from(vec![0xab; size]);
+            let values = [&fits, &large];
+            let err = budget.encode("", &large, "").unwrap_err();
+            assert_eq!(err.code, LIMIT_EXCEEDED, "{size}: {err}");
+            let err = budget.encode("", &values, "").unwrap_err();
+            assert_eq!(err.code, LIMIT_EXCEEDED, "{size}: {err}");
+            // Nothing stays reserved.
+            assert_eq!(budget.remaining(), 100_000);
+        }
     }
 
     #[test]
