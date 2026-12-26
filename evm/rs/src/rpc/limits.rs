@@ -1,7 +1,10 @@
 //! Per-client and server-wide JSON-RPC limits: rate limiting, in-flight byte budgets,
 //! connection caps, simulation concurrency, and streaming response serialization budgets.
 
-use crate::rpc::error::{RpcError, RpcResult};
+use crate::{
+    execution::simpool::Share,
+    rpc::error::{RpcError, RpcResult},
+};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
@@ -312,90 +315,99 @@ impl Drop for Held {
     }
 }
 
+/// Limits on the simulated calls of each client.
+///
+/// One of its calls holds a permit from before it reads state until its thread is done with it. The
+/// client's [`Share`] bounds how many of these are queued, and how many stand in line for a CPU slot.
 #[derive(Debug)]
-pub(crate) struct ClientSemaphores {
-    permits: usize,
-    clients: Mutex<HashMap<ClientKey, Arc<Semaphore>>>,
+pub(crate) struct ClientCalls {
+    calls: usize,
+    queued: usize,
+    in_line: usize,
+    clients: Mutex<HashMap<ClientKey, Arc<Client>>>,
 }
 
 #[derive(Debug)]
-struct SemaphoreEntryGuard {
-    owner: Arc<ClientSemaphores>,
-    client: ClientKey,
-    active: bool,
+struct Client {
+    calls: Arc<Semaphore>,
+    share: Share,
 }
 
-impl Drop for SemaphoreEntryGuard {
+/// Use of a client's entry, which goes away with its last user.
+#[derive(Debug)]
+struct Entry {
+    owner: Arc<ClientCalls>,
+    key: ClientKey,
+    client: Option<Arc<Client>>,
+}
+
+impl Drop for Entry {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
         let mut clients = self.owner.clients.lock();
-        if clients
-            .get(&self.client)
-            .is_some_and(|semaphore| Arc::strong_count(semaphore) == 1)
-        {
-            clients.remove(&self.client);
+        drop(self.client.take());
+        let unused = |client: &Arc<Client>| Arc::strong_count(client) == 1;
+        if clients.get(&self.key).is_some_and(unused) {
+            clients.remove(&self.key);
         }
     }
 }
 
+/// Permission for one call of a client.
 #[derive(Debug)]
 pub(crate) struct ClientPermit {
-    owner: Arc<ClientSemaphores>,
-    client: ClientKey,
-    permit: Option<OwnedSemaphorePermit>,
+    share: Share,
+    // In this order, so that the entry is not used again before the permit is back.
+    _call: OwnedSemaphorePermit,
+    _entry: Entry,
 }
 
-impl ClientSemaphores {
-    pub(crate) fn new(permits: usize) -> Arc<Self> {
+impl ClientPermit {
+    pub(crate) fn share(&self) -> Share {
+        self.share.clone()
+    }
+}
+
+impl ClientCalls {
+    /// Allows a client `calls` calls, with at most `queued` of them in the queue, and `in_line` in the
+    /// line for a CPU slot. Each limit is at least 1.
+    pub(crate) fn new(calls: usize, queued: usize, in_line: usize) -> Arc<Self> {
+        let limit = |limit: usize| limit.clamp(1, Semaphore::MAX_PERMITS);
         Arc::new(Self {
-            permits: permits.max(1),
+            calls: limit(calls),
+            queued: limit(queued),
+            in_line: limit(in_line),
             clients: Mutex::default(),
         })
     }
 
+    /// Waits until `client` may make another call. `None` for a call without a client, which only
+    /// the limits of the pool bound.
     pub(crate) async fn acquire(
         self: &Arc<Self>,
         client: Option<ClientKey>,
     ) -> RpcResult<Option<ClientPermit>> {
-        let Some(client) = client else {
+        let Some(key) = client else {
             return Ok(None);
         };
-        let mut guard = SemaphoreEntryGuard {
+        let client = Arc::clone(self.clients.lock().entry(key).or_insert_with(|| {
+            Arc::new(Client {
+                calls: Arc::new(Semaphore::new(self.calls)),
+                share: Share::new(self.queued, self.in_line),
+            })
+        }));
+        let (calls, share) = (Arc::clone(&client.calls), client.share.clone());
+        let entry = Entry {
             owner: Arc::clone(self),
-            client,
-            active: true,
+            key,
+            client: Some(client),
         };
-        let semaphore = Arc::clone(
-            self.clients
-                .lock()
-                .entry(client)
-                .or_insert_with(|| Arc::new(Semaphore::new(self.permits))),
-        );
-        let permit = semaphore
-            .acquire_owned()
-            .await
-            .map_err(|_| RpcError::server("server is shutting down"))?;
-        guard.active = false;
+        let call = calls.acquire_owned().await;
+        let call = call.map_err(|_| RpcError::server("server is shutting down"))?;
         Ok(Some(ClientPermit {
-            owner: Arc::clone(self),
-            client,
-            permit: Some(permit),
+            share,
+            _call: call,
+            _entry: entry,
         }))
-    }
-}
-
-impl Drop for ClientPermit {
-    fn drop(&mut self) {
-        let mut clients = self.owner.clients.lock();
-        drop(self.permit.take());
-        if clients
-            .get(&self.client)
-            .is_some_and(|semaphore| Arc::strong_count(semaphore) == 1)
-        {
-            clients.remove(&self.client);
-        }
     }
 }
 
@@ -631,5 +643,26 @@ mod tests {
         let _req_hold = node.hold(client, 2 * max_req).unwrap();
         let budget = Budget::new(max_resp, &node, client);
         assert_eq!(budget.take(max_resp), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_client_is_forgotten_after_its_last_call() {
+        let calls = ClientCalls::new(1, 1, 1);
+        let client = Some(ClientKey::of(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let first = calls.acquire(client).await.unwrap();
+        // Its next call waits, and is given up.
+        let mut second = Box::pin(calls.acquire(client));
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(second);
+        assert_eq!(calls.clients.lock().len(), 1);
+        // Another one gets the permit of the first.
+        let mut third = Box::pin(calls.acquire(client));
+        assert!(futures::poll!(&mut third).is_pending());
+        drop(first);
+        let third = third.await.unwrap();
+        assert_eq!(calls.clients.lock().len(), 1);
+        drop(third);
+        assert!(calls.clients.lock().is_empty());
+        assert!(calls.acquire(None).await.unwrap().is_none());
     }
 }

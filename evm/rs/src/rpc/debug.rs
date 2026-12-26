@@ -3,7 +3,8 @@
 use crate::{
     blocks::{BlockRef, MinedReceipt},
     execution::{
-        sim::{decode_mined_tx, verify_replay_receipt, CallTx, Runner, SimContext, SimMode},
+        call,
+        sim::{decode_mined_tx, verify_replay_receipt, CallTx, Runner},
         ExecutionError, ExecutionRules,
     },
     reader::Snapshot,
@@ -406,25 +407,23 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
     }
 }
 
-/// Prepares to replay `block`, which is published at `snapshot`. `None` for the genesis block.
-fn replay<R: ExecutionRules, X: RpcExtensions>(
+/// Runs `job` on the state before `block`, which is published at `snapshot` and not the genesis block.
+/// It may replay the first `txs` transactions.
+async fn replay<R: ExecutionRules, X: RpcExtensions, T: Send + 'static>(
     node: &Inner<R, X>,
+    req: &Request,
     snapshot: &Snapshot,
-    block: &BlockRecord,
-) -> RpcResult<Option<SimContext<crate::HistoricalDatabase, R>>> {
-    let Some(parent) = block.number().checked_sub(1) else {
-        return Ok(None);
-    };
-    let state = snapshot.at(parent)?;
-    let spec = node.rules.spec_at(block.number(), block.header.timestamp)?;
-    Ok(Some(SimContext {
-        state,
-        rules: Arc::clone(&node.rules),
-        spec,
-        env: node.rules.block_env(&block.header),
-        mode: SimMode::Block,
-        cached_block_hash: None,
-    }))
+    (block, txs): (Arc<BlockRecord>, usize),
+    job: impl FnOnce(&Request, &BlockRecord, Runner<R>) -> RpcResult<T> + Send + 'static,
+) -> RpcResult<T> {
+    let prepare = Box::pin(async {
+        let context = call::replay(snapshot, &node.rules, &block, txs).await?;
+        Ok((context, Arc::clone(&block)))
+    });
+    node.simulate(req, prepare, |req, (context, block), seat| {
+        job(req, &block, Runner::new(context, seat))
+    })
+    .await
 }
 
 async fn trace_block_geth<R: ExecutionRules, X: RpcExtensions>(
@@ -438,36 +437,43 @@ async fn trace_block_geth<R: ExecutionRules, X: RpcExtensions>(
     let req = with_tracer_timeout(req, options.timeout.as_deref())?;
     let req = &req;
     tracer(options.clone())?;
-    let Some(context) = replay(node, snapshot, &block)? else {
+    if block.number() == 0 {
         return match only {
             Some(_) => Err(RpcError::internal("a transaction in the genesis block")),
             None => req.result::<[TraceResult]>(&[]),
         };
-    };
-    node.simulate(req, context, move |req, mut runner| {
-        runner.system_calls(&block.header)?;
-        let Some(target) = only else {
-            let mut entries = req.elements()?;
-            for index in 0..block.transactions.len() {
-                let mined = decode_at(&block, index)?;
-                let traced = geth_trace(&mut runner, req, &options, &block, index, &mined)?;
-                push_entry(&mut entries, traced, mined.0)?;
+    }
+    let txs = only.map_or(usize::MAX, |target| target.saturating_add(1));
+    replay(
+        node,
+        req,
+        snapshot,
+        (block, txs),
+        move |req, block, mut runner| {
+            runner.system_calls(&block.header)?;
+            let Some(target) = only else {
+                let mut entries = req.elements()?;
+                for index in 0..block.transactions.len() {
+                    let mined = decode_at(block, index)?;
+                    let traced = geth_trace(&mut runner, req, &options, block, index, &mined)?;
+                    push_entry(&mut entries, traced, mined.0)?;
+                }
+                return entries.finish();
+            };
+            if target >= block.transactions.len() {
+                return Err(RpcError::internal("transaction was not traced"));
             }
-            return entries.finish();
-        };
-        if target >= block.transactions.len() {
-            return Err(RpcError::internal("transaction was not traced"));
-        }
-        for index in 0..target {
-            let (_, tx) = decode_at(&block, index)?;
-            runner.apply_verified(&block, index, &tx)?;
-        }
-        let mined = decode_at(&block, target)?;
-        match geth_trace(&mut runner, req, &options, &block, target, &mined)? {
-            Ok(trace) => req.result(&trace),
-            Err(error) => Err(untraceable(error)),
-        }
-    })
+            for index in 0..target {
+                let (_, tx) = decode_at(block, index)?;
+                runner.apply_verified(block, index, &tx)?;
+            }
+            let mined = decode_at(block, target)?;
+            match geth_trace(&mut runner, req, &options, block, target, &mined)? {
+                Ok(trace) => req.result(&trace),
+                Err(error) => Err(untraceable(error)),
+            }
+        },
+    )
     .await
 }
 
@@ -479,65 +485,71 @@ async fn trace_block_parity<R: ExecutionRules, X: RpcExtensions>(
     only: Option<usize>,
     mut sink: ParitySink,
 ) -> RpcResult<ParitySink> {
-    let Some(context) = replay(node, snapshot, &block)? else {
+    if block.number() == 0 {
         return Ok(sink);
-    };
-    node.simulate(req, context, move |_, mut runner| {
-        runner.system_calls(&block.header)?;
-        let end = only.map_or(block.transactions.len(), |target| {
-            target.saturating_add(1).min(block.transactions.len())
-        });
-        for index in 0..end {
-            if sink.take == 0 {
-                break;
-            }
-            let mined = decode_at(&block, index)?;
-            let (hash, tx) = &mined;
-            if only.is_some_and(|target| target != index) {
-                runner.apply_verified(&block, index, tx)?;
-                continue;
-            }
-            let mut inspector = TracingInspector::new(TracingInspectorConfig::default_parity())
-                .with_limits(limits(sink.out.remaining()));
-            let mark = sink.out.mark();
-            let written = match runner.run(tx, Some(&mut inspector)) {
-                Ok(result) => {
-                    verify_replay_receipt(
-                        &block,
-                        index,
-                        result.result.is_success(),
-                        result.result.tx_gas_used(),
-                    )?;
-                    runner.commit(&result)?;
-                    let traces = inspector
-                        .into_parity_builder()
-                        .with_transaction_gas_used(result.result.tx_gas_used())
-                        .into_localized_transaction_traces(tx_info(&block, index, *hash));
-                    traces
-                        .iter()
-                        .try_for_each(|trace| sink.offer(trace))
-                        .map_err(|err| (overflow_label(&err), err))
+    }
+    let end = only.map_or(block.transactions.len(), |target| {
+        target.saturating_add(1).min(block.transactions.len())
+    });
+    replay(
+        node,
+        req,
+        snapshot,
+        (block, end),
+        move |_, block, mut runner| {
+            runner.system_calls(&block.header)?;
+            for index in 0..end {
+                if sink.take == 0 {
+                    break;
                 }
-                Err(err) => {
-                    if hit_record_limit(&err) {
-                        Err((TOO_LARGE.to_owned(), RpcError::limit(TOO_LARGE)))
-                    } else {
-                        let rpc_err = RpcError::from(err);
-                        Err((rpc_err.message.clone(), rpc_err))
+                let mined = decode_at(block, index)?;
+                let (hash, tx) = &mined;
+                if only.is_some_and(|target| target != index) {
+                    runner.apply_verified(block, index, tx)?;
+                    continue;
+                }
+                let mut inspector = TracingInspector::new(TracingInspectorConfig::default_parity())
+                    .with_limits(limits(sink.out.remaining()));
+                let mark = sink.out.mark();
+                let written = match runner.run(tx, Some(&mut inspector)) {
+                    Ok(result) => {
+                        verify_replay_receipt(
+                            block,
+                            index,
+                            result.result.is_success(),
+                            result.result.tx_gas_used(),
+                        )?;
+                        runner.commit(&result)?;
+                        let traces = inspector
+                            .into_parity_builder()
+                            .with_transaction_gas_used(result.result.tx_gas_used())
+                            .into_localized_transaction_traces(tx_info(block, index, *hash));
+                        traces
+                            .iter()
+                            .try_for_each(|trace| sink.offer(trace))
+                            .map_err(|err| (overflow_label(&err), err))
                     }
+                    Err(err) => {
+                        if hit_record_limit(&err) {
+                            Err((TOO_LARGE.to_owned(), RpcError::limit(TOO_LARGE)))
+                        } else {
+                            let rpc_err = RpcError::from(err);
+                            Err((rpc_err.message.clone(), rpc_err))
+                        }
+                    }
+                };
+                if let Err((error, err)) = written {
+                    sink.out.rollback(mark);
+                    return Err(if error == TOO_LARGE || is_response_overflow(&err) {
+                        RpcError::limit(TOO_LARGE)
+                    } else {
+                        err
+                    });
                 }
-            };
-            if let Err((error, err)) = written {
-                sink.out.rollback(mark);
-                return Err(if error == TOO_LARGE || is_response_overflow(&err) {
-                    RpcError::limit(TOO_LARGE)
-                } else {
-                    err
-                });
             }
-        }
-        Ok(sink)
-    })
+            Ok(sink)
+        },
+    )
     .await
 }
 

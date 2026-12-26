@@ -3,11 +3,12 @@
 use crate::{blocks::Rows, reader::ReadError, schema::Key};
 use bytes::Bytes;
 use exoware_sdk::{
-    ClientBuildError, ClientError, ConnectError as SdkConnectError, PrefixedStoreClient,
+    ClientBuildError, ClientError, ConnectError as SdkConnectError, ErrorCode, PrefixedStoreClient,
     RangeManyRange, ReadSession, RetryConfig, StoreClient, StoreKeyPrefix,
 };
 use std::{
     collections::HashMap,
+    future::Future,
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -36,31 +37,74 @@ const FRAME_ROWS: usize = 4_096;
 /// what frames take in memory.
 const STREAM_ROWS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1_023);
 /// Default Store reads allowed in flight concurrently per reader family.
-const DEFAULT_READ_CONCURRENCY: usize = 32;
+pub const DEFAULT_READ_CONCURRENCY: usize = 128;
 
-/// Retries of a read that failed before its first frame.
+/// Waits between asking replicas that have not caught up with the write a read requires.
 ///
-/// A replica that has not seen the required write yet refuses the read, and asks for a wait of one
-/// second. The client waits for that long or for the maximum backoff, whichever is shorter. Such a
-/// replica usually catches up in milliseconds, so the maximum is short:
+/// Such a replica refuses at once and asks for a wait of a second, but it usually catches up in
+/// milliseconds. It refuses before it reads anything, so asking again soon costs it little.
+const LAG_WAITS: [Duration; 6] = [
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(80),
+];
+/// Waits after any other failure that may pass. The same as the SDK's standard ones.
+const FAILURE_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(200)];
+/// Longest wait that a Store may ask for. A read that is asked to wait longer fails.
+const MAX_HINT: Duration = Duration::from_secs(2);
+
+/// Tries of one read that failed before its first frame.
+///
+/// A read keeps its permit while it waits, so a Store in trouble never gets more reads at once:
 ///
 /// ```text
-/// refused by a lagging replica    9 waits of 20 ms                180 ms in all
-/// any other transient failure     5, 10, 20, 20, ... ms           155 ms in all
+/// lagging replica     asked at 0, 5, 15, 35, 75, 155, 235 ms     then the read fails
+/// other failure       asked at 0, 100, 300 ms, or later if the Store says so
 /// ```
-///
-/// The client does not tell the two apart, so a longer wait that an overloaded Store asks for is cut
-/// to 20 ms too. What bounds the load on such a Store is the number of concurrent reads. A read holds
-/// its permit while it waits, waits for the Store's last answer before it asks again, and asks at
-/// most 10 times. So a Store that fails at once is asked about 60 times a second for each allowed
-/// read, and never by more reads at once.
-///
-/// The settings are those of the whole client. A write through it is retried only if the Store asks
-/// for a wait of 20 ms or less.
-const READ_RETRIES: RetryConfig = RetryConfig::standard()
-    .with_max_attempts(NonZeroUsize::MIN.saturating_add(9))
-    .with_initial_backoff(Duration::from_millis(5))
-    .with_max_backoff(Duration::from_millis(20));
+#[derive(Debug, Default)]
+struct Retries {
+    lagging: usize,
+    failed: usize,
+}
+
+impl Retries {
+    /// How long to wait after `err` before trying again. `None` to give up.
+    fn next(&mut self, err: &ClientError) -> Option<Duration> {
+        let transient = matches!(
+            err.rpc_code()?,
+            ErrorCode::Aborted
+                | ErrorCode::ResourceExhausted
+                | ErrorCode::Unavailable
+                | ErrorCode::Unknown
+                | ErrorCode::Internal
+        );
+        if !transient {
+            return None;
+        }
+        let (info, hint) = match err.decoded_rpc_error() {
+            Ok(Some(details)) => (details.error_info, details.retry_info),
+            _ => (None, None),
+        };
+        let lags = info.is_some_and(|info| info.reason == "CONSISTENCY_NOT_READY");
+        if lags && err.rpc_code() == Some(ErrorCode::Aborted) {
+            let wait = LAG_WAITS.get(self.lagging).copied();
+            self.lagging += 1;
+            return wait;
+        }
+        let wait = FAILURE_WAITS.get(self.failed).copied()?;
+        self.failed += 1;
+        let hint = hint.as_ref().and_then(|hint| hint.retry_delay.as_option());
+        let hint = hint.map_or(Duration::ZERO, |hint| {
+            let seconds = u64::try_from(hint.seconds).unwrap_or(0);
+            let nanos = u32::try_from(hint.nanos).unwrap_or(0);
+            Duration::from_secs(seconds).saturating_add(Duration::from_nanos(nanos.into()))
+        });
+        (hint <= MAX_HINT).then(|| wait.max(hint))
+    }
+}
 
 /// Connection configuration for an Exoware Store.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -102,6 +146,10 @@ pub(crate) struct Store {
     pin: Option<u64>,
     reads: Arc<Semaphore>,
     read_timeout: Duration,
+    /// Whether to make failed reads again. Not for a client that does it itself.
+    retries: bool,
+    /// Requests made through this handle and its clones. A pinned handle has its own count.
+    requests: Arc<AtomicU64>,
 }
 
 fn deadline_exceeded(message: &'static str) -> ClientError {
@@ -113,7 +161,7 @@ impl Store {
         let mut builder = StoreClient::builder()
             .url(&config.url)
             .request_timeout(REQUEST_TIMEOUT)
-            .retry_config(READ_RETRIES);
+            .retry_config(RetryConfig::disabled());
         if let Some(write_url) = &config.write_url {
             builder = builder.ingest_url(write_url);
         }
@@ -122,10 +170,13 @@ impl Store {
             Some(prefix) => StoreKeyPrefix::new(Bytes::copy_from_slice(prefix.as_bytes()))?,
             None => StoreKeyPrefix::identity(),
         };
-        Ok(Self::from_prefixed(client.prefixed(prefix)))
+        Ok(Self {
+            retries: true,
+            ..Self::from_prefixed(client.prefixed(prefix))
+        })
     }
 
-    /// Wraps a caller-supplied [`PrefixedStoreClient`].
+    /// Wraps a caller-supplied [`PrefixedStoreClient`], whose own settings say what is retried.
     pub(crate) fn from_prefixed(space: PrefixedStoreClient) -> Self {
         let reads = Arc::new(Semaphore::new(DEFAULT_READ_CONCURRENCY));
         Self {
@@ -134,6 +185,8 @@ impl Store {
             pin: None,
             reads,
             read_timeout: DEFAULT_READ_TIMEOUT,
+            retries: false,
+            requests: Arc::default(),
         }
     }
 
@@ -141,6 +194,7 @@ impl Store {
     pub(crate) fn pinned(&self, sequence: u64) -> Self {
         Self {
             pin: Some(sequence),
+            requests: Arc::default(),
             ..self.clone()
         }
     }
@@ -169,6 +223,11 @@ impl Store {
             .unwrap_or(now)
     }
 
+    pub(crate) fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    /// Waits for a permit to read. The read is over when the permit is dropped.
     async fn reader(
         &self,
         deadline: Instant,
@@ -183,7 +242,27 @@ impl Store {
             })?;
         let floor = || Some(self.floor.load(Ordering::Acquire)).filter(|floor| *floor > 0);
         let session = ReadSession::fixed(self.space.clone(), self.pin.or_else(floor));
+        self.requests.fetch_add(1, Ordering::Relaxed);
         Ok((turn, session))
+    }
+
+    /// Runs `open`, which reads up to the first frame, until it succeeds or there are no more tries.
+    async fn open<T, F>(&self, mut open: impl FnMut() -> F) -> Result<T, ClientError>
+    where
+        F: Future<Output = Result<T, ClientError>>,
+    {
+        let mut retries = Retries::default();
+        loop {
+            let err = match open().await {
+                Err(err) if self.retries => err,
+                done => return done,
+            };
+            let Some(wait) = retries.next(&err) else {
+                return Err(err);
+            };
+            tracing::debug!(%err, ?wait, "a store read failed; will retry");
+            tokio::time::sleep(wait).await;
+        }
     }
 
     pub(crate) async fn get(&self, key: &Key) -> Result<Option<Bytes>, ClientError> {
@@ -196,7 +275,7 @@ impl Store {
         deadline: Instant,
     ) -> Result<Option<Bytes>, ClientError> {
         let (_turn, session) = self.reader(deadline).await?;
-        tokio::time::timeout_at(deadline, session.get(key))
+        tokio::time::timeout_at(deadline, self.open(|| session.get(key)))
             .await
             .map_err(|_| deadline_exceeded("store get timed out"))?
     }
@@ -217,7 +296,7 @@ impl Store {
         let refs: Vec<&Key> = keys.iter().collect();
         let frame = non_zero(keys.len().min(FRAME_ROWS));
         tokio::time::timeout_at(deadline, async {
-            let stream = session.get_many(&refs, frame).await?;
+            let stream = self.open(|| session.get_many(&refs, frame)).await?;
             stream.collect().await
         })
         .await
@@ -235,7 +314,8 @@ impl Store {
         let (_turn, session) = self.reader(deadline).await?;
         let refs: Vec<&Key> = keys.iter().collect();
         tokio::time::timeout_at(deadline, async {
-            let mut stream = session.get_many(&refs, STREAM_ROWS).await?;
+            let open = || session.get_many(&refs, STREAM_ROWS);
+            let mut stream = self.open(open).await?;
             while let Some(chunk) = stream.next_chunk().await? {
                 for (key, value) in chunk.entries {
                     take(key, value)?;
@@ -260,7 +340,7 @@ impl Store {
             .fold(0usize, usize::saturating_add);
         let frame = non_zero(rows.min(FRAME_ROWS));
         let rows = tokio::time::timeout_at(deadline, async {
-            let stream = session.range_many(ranges, frame).await?;
+            let stream = self.open(|| session.range_many(ranges, frame)).await?;
             stream.collect().await
         })
         .await
@@ -282,7 +362,8 @@ impl Store {
     ) -> Result<(), ReadError> {
         let (_turn, session) = self.reader(deadline).await?;
         tokio::time::timeout_at(deadline, async {
-            let mut stream = session.range_many(ranges, STREAM_ROWS).await?;
+            let open = || session.range_many(ranges, STREAM_ROWS);
+            let mut stream = self.open(open).await?;
             while let Some(chunk) = stream.next_chunk().await? {
                 for (range, rows) in chunk.results {
                     take(range, rows)?;
@@ -299,5 +380,104 @@ const fn non_zero(value: usize) -> NonZeroUsize {
     match NonZeroUsize::new(value) {
         Some(value) => value,
         None => NonZeroUsize::MIN,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exoware_sdk::{
+        google::rpc::{ErrorInfo, RetryInfo},
+        with_error_info_detail, with_retry_info_detail,
+    };
+    use std::cell::RefCell;
+
+    /// `err` with a hint to wait for `millis`.
+    fn hinted(err: SdkConnectError, millis: u64) -> SdkConnectError {
+        let mut hint = RetryInfo::default();
+        let delay = hint.retry_delay.get_or_insert_default();
+        delay.seconds = (millis / 1_000) as i64;
+        delay.nanos = (millis % 1_000) as i32 * 1_000_000;
+        with_retry_info_detail(err, hint)
+    }
+
+    /// The refusal of a replica that lags, as the server sends it.
+    fn lagging() -> SdkConnectError {
+        let info = ErrorInfo {
+            reason: "CONSISTENCY_NOT_READY".to_owned(),
+            domain: "store.query".to_owned(),
+            ..ErrorInfo::default()
+        };
+        with_error_info_detail(hinted(SdkConnectError::aborted("not yet"), 1_000), info)
+    }
+
+    /// Reads until `answers` are used up, which is a success, or the store gives up. Returns when
+    /// each try was made, in milliseconds.
+    async fn tries(retries: bool, answers: Vec<SdkConnectError>) -> (Vec<u128>, bool) {
+        let client = StoreClient::with_retry_config("http://127.0.0.1:1", RetryConfig::disabled());
+        let store = Store {
+            retries,
+            ..Store::from_prefixed(client.unprefixed())
+        };
+        let (start, tries) = (Instant::now(), RefCell::new(Vec::new()));
+        let mut answers = answers.into_iter();
+        let read = store.open(|| {
+            tries.borrow_mut().push(start.elapsed().as_millis());
+            let answer = answers.next().map(|err| ClientError::Rpc(Box::new(err)));
+            async { answer.map_or(Ok(()), Err) }
+        });
+        let done = read.await.is_ok();
+        (tries.into_inner(), done)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lagging_replica_is_asked_again_soon() {
+        let (at, done) = tries(true, vec![lagging(); 2]).await;
+        assert_eq!((at, done), (vec![0, 5, 15], true));
+        let (at, done) = tries(true, vec![lagging(); 100]).await;
+        assert_eq!((at, done), (vec![0, 5, 15, 35, 75, 155, 235], false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_in_trouble_is_not_hammered() {
+        for failure in [
+            SdkConnectError::unavailable("down"),
+            SdkConnectError::resource_exhausted("busy"),
+            SdkConnectError::internal("broken"),
+            // Not the refusal of a lagging replica.
+            SdkConnectError::aborted("conflict"),
+        ] {
+            let (at, done) = tries(true, vec![failure; 100]).await;
+            assert_eq!((at, done), (vec![0, 100, 300], false));
+        }
+        let (at, done) = tries(true, vec![SdkConnectError::invalid_argument("no")]).await;
+        assert_eq!((at, done), (vec![0], false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hint_of_the_store_is_respected() {
+        let busy = |millis| hinted(SdkConnectError::resource_exhausted("busy"), millis);
+        let (at, _) = tries(true, vec![busy(1_500); 100]).await;
+        assert_eq!(at, [0, 1_500, 3_000]);
+        // A short hint does not shorten the wait. One that is too long ends the read.
+        let (at, _) = tries(true, vec![busy(1); 100]).await;
+        assert_eq!(at, [0, 100, 300]);
+        let (at, _) = tries(true, vec![busy(2_001); 100]).await;
+        assert_eq!(at, [0]);
+    }
+
+    /// Each kind of failure has its own tries.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_after_a_lag_is_tried_again() {
+        let failure = SdkConnectError::unavailable("down");
+        let (at, done) = tries(true, vec![lagging(), failure, lagging()]).await;
+        assert_eq!((at, done), (vec![0, 5, 105, 115], true));
+    }
+
+    /// The caller's client has tried already.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_with_its_own_retries_is_not_retried() {
+        let (at, done) = tries(false, vec![lagging()]).await;
+        assert_eq!((at, done), (vec![0], false));
     }
 }

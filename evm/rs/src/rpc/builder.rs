@@ -3,6 +3,7 @@
 
 use crate::{
     execution::{
+        call,
         sim::{CallTx, Outcome, Runner},
         ExecutionRules,
     },
@@ -12,7 +13,7 @@ use crate::{
         eth,
         methods::{find_builtin_ci, is_reserved_ws, Builtin, RpcMethod},
         params::RpcParams,
-        Inner, Payload, Request, RpcConfig, RpcExtensions, RpcServer,
+        unknown_block, Inner, Payload, Request, RpcConfig, RpcExtensions, RpcServer,
     },
     state::HistoricalDatabase,
     types::{BlockRecord, HeaderRecord},
@@ -128,6 +129,8 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
 
     /// Executes a simulated `eth_call` on the server's shared simulation pool, respecting
     /// `max_simulations`, per-client concurrency caps, `gas_cap`, and the request deadline.
+    ///
+    /// Reads the state like `eth_call`: first what it is known to need, all at once.
     pub async fn call(
         &self,
         request: TransactionRequest,
@@ -135,35 +138,27 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
         state: Option<StateOverride>,
         overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Outcome> {
-        let context = eth::call_context(
+        let run = |_: &Request, runner: &mut Runner<R>, call: CallTx| {
+            Ok(runner.call(&call.build(call.gas())?)?)
+        };
+        eth::simulate_call(
             &self.inner,
             &self.request,
+            request,
             block.into(),
-            overrides.as_deref(),
+            state,
+            overrides,
+            run,
         )
-        .await?;
-        let gas_cap = self
-            .inner
-            .config
-            .gas_cap
-            .min(self.inner.rules.tx_gas_limit_cap(context.spec));
-        self.inner
-            .simulate(&self.request, context, move |_req, mut runner| {
-                if let Some(state) = &state {
-                    runner.apply_state_overrides(state)?;
-                }
-                if let Some(overrides) = &overrides {
-                    runner.apply_block_overrides(overrides)?;
-                }
-                let call = CallTx::new(request, runner.chain_id(), gas_cap, runner.db_mut()?)?
-                    .with_spec(runner.spec());
-                Ok(runner.call(&call.build(call.gas())?)?)
-            })
-            .await
+        .await
     }
 
     /// Runs custom simulation logic with a warm [`Runner`] on the server's shared simulation pool,
     /// pinned to `block` (with optional `overrides`).
+    ///
+    /// Nothing is known of what `f` needs, so nothing is read for it beforehand. It waits for each
+    /// account, slot, and code that is not in memory, which costs one Store request each. For a single
+    /// call, [`Self::call`] is faster.
     pub async fn simulate<T, F>(
         &self,
         block: impl Into<BlockId>,
@@ -174,21 +169,24 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
         F: FnOnce(&mut Runner<R>) -> RpcResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        let context = eth::call_context(
-            &self.inner,
-            &self.request,
-            block.into(),
-            overrides.as_deref(),
-        )
-        .await?;
-        self.inner
-            .simulate(&self.request, context, move |_req, mut runner| {
-                if let Some(overrides) = &overrides {
-                    runner.apply_block_overrides(overrides)?;
-                }
-                f(&mut runner)
-            })
-            .await
+        let (node, block) = (&self.inner, block.into());
+        let not_found = || unknown_block(block);
+        let snapshot = node.snapshot(&self.request).await?.ok_or_else(not_found)?;
+        let at = node.locate(&snapshot, block).await?.ok_or_else(not_found)?;
+        let pending = block.is_pending();
+        let prepare = Box::pin(async {
+            let context = call::open(&snapshot, at, pending, overrides.as_deref(), &node.rules);
+            let context = context.await?.ok_or_else(not_found)?;
+            Ok((context, overrides))
+        });
+        node.simulate(&self.request, prepare, |_, (context, overrides), seat| {
+            let mut runner = Runner::new(context, seat);
+            if let Some(overrides) = &overrides {
+                runner.apply_block_overrides(overrides)?;
+            }
+            f(&mut runner)
+        })
+        .await
     }
 
     pub(crate) fn result<T: Serialize + ?Sized>(&self, value: &T) -> RpcResult<Payload> {
