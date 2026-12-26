@@ -1,4 +1,4 @@
-//! Exoware Store connection wrapper for bounded, session-consistent EVM reads.
+//! Exoware Store connection wrapper for bounded EVM reads that name the oldest state they accept.
 
 use crate::{
     logs::{BytePermit, BytePool, LiveBytesGuard},
@@ -6,11 +6,10 @@ use crate::{
 };
 use bytes::{BufMut as _, Bytes, BytesMut};
 use exoware_sdk::{
-    limits::MAX_RANGE_MANY_RANGES,
     transport::{BoxFuture, ClientBody, ClientTransport, Request, Response},
     ClientBuildError, ClientError, ConnectError as SdkConnectError, GetManyChunk, GetManyStream,
     PreferZstdHttpClient, PrefixedStoreClient, RangeManyChunk, RangeManyRange, RangeManyStream,
-    ReadSession, StoreClient, StoreKeyPrefix,
+    ReadSession, RetryConfig, StoreClient, StoreKeyPrefix,
 };
 use http::{
     header::{HeaderName, HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE},
@@ -44,6 +43,30 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_ROWS: usize = 4_096;
 /// Default Store reads allowed in flight concurrently per reader family.
 const DEFAULT_READ_CONCURRENCY: usize = 32;
+
+/// Retries of a read that failed before its first frame.
+///
+/// A replica that has not seen the required write yet refuses the read, and asks for a wait of one
+/// second. The client waits for that long or for the maximum backoff, whichever is shorter. Such a
+/// replica usually catches up in milliseconds, so the maximum is short:
+///
+/// ```text
+/// refused by a lagging replica    9 waits of 20 ms                180 ms in all
+/// any other transient failure     5, 10, 20, 20, ... ms           155 ms in all
+/// ```
+///
+/// The client does not tell the two apart, so a longer wait that an overloaded Store asks for is cut
+/// to 20 ms too. What bounds the load on such a Store is the number of concurrent reads. A read holds
+/// its permit while it waits, waits for the Store's last answer before it asks again, and asks at
+/// most 10 times. So a Store that fails at once is asked about 60 times a second for each allowed
+/// read, and never by more reads at once.
+///
+/// The settings are those of the whole client. A write through it is retried only if the Store asks
+/// for a wait of 20 ms or less.
+const READ_RETRIES: RetryConfig = RetryConfig::standard()
+    .with_max_attempts(NonZeroUsize::MIN.saturating_add(9))
+    .with_initial_backoff(Duration::from_millis(5))
+    .with_max_backoff(Duration::from_millis(20));
 
 /// Connect streaming envelope header size: `[flags: u8][payload_len: u32 BE]`.
 const CONNECT_ENVELOPE_HEADER_LEN: usize = 5;
@@ -646,11 +669,22 @@ pub enum ConnectError {
     Prefix(#[from] exoware_sdk::StoreKeyPrefixError),
 }
 
+/// Reads of one key prefix.
+///
+/// Every request names the lowest sequence a replica may answer at. A pinned handle always names
+/// its own, whatever other handles read meanwhile:
+///
+/// ```text
+///                read 1    another handle reads at 9    read 2
+/// pinned at 5      5                                      5
+/// not pinned     floor                                  floor, which may have risen
+/// ```
 #[derive(Clone, Debug)]
 pub(crate) struct Store {
     space: PrefixedStoreClient,
-    session: Arc<Mutex<ReadSession>>,
-    min_sequence: Arc<AtomicU64>,
+    /// Lowest sequence for reads that are not pinned. Shared by clones, and only rises.
+    floor: Arc<AtomicU64>,
+    pin: Option<u64>,
     reads: Arc<Semaphore>,
     read_timeout: Duration,
 }
@@ -666,6 +700,7 @@ impl Store {
         let mut builder = StoreClient::builder()
             .url(&config.url)
             .request_timeout(REQUEST_TIMEOUT)
+            .retry_config(READ_RETRIES)
             .client_transport(transport);
         if let Some(write_url) = &config.write_url {
             builder = builder.ingest_url(write_url);
@@ -680,14 +715,21 @@ impl Store {
 
     /// Wraps a caller-supplied [`PrefixedStoreClient`].
     pub(crate) fn from_prefixed(space: PrefixedStoreClient) -> Self {
-        let session = Arc::new(Mutex::new(space.create_session()));
         let reads = Arc::new(Semaphore::new(DEFAULT_READ_CONCURRENCY));
         Self {
             space,
-            session,
-            min_sequence: Arc::new(AtomicU64::new(0)),
+            floor: Arc::new(AtomicU64::new(0)),
+            pin: None,
             reads,
             read_timeout: DEFAULT_READ_TIMEOUT,
+        }
+    }
+
+    /// A handle whose every read requires a replica at `sequence` or later.
+    pub(crate) fn pinned(&self, sequence: u64) -> Self {
+        Self {
+            pin: Some(sequence),
+            ..self.clone()
         }
     }
 
@@ -695,13 +737,9 @@ impl Store {
         &self.space
     }
 
-    /// Raises the minimum Store sequence number observed by future reads.
-    pub(crate) fn advance_min_sequence(&self, sequence: u64) {
-        self.min_sequence.fetch_max(sequence, Ordering::AcqRel);
-    }
-
-    pub(crate) fn reset_session(&self) {
-        *self.session.lock() = self.space.create_session();
+    /// Raises the lowest sequence for later reads that are not pinned.
+    pub(crate) fn raise_floor(&self, sequence: u64) {
+        self.floor.fetch_max(sequence, Ordering::AcqRel);
     }
 
     pub(crate) fn limit_reads(&mut self, reads: usize) {
@@ -731,11 +769,8 @@ impl Store {
                     "store read semaphore closed",
                 )))
             })?;
-        let session = self.session.lock().clone();
-        let session = match self.min_sequence.load(Ordering::Acquire) {
-            0 => session,
-            seq => session.with_min_sequence_number(seq),
-        };
+        let floor = || Some(self.floor.load(Ordering::Acquire)).filter(|floor| *floor > 0);
+        let session = ReadSession::fixed(self.space.clone(), self.pin.or_else(floor));
         Ok((turn, session))
     }
 
@@ -798,31 +833,27 @@ impl Store {
         })
     }
 
+    /// Reads `ranges` in one request. Also returns the sequence they were read at.
     pub(crate) async fn range_many_until(
         &self,
         ranges: &[RangeManyRange],
         deadline: Instant,
-    ) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
-        if ranges.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut results = Vec::with_capacity(ranges.len());
-        for chunk in ranges.chunks(MAX_RANGE_MANY_RANGES) {
-            let (_turn, session) = self.reader(deadline).await?;
-            let rows = chunk
-                .iter()
-                .map(|range| range.limit.max(1))
-                .fold(0usize, usize::saturating_add);
-            let frame = non_zero(rows.min(FRAME_ROWS));
-            let mut batch = tokio::time::timeout_at(deadline, async {
-                let stream = session.range_many(chunk, frame).await?;
-                stream.collect().await
-            })
-            .await
-            .map_err(|_| deadline_exceeded("store range_many timed out"))??;
-            results.append(&mut batch);
-        }
-        Ok(results)
+    ) -> Result<(u64, Vec<Vec<(Key, Bytes)>>), ClientError> {
+        let (_turn, session) = self.reader(deadline).await?;
+        let rows = ranges
+            .iter()
+            .map(|range| range.limit.max(1))
+            .fold(0usize, usize::saturating_add);
+        let frame = non_zero(rows.min(FRAME_ROWS));
+        let rows = tokio::time::timeout_at(deadline, async {
+            let stream = session.range_many(ranges, frame).await?;
+            stream.collect().await
+        })
+        .await
+        .map_err(|_| deadline_exceeded("store range_many timed out"))??;
+        // Every frame carries a sequence, and this session made no other read.
+        let sequence = session.evaluated_sequence().unwrap_or_default();
+        Ok((sequence, rows))
     }
 
     pub(crate) async fn range_many_stream_framed_until(

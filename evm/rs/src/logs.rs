@@ -10,7 +10,7 @@
 //! one fallback to address if a topic overflows), then stream and verify matching `LOG` rows.
 
 use crate::{
-    reader::{chain_marker_range, ChainMatch, LogLimits, ReadError, Reader},
+    reader::{chain_marker_range, ChainMatch, LogLimits, ReadError, Reader, Snapshot},
     schema::{self, Key, Malformed, Position, RawLogSize},
     store::{LogFrameBudget, TransportOverflow, ACTIVE_LOG_FRAME_BUDGET},
 };
@@ -653,19 +653,20 @@ fn prefetch_allowance(memory: &BytePool, frame_rows: usize, min_row: usize) -> u
     frame_rows.saturating_mul(per_row).min(max_share)
 }
 
+/// Reads the logs of blocks `from..=to`. Fails if `to` is above the head of `snapshot`.
 pub(crate) async fn get_logs(
-    reader: &Reader,
+    snapshot: &Snapshot,
     filter: &Filter,
     from: u64,
     to: u64,
     reservation: Option<&dyn LogReservation>,
 ) -> Result<Vec<Log>, ReadError> {
+    snapshot.require(to)?;
     if from > to {
-        reader.check_chain().await?;
         return Ok(Vec::new());
     }
+    let reader = snapshot.reader();
     let deadline = reader.store().read_deadline();
-    reader.ensure_published(to).await?;
     let budget = QueryBudget::new(reader.log_limits, reader.log_memory(), reservation);
     let span = (
         Position {
@@ -689,19 +690,19 @@ pub(crate) async fn get_logs(
 }
 
 pub(crate) async fn logs_exceed_limits(
-    reader: &Reader,
+    snapshot: &Snapshot,
     filter: &Filter,
     from: u64,
     to: u64,
     max_results: usize,
     max_bytes: usize,
 ) -> Result<bool, ReadError> {
+    snapshot.require(to)?;
     if from > to {
-        reader.check_chain().await?;
         return Ok(false);
     }
+    let reader = snapshot.reader();
     let deadline = reader.store().read_deadline();
-    reader.ensure_published(to).await?;
     let budget = QueryBudget::new(
         LogLimits {
             results: max_results,

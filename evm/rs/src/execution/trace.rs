@@ -10,7 +10,7 @@ use crate::{
         simpool::{Cancel, SimPool},
         ExecutionError, ExecutionRules,
     },
-    reader::Reader,
+    reader::{ReadError, Reader},
     types::BlockRecord,
 };
 use alloy_primitives::{keccak256, B256};
@@ -166,17 +166,13 @@ impl<R: ExecutionRules> Executor<R> {
         block_number: u64,
         block_overrides: Option<&BlockOverrides>,
     ) -> Result<(SimContext<crate::HistoricalDatabase, R>, u64), ExecutionError> {
-        let block = match self.reader.header_by_number(block_number).await? {
-            Some(block) => block,
-            None => {
-                return Err(crate::ReadError::NotAvailable {
-                    block: block_number,
-                    published: self.reader.cursor().await?,
-                }
-                .into());
-            }
-        };
-        let state = self.reader.at_verified(block_number);
+        let snapshot = self.reader.snapshot_with(block_number).await?;
+        let block = snapshot.header(block_number.into()).await?;
+        let block = block.ok_or_else(|| ReadError::NotAvailable {
+            block: block_number,
+            published: Some(snapshot.head().number),
+        })?;
+        let state = snapshot.at(block_number)?;
         let env = self.rules.block_env(&block.header);
         let spec_number = block_overrides
             .and_then(|o| o.number)
@@ -351,16 +347,15 @@ impl<R: ExecutionRules> Executor<R> {
     ) -> Result<GethTrace, ExecutionError> {
         DebugInspector::new(options.clone())
             .map_err(|err| ExecutionError::InvalidParams(err.to_string()))?;
-        let (block, index) = self
-            .reader
-            .transaction_by_hash(tx_hash)
-            .await?
-            .ok_or_else(|| ExecutionError::Execution(format!("transaction {tx_hash} not found")))?;
+        let not_found = || ExecutionError::Execution(format!("transaction {tx_hash} not found"));
+        let snapshot = self.reader.snapshot().await?.ok_or_else(not_found)?;
+        let found = snapshot.block_of(tx_hash).await?;
+        let (block, index) = found.ok_or_else(not_found)?;
         let parent = block
             .number()
             .checked_sub(1)
             .ok_or_else(|| ExecutionError::Internal("transaction in genesis block".into()))?;
-        let state = self.reader.at(parent).await?;
+        let state = snapshot.at(parent)?;
         let spec = self.rules.spec_at(block.number(), block.header.timestamp)?;
         let context = SimContext {
             state,

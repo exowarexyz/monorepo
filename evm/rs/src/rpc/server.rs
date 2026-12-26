@@ -27,7 +27,7 @@ use futures::{
     stream::{SplitSink, SplitStream},
     SinkExt as _, Stream, StreamExt as _,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     future::Future,
     io,
@@ -307,6 +307,10 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
 
     /// Builds the Axum router (`POST /`, `GET /` WebSocket upgrade, `GET /health`).
     ///
+    /// Does not start the head task. Without [`Self::start_head_task`], each request looks up the
+    /// head in the Store, and WebSocket clients hear only of blocks passed to
+    /// [`Self::notify_block`]. With it, wait for [`Self::ready`] before you serve the router.
+    ///
     /// Exposed publicly so embedders can mount TLS, auth, or custom middleware layers. When
     /// served outside [`Self::bind`]/[`Self::serve`], connection caps and TCP idle timeouts are
     /// the embedder's responsibility; per-client rate limiting falls back to `X-Forwarded-For`
@@ -337,10 +341,21 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
             .with_state(self.clone())
     }
 
+    /// Waits until the head task knows the head, or that no block is published yet.
+    ///
+    /// A WebSocket client that subscribes before that could miss blocks, because the server does
+    /// not know where the client starts. [`Self::bind`] and [`Self::serve`] wait for this before
+    /// they accept a connection. Without the head task, it waits for the first block passed to
+    /// [`Self::notify_block`].
+    pub async fn ready(&self) {
+        self.inner.feed.started().await;
+    }
+
     /// Binds `addr` and returns `(local_addr, server_future)`.
     ///
-    /// Also ensures the Store head-poller task is running so WebSocket `newHeads`/`logs`
-    /// subscriptions receive newly published blocks automatically.
+    /// Also starts the head task. See [`Self::start_head_task`]. The future accepts connections
+    /// once the server is [ready](Self::ready). Until then they wait in the listener's backlog,
+    /// for as long as the Store does not answer.
     pub async fn bind(
         &self,
         addr: SocketAddr,
@@ -348,7 +363,7 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
         SocketAddr,
         impl Future<Output = io::Result<()>> + Send + 'static,
     )> {
-        self.start_head_poller();
+        self.start_head_task();
         let listener = TcpListener::bind(addr).await?;
         let local = listener.local_addr()?;
         let config = &self.inner.config;
@@ -357,8 +372,12 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
             .max(config.request_timeout.saturating_add(WRITE_STALL));
         let listener = Guarded::new(listener, Arc::clone(&self.inner.connections), idle);
         let service = self.router().into_make_service_with_connect_info::<Peer>();
-        tracing::info!(%local, "exoware-evm json-rpc listening (http and ws)");
-        Ok((local, async move { axum::serve(listener, service).await }))
+        let feed = Arc::clone(&self.inner.feed);
+        Ok((local, async move {
+            feed.started().await;
+            tracing::info!(%local, "exoware-evm json-rpc listening (http and ws)");
+            axum::serve(listener, service).await
+        }))
     }
 
     /// Serves HTTP and WebSocket JSON-RPC on `addr` until failure.
@@ -793,25 +812,46 @@ async fn http<R: ExecutionRules, X: RpcExtensions>(
 
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(1);
 
+/// A held head is stale if it neither moved nor was confirmed by the Store for this many polls.
+const STALE_POLLS: u32 = 3;
+/// A held head that moved or was confirmed more recently than this is never stale.
+const MIN_STALE: Duration = Duration::from_secs(10);
+
+/// Reports the head, and how long ago it last moved or the Store last had no newer one.
+///
+/// Fails if the Store cannot be asked, or the held head neither moved nor was confirmed for a
+/// while.
 async fn health<R: ExecutionRules, X: RpcExtensions>(
     State(rpc): State<RpcServer<R, X>>,
 ) -> Response {
+    let report = |status, head: Option<u64>, age: Duration| {
+        let body = json!({ "head": head, "confirmed_ms_ago": age.as_millis() as u64 });
+        plain(status, body.to_string())
+    };
+    let inner = &rpc.inner;
+    if let Some((head, confirmed)) = inner.reader.memory().confirmed() {
+        let age = confirmed.elapsed();
+        let polls = inner.config.head_poll_interval.saturating_mul(STALE_POLLS);
+        let status = if age > polls.max(MIN_STALE) {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        return report(status, Some(head), age);
+    }
+
+    // No head is held, so ask the Store, but not for every call.
     let now = Instant::now();
-    if let Some((at, head)) = *rpc.inner.health_cache.lock() {
-        if now.saturating_duration_since(at) < HEALTH_CACHE_TTL {
-            return match head {
-                Some(h) => plain(StatusCode::OK, format!(r#"{{"head":{h}}}"#)),
-                None => plain(StatusCode::OK, r#"{"head":null}"#.to_owned()),
-            };
+    if let Some((at, head)) = *inner.health_cache.lock() {
+        let age = now.saturating_duration_since(at);
+        if age < HEALTH_CACHE_TTL {
+            return report(StatusCode::OK, head, age);
         }
     }
-    match rpc.inner.published_head().await {
+    match inner.reader.cursor().await {
         Ok(head) => {
-            *rpc.inner.health_cache.lock() = Some((now, head));
-            match head {
-                Some(h) => plain(StatusCode::OK, format!(r#"{{"head":{h}}}"#)),
-                None => plain(StatusCode::OK, r#"{"head":null}"#.to_owned()),
-            }
+            *inner.health_cache.lock() = Some((now, head));
+            report(StatusCode::OK, head, Duration::ZERO)
         }
         Err(_) => plain(
             StatusCode::SERVICE_UNAVAILABLE,

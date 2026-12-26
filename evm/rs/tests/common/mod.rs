@@ -1,5 +1,5 @@
 //! Helpers shared by the integration tests: executed blocks, and a Store transport that records
-//! requests and can write between them.
+//! requests, can write between them, and can play the subscription.
 #![allow(dead_code)] // No test uses all of them.
 
 use alloy_consensus::{
@@ -30,17 +30,32 @@ use exoware_evm::{
     StandardEvmRules, StateDiff, StorageDiff, Writer, NAMESPACES,
 };
 use exoware_sdk::{
-    proto::query::{GetManyRequest, GetRequest, RangeManyRequest},
+    proto::{
+        common::Entry,
+        query::{GetManyRequest, GetRequest, RangeManyRequest},
+        stream::{SubscribeRequest, SubscribeResponse},
+    },
     transport::{BoxFuture, ClientBody, ClientTransport, Request, Response},
     PreferZstdHttpClient, PrefixedStoreClient, RetryConfig, StoreClient, StoreKeyPrefix,
     StoreWriteBatch,
 };
-use http_body_util::{BodyExt as _, Full};
+use futures::{SinkExt as _, StreamExt as _};
+use http::{header::CONTENT_TYPE, HeaderValue};
+use http_body::{Body, Frame};
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt as _, Full, StreamBody};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
+    time::Duration,
 };
+use tokio::{
+    net::TcpStream,
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 pub const CHAIN_ID: u64 = 42_161;
 pub const CONTRACT_ADDR: Address = address!("0x1000000000000000000000000000000000000001");
@@ -583,23 +598,79 @@ pub fn space(client: &StoreClient, prefix: &str) -> PrefixedStoreClient {
     client.prefixed(StoreKeyPrefix::new(prefix.as_bytes().to_vec()).unwrap())
 }
 
-/// Builds a server with cold caches over `space`, which serves every namespace.
+/// Serves every namespace. Only the subscription moves the head, because the poll is too slow to
+/// matter.
+pub fn config() -> RpcConfig {
+    RpcConfig {
+        rate_limit_per_sec: 0,
+        namespaces: NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
+        head_poll_interval: Duration::from_secs(3_600),
+        ..RpcConfig::default()
+    }
+}
+
+/// Builds a server with cold caches over `space`. It has no head task.
 pub fn builder(
     space: PrefixedStoreClient,
     id: ChainIdentity,
+    config: RpcConfig,
 ) -> RpcBuilder<StandardEvmRules, ReadOnlyExtensions> {
-    let config = RpcConfig {
-        rate_limit_per_sec: 0,
-        namespaces: NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
-        ..RpcConfig::default()
-    };
     let reader = Reader::from_store(space, id);
     RpcServer::builder(reader, rules(), ReadOnlyExtensions, config)
 }
 
-/// The same server without methods of its own.
+/// A server with cold caches over `space`, which serves every namespace. It has no head task.
 pub fn server(space: PrefixedStoreClient, id: ChainIdentity) -> RpcServer<StandardEvmRules> {
-    builder(space, id).build()
+    builder(space, id, config()).build()
+}
+
+/// A WebSocket client.
+pub struct Ws(WebSocketStream<MaybeTlsStream<TcpStream>>);
+
+impl Ws {
+    /// Serves `server` on a free port, and connects to it.
+    pub async fn connect(server: &RpcServer<StandardEvmRules>) -> Self {
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let (address, serving) = server.bind(any).await.unwrap();
+        tokio::spawn(serving);
+        Self(connect_async(format!("ws://{address}")).await.unwrap().0)
+    }
+
+    /// The next message.
+    pub async fn next(&mut self) -> Value {
+        let message = tokio::time::timeout(Duration::from_secs(60), self.0.next()).await;
+        let message = message.expect("no message").unwrap().unwrap();
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+
+    /// Makes a call. Returns the next message, which is the reply unless a notification came first.
+    pub async fn call(&mut self, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let request = Message::text(request.to_string());
+        self.0.send(request).await.unwrap();
+        self.next().await
+    }
+
+    /// The numbers of the next `count` `newHeads` notifications.
+    pub async fn heads(&mut self, count: usize) -> Vec<Value> {
+        let mut numbers = Vec::new();
+        for _ in 0..count {
+            let message = self.next().await;
+            numbers.push(message["params"]["result"]["number"].clone());
+        }
+        numbers
+    }
+}
+
+/// Yields until `done` returns true. Fails after a minute, which only a broken test takes.
+pub async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let wait = async {
+        while !done().await {
+            tokio::task::yield_now().await;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(60), wait).await;
+    result.unwrap_or_else(|_| panic!("timed out: {what}"));
 }
 
 /// The reply to one call.
@@ -616,9 +687,14 @@ pub struct StoreRequest {
     /// `META`, which is left out unless it is the only one. `TIP` is a search for the newest `HEAD`
     /// row. `TXS:1` and `RECEIPTS:1` take one row of a block, not all of them.
     pub reads: String,
-    /// The write a replica must have seen to answer.
+    /// Blocks whose `HEAD` row the request reads by number.
+    pub blocks: Vec<u64>,
+    /// The write a replica must have seen to answer. For `SUBSCRIBE`, the first write to deliver.
     pub min_sequence: Option<u64>,
 }
+
+/// What the head task reads to add a block to memory.
+pub const LOAD: &str = "HEAD HEADER TXS RECEIPTS ITEM EXEC";
 
 /// Requests under one key prefix, and writes to make between them.
 #[derive(Default)]
@@ -628,9 +704,88 @@ pub struct Log {
     pub committed: u64,
     /// Batches to commit right before the request with that number, counted from 1.
     writes: Vec<(usize, StoreWriteBatch)>,
+    /// Called with the sequence of the last of those batches. The request is sent after it.
+    written: Option<Box<dyn FnOnce(u64) -> BoxFuture<'static, ()> + Send>>,
+}
+
+/// Picks requests to change.
+type Pick = Box<dyn FnMut(&StoreRequest) -> bool + Send>;
+
+/// What the transport does to the requests under one key prefix. Outlives [`Recorder::take`].
+#[derive(Default)]
+struct Rules {
+    /// Held while a request is recorded and the writes before it are made, so that requests sent at
+    /// once do not write out of order.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// Reads to refuse like a replica that has not caught up.
+    refuse: Option<Pick>,
+    /// Reads to leave without an answer.
+    stall: Option<Pick>,
+    /// Reads to answer without the chain marker.
+    unmark: Option<Pick>,
+    /// Where to hand subscriptions, instead of to the Store.
+    streams: Option<UnboundedSender<Stream>>,
+}
+
+/// A subscription that the test plays. Silent until the test sends something.
+pub struct Stream {
+    /// The first write to deliver.
+    pub since: Option<u64>,
+    frames: UnboundedSender<Vec<u8>>,
+}
+
+impl Stream {
+    fn send(&self, flags: u8, message: &[u8]) {
+        let mut frame = vec![flags];
+        frame.extend((message.len() as u32).to_be_bytes());
+        frame.extend(message);
+        // Fails if the task has closed the stream.
+        let _ = self.frames.send(frame);
+    }
+
+    /// Delivers the `HEAD` rows of `blocks` under `prefix` as one write.
+    pub fn heads(&self, prefix: &str, sequence_number: u64, blocks: &[&BlockRecord]) {
+        let entries = blocks.iter().map(|block| Entry {
+            key: [prefix.as_bytes(), &[1, 1], &block.number().to_be_bytes()]
+                .concat()
+                .into(),
+            value: block.hash.to_vec().into(),
+            ..Entry::default()
+        });
+        let response = SubscribeResponse {
+            sequence_number,
+            entries: entries.collect(),
+            ..SubscribeResponse::default()
+        };
+        self.send(0, &response.encode_to_vec());
+    }
+
+    /// Waits until the task no longer reads the stream.
+    pub async fn closed(&self) {
+        self.frames.closed().await;
+    }
+
+    /// Ends the stream without an error.
+    pub fn close(self) {
+        self.send(2, b"{}");
+    }
+
+    /// Ends the stream because its cursor is no longer retained.
+    pub fn evict(self) {
+        self.send(
+            2,
+            br#"{"error":{"code":"out_of_range","message":"batch evicted"}}"#,
+        );
+    }
 }
 
 impl Log {
+    /// The blocks loaded to memory, in order.
+    pub fn loads(&self) -> Vec<u64> {
+        let loads = self.requests.iter().filter(|r| r.reads == LOAD);
+        loads.flat_map(|r| r.blocks.clone()).collect()
+    }
+
     /// What each request read.
     pub fn reads(&self) -> Vec<&str> {
         self.requests.iter().map(|r| r.reads.as_str()).collect()
@@ -647,6 +802,7 @@ pub struct Recorder {
 #[derive(Clone)]
 struct Transport {
     logs: Arc<Mutex<BTreeMap<String, Log>>>,
+    rules: Arc<Mutex<BTreeMap<String, Rules>>>,
     /// Commits the writes made between requests.
     writer: StoreClient,
     inner: PreferZstdHttpClient,
@@ -656,6 +812,7 @@ impl Recorder {
     pub fn new(url: &str) -> Self {
         let transport = Transport {
             logs: Arc::default(),
+            rules: Arc::default(),
             writer: StoreClient::new(url),
             inner: PreferZstdHttpClient::plaintext(),
         };
@@ -684,6 +841,115 @@ impl Recorder {
         logs.entry(prefix.to_owned()).or_default().writes = writes;
     }
 
+    /// Calls `then` after the last batch of [`Self::write_before`], with its sequence, before the
+    /// request is sent.
+    pub fn when_written(
+        &self,
+        prefix: &str,
+        then: impl FnOnce(u64) -> BoxFuture<'static, ()> + Send + 'static,
+    ) {
+        let mut logs = self.transport.logs.lock().unwrap();
+        logs.entry(prefix.to_owned()).or_default().written = Some(Box::new(then));
+    }
+
+    /// Refuses the reads under `prefix` that `pick` returns true for, like a replica that has not
+    /// caught up.
+    pub fn refuse(&self, prefix: &str, pick: impl FnMut(&StoreRequest) -> bool + Send + 'static) {
+        let mut rules = self.transport.rules.lock().unwrap();
+        rules.entry(prefix.to_owned()).or_default().refuse = Some(Box::new(pick));
+    }
+
+    /// Never answers the reads under `prefix` that `pick` returns true for.
+    pub fn stall(&self, prefix: &str, pick: impl FnMut(&StoreRequest) -> bool + Send + 'static) {
+        let mut rules = self.transport.rules.lock().unwrap();
+        rules.entry(prefix.to_owned()).or_default().stall = Some(Box::new(pick));
+    }
+
+    /// Answers the reads under `prefix` that `pick` returns true for as if there were no chain
+    /// marker.
+    pub fn unmark(&self, prefix: &str, pick: impl FnMut(&StoreRequest) -> bool + Send + 'static) {
+        let mut rules = self.transport.rules.lock().unwrap();
+        rules.entry(prefix.to_owned()).or_default().unmark = Some(Box::new(pick));
+    }
+
+    /// Yields until `done` returns true for what was recorded under `prefix`.
+    pub async fn until(&self, prefix: &str, what: &str, done: impl Fn(&Log) -> bool) {
+        until(what, async || {
+            let logs = self.transport.logs.lock().unwrap();
+            logs.get(prefix).is_some_and(&done)
+        })
+        .await;
+    }
+
+    /// Hands every later subscription under `prefix` to the test, instead of to the Store.
+    pub fn streams(&self, prefix: &str) -> UnboundedReceiver<Stream> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut rules = self.transport.rules.lock().unwrap();
+        rules.entry(prefix.to_owned()).or_default().streams = Some(sender);
+        receiver
+    }
+
+    /// Starts a server under `prefix` whose head task holds block `head`, and which will not read
+    /// anything more by itself. The test plays the subscription.
+    ///
+    /// All blocks are in memory, or none if `bytes` is 0.
+    pub async fn follow(
+        &self,
+        prefix: &str,
+        id: ChainIdentity,
+        head: usize,
+        bytes: usize,
+    ) -> (
+        RpcServer<StandardEvmRules>,
+        UnboundedReceiver<Stream>,
+        Stream,
+    ) {
+        let config = RpcConfig {
+            recent_block_bytes: bytes,
+            ..config()
+        };
+        let server = builder(self.space(prefix), id, config).build();
+        self.follow_server(prefix, server, head, bytes).await
+    }
+
+    /// The same with `server`, which reads through [`Self::space`] and keeps up to `bytes` of blocks.
+    pub async fn follow_server(
+        &self,
+        prefix: &str,
+        server: RpcServer<StandardEvmRules>,
+        head: usize,
+        bytes: usize,
+    ) -> (
+        RpcServer<StandardEvmRules>,
+        UnboundedReceiver<Stream>,
+        Stream,
+    ) {
+        let mut streams = self.streams(prefix);
+        server.start_head_task();
+        // The task subscribes once it holds the head. Then it loads the blocks before it, or finds
+        // that there is no room for the first of them.
+        let stream = streams.recv().await.unwrap();
+        let loads = if bytes == 0 {
+            2.min(head + 1)
+        } else {
+            head + 1
+        };
+        self.until(prefix, "the first blocks are loaded", |log| {
+            log.loads().len() == loads
+        })
+        .await;
+        if bytes > 0 {
+            until("the oldest block is in memory", async || {
+                self.take(prefix);
+                call(&server, "debug_getRawHeader", json!(["0x0"])).await;
+                self.take(prefix).requests.is_empty()
+            })
+            .await;
+        }
+        self.take(prefix);
+        (server, streams, stream)
+    }
+
     /// Commits the batches under `prefix` whose request was never made.
     pub async fn flush(&self, prefix: &str) {
         let writes = {
@@ -709,18 +975,95 @@ impl Transport {
         }
     }
 
-    /// Records a request. Returns its prefix, and the writes to make before sending it.
-    fn record(&self, path: &str, body: &[u8]) -> (String, Vec<(usize, StoreWriteBatch)>) {
+    /// Records a request, and makes the writes before it.
+    async fn admit(&self, path: &str, body: &[u8]) -> (String, StoreRequest) {
         let (prefix, request) = describe(path, body);
+        let turn = {
+            let mut rules = self.rules.lock().unwrap();
+            rules.entry(prefix.clone()).or_default().turn.clone()
+        };
+        let turn = turn.lock().await;
+        let writes = self.record(&prefix, request.clone());
+        let any = !writes.is_empty();
+        self.commit(&prefix, writes).await;
+        drop(turn);
+
+        let written = {
+            let mut logs = self.logs.lock().unwrap();
+            let log = logs.entry(prefix.clone()).or_default();
+            let last = any && log.writes.is_empty();
+            let written = log.written.take_if(|_| last);
+            written.map(|written| written(log.committed))
+        };
+        if let Some(written) = written {
+            written.await;
+        }
+        (prefix, request)
+    }
+
+    /// Whether `request` gets no answer by the rules of `prefix`.
+    fn stalls(&self, prefix: &str, request: &StoreRequest) -> bool {
+        let mut rules = self.rules.lock().unwrap();
+        let stall = rules.get_mut(prefix).and_then(|rules| rules.stall.as_mut());
+        stall.is_some_and(|pick| pick(request))
+    }
+
+    /// Changes `body`, which holds `request`, by the rules of `prefix`.
+    fn change(&self, prefix: &str, path: &str, request: &StoreRequest, body: &mut bytes::Bytes) {
+        let mut rules = self.rules.lock().unwrap();
+        let Some(rules) = rules.get_mut(prefix) else {
+            return;
+        };
+        if rules.refuse.as_mut().is_some_and(|pick| pick(request)) {
+            *body = beyond_every_write(path, body).into();
+        }
+        if rules.unmark.as_mut().is_some_and(|pick| pick(request)) {
+            // Asks for another key of the same length, which no row has.
+            let mut changed = body.to_vec();
+            let marker = |body: &[u8]| body.windows(6).position(|key| key == b"\x00chain");
+            while let Some(at) = marker(&changed) {
+                changed[at] = 0xff;
+            }
+            *body = changed.into();
+        }
+    }
+
+    /// Hands a subscription to the test, if it plays those under `prefix`.
+    fn play<E>(
+        &self,
+        prefix: &str,
+        since: Option<u64>,
+    ) -> Option<Response<UnsyncBoxBody<bytes::Bytes, E>>>
+    where
+        E: 'static,
+    {
+        let rules = self.rules.lock().unwrap();
+        let streams = rules.get(prefix)?.streams.as_ref()?;
+        let (frames, sent) = mpsc::unbounded_channel::<Vec<u8>>();
+        // Fails if the test needs no more streams. The new one then ends at once.
+        let _ = streams.send(Stream { since, frames });
+        let sent = futures::stream::unfold(sent, |mut sent| async {
+            let frame = sent.recv().await?;
+            Some((Ok::<_, Infallible>(Frame::data(frame.into())), sent))
+        });
+        let body = StreamBody::new(sent).map_err(|never| match never {});
+        let mut response = Response::new(body.boxed_unsync());
+        let content = HeaderValue::from_static("application/connect+proto");
+        response.headers_mut().insert(CONTENT_TYPE, content);
+        Some(response)
+    }
+
+    /// Records a request. Returns the writes to make before sending it.
+    fn record(&self, prefix: &str, request: StoreRequest) -> Vec<(usize, StoreWriteBatch)> {
         let mut logs = self.logs.lock().unwrap();
-        let log = logs.entry(prefix.clone()).or_default();
+        let log = logs.entry(prefix.to_owned()).or_default();
         log.requests.push(request);
         let number = log.requests.len();
         let (due, later) = std::mem::take(&mut log.writes)
             .into_iter()
             .partition(|(before, _)| *before <= number);
         log.writes = later;
-        (prefix, due)
+        due
     }
 }
 
@@ -728,6 +1071,19 @@ impl Transport {
 fn describe(path: &str, body: &[u8]) -> (String, StoreRequest) {
     // A streaming call sends flags and a length before the message. `Get` is not one.
     let message = &body[5..];
+    if path.ends_with("/Subscribe") {
+        let request = SubscribeRequest::decode_from_slice(message).unwrap();
+        let [heads] = &request.selectors[..] else {
+            panic!("a subscription selects more than heads");
+        };
+        let prefix = heads.prefix.strip_suffix(&[1, 1]).expect("heads").to_vec();
+        let request = StoreRequest {
+            reads: "SUBSCRIBE".to_owned(),
+            blocks: Vec::new(),
+            min_sequence: request.since_sequence_number,
+        };
+        return (String::from_utf8(prefix).unwrap(), request);
+    }
     let (bounds, min_sequence): (Vec<_>, _) = if path.ends_with("/RangeMany") {
         let request = RangeManyRequest::decode_from_slice(message).unwrap();
         let ranges = request.ranges.into_iter();
@@ -748,12 +1104,16 @@ fn describe(path: &str, body: &[u8]) -> (String, StoreRequest) {
     let marker = bounds[0].0.strip_suffix(b"\x00chain");
     let prefix = marker.expect("every read checks the chain").to_vec();
     let mut reads: Vec<&str> = Vec::new();
+    let mut blocks = Vec::new();
     for (start, end, one) in &bounds {
         let (start, end) = (&start[prefix.len()..], &end[prefix.len()..]);
         assert_eq!(start[0], end[0], "a range spans two families");
         let family = match start[0] {
             0x00 => "META",
-            0x01 if start == end => "HEAD",
+            0x01 if start == end => {
+                blocks.push(u64::from_be_bytes(start[2..].try_into().unwrap()));
+                "HEAD"
+            }
             0x01 => "TIP",
             0x02 => "HEADER",
             0x03 => "BLOCK_HASH",
@@ -782,13 +1142,34 @@ fn describe(path: &str, body: &[u8]) -> (String, StoreRequest) {
     }
     let request = StoreRequest {
         reads: reads.join(" "),
+        blocks,
         min_sequence,
     };
     (String::from_utf8(prefix).unwrap(), request)
 }
 
+/// Encodes the same read again, but for a write that no replica has.
+fn beyond_every_write(path: &str, body: &[u8]) -> Vec<u8> {
+    let message = if path.ends_with("/RangeMany") {
+        let mut request = RangeManyRequest::decode_from_slice(&body[5..]).unwrap();
+        request.min_sequence_number = Some(u64::MAX);
+        request.encode_to_vec()
+    } else {
+        assert!(path.ends_with("/GetMany"), "cannot refuse {path}");
+        let mut request = GetManyRequest::decode_from_slice(&body[5..]).unwrap();
+        request.min_sequence_number = Some(u64::MAX);
+        request.encode_to_vec()
+    };
+    let mut body = vec![0];
+    body.extend((message.len() as u32).to_be_bytes());
+    body.extend(message);
+    body
+}
+
+type InnerBody = <PreferZstdHttpClient as ClientTransport>::ResponseBody;
+
 impl ClientTransport for Transport {
-    type ResponseBody = <PreferZstdHttpClient as ClientTransport>::ResponseBody;
+    type ResponseBody = UnsyncBoxBody<bytes::Bytes, <InnerBody as Body>::Error>;
     type Error = <PreferZstdHttpClient as ClientTransport>::Error;
 
     fn send(
@@ -798,11 +1179,24 @@ impl ClientTransport for Transport {
         let transport = self.clone();
         Box::pin(async move {
             let (parts, body) = request.into_parts();
-            let body = body.collect().await?.to_bytes();
-            let (prefix, writes) = transport.record(parts.uri.path(), &body);
-            transport.commit(&prefix, writes).await;
+            let path = parts.uri.path().to_owned();
+            let mut body = body.collect().await?.to_bytes();
+            let (prefix, request) = transport.admit(&path, &body).await;
+            if path.ends_with("/Subscribe") {
+                if let Some(response) = transport.play(&prefix, request.min_sequence) {
+                    return Ok(response);
+                }
+            }
+            if transport.stalls(&prefix, &request) {
+                return std::future::pending().await;
+            }
+            transport.change(&prefix, &path, &request, &mut body);
             let body = Full::new(body).map_err(|never| match never {}).boxed();
-            transport.inner.send(Request::from_parts(parts, body)).await
+            let response = transport
+                .inner
+                .send(Request::from_parts(parts, body))
+                .await?;
+            Ok(response.map(|body| body.boxed_unsync()))
         })
     }
 }

@@ -14,9 +14,11 @@
 
 mod blocks;
 pub mod execution;
+mod head;
 pub mod logs;
 pub mod prepared;
 pub mod reader;
+mod recent;
 mod rows;
 pub mod rpc;
 pub mod schema;

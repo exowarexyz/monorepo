@@ -10,17 +10,98 @@
 
 mod common;
 
+use alloy_eips::BlockId;
+use alloy_primitives::{bytes, keccak256, Address, Bytes, TxKind, B256, U256};
+use alloy_rpc_types_eth::TransactionRequest;
 use common::{
-    call, server, space, Chain, Log, Recorder, StoreRequest, BOB, CONTRACT_ADDR, DELETED,
-    EVENT_TOPIC, RECREATED,
+    builder, call, config, rules, space, Chain, Log, Recorder, StoreRequest, BOB, CONTRACT_ADDR,
+    DELETED, EVENT_TOPIC, RECREATED,
 };
-use exoware_evm::Writer;
+use evm2::evm::DynDatabase as _;
+use exoware_evm::{
+    rpc::methods, ChainIdentity, ExtensionError, Override, Reader, RpcConfig, RpcError,
+    RpcExtensions, RpcServer, StandardEvmRules, Writer,
+};
 use exoware_sdk::{PrefixedStoreClient, StoreClient, StoreWriteBatch};
-use futures::{future::join_all, stream, StreamExt as _};
+use futures::{
+    future::{join_all, BoxFuture},
+    stream, StreamExt as _,
+};
 use serde_json::{json, Value};
 use std::num::NonZeroUsize;
 
 type Call = (&'static str, Value);
+
+/// The wrapper of `eth_call` answers a call to this address with what it reads itself, and with what
+/// the built-in method then reads.
+const WRAPPED: Address = Address::repeat_byte(0xaa);
+
+/// Init code that returns `own`, followed by what `contract` returns.
+fn append(own: [B256; 2], contract: Address) -> Bytes {
+    let mut code = Vec::new();
+    for (at, word) in [(0x00, own[0]), (0x20, own[1])] {
+        code.push(0x7f);
+        code.extend(word);
+        code.extend([0x60, at, 0x52]);
+    }
+    // Calls the contract, and copies the four words that it returned to the end.
+    code.extend(bytes!("5f5f5f5f73"));
+    code.extend(contract);
+    code.extend(bytes!("5afa503d5f60403e60c05ff3"));
+    code.into()
+}
+
+/// A server with cold caches, whose `eth_call` is wrapped, and with a method that reads through its
+/// context.
+fn server_with(
+    space: PrefixedStoreClient,
+    id: ChainIdentity,
+    config: RpcConfig,
+) -> RpcServer<StandardEvmRules> {
+    builder(space, id, config)
+        .wrap(
+            methods::EthCall,
+            async |ctx, (mut tx, block, state, overrides)| {
+                if tx.from == Some(WRAPPED) {
+                    ctx.head().await?;
+                    return Ok(Override::Continue);
+                }
+                if tx.to != Some(TxKind::Call(WRAPPED)) {
+                    return Ok(Override::Continue);
+                }
+                let head = ctx.head().await?;
+                let (_, database) = ctx.state_at(BlockId::latest()).await?;
+                let slot = database.storage(CONTRACT_ADDR, U256::ZERO).await?;
+                tx.to = Some(TxKind::Create);
+                tx.input = append([slot.into(), head.hash], RECREATED).into();
+                Ok(Override::Rewrite((tx, block, state, overrides)))
+            },
+        )
+        .method("test_context", async |ctx, ()| {
+            let latest = BlockId::latest();
+            let block = ctx.block(latest).await?.map(|block| block.hash);
+            let (_, database) = ctx.state_at(latest).await?;
+            let slot = database.storage(CONTRACT_ADDR, U256::ZERO).await?;
+            let request = TransactionRequest {
+                to: Some(TxKind::Call(RECREATED)),
+                ..TransactionRequest::default()
+            };
+            let outcome = ctx.call(request, latest, None, None).await?;
+            let balance = ctx.simulate(latest, None, |runner| {
+                let account = runner.db_mut()?.get_account(&BOB);
+                let account = account.map_err(RpcError::internal)?;
+                Ok(account.map(|account| account.balance))
+            });
+            let balance = balance.await?;
+            let head = ctx.head().await?.hash;
+            Ok((block, slot, format!("{outcome:?}"), balance, head))
+        })
+        .build()
+}
+
+fn server(space: PrefixedStoreClient, id: ChainIdentity) -> RpcServer<StandardEvmRules> {
+    server_with(space, id, config())
+}
 
 /// A call of every method that reads the Store.
 fn calls(chain: &Chain) -> Vec<Call> {
@@ -57,6 +138,13 @@ fn calls(chain: &Chain) -> Vec<Call> {
         ("eth_call", json!([read, "pending"])),
         ("eth_call", json!([read, at_hash])),
         ("eth_call", json!([deleted, "latest"])),
+        // Handlers of the server's own.
+        ("eth_call", json!([{"to": WRAPPED}, "latest"])),
+        (
+            "eth_call",
+            json!([{"from": WRAPPED, "to": RECREATED}, "latest"]),
+        ),
+        ("test_context", json!([])),
         ("eth_estimateGas", json!([deleted, "latest"])),
         ("eth_createAccessList", json!([deleted, "latest"])),
         ("debug_traceCall", json!([read, "latest", tracer])),
@@ -215,6 +303,128 @@ async fn answers_are_whole_when_a_block_is_published_during_the_call() {
         }
     });
     stream::iter(runs).buffer_unordered(64).count().await;
+}
+
+/// The same with the head and recent blocks in memory. The server learns of block 3 as soon as it is
+/// written, before the request `k` of a call. A call that started at block 2 stays there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_head_does_not_reach_a_running_call() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let (client, recorder) = (&StoreClient::new(&url), &Recorder::new(&url));
+    let chain = &Chain::new();
+    chain.write(&space(client, "old/"), 3).await;
+    chain.write(&space(client, "new/"), 4).await;
+
+    // With every block in memory, and with none.
+    let runs = calls(chain).into_iter().enumerate();
+    let runs = runs.flat_map(|run| [(run.clone(), 64 << 20), (run, 0)]);
+    let runs = runs.map(async |((index, call), bytes)| {
+        let what = format!("{call:?}, {bytes} bytes");
+        let old = answers(&space(client, "old/"), chain, std::slice::from_ref(&call)).await;
+        let new = answers(&space(client, "new/"), chain, std::slice::from_ref(&call)).await;
+        let mut k = 1;
+        loop {
+            let prefix = format!("{index}-{bytes}-{k}/");
+            let writer = chain.write(&space(client, &prefix), 3).await;
+            let config = RpcConfig {
+                recent_block_bytes: bytes,
+                ..config()
+            };
+            let server = server_with(recorder.space(&prefix), chain.id, config);
+            let follow = recorder.follow_server(&prefix, server, 2, bytes);
+            let (server, _streams, _stream) = follow.await;
+            recorder.write_before(&prefix, k, publication(chain, &writer, k % 2 == 0));
+            let (swapped, block) = (server.clone(), chain.prepared[3].clone());
+            recorder.when_written(&prefix, move |sequence| {
+                Box::pin(async move { swapped.notify_block(&block, sequence) })
+            });
+
+            let (method, params) = &call;
+            let answer = common::call(&server, method, params.clone()).await;
+            assert_eq!([answer], old[..], "k = {k}: {what}");
+            let log = recorder.take(&prefix);
+            // Every request demands the write of block 2, and none looks for the head.
+            let head = log.requests.first().and_then(|r| r.min_sequence);
+            for request in &log.requests {
+                assert!(request.min_sequence.is_some(), "k = {k}: {what}");
+                assert_eq!(request.min_sequence, head, "k = {k}: {what}");
+                assert!(!request.reads.contains("TIP"), "k = {k}: {what}");
+            }
+            if k > log.requests.len() {
+                break;
+            }
+            // The next call starts at block 3.
+            let answer = common::call(&server, method, params.clone()).await;
+            assert_eq!([answer], new[..], "after k = {k}: {what}");
+            let after = recorder.take(&prefix).requests;
+            assert!(
+                after.iter().all(|r| r.min_sequence == Some(log.committed)),
+                "{what}"
+            );
+            k += 1;
+        }
+    });
+    stream::iter(runs).buffer_unordered(64).count().await;
+}
+
+/// Each call of a batch looks for the head itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_of_a_batch_have_heads_of_their_own() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let (client, recorder) = (&StoreClient::new(&url), &Recorder::new(&url));
+    let chain = &Chain::new();
+    chain.write(&space(client, "batch/"), 1).await;
+    let server = server(recorder.space("batch/"), chain.id);
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber"});
+    let batch = json!([request, request]).to_string();
+    let reply = server.handle(batch.as_bytes()).await;
+    let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+    assert_eq!([&reply[0]["result"], &reply[1]["result"]], ["0x0", "0x0"]);
+    assert_eq!(recorder.take("batch/").reads(), ["TIP", "TIP"]);
+}
+
+/// Publishes a block when a transaction is submitted.
+struct Publisher {
+    client: StoreClient,
+    block: StoreWriteBatch,
+}
+
+impl RpcExtensions for Publisher {
+    fn supports_submit(&self) -> bool {
+        true
+    }
+
+    fn submit_raw_transaction(&self, raw: Bytes) -> BoxFuture<'_, Result<B256, ExtensionError>> {
+        Box::pin(async move {
+            self.block.commit(&self.client).await.unwrap();
+            Ok(keccak256(raw))
+        })
+    }
+}
+
+/// A request that waits for its transaction finds it in a block after the head that its handler saw.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submitted_transaction_is_found_after_the_head() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let client = StoreClient::new(&url);
+    let chain = Chain::new();
+    let space = space(&client, "submit/");
+    let writer = chain.write(&space, 3).await;
+    let block = publication(&chain, &writer, false).remove(0);
+    let publisher = Publisher { client, block };
+    let reader = Reader::from_store(space, chain.id);
+    let server = RpcServer::builder(reader, rules(), publisher, config())
+        .wrap(methods::EthSendRawTransactionSync, async |ctx, _| {
+            assert_eq!(ctx.head().await?.number(), 2);
+            Ok(Override::Continue)
+        })
+        .build();
+    let method = "eth_sendRawTransactionSync";
+    let params = json!([chain.blocks[3].transactions[0]]);
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let reply = server.handle(request.to_string().as_bytes()).await;
+    let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+    assert_eq!(reply["result"]["blockNumber"], "0x3", "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
