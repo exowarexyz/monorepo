@@ -1,16 +1,16 @@
 //! Publication-gated, chain-verified EVM history reader backed by an Exoware Store.
 //!
-//! Every read verifies `META/chain` against the configured [`ChainIdentity`] and gates visibility
-//! on `CANONICAL` publication markers. Rows written during an incomplete split write above the
-//! published height are invisible to block, hash, transaction, log, and state queries.
+//! Every read verifies `META/chain` against the configured [`ChainIdentity`] and
+//! [`FORMAT_VERSION`], and gates visibility on `HEAD` publication markers. Rows written during an
+//! incomplete split write above the published height are invisible to block, hash, transaction,
+//! log, and state queries.
 
 use crate::{
     logs::{self, BytePool, LogReservation, DEFAULT_LOG_MEMORY_BYTES},
-    schema::{self, Key, Malformed},
+    schema::{self, Key, Malformed, FORMAT_VERSION},
     state::HistoricalDatabase,
     store::{ConnectError, Store, StoreConfig},
     types::{BlockRecord, ChainIdentity, TxLocation},
-    writer::check_lists,
 };
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_rpc_types_eth::{Filter, Log};
@@ -61,6 +61,17 @@ pub enum ReadError {
         found_chain: u64,
         /// Genesis fingerprint found in the Store.
         found_genesis: B256,
+    },
+    /// The Store (under this key prefix) holds rows of another format version.
+    #[error(
+        "the store holds rows of format version {found}, but this build supports only version \
+         {supported}"
+    )]
+    VersionMismatch {
+        /// Format version found in the Store.
+        found: u8,
+        /// [`FORMAT_VERSION`] of this build.
+        supported: u8,
     },
     /// The requested block is above the published cursor (or nothing is published yet).
     #[error(
@@ -300,22 +311,11 @@ impl Reader {
         &self,
         marker: Option<&[u8]>,
     ) -> Result<ChainMatch, ReadError> {
-        let Some(bytes) = marker else {
+        let found = check_chain_marker(self.chain, marker);
+        if !matches!(found, Ok(ChainMatch::Matched)) {
             self.reset_cached_state();
-            return Ok(ChainMatch::Uninitialized);
-        };
-        let (found_chain, found_genesis) = schema::decode_chain(bytes)?;
-        let found = ChainIdentity::new(found_chain, found_genesis);
-        if found != self.chain {
-            self.reset_cached_state();
-            return Err(ReadError::ChainMismatch {
-                chain: self.chain.chain_id,
-                genesis: self.chain.genesis,
-                found_chain: found.chain_id,
-                found_genesis: found.genesis,
-            });
         }
-        Ok(ChainMatch::Matched)
+        found
     }
 
     /// Reads and verifies `META/chain` against [`Self::chain`].
@@ -324,15 +324,14 @@ impl Reader {
         self.verify_chain_marker(marker.as_deref())
     }
 
-    /// Returns the raw `(chain_id, genesis_fingerprint)` stored in `META/chain`, if present.
-    pub async fn chain_marker(&self) -> Result<Option<(u64, B256)>, ReadError> {
-        Ok(self
-            .store
+    /// Returns the [`ChainIdentity`] stored in `META/chain`, if present.
+    pub async fn chain_marker(&self) -> Result<Option<ChainIdentity>, ReadError> {
+        self.store
             .get(&schema::meta_chain())
             .await?
             .as_deref()
-            .map(schema::decode_chain)
-            .transpose()?)
+            .map(decode_chain_marker)
+            .transpose()
     }
 
     async fn row<T>(
@@ -353,6 +352,18 @@ impl Reader {
         Ok(rows.remove(&key).as_deref().map(decode).transpose()?)
     }
 
+    /// Row with the highest key in `first..=last`, if any.
+    async fn last_row(
+        &self,
+        first: Key,
+        last: Key,
+    ) -> Result<Option<(Key, bytes::Bytes)>, ReadError> {
+        let batches = self
+            .range_many_checked(&[last_row_range(first, last)])
+            .await?;
+        Ok(batches.into_iter().flatten().flatten().next())
+    }
+
     pub(crate) fn note_cursor(&self, number: u64) {
         let _ = self
             .known_cursor
@@ -370,23 +381,15 @@ impl Reader {
     }
 
     /// Returns the highest published `(height, block_hash)` by reading `META/chain` and the
-    /// highest `CANONICAL` key in a single `RangeMany` snapshot.
+    /// highest `HEAD` key in a single `RangeMany` snapshot.
     pub async fn published_tip(&self) -> Result<Option<(u64, B256)>, ReadError> {
-        let Some(mut batches) = self
-            .range_many_checked(&[RangeManyRange {
-                start: schema::canonical(0),
-                end: schema::canonical(u64::MAX),
-                limit: 1,
-                mode: RangeMode::Reverse,
-            }])
+        let Some((key, value)) = self
+            .last_row(schema::head(0), schema::head(u64::MAX))
             .await?
         else {
             return Ok(None);
         };
-        let Some((key, value)) = batches.pop().unwrap_or_default().into_iter().next() else {
-            return Ok(None);
-        };
-        let number = schema::decode_canonical_key(&key)?;
+        let number = schema::decode_head_height(&key)?;
         let hash = schema::decode_hash(&value, "block hash")?;
         self.note_cursor(number);
         self.caches.block_hashes.lock().put(number, hash);
@@ -456,7 +459,7 @@ impl Reader {
             return Ok(Some(hash));
         }
         let found = self
-            .row(schema::canonical(number), |hash| {
+            .row(schema::head(number), |hash| {
                 schema::decode_hash(hash, "block hash")
             })
             .await?;
@@ -491,7 +494,7 @@ impl Reader {
         for chunk in missing.chunks(FETCH_CHUNK) {
             let mut keys: Vec<Key> = Vec::with_capacity(chunk.len().saturating_add(1));
             keys.push(chain_key.clone());
-            keys.extend(chunk.iter().map(|&number| schema::canonical(number)));
+            keys.extend(chunk.iter().map(|&number| schema::head(number)));
             let mut rows = self.store.get_many(&keys).await?;
             if self.verify_chain_marker(rows.remove(&chain_key).as_deref())?
                 == ChainMatch::Uninitialized
@@ -500,7 +503,7 @@ impl Reader {
             }
             let mut decoded = Vec::with_capacity(rows.len());
             for (key, value) in rows {
-                let number = schema::decode_canonical_key(&key)?;
+                let number = schema::decode_head_height(&key)?;
                 let hash = schema::decode_hash(&value, "block hash")?;
                 decoded.push((number, hash));
             }
@@ -514,11 +517,11 @@ impl Reader {
         Ok(found)
     }
 
-    /// Reads published block `number`, verifying `META/chain`, `CANONICAL(number)`, and header
+    /// Reads published block `number`, verifying `META/chain`, `HEAD(number)`, and header
     /// hash integrity. Returns `None` if block `number` has not been published yet.
     pub async fn block_by_number(&self, number: u64) -> Result<Option<BlockRecord>, ReadError> {
         let chain_key = schema::meta_chain();
-        let marker = schema::canonical(number);
+        let marker = schema::head(number);
         let first_key = schema::block_part(number, 0);
         let mut initial = self
             .store
@@ -580,17 +583,21 @@ impl Reader {
 
     /// Number of the published block with Ethereum hash `hash`, if published.
     ///
-    /// Checks `CANONICAL(number) == hash` so an unpublished block from an incomplete split write
-    /// is never visible by hash.
+    /// Checks `HEAD(number) == hash` so an unpublished block from an incomplete split write is
+    /// never visible by hash.
     pub async fn block_number_by_hash(&self, hash: B256) -> Result<Option<u64>, ReadError> {
-        let Some(number) = self
-            .row(schema::block_hash(hash), schema::decode_number)
+        let Some((key, value)) = self
+            .last_row(
+                schema::block_hash(hash, 0),
+                schema::block_hash(hash, u64::MAX),
+            )
             .await?
         else {
             return Ok(None);
         };
+        let number = schema::decode_block_hash(&key, &value)?;
         let Some(canonical) = self
-            .row(schema::canonical(number), |bytes| {
+            .row(schema::head(number), |bytes| {
                 schema::decode_hash(bytes, "block hash")
             })
             .await?
@@ -625,17 +632,21 @@ impl Reader {
 
     /// Location of transaction `hash` if its enclosing block is published.
     ///
-    /// Checks `CANONICAL(location.height)` so transactions from an incomplete split write are
+    /// Checks `HEAD(location.height)` so transactions from an incomplete split write are
     /// invisible until publication.
     pub async fn transaction_location(&self, hash: B256) -> Result<Option<TxLocation>, ReadError> {
-        let Some(location) = self
-            .row(schema::transaction(hash), schema::decode_location)
+        let Some((key, value)) = self
+            .last_row(
+                schema::transaction(hash, 0),
+                schema::transaction(hash, u64::MAX),
+            )
             .await?
         else {
             return Ok(None);
         };
+        let location = schema::decode_transaction(&key, &value)?;
         let canonical = self
-            .row(schema::canonical(location.height), |bytes| {
+            .row(schema::head(location.height), |bytes| {
                 schema::decode_hash(bytes, "block hash")
             })
             .await?;
@@ -787,6 +798,47 @@ impl Reader {
     }
 }
 
+fn decode_chain_marker(marker: &[u8]) -> Result<ChainIdentity, ReadError> {
+    let found = schema::decode_version(marker)?;
+    if found != FORMAT_VERSION {
+        return Err(ReadError::VersionMismatch {
+            found,
+            supported: FORMAT_VERSION,
+        });
+    }
+    Ok(schema::decode_chain(marker)?)
+}
+
+/// Checks that a `META/chain` value, if there is one, names `chain` and this build's format.
+pub(crate) fn check_chain_marker(
+    chain: ChainIdentity,
+    marker: Option<&[u8]>,
+) -> Result<ChainMatch, ReadError> {
+    let Some(marker) = marker else {
+        return Ok(ChainMatch::Uninitialized);
+    };
+    let found = decode_chain_marker(marker)?;
+    if found != chain {
+        return Err(ReadError::ChainMismatch {
+            chain: chain.chain_id,
+            genesis: chain.genesis,
+            found_chain: found.chain_id,
+            found_genesis: found.genesis,
+        });
+    }
+    Ok(ChainMatch::Matched)
+}
+
+/// Range that returns only the row with the highest key in `start..=end`.
+pub(crate) const fn last_row_range(start: Key, end: Key) -> RangeManyRange {
+    RangeManyRange {
+        start,
+        end,
+        limit: 1,
+        mode: RangeMode::Reverse,
+    }
+}
+
 pub(crate) fn chain_marker_range() -> RangeManyRange {
     let key = schema::meta_chain();
     RangeManyRange {
@@ -811,7 +863,7 @@ fn verify_block(block: &BlockRecord, number: u64, canonical: B256) -> Result<(),
             block.hash
         )));
     }
-    check_lists(block)
+    block.check_lists()
 }
 
 fn parse_url(raw: &str) -> Option<(String, String, u16)> {

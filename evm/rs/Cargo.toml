@@ -30,6 +30,7 @@ alloy-sol-types = "1.7"
 axum = { workspace = true, features = ["ws"] }
 bytes = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
+commonware-codec = { workspace = true }
 evm2 = { version = "1.0.0", default-features = false, features = [
     "std", "map-foldhash", "asm-keccak", "secp256k1", "bn", "blst",
     "portable", "p256-aws-lc-rs", "parse", "block", "async", "serde",

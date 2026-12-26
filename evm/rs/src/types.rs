@@ -1,9 +1,10 @@
 //! Chain-agnostic EVM block, state-diff, genesis, and chain-identity types.
 //!
 //! Every Ethereum JSON-RPC object served by this crate is derived from a [`BlockRecord`]:
-//! the consensus header, raw EIP-2718 transactions paired with their recovered senders, typed
-//! receipts, and the block's [`StateDiff`] (used to index historical state).
+//! the consensus header, raw EIP-2718 transactions paired with their recovered senders, and typed
+//! receipts. Historical state is indexed from the block's [`StateDiff`].
 
+use crate::schema::Malformed;
 use alloy_consensus::{Header, ReceiptEnvelope, TxEnvelope};
 use alloy_eips::{eip2718::Decodable2718 as _, eip4895::Withdrawal};
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
@@ -119,7 +120,7 @@ impl TxLocation {
 
 /// Post-block account state. `exists == false` records a deletion tombstone (EIP-161 empty
 /// cleanup or same-transaction `SELFDESTRUCT`), making reads at or after this block see `None`.
-#[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountDiff {
     /// Account address.
     pub address: Address,
@@ -134,7 +135,7 @@ pub struct AccountDiff {
 }
 
 /// Post-block storage slot value. [`U256::ZERO`] records a cleared-slot tombstone.
-#[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageDiff {
     /// Contract address.
     pub address: Address,
@@ -145,7 +146,7 @@ pub struct StorageDiff {
 }
 
 /// Contract bytecode deployed in the block.
-#[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeDiff {
     /// Keccak-256 hash of `code`.
     pub hash: B256,
@@ -153,8 +154,8 @@ pub struct CodeDiff {
     pub code: Bytes,
 }
 
-/// Every state change applied by a finalized block.
-#[derive(Clone, Debug, Default, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+/// Every state change applied by a finalized block, including its system calls.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateDiff {
     /// Accounts created, updated, or deleted in this block.
     pub accounts: Vec<AccountDiff>,
@@ -167,7 +168,7 @@ pub struct StateDiff {
     pub cleared_storage: Vec<Address>,
 }
 
-/// A finalized EVM block together with its recovered senders, receipts, and state diff.
+/// A finalized EVM block together with its recovered senders and receipts.
 ///
 /// Encoded with alloy RLP so header and receipt codecs are reused verbatim.
 #[derive(Clone, Debug, PartialEq, Eq, RlpEncodable, RlpDecodable)]
@@ -183,8 +184,6 @@ pub struct BlockRecord {
     /// Typed receipt for each transaction (parallel to `transactions`);
     /// `cumulative_gas_used` is block-cumulative.
     pub receipts: Vec<ReceiptEnvelope>,
-    /// State changes applied by this block (including system calls and transactions).
-    pub diff: StateDiff,
     /// Post-Shanghai EIP-4895 validator withdrawals included in this block (empty when none or
     /// pre-Shanghai).
     pub withdrawals: Vec<Withdrawal>,
@@ -197,7 +196,6 @@ impl BlockRecord {
         transactions: Vec<Bytes>,
         senders: Vec<Address>,
         receipts: Vec<ReceiptEnvelope>,
-        diff: StateDiff,
     ) -> Self {
         let hash = header.hash_slow();
         Self {
@@ -206,7 +204,6 @@ impl BlockRecord {
             transactions,
             senders,
             receipts,
-            diff,
             withdrawals: Vec::new(),
         }
     }
@@ -221,6 +218,20 @@ impl BlockRecord {
     /// Block height (`header.number`).
     pub const fn number(&self) -> u64 {
         self.header.number
+    }
+
+    /// Checks that the parallel transaction, sender, and receipt lists have the same length.
+    pub(crate) fn check_lists(&self) -> Result<(), Malformed> {
+        let count = self.transactions.len();
+        if self.senders.len() == count && self.receipts.len() == count {
+            return Ok(());
+        }
+        Err(Malformed(format!(
+            "block {} has {count} transactions, {} senders and {} receipts",
+            self.number(),
+            self.senders.len(),
+            self.receipts.len()
+        )))
     }
 
     /// Decodes transaction `index` as an EIP-2718 [`TxEnvelope`].
@@ -305,18 +316,6 @@ mod tests {
             vec![Bytes::from_static(&[2, 0xc0])],
             vec![Address::repeat_byte(3)],
             vec![ReceiptEnvelope::Eip1559(receipt.with_bloom())],
-            StateDiff {
-                accounts: vec![AccountDiff {
-                    address: Address::repeat_byte(3),
-                    exists: true,
-                    balance: U256::from(5),
-                    nonce: 1,
-                    code_hash: B256::ZERO,
-                }],
-                storage: vec![],
-                code: vec![],
-                cleared_storage: vec![],
-            },
         )
         .with_withdrawals(vec![Withdrawal {
             index: 1,
