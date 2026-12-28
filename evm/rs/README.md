@@ -17,10 +17,11 @@ exoware-evm
 
 ## Getting started
 
-Add `exoware-evm` and `exoware-sdk` to your crate:
+The Rust examples below use these crates.
 
 ```sh
 cargo add exoware-evm exoware-sdk
+cargo add alloy-primitives@1 alloy-eips@2 alloy-rpc-types-eth@2 axum@0.8 tokio@1
 ```
 
 To try a live Ethereum JSON-RPC server immediately against an in-process
@@ -472,8 +473,8 @@ request     the code of these contracts that is not cached, for up to 64 of them
 
 run         missed nothing: this is the answer
 request     the accounts, slots, and block hashes that the run missed. It stops after 2,047 values
-request     the code that it missed, and that of these accounts if it is not cached, for up to 256
-            contracts
+request     up to 256 contracts, starting with code the run asked for, then uncached code
+            of the missed accounts without state overrides
 run         and so on, until eight runs have missed something
 
 run         the ninth one waits, with one request for each other value that it asks for
@@ -520,7 +521,6 @@ use exoware_evm::SimPool;
 // 4 calls use the CPU at once, and 32 run or wait for the Store. 4 more are let in, so that 36
 // have a thread, wait for one, or read what a run missed. Pass it to `Executor::with_pool`.
 let pool = SimPool::new(4, 32, 4);
-# drop(pool);
 ```
 
 To trace transaction `i` in block `N`, the engine opens `HistoricalDatabase` at
@@ -578,9 +578,10 @@ after it subscribed. If you mount `RpcServer::router` yourself, call
 task, each request looks up the head in the Store first. The task stops with the last
 clone of the server.
 
-A router of your own must also tell the server the address of each client, or no limit applies to
-each client: not the rate limit, and no `per_client` setting. The server then says so in its log,
-once. Mount it like this, or behind a proxy that you trust with `trust_forwarded_for`:
+When you mount the router yourself, set connection limits, idle timeouts and HTTP/2
+stream deadlines in your server or proxy. Pass the client address as shown below or use
+`trust_forwarded_for` behind a trusted proxy. Without an address, the server logs a warning
+once and skips per-client limits, including the rate limit.
 
 ```rust,no_run
 use exoware_evm::{RpcServer, StandardEvmRules};
@@ -607,7 +608,7 @@ transaction submission, pending state, txpool views, or chain-specific proofs
 implement `RpcExtensions` and pass it to `RpcServer::with_extensions(...)`:
 
 - `submit_raw_transaction` / `supports_submit` (`eth_sendRawTransaction`, `eth_sendRawTransactionSync`)
-- `pending_nonce`, `pending_transaction`, `subscribe_pending` (`eth_newPendingTransactionFilter`, `eth_subscribe("newPendingTransactions")`)
+- `pending_nonce`, `pending_transaction`, `subscribe_pending`, `supports_full_pending` (`eth_newPendingTransactionFilter`, `eth_subscribe("newPendingTransactions")`)
 - `pool_status`, `pool_content`, `pool_content_from` (`txpool_status`, `txpool_content`, `txpool_contentFrom`, `txpool_inspect`)
 - `supports_proof` / `get_proof` (`eth_getProof` — advertised only when implemented; returns `-32601` by default)
 - `sync_status`, `peer_count`, `coinbase`
@@ -704,7 +705,7 @@ either embedding `RpcServer` in-process or scaling read-only `evm-rpc` replicas:
 ```rust,no_run
 use exoware_evm::{
     BlockRecord, ChainIdentity, ForkSchedule, PreparedBlock, Reader, RpcConfig, RpcExtensions,
-    RpcServer, StandardEvmRules, StateDiff, Writer, PUBLIC_NAMESPACES,
+    RpcServer, StandardEvmRules, StateDiff, Writer,
 };
 use exoware_sdk::{StoreClient, StoreKeyPrefix, StoreWriteBatch};
 use std::net::SocketAddr;
@@ -722,16 +723,16 @@ async fn setup_embedded_node<X: RpcExtensions>(
     let reader = Reader::from_store(evm_space, chain);
 
     let rules = StandardEvmRules::new(chain.chain_id, ForkSchedule::osaka());
-    let config = RpcConfig {
-        namespaces: PUBLIC_NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
-        ..RpcConfig::default()
-    };
-    let rpc = RpcServer::with_extensions(reader.clone(), rules, extensions, config);
+    let rpc = RpcServer::with_extensions(reader.clone(), rules, extensions, RpcConfig::default());
 
-    // Serve directly (HTTP POST /, WS GET /, GET /health) — or mount `rpc.router()`
-    // inside an existing Axum server with TLS/auth middleware.
-    let addr: SocketAddr = "0.0.0.0:8545".parse()?;
-    tokio::spawn(rpc.clone().serve(addr));
+    // Bind before returning so the caller learns if the port is in use.
+    let addr: SocketAddr = "127.0.0.1:8545".parse()?;
+    let (_, serve) = rpc.bind(addr).await?;
+    tokio::spawn(async move {
+        if let Err(err) = serve.await {
+            eprintln!("evm-rpc failed: {err}");
+        }
+    });
     Ok((writer, reader, rpc))
 }
 
@@ -766,13 +767,17 @@ by default; add `--namespaces eth,net,web3,debug,trace` to enable tracing):
 ```sh
 cargo run -p exoware-evm --bin evm-rpc -- \
   --store-url http://127.0.0.1:8080 \
+  --store-prefix evm/ \
   --chain-id 1 \
   --genesis-hash 0x... \
   --host 127.0.0.1 \
   --port 8545
 ```
 
-Optional flags include `--prefix` (for shared Stores), `--spec` (`osaka`, `prague`,
+Match `--store-prefix` to the writer. Omit it for an unprefixed Store. Use HTTPS
+outside local and private networks unless you explicitly pass `--allow-insecure-store`.
+
+Optional flags include `--spec` (`osaka`, `prague`,
 `cancun`, etc. — note that `evm-rpc` uses a single fixed spec; chains with
 historical hardfork transitions should wire a `ForkSchedule` in Rust),
 `--blob-forks` (`timestamp:target:max:update-fraction,...`, for a chain other than
@@ -943,13 +948,13 @@ with `-32602`, because no call can use them.
 | `eth_sendRawTransactionSync` (EIP-7966) | `RpcExtensions::submit_raw_transaction` (waits for receipt up to `send_sync_max_timeout`). It hears of new blocks only from the head task or `RpcServer::notify_block`. Without both it finds only a transaction that is published at once |
 | `eth_getProof` | `RpcExtensions::supports_proof` / `get_proof` |
 | `eth_newPendingTransactionFilter` | `RpcExtensions::subscribe_pending`. A poll reports at most 10,000 transactions, and the next one goes on. It fails once if the channel dropped transactions since the last one, and says how many |
-| `eth_subscribe` (`newPendingTransactions`) | `RpcExtensions::subscribe_pending` |
+| `eth_subscribe` (`newPendingTransactions`) | `RpcExtensions::subscribe_pending` for hashes. Full transactions also require `supports_full_pending` and `pending_transaction` |
 | `txpool_status` | `RpcExtensions::pool_status` |
 | `txpool_content` | `RpcExtensions::pool_content` |
 | `txpool_contentFrom` | `RpcExtensions::pool_content_from` |
 | `txpool_inspect` | `RpcExtensions::pool_content` |
 
-#### Unsupported methods (always return `-32601`)
+#### Unsupported methods (return `-32601` unless overridden)
 
 - `eth_simulateV1` (use `eth_call` with state/block overrides)
 - Key-management and signing methods (`eth_sendTransaction`, `eth_sign`, `eth_signTransaction`, `eth_signTypedData*`, `personal_*`)
@@ -997,13 +1002,14 @@ Geth tracing (`debug_trace*`) is powered by `evm2-inspectors::DebugInspector`:
 
 ## Default operational limits
 
-All limits are configurable through `RpcConfig`:
+Set limits through `RpcConfig`. The server requires room for a refusal with a null ID
+(157 bytes) and positive values for `max_simulations` and `max_simulations_per_client`.
 
 | Setting | Default | Description |
 | --- | --- | --- |
 | `max_request_bytes` | `5 MiB` | Maximum HTTP or WebSocket request body |
 | `max_response_bytes` | `25 MiB` | Maximum serialized JSON-RPC response (shared across a batch) |
-| `max_inflight_bytes` | `512 MiB` | Global in-flight request/response memory cap (per-client share: `max(1/32, max_response_bytes + 2 × max_request_bytes)`, 35 MiB default). See [below](#memory-of-requests) |
+| `max_inflight_bytes` | `512 MiB` | Global request and response memory cap. Each client gets `max(max_inflight_bytes / 32, max_response_bytes + 2 × max_request_bytes)` up to the global cap (35 MiB by default). See [below](#memory-of-requests) |
 | `max_batch` | `100` | Maximum calls per JSON-RPC batch |
 | `rate_limit_per_sec` | `500` | Per-client weighted cost units/sec (`0` disables) |
 | `request_timeout` | `30s` | Per-request execution and Store read deadline. A request has as long to arrive, over HTTP and WebSocket |
@@ -1018,7 +1024,7 @@ All limits are configurable through `RpcConfig`:
 | `max_subscriptions` | `128` | Concurrent subscriptions per WebSocket |
 | `max_connections` / `max_connections_per_client` | `4,096` / `128` | Concurrent TCP connections. With `trust_forwarded_for`, only the first applies, because all connections come from the proxy |
 | `max_websockets` / `max_websockets_per_client` | `2,048` / `32` | Concurrent WebSocket connections |
-| `ws_buffer_bytes` | `1 MiB` | Queued notification/reply byte cap per WebSocket. More wait for room. A client that does not read, or falls 256 blocks behind, is cut off |
+| `ws_buffer_bytes` | `1 MiB` | Separate queue limits for notifications and replies. An empty queue can accept one larger message. A stalled write or a gap in the 256-block feed closes the socket |
 | `max_simulations` | `(cores / 2).clamp(2, 32)` | Simulations that use the CPU at once |
 | `max_simulation_threads` | `8 × max_simulations`, at most `256` | Simulations that run or wait for the Store. Never fewer than `max_simulations` |
 | `max_simulation_queue` | `max_simulations` | Simulations that wait for a thread. A simulation has one of `max_simulation_threads + max_simulation_queue` places from its first run until it ends, also while a call reads what a run missed. One that finds no place is refused as busy |

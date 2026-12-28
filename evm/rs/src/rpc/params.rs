@@ -1,10 +1,27 @@
 //! Positional JSON-RPC parameter parsing with automatic trailing-optional padding.
 
 use crate::rpc::error::{cut, RpcError, RpcResult};
+use alloy_eips::eip4844::BYTES_PER_BLOB;
 use serde::de::{value::SeqDeserializer, DeserializeOwned};
 use serde_json::Value;
 
 static NULL: Value = Value::Null;
+
+/// Alloy can reserve a full blob per entry before checking lengths. Require enough input
+/// to cover that allocation before decoding a transaction, including in typed overrides.
+pub(super) fn check_blobs(transaction: &Value) -> RpcResult<()> {
+    let Some(blobs) = transaction["blobs"].as_array() else {
+        return Ok(());
+    };
+    for blob in blobs {
+        match blob {
+            Value::String(hex) if hex.len() >= 2 * BYTES_PER_BLOB => {}
+            Value::Array(bytes) if bytes.len() == BYTES_PER_BLOB => {}
+            _ => return Err(RpcError::invalid_params("invalid blob length")),
+        }
+    }
+    Ok(())
+}
 
 /// Decodes a JSON-RPC `params` field into a typed Rust value.
 ///

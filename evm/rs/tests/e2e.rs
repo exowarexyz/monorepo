@@ -101,9 +101,7 @@ async fn rpc_post(client: &reqwest::Client, url: &str, body: Value) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// 1. Stage EVM blocks alongside custom application rows in the Exoware simulator,
-///    interrupt a split write before publication, verify readers only see the previous complete
-///    block, restart and retry, and verify publication with zero duplicate logs.
+/// A split write publishes the whole block once, even after an interrupted upload and retry.
 #[tokio::test(flavor = "multi_thread")]
 async fn split_write_interruption_restart_retry_and_app_row_composition() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -397,8 +395,7 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     assert_eq!(app_val.as_ref(), b"app-row-2");
 }
 
-/// 2. Resolving `latest` once keeps every subsequent state read pinned to that block even when
-///    newer blocks are published halfway through the call.
+/// Publishing a block during a call leaves the call pinned to its original head.
 #[tokio::test(flavor = "multi_thread")]
 async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -458,7 +455,7 @@ async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
         U256::from(111)
     );
 
-    // Block 2 becomes visible while the call is still running!
+    // Block 2 becomes visible while the call is still running.
     let b2_diff = StateDiff {
         accounts: vec![AccountDiff {
             address: addr,
@@ -501,10 +498,8 @@ async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
     );
 }
 
-/// 3. Full HTTP + WebSocket JSON-RPC + tracing parity test: executes real signed transactions
-///    through `evm2`, indexes them into the Exoware simulator, starts the standalone `RpcServer`,
-///    and compares call results, gas estimates, access lists, Geth tracers, Parity traces, batches,
-///    filters, and WS `newHeads`/`logs` subscriptions against direct `evm2` execution.
+/// Check RPC reads and subscriptions against a counter contract. Compare the Geth and Parity
+/// traces with direct execution of the same signed transactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn full_rpc_server_and_tracing_parity_with_evm2() {
     let (_sim, sim_url) = exoware_simulator::open_temp().await.unwrap();
@@ -701,7 +696,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         format!("{:#x}", B256::from(U256::from(42)))
     );
 
-    // eth_call (GET selector 0x02) at block 0 and block 1.
+    // Read the counter at the latest block.
     let call_b1 = rpc_post(
         &http,
         &http_url,
@@ -775,7 +770,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         .unwrap()
         .eq_ignore_ascii_case(&format!("{CONTRACT_ADDR:#x}"))));
 
-    // Trace the 3rd transaction (index 2) in block 1 with callTracer & compare against direct evm2 execution!
+    // Compare the last transaction with its trace from direct execution.
     let tx2_hash = txs_b1[2].1;
     let traced_tx2 = rpc_post(
         &http,
@@ -788,13 +783,14 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         traced_tx2["result"], expected_tx2,
         "replayed callTracer output for tx #2 must exactly match direct evm2 execution"
     );
-    // Output of tx #2 must be 42 (proving tx #0 (+10) and tx #1 (+25) were replayed before tx #2 (+7)).
+
+    // The first two transactions added 10 and 25 before this one added 7.
     assert_eq!(
         traced_tx2["result"]["output"],
         format!("0x{}", hex::encode(U256::from(42).to_be_bytes::<32>()))
     );
 
-    // debug_traceBlockByNumber and debug_traceBlockByHash match all 3 direct traces.
+    // Tracing block 1 by number must reproduce all three traces.
     let traced_block = rpc_post(
         &http,
         &http_url,
@@ -810,7 +806,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         );
     }
 
-    // Parity trace_block matches direct evm2 parity traces verbatim!
+    // Compare the Parity traces for the same block.
     let parity_block = rpc_post(
         &http,
         &http_url,
@@ -859,7 +855,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         3
     );
 
-    // Installed block & log filters.
+    // Install a log filter and poll it before publishing the next block.
     let log_filter_id = rpc_post(
         &http,
         &http_url,
@@ -877,8 +873,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
     .await;
     assert_eq!(initial_changes["result"].as_array().unwrap().len(), 3);
 
-    // WebSocket subscriptions (`newHeads` + `logs`): subscribe, publish block 2 to the Store,
-    // and assert both notifications arrive over the WebSocket!
+    // Subscribe to heads and logs before publishing block 2.
     let (mut ws, _) = connect_async(&ws_url).await.unwrap();
     ws.send(WsMessage::Text(
         json!({"jsonrpc": "2.0", "id": 10, "method": "eth_subscribe", "params": ["newHeads"]})
@@ -968,7 +963,6 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
     assert_eq!(uninstalled["result"], true);
 }
 
-/// 4. Pluggable extensions: transaction submission, pending nonce, txpool, and `eth_getProof`.
 struct MockExtensions {
     submitted: Arc<Mutex<Vec<Bytes>>>,
 }
@@ -1023,6 +1017,7 @@ impl RpcExtensions for MockExtensions {
     }
 }
 
+/// Extensions supply transaction submission, pending nonces, pool contents and account proofs.
 #[tokio::test(flavor = "multi_thread")]
 async fn pluggable_extensions_route_submit_pending_txpool_and_proof() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -1113,9 +1108,7 @@ async fn pluggable_extensions_route_submit_pending_txpool_and_proof() {
     assert_eq!(status["result"]["queued"], "0x1");
 }
 
-/// 5. Custom execution rules: redirects base fees to a dedicated fee collector instead of burning,
-///    and verifies `debug_traceTransaction` (`prestateTracer`) reproduces the exact custom fee
-///    settlement during replay!
+/// Receives the base fee under the custom settlement rules.
 const FEE_COLLECTOR: Address = address!("0x000000000000000000000000000000000000f33c");
 
 struct FeeCollectorHooks;
@@ -1249,6 +1242,7 @@ impl ExecutionRules for FeeCollectorRules {
     }
 }
 
+/// Replay credits the base fee to the same collector as the original execution.
 #[tokio::test(flavor = "multi_thread")]
 async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -1372,7 +1366,7 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
     assert_eq!(collector_entry.1["balance"], expected_balance);
 }
 
-/// 6. Chain identity mismatch and prefix isolation on a shared Store.
+/// Chains sharing a Store need separate prefixes.
 #[tokio::test(flavor = "multi_thread")]
 async fn chain_mismatch_and_prefix_isolation() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -1671,14 +1665,8 @@ async fn slot_reads_across_deletion_and_recreation() {
     }
 }
 
-/// 7. RPC validation, zero blooms, call balance semantics, and replay divergence detection:
-///    - Default `RpcConfig` disables `debug` and `trace` (`-32601`).
-///    - Missing/invalid `"jsonrpc": "2.0"` returns `-32600`.
-///    - Unsupported `eth_getProof` returns `-32601` even with invalid params.
-///    - `eth_call` with `value` > sender balance fails (no `BALANCE_TOP_UP` fabrication).
-///    - Zero blooms do not hide logs on `eth_getLogs {blockHash}`.
-///    - Replay verifies gas and status against stored receipts and fails on divergence.
-///    - `PreparedBlock` rejects mismatched `CodeDiff.hash` and invalid transaction bytes.
+/// Exercise invalid RPC requests, insufficient funds, missing blooms and a receipt that
+/// disagrees with replay.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -1862,7 +1850,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
-    // 1) Default RpcConfig disables debug/trace and rejects missing jsonrpc: "2.0".
+    // The default server rejects disabled methods and malformed requests.
     let default_server = RpcServer::new(reader.clone(), rules.clone(), RpcConfig::default());
     let dbg_default: Value = serde_json::from_str(
         &default_server
@@ -1904,7 +1892,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
     .unwrap();
     assert_eq!(bad_proof["error"]["code"], -32601);
 
-    // 2) eth_call sending value > sender's 0 balance must NOT fabricate balance.
+    // A sender with no balance cannot transfer value.
     let over_balance: Value = serde_json::from_str(
         &default_server
             .handle(
@@ -1926,7 +1914,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         "eth_call with value > balance must fail instead of topping up: {over_balance}"
     );
 
-    // 3) Zeroed blooms must NOT hide logs in eth_getLogs {blockHash}.
+    // A zero bloom cannot rule out a match by block hash.
     let zero_bloom_logs: Value = serde_json::from_str(
         &default_server
             .handle(
@@ -1945,7 +1933,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
     .unwrap();
     assert_eq!(zero_bloom_logs["result"].as_array().unwrap().len(), 1);
 
-    // 4) Replay divergence against tampered receipt fails loudly instead of returning silent garbage.
+    // Replay must report the disagreement with the stored receipt.
     let trace_cfg = RpcConfig {
         rate_limit_per_sec: 0,
         namespaces: NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
@@ -1972,7 +1960,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
     );
 }
 
-/// 8. A block with a receipt far larger than a chunk round-trips through the Store.
+/// A receipt larger than a chunk round-trips through the Store.
 #[tokio::test(flavor = "multi_thread")]
 async fn block_with_a_9mib_receipt_round_trips_through_store() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -2028,7 +2016,7 @@ async fn block_with_a_9mib_receipt_round_trips_through_store() {
     }
 }
 
-/// 9. Direct Rust `Executor` API covers call, estimate_gas, create_access_list, and Geth/Parity traces.
+/// The Rust executor runs calls, estimates gas, builds access lists and traces transactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn executor_api_covers_call_estimate_access_list_and_traces() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -2207,8 +2195,7 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
     assert_eq!(block_parity, direct_parity);
 }
 
-/// 10. Log queries with many addresses, destroyed account storage without zero diffs,
-///     concurrent filter polling, conflicting fee fields, batch/content-type/health hardening.
+/// Check log queries, account deletion and concurrent filter polls over HTTP.
 #[tokio::test(flavor = "multi_thread")]
 async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -2403,7 +2390,7 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
     let health_json: Value = serde_json::from_str(&health_resp.text().await.unwrap()).unwrap();
     assert_eq!(health_json["head"], 1);
 
-    // Mounted `server.router()` works directly on a plain `tokio::net::TcpListener` without `Peer`.
+    // An embedded router also serves requests without a client address.
     let plain_listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
         .unwrap();
@@ -2421,11 +2408,9 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
     assert_eq!(plain_res["result"], format!("{CHAIN_ID:#x}"));
 }
 
-/// 11. Account recreation storage isolation, range publication, blob fees/calls,
-///     pre-London calls, txpool_contentFrom independence, block-filter byte pagination,
-///     WebSocket Origin enforcement, ID-less subscribe notifications, and ordered gap backfill.
+/// Publishing a range preserves the recreated account's new slots and each block's blob fees.
 #[tokio::test(flavor = "multi_thread")]
-async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
+async fn range_publication_preserves_recreated_storage_and_blob_fees() {
     // A Cancun chain prepares its blocks with Cancun rules.
     let prepare = |block: &BlockRecord, diff: &StateDiff| {
         let rules = StandardEvmRules::new(CHAIN_ID, ForkSchedule::cancun());
@@ -2455,7 +2440,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         GenesisAccount {
             nonce: 1,
             balance: U256::ZERO,
-            code: blobhash_code.clone(),
+            code: blobhash_code,
             storage: BTreeMap::new(),
         },
     );
@@ -2464,7 +2449,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
     let writer = Writer::create(space.clone(), chain, &mut init_batch)
         .await
         .unwrap();
-    let reader = Reader::from_store(space.clone(), chain);
+    let reader = Reader::from_store(space, chain);
 
     // Mismatched Reader vs ExecutionRules chain IDs panic fast at construction.
     let wrong_rules = StandardEvmRules::new(CHAIN_ID + 1, ForkSchedule::osaka());
@@ -2520,7 +2505,8 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
     );
-    // Block 2 recreates `account` and sets only slot 2 = 999 (old slot 1 must stay 0!).
+
+    // Block 2 recreates the account with a new value in slot 2. Slot 1 stays clear.
     let b2_diff = StateDiff {
         accounts: vec![AccountDiff {
             address: account,
@@ -2647,7 +2633,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         .unwrap();
     assert!(matches!(berlin_out, exoware_evm::Outcome::Success { .. }));
 
-    // Extension that implements ONLY `pool_content_from` (pool_status returns None).
+    // Looking up one sender does not require a pool status hook.
     struct ContentFromOnly;
     impl RpcExtensions for ContentFromOnly {
         fn pool_content_from(&self, _address: Address) -> Option<PoolContent> {
@@ -2656,13 +2642,11 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
     }
 
     let cfg = RpcConfig {
-        cors_origins: vec!["https://allowed.example".to_owned()],
         namespaces: NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
-        head_poll_interval: Duration::from_millis(25),
         ..RpcConfig::default()
     };
     let server = RpcServer::with_extensions(
-        reader.clone(),
+        reader,
         StandardEvmRules::new(CHAIN_ID, ForkSchedule::cancun()),
         ContentFromOnly,
         cfg,
@@ -2719,8 +2703,25 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
     .await;
     assert!(cf.get("error").is_none(), "expected success: {cf}");
     assert!(cf["result"]["pending"].is_object());
+}
 
-    // WebSocket upgrade rejects disallowed Origin with 403 Forbidden.
+/// The handshake rejects a disallowed origin. Subscribers see skipped blocks in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_origin_and_ordered_backfill() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let client = StoreClient::new(&url);
+    let space = client.unprefixed();
+    let chain = common::Chain::new();
+    let writer = chain.write(&space, 2).await;
+    let config = RpcConfig {
+        cors_origins: vec!["https://allowed.example".to_owned()],
+        ..common::config()
+    };
+    let server = common::builder(space, chain.id, config).build();
+    let (addr, serve) = server.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    tokio::spawn(serve);
+
+    // The handshake checks the origin before opening the socket.
     let mut bad_ws_req =
         tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
             "ws://{addr}/"
@@ -2738,8 +2739,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         other => panic!("expected HTTP 403 error, got {other:?}"),
     }
 
-    // Allowed Origin succeeds; ID-less eth_subscribe notification gets no reply, and normal
-    // subscription receives blocks 4 and 5 in strict order even if notify_block(5) fires first!
+    // Connect from the configured origin.
     let mut ok_ws_req =
         tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
             "ws://{addr}/"
@@ -2751,8 +2751,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
     );
     let (mut ws, _) = connect_async(ok_ws_req).await.unwrap();
 
-    // Send ID-less eth_subscribe notification followed by a normal eth_chainId request;
-    // the very first response must be eth_chainId (id: 99), never an id:null subscription reply!
+    // The subscription without an ID leaves the chain ID as the first reply.
     ws.send(WsMessage::Text(
         r#"{"jsonrpc":"2.0","method":"eth_subscribe","params":["newHeads"]}"#.into(),
     ))
@@ -2767,7 +2766,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(first_msg["id"], 99);
 
-    // Subscribe normally to newHeads, then commit blocks 4 and 5 and hint notify_block(5) first.
+    // Wait for the subscription acknowledgement before publishing two blocks.
     ws.send(WsMessage::Text(
         r#"{"jsonrpc":"2.0","id":100,"method":"eth_subscribe","params":["newHeads"]}"#.into(),
     ))
@@ -2777,135 +2776,28 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(sub_ack["id"], 100);
 
-    let b4 = BlockRecord::new(
-        Header {
-            number: 4,
-            parent_hash: b3.hash,
-            timestamp: 1_048,
-            ..Header::default()
-        },
-        vec![],
-        vec![],
-        vec![],
-    );
-    let b5 = BlockRecord::new(
-        Header {
-            number: 5,
-            parent_hash: b4.hash,
-            timestamp: 1_060,
-            ..Header::default()
-        },
-        vec![],
-        vec![],
-        vec![],
-    );
-    let mut b45 = StoreWriteBatch::new();
-    writer
-        .stage_block_atomic(&prepare(&b4, &StateDiff::default()), &mut b45)
-        .unwrap();
-    writer
-        .stage_block_atomic(&prepare(&b5, &StateDiff::default()), &mut b45)
-        .unwrap();
-    let sequence = b45.commit(&client).await.unwrap();
-    reader.advance_min_sequence(sequence);
-    // Out-of-order hint for block 5 must NOT skip block 4!
-    server.notify_block(&prepare(&b5, &StateDiff::default()), sequence);
+    // Announce only the later block. The server must send both in order.
+    let mut batch = StoreWriteBatch::new();
+    for block in &chain.prepared[2..] {
+        writer.stage_block_atomic(block, &mut batch).unwrap();
+    }
+    let sequence = batch.commit(&client).await.unwrap();
+    server.notify_block(&chain.prepared[3], sequence);
 
-    let n1: Value = tokio::time::timeout(Duration::from_secs(5), ws.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .map(|s| serde_json::from_str(&s).unwrap())
-        .unwrap();
-    let n2: Value = tokio::time::timeout(Duration::from_secs(5), ws.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .map(|s| serde_json::from_str(&s).unwrap())
-        .unwrap();
-    assert_eq!(n1["params"]["result"]["number"], "0x4");
-    assert_eq!(n2["params"]["result"]["number"], "0x5");
-
-    // Small response cap paginates eth_getFilterChanges on a block filter instead of getting stuck.
-    let tiny_cfg = RpcConfig {
-        max_response_bytes: 256,
-        namespaces: NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
-        ..RpcConfig::default()
-    };
-    let tiny_server = RpcServer::new(
-        reader.clone(),
-        StandardEvmRules::new(CHAIN_ID, ForkSchedule::cancun()),
-        tiny_cfg,
-    );
-    let install: Value = serde_json::from_str(
-        &tiny_server
-            .handle(br#"{"jsonrpc":"2.0","id":1,"method":"eth_newBlockFilter","params":[]}"#)
+    for number in ["0x2", "0x3"] {
+        let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
             .await
-            .unwrap(),
-    )
-    .unwrap();
-    let bfid = install["result"].as_str().unwrap();
-    // Publish 4 more blocks (6..=9) so all 4 hashes (>276 bytes) wouldn't fit in 256 bytes at once.
-    let mut prev = b5_hash_for_chain(&reader).await;
-    let mut more = StoreWriteBatch::new();
-    for num in 6..=9u64 {
-        let blk = BlockRecord::new(
-            Header {
-                number: num,
-                parent_hash: prev,
-                timestamp: 1_000 + num * 12,
-                ..Header::default()
-            },
-            vec![],
-            vec![],
-            vec![],
-        );
-        prev = blk.hash;
-        writer
-            .stage_block_atomic(&prepare(&blk, &StateDiff::default()), &mut more)
+            .unwrap()
+            .unwrap()
             .unwrap();
+        let notification: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(notification["params"]["subscription"], sub_ack["result"]);
+        assert_eq!(notification["params"]["result"]["number"], number);
     }
-    reader.advance_min_sequence(more.commit(&client).await.unwrap());
-
-    let mut seen_hashes = Vec::new();
-    for _ in 0..6 {
-        let page: Value = serde_json::from_str(
-            &tiny_server
-                .handle(
-                    format!(
-                        r#"{{"jsonrpc":"2.0","id":2,"method":"eth_getFilterChanges","params":["{bfid}"]}}"#
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(page.get("error").is_none(), "page failed: {page}");
-        let items = page["result"].as_array().unwrap();
-        if items.is_empty() {
-            break;
-        }
-        seen_hashes.extend(items.iter().map(|v| v.as_str().unwrap().to_owned()));
-    }
-    assert_eq!(
-        seen_hashes.len(),
-        4,
-        "must paginate all 4 block hashes under tiny cap"
-    );
 }
 
-async fn b5_hash_for_chain(reader: &Reader) -> B256 {
-    reader.block_hash(5).await.unwrap().unwrap()
-}
-
-/// 12. Post-Shanghai block withdrawals round-trip through RPC and `debug_getRawBlock`,
-///     same-block account clear+recreate preserves new writes while hiding old slots,
-///     and empty live accounts with storage preserve their slots.
+/// Withdrawals survive block encoding. A recreated account and a live account with zero
+/// balance and nonce both keep their new slots.
 #[tokio::test(flavor = "multi_thread")]
 async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -3115,9 +3007,7 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
     assert_eq!(blk["result"]["size"], format!("{:#x}", raw_bytes.len()));
 }
 
-/// 13. Optional typed JSON-RPC overrides (`.method` / `.wrap`), custom typed & one-liner methods,
-///     `RpcModule` composition, `MethodContext` simulation/state helpers, batch + WS dispatch,
-///     namespace gating, and startup panic guards.
+/// Typed overrides and custom methods share dispatch and namespace checks across transports.
 #[tokio::test(flavor = "multi_thread")]
 async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
     use exoware_evm::{
@@ -3164,7 +3054,7 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
     writer.stage_block_atomic(&b0, &mut batch).unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
-    // 1. Custom typed RpcMethod descriptor with trailing Option<BlockId>.
+    // The block ID can be omitted.
     struct MyGetSlot;
     impl RpcMethod for MyGetSlot {
         const NAME: &'static str = "mychain_getSlot";
@@ -3173,7 +3063,7 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
         type Output = U256;
     }
 
-    // 2. Reusable struct RpcModule.
+    // Provide a fixed tip through an RPC module.
     struct FlatTipModule {
         tip: u64,
     }
@@ -3186,7 +3076,7 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
         }
     }
 
-    // 3. Reusable function RpcModule with conditional `.wrap(methods::EthCall, ...)`.
+    // The wrapper handles some calls and delegates the others.
     fn oracle_wrap<R: ExecutionRules, X: RpcExtensions>(b: RpcBuilder<R, X>) -> RpcBuilder<R, X> {
         let oracle_addr = Address::repeat_byte(0x99);
         let rewrite_trigger = Address::repeat_byte(0x9a);
@@ -3298,7 +3188,7 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
     })
     .build();
 
-    // 1. Overridden eth_gasPrice uses FlatTipModule (empty block 0 decreases base_fee by 12.5% -> 875_000_000 + tip 77).
+    // The empty block reduces the base fee by 12.5% before the module adds its tip.
     let gp: Value = serde_json::from_str(
         &server
             .handle(br#"{"jsonrpc":"2.0","id":1,"method":"eth_gasPrice","params":[]}"#)
@@ -3308,7 +3198,7 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
     .unwrap();
     assert_eq!(gp["result"], format!("{:#x}", 875_000_000u64 + 77));
 
-    // 2. Wrapped eth_call: Respond, Rewrite, and Continue all work in one batch!
+    // Exercise all three outcomes of the wrapper in a single batch.
     let batch_req = json!([
         {"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to": format!("{oracle:#x}")}]},
         {"jsonrpc":"2.0","id":2,"method":"eth_call","params":[{"to": format!("{:#x}", Address::repeat_byte(0x9a))}]},

@@ -744,7 +744,9 @@ pub struct Ws(WebSocketStream<MaybeTlsStream<TcpStream>>);
 
 impl Ws {
     /// Serves `server` on a free port, and connects to it.
-    pub async fn connect(server: &RpcServer<StandardEvmRules>) -> Self {
+    pub async fn connect<X: exoware_evm::RpcExtensions>(
+        server: &RpcServer<StandardEvmRules, X>,
+    ) -> Self {
         let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let (address, serving) = server.bind(any).await.unwrap();
         tokio::spawn(serving);
@@ -797,7 +799,7 @@ pub fn binary(
     args: &[&str],
 ) -> (Child, Lines<BufReader<ChildStdout>>) {
     let mut binary = Command::new(env!("CARGO_BIN_EXE_evm-rpc"))
-        .args(["--store-url", url, "--prefix", prefix, "--port", "0"])
+        .args(["--store-url", url, "--store-prefix", prefix, "--port", "0"])
         .args(["--chain-id", &id.chain_id.to_string()])
         .args(["--genesis-hash", &id.genesis.to_string()])
         .args(args)

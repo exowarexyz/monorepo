@@ -26,17 +26,17 @@
 //! An `ITEM` list is always whole in part `0`. A block without transactions has no hash list, and
 //! a block whose header has no withdrawals root has no withdrawals row.
 //!
-//! Balances and storage values are stored in minimal big-endian (zero is empty). Deleted
-//! accounts and cleared storage slots are written as empty tombstones so a reverse range read
-//! of one row in `0..=N` always answers the exact state at block `N`.
+//! Balances and storage values use minimal big-endian encoding. Zero is empty.
+//! To read a slot at block `N`, compare the newest `STORAGE` and `ACCOUNT_CLEAR` rows at
+//! or below `N`. Deleting an account clears its slots without writing a row for each one.
 //!
 //! A `LOG_TOPIC` position counts from `0`, the event signature in most logs, to `3`. A log is listed
 //! once for each of its topics, so a log without topics is found by its address or by block.
 //!
 //! Extensions are empty. Readers ignore their contents.
 //!
-//! The longest logical key is 61 bytes (`STORAGE`), well under Exoware's 254-byte key limit
-//! even with a deployment prefix.
+//! The longest logical key is 61 bytes (`STORAGE`), leaving 193 of the Store's 254 bytes
+//! for the deployment prefix.
 
 use crate::types::{ChainIdentity, TxLocation};
 use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};

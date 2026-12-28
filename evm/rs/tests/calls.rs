@@ -649,6 +649,62 @@ async fn replays_read_what_the_block_names() {
     }
 }
 
+/// A trace waiting for its client's permit has not fetched its block yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_waits_before_loading_the_block() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let chain = Chain::new();
+    chain
+        .write(&space(&StoreClient::new(&url), PREFIX), 4)
+        .await;
+    let recorder = Recorder::new(&url);
+    let server = builder(
+        recorder.space(PREFIX),
+        chain.id,
+        config().with_simulations(1, Some(1)),
+    )
+    .build();
+    let metrics = Scraper::new(&server);
+    let trace = || {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let request = br#"{"jsonrpc":"2.0","id":1,"method":"trace_block","params":["0x3"]}"#;
+            let reply = server
+                .handle_from(request, IpAddr::from([10, 0, 0, 1]))
+                .await;
+            serde_json::from_str::<Value>(&reply.unwrap()).unwrap()
+        })
+    };
+
+    // Hold the only permit at the first state read, after loading the block.
+    let gate = recorder.hold(PREFIX, |r| r.reads == ACCOUNT);
+    let first = trace();
+    recorder
+        .until(PREFIX, "first replay", |log| log.reads().contains(&ACCOUNT))
+        .await;
+    recorder.take(PREFIX);
+    let second = trace();
+    until("both traces wait", async || {
+        metrics.scrape()[r#"calls{state="waiting"}"#] == 2.0
+    })
+    .await;
+    let read_block = || {
+        recorder
+            .take(PREFIX)
+            .reads()
+            .iter()
+            .any(|r| r.contains("TXS"))
+    };
+    assert!(!read_block());
+
+    // The second trace may now fetch the same block.
+    gate.close();
+    let first = first.await.unwrap();
+    assert!(first["result"].is_array(), "{first}");
+    assert_eq!(second.await.unwrap(), first);
+    assert!(read_block());
+}
+
 /// The calls of one client wait for the Store at once, and hold up nobody.
 #[tokio::test(flavor = "multi_thread")]
 async fn calls_wait_for_the_store_together() {
@@ -1321,6 +1377,13 @@ async fn an_override_takes_no_run_of_its_own() {
     let expected = ["TIP", "HEAD HEADER ACCOUNT", CODE, STATE];
     assert_eq!(recorder.take(PREFIX).reads(), expected);
     assert_eq!(server.reader().call_reads().runs, 2);
+
+    // Changing the balance of an unrelated contract does not require its code.
+    let overrides = json!({ PROXY.to_string(): {"balance": "0x9"} });
+    let params = json!([ask(TOKEN, 1), "latest", overrides]);
+    let reply = call(&server, "eth_call", params).await;
+    assert_eq!(reply["result"], word(balance(1, 1)), "{reply}");
+    assert!(!recorder.take(PREFIX).reads().contains(&CODE));
 }
 
 /// What a call overrides or writes stays in that call.

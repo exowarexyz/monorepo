@@ -19,6 +19,8 @@ use std::{
     collections::BTreeSet,
     future::IntoFuture as _,
     net::{IpAddr, SocketAddr},
+    num::NonZeroUsize,
+    process::ExitCode,
     sync::Arc,
     time::Duration,
 };
@@ -37,8 +39,8 @@ struct Cli {
     store_url: String,
 
     /// Key namespace prefix in the Store (must match the writer's prefix).
-    #[arg(long, alias = "store-prefix", env = "EVM_RPC_PREFIX")]
-    prefix: Option<String>,
+    #[arg(long, alias = "prefix", env = "EVM_RPC_PREFIX")]
+    store_prefix: Option<String>,
 
     /// Allow plain http:// to non-local hosts.
     #[arg(long, env = "EVM_RPC_ALLOW_INSECURE_STORE", default_value_t = false)]
@@ -119,7 +121,7 @@ struct Cli {
 
     /// Maximum calls and traces that use the CPU at once (default: half of the cores, from 2 to 32).
     #[arg(long, env = "EVM_RPC_MAX_SIMULATIONS")]
-    max_simulations: Option<usize>,
+    max_simulations: Option<NonZeroUsize>,
 
     /// Maximum threads for calls and traces, most of which wait for the Store (default: 8 for each
     /// of --max-simulations, up to 256). Never fewer than --max-simulations.
@@ -129,7 +131,7 @@ struct Cli {
     /// Maximum calls and traces one client has at once. Further ones wait (default: a quarter of the
     /// threads). A client alone uses every free CPU slot. Clients that wait for one take turns.
     #[arg(long, env = "EVM_RPC_MAX_SIMULATIONS_PER_CLIENT")]
-    max_simulations_per_client: Option<usize>,
+    max_simulations_per_client: Option<NonZeroUsize>,
 
     /// Maximum Store reads in flight.
     #[arg(long, env = "EVM_RPC_STORE_READ_CONCURRENCY", default_value_t = DEFAULT_READ_CONCURRENCY)]
@@ -182,20 +184,29 @@ fn parse_blob_fork(fork: &str) -> Result<(u64, BlobParams), String> {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("evm-rpc failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let cli = Cli::parse();
     let spec =
         parse_spec_id(&cli.spec).ok_or_else(|| format!("unknown EVM spec '{}'", cli.spec))?;
 
     let store_config = StoreConfig {
         url: cli.store_url,
-        prefix: cli.prefix,
+        prefix: cli.store_prefix,
     };
     Reader::check_transport(&store_config, cli.allow_insecure_store).await?;
 
@@ -238,10 +249,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         recent_block_bytes: cli.recent_block_bytes,
         ..RpcConfig::default()
     };
-    let cpus = cli.max_simulations.unwrap_or(config.max_simulations);
+    let cpus = cli
+        .max_simulations
+        .map_or(config.max_simulations, NonZeroUsize::get);
     config = config.with_simulations(cpus, cli.max_simulation_threads);
     if let Some(calls) = cli.max_simulations_per_client {
-        config.max_simulations_per_client = calls;
+        config.max_simulations_per_client = calls.get();
     }
 
     let server = RpcServer::new(reader, rules, config);

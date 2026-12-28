@@ -968,11 +968,12 @@ async fn new_blocks<R: ExecutionRules, X: RpcExtensions>(
         node.config.max_log_blocks
     };
     let end = head.min(next.saturating_add(max_span.saturating_sub(1)));
-    let mut hashes = Vec::new();
+    let numbers: Vec<_> = (next..=end).take(fits).collect();
+    let found = snapshot.block_hashes(&numbers).await?;
+    let mut hashes = Vec::with_capacity(numbers.len());
     let mut reported = next;
-    for number in (next..=end).take(fits) {
-        breathe(number).await;
-        let Some(hash) = snapshot.block_hash(number).await? else {
+    for number in numbers {
+        let Some(&hash) = found.get(&number) else {
             break;
         };
         hashes.push(hash);
@@ -1071,12 +1072,13 @@ pub(crate) async fn simulate_call<R: ExecutionRules, X: RpcExtensions, T: Send +
         let ready = call.prepare(&snapshot, at, &node.rules).await?;
         ready.ok_or_else(not_found)
     });
-    let (permit, counted, call) = node.admit(req, prepare).await?;
-    let share = permit.as_ref().map(ClientPermit::share);
+    let admission = node.admit(req).await?;
+    let call = req.within_deadline(prepare).await?;
+    let share = admission.permit.as_ref().map(ClientPermit::share);
     let request = req.clone();
     let run = move |runner: &mut Runner<R>, tx: CallTx| {
         // Held as long as anyone has this closure: the call, and a thread that still runs it.
-        let _held = (&permit, &counted);
+        let _held = &admission;
         run(&request, runner, tx)
     };
     call.run(&node.simulations, share, req.deadline, run).await

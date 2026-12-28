@@ -6,8 +6,9 @@ use crate::{
         error::{RpcError, RpcResult, INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR},
         error_response, eth,
         limits::{body_cost, Budget, ClientKey, Exhausted, Held},
-        listener::{Guarded, Peer, WRITE_STALL},
+        listener::{self, WRITE_STALL},
         metrics::Limit,
+        params::check_blobs,
         socket::{self, Socket},
         subscriptions::{self, BytesGuard, Out, Outbox, ReplyGuard, Subscriptions},
         Payload, Request, RpcExtensions, RpcServer, Slot,
@@ -343,8 +344,8 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
     /// [`Self::notify_block`]. With it, wait for [`Self::ready`] before you serve the router.
     ///
     /// Exposed publicly so embedders can mount TLS, auth, or custom middleware layers. When
-    /// served outside [`Self::bind`]/[`Self::serve`], connection caps and TCP idle timeouts are
-    /// the embedder's responsibility.
+    /// served outside [`Self::bind`]/[`Self::serve`], the embedder sets connection caps, TCP
+    /// idle timeouts and HTTP/2 stream deadlines.
     ///
     /// Serve it with
     /// [`into_make_service_with_connect_info::<SocketAddr>()`](Router::into_make_service_with_connect_info),
@@ -407,18 +408,18 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
         let idle = config
             .idle_timeout
             .max(config.request_timeout.saturating_add(WRITE_STALL));
-        let listener = Guarded::new(
+        let serving = listener::serve(
             listener,
+            self.router(),
             Arc::clone(&self.inner.connections),
             Arc::clone(&self.inner.metrics),
             idle,
         );
-        let service = self.router().into_make_service_with_connect_info::<Peer>();
         let feed = Arc::clone(&self.inner.feed);
         Ok((local, async move {
             feed.started().await;
             tracing::info!(%local, "exoware-evm json-rpc listening (http and ws)");
-            axum::serve(listener, service).await
+            serving.await
         }))
     }
 
@@ -726,19 +727,30 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
                     .and_then(|removed| request.result(&removed))
             }
             _ => {
-                let fut: BoxFuture<'_, RpcResult<Payload>> = if let Some(entry) =
-                    self.inner.custom_methods.get(method)
-                {
+                let custom = self.inner.custom_methods.get(method);
+                let checked = match method {
+                    "eth_call" | "eth_estimateGas" | "eth_createAccessList" | "debug_traceCall" => {
+                        check_blobs(&params[0])
+                    }
+                    "eth_simulateV1" if custom.is_some() => params[0]["blockStateCalls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|block| block["calls"].as_array().into_iter().flatten())
+                        .try_for_each(check_blobs),
+                    _ => Ok(()),
+                };
+                if let Err(err) = checked {
+                    return Some(Err(err));
+                }
+                let fut: BoxFuture<'_, RpcResult<Payload>> = if let Some(entry) = custom {
                     let ctx =
                         crate::rpc::MethodContext::new(Arc::clone(&self.inner), request.clone());
                     (entry.handler)(ctx, params)
                 } else {
                     Box::pin(eth::call(&self.inner, request, method, params))
                 };
-                match tokio::time::timeout_at(request.deadline.into(), fut).await {
-                    Ok(res) => res,
-                    Err(_) => Err(RpcError::timed_out()),
-                }
+                request.within_deadline(fut).await
             }
         };
         let late = |err: &RpcError| {
@@ -755,7 +767,10 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
 
     fn client_opt(&self, headers: &HeaderMap, extensions: &Extensions) -> Option<ClientKey> {
         let trust = self.inner.config.trust_forwarded_for;
-        let ip = client_ip_opt(headers, peer(extensions), trust);
+        let peer = extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0);
+        let ip = client_ip_opt(headers, peer, trust);
         if ip.is_none() {
             self.inner.no_address.call_once(|| {
                 tracing::warn!(
@@ -771,10 +786,17 @@ fn plain(status: StatusCode, text: String) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], text).into_response()
 }
 
+// Keep the charge with the allocation, including slices still queued by the transport.
+impl AsRef<[u8]> for Reply {
+    fn as_ref(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+}
+
 struct Chunks {
     rest: Bytes,
     expires: Instant,
-    _bytes: BytesGuard,
+    http2: bool,
 }
 
 impl Stream for Chunks {
@@ -789,22 +811,25 @@ impl Stream for Chunks {
             let slow = io::Error::new(io::ErrorKind::TimedOut, "the response was read too slowly");
             return Poll::Ready(Some(Err(slow)));
         }
-        let len = self.rest.len().min(CHUNK);
+
+        // Hyper queues a whole chunk with one byte of credit. Leave the last byte for
+        // another poll so the stream task stays alive until the peer grants enough credit.
+        let len = (self.rest.len() - usize::from(self.http2)).clamp(1, CHUNK);
         Poll::Ready(Some(Ok(self.rest.split_to(len))))
     }
 }
 
 impl IntoResponse for Reply {
     fn into_response(self) -> Response {
-        let Some(bytes) = self.bytes else {
+        if self.bytes.is_none() {
             return plain(StatusCode::OK, self.text);
-        };
+        }
         let len = self.text.len();
         let expires = deadline_in(drain_timeout(len));
         let body = Body::from_stream(Chunks {
-            rest: Bytes::from(self.text),
+            rest: Bytes::from_owner(self),
             expires,
-            _bytes: bytes,
+            http2: listener::arm_stream(expires.into()),
         });
         let mut response = Response::new(body);
         let headers = response.headers_mut();
@@ -1053,6 +1078,14 @@ async fn next_message<R: ExecutionRules, X: RpcExtensions>(
             next = tokio::time::timeout(rpc.inner.config.idle_timeout, stream.next()) => next,
             () = outbox.closed() => return None,
         };
+
+        // The reader owns one permit. Other requests and writes have their own deadlines.
+        if next.is_err()
+            && !rpc.inner.config.idle_timeout.is_zero()
+            && (pending.available_permits() < WS_PENDING - 1 || outbox.is_flushing())
+        {
+            continue;
+        }
         let Ok(Some(Ok(message))) = next else {
             tracing::debug!(?client, "websocket closed, idle or failed");
             return None;
@@ -1204,15 +1237,6 @@ async fn ws_message<R: ExecutionRules, X: RpcExtensions>(
         let guard = ReplyGuard::new(reply.bytes, call.permit.take());
         ws.outbox.respond_wait(reply.text, guard).await;
     }
-}
-
-/// Address of the other end of the connection, from this server or from the one that the router is
-/// mounted in.
-fn peer(extensions: &Extensions) -> Option<SocketAddr> {
-    let own = extensions.get::<ConnectInfo<Peer>>();
-    let mounted = extensions.get::<ConnectInfo<SocketAddr>>();
-    own.map(|ConnectInfo(Peer(addr))| *addr)
-        .or_else(|| mounted.map(|ConnectInfo(addr)| *addr))
 }
 
 fn client_ip_opt(
@@ -1384,6 +1408,78 @@ mod tests {
             let reply: Value = serde_json::from_str(&ask(id).await).unwrap();
             assert_eq!(reply["error"]["code"], INVALID_REQUEST, "{id}: {reply}");
             assert_eq!(reply["id"], Value::Null, "{id}: {reply}");
+        }
+    }
+
+    /// A single queued byte keeps the full reply alive after the body ends.
+    #[tokio::test]
+    async fn a_slice_keeps_the_reply_charged() {
+        let server = server(RpcConfig::default());
+        let request = br#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}"#;
+        let reply = server.answer(request, None, None).await.unwrap();
+        let len = reply.text.len();
+        let mut body = reply.into_response().into_body().into_data_stream();
+        let tail = body.next().await.unwrap().unwrap().slice(len - 1..);
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(server.inner.in_flight.used(), len);
+        drop(tail);
+        assert_eq!(server.inner.in_flight.used(), 0);
+    }
+
+    /// A blocked HTTP/2 reply stays charged until its stream expires. The connection stays usable.
+    #[tokio::test]
+    async fn a_blocked_http2_reply_expires() {
+        use http_body_util::{BodyExt as _, Full};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        // Advancing Tokio's clock leaves the request clock behind by one drain timeout.
+        let server = server(RpcConfig {
+            request_timeout: READ_GRACE * 2,
+            ..RpcConfig::default()
+        });
+        server.notify_block(&crate::recent::tests::prepared_with(0, 0, vec![]).1, 1);
+        let (addr, serve) = server.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        tokio::spawn(serve);
+        let post = |body: &'static str| {
+            http::Request::post(format!("http://{addr}/"))
+                .body(Full::new(Bytes::from_static(body.as_bytes())))
+                .unwrap()
+        };
+
+        // With one byte of credit Hyper can already have queued the last chunk.
+        let mut blocked = Vec::new();
+        for window in [1, 0] {
+            let io = TokioIo::new(TcpStream::connect(addr).await.unwrap());
+            let (mut client, connection) =
+                hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                    .initial_stream_window_size(window)
+                    .handshake(io)
+                    .await
+                    .unwrap();
+            tokio::spawn(connection);
+            let before = server.inner.in_flight.used();
+            let request = post(r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}"#);
+            let reply = client.send_request(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert!(server.inner.in_flight.used() > before, "window {window}");
+            blocked.push((client, reply));
+        }
+
+        // Both streams expire without the clients reading another byte.
+        tokio::time::pause();
+        tokio::time::advance(READ_GRACE + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        until_held(&server, 0).await;
+        for (mut client, reply) in blocked {
+            assert!(soon("stream reset", reply.into_body().collect())
+                .await
+                .is_err());
+
+            // A notification needs no DATA credit.
+            let request = post(r#"{"jsonrpc":"2.0","method":"eth_chainId"}"#);
+            let reply = client.send_request(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::NO_CONTENT);
         }
     }
 
@@ -1588,6 +1684,28 @@ mod tests {
         let _taken = server.inner.in_flight.hold(None, all).unwrap();
         client.send(request).await.unwrap();
         assert!(soon("the end", reply(&mut client)).await.is_none());
+    }
+
+    /// Waiting for input does not cut off a reply that started after the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_writing_socket_is_not_idle() {
+        let server = server(RpcConfig::default());
+        let outbox = Outbox::new(1_000);
+        let pending = Arc::new(Semaphore::new(WS_PENDING));
+        let mut stream = futures::stream::pending();
+        let read = next_message(&server, &outbox, &pending, &mut stream, None);
+        tokio::pin!(read);
+        assert!(futures::poll!(&mut read).is_pending());
+
+        // The writer has taken a message but has not flushed it yet.
+        assert!(outbox.notify(&Arc::from("id"), &Arc::from("result")).await);
+        let mut flushing = outbox.flushing();
+        assert!(outbox.try_next_for_write(&mut flushing).is_some());
+        tokio::time::advance(server.inner.config.idle_timeout).await;
+        assert!(futures::poll!(&mut read).is_pending());
+        drop(flushing);
+        tokio::time::advance(server.inner.config.idle_timeout).await;
+        assert!(matches!(futures::poll!(&mut read), Poll::Ready(None)));
     }
 
     /// A large reply arrives whole, and the client gets the answer to a ping before its end.

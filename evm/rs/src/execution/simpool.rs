@@ -212,6 +212,7 @@ impl std::fmt::Debug for SimPool {
 
 impl SimPool {
     /// Creates a pool of at most `threads` threads with `queue` waiting slots.
+    /// Zero for `threads` or `cpus` selects one. A zero-length queue is allowed.
     ///
     /// At most `cpus` threads use the CPU at once. The others wait for the Store, or for their turn.
     /// At most `threads + queue` simulations have a thread, are in the queue, or are between two runs.

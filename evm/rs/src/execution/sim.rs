@@ -122,11 +122,6 @@ pub fn apply_state_overrides<D: DynDatabase>(
                 keccak256(code)
             };
             info.code = Some(Bytecode::from_stored(code.clone()));
-        } else if !info.is_empty_code_hash() {
-            let code = db
-                .get_code_by_hash(&info.code_hash)
-                .map_err(|err| ExecutionError::Internal(err.to_string()))?;
-            info.code = Some(code);
         }
         db.insert_account_info(address, info);
         if let Some(state) = &account.state {
@@ -167,6 +162,11 @@ impl CallTx {
         gas_cap: u64,
         db: &mut D,
     ) -> Result<Self, ExecutionError> {
+        if request.chain_id.is_some_and(|id| id != chain_id) {
+            return Err(ExecutionError::InvalidParams(
+                "chainId does not match the node's chain ID".into(),
+            ));
+        }
         if request.gas_price.is_some()
             && (request.max_fee_per_gas.is_some() || request.max_priority_fee_per_gas.is_some())
         {

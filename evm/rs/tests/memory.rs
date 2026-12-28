@@ -241,6 +241,35 @@ fn is_refused(reply: &str) -> bool {
     refused
 }
 
+/// Short blobs must fail before the decoder reserves a full blob for each entry.
+#[tokio::test]
+async fn short_blobs_do_not_reserve_full_blobs() {
+    let _alone = ALONE.lock().await;
+    let server = server();
+    let call = json!({"blobs": vec!["0x00"; 256]});
+    for (method, params) in [
+        ("eth_call", json!([call])),
+        (
+            "eth_simulateV1",
+            json!([{"blockStateCalls":[{"calls":[call]}]}]),
+        ),
+    ] {
+        let request = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+        let body = request.to_string();
+        let (reply, bytes) = peak(server.handle(body.as_bytes())).await;
+        let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert!(bytes <= 2 * IN_FLIGHT, "{method} allocated {bytes} bytes");
+    }
+
+    // A complete blob without proofs is valid input for a call.
+    let blob = format!("0x{}", "00".repeat(alloy_eips::eip4844::BYTES_PER_BLOB));
+    let request =
+        json!({"jsonrpc":"2.0", "id":1, "method":"eth_call", "params":[{"blobs":[blob]}]});
+    let reply = server.handle(request.to_string().as_bytes()).await.unwrap();
+    assert!(reply.contains(r#""result":"#), "{reply}");
+}
+
 /// Whatever a request looks like, the server never allocates more than twice the limit for it. This
 /// holds for the largest request that is served, which takes nearly all of the limit, and for larger
 /// ones.

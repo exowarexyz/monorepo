@@ -184,13 +184,19 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
             let context = context.await?.ok_or_else(not_found)?;
             Ok((context, overrides))
         });
-        node.simulate(&self.request, prepare, |_, (context, overrides), seat| {
-            let mut runner = Runner::new(context, seat);
-            if let Some(overrides) = &overrides {
-                runner.apply_block_overrides(overrides)?;
-            }
-            f(&mut runner)
-        })
+        let admission = node.admit(&self.request).await?;
+        node.simulate(
+            &self.request,
+            admission,
+            prepare,
+            |_, (context, overrides), seat| {
+                let mut runner = Runner::new(context, seat);
+                if let Some(overrides) = &overrides {
+                    runner.apply_block_overrides(overrides)?;
+                }
+                f(&mut runner)
+            },
+        )
         .await
     }
 
@@ -450,6 +456,11 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcBuilder<R, X> {
     }
 
     /// Finalizes the builder into an immutable [`RpcServer`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the response limit cannot fit a refusal with a null ID, or either
+    /// `max_simulations` or `max_simulations_per_client` is zero.
     pub fn build(self) -> RpcServer<R, X> {
         let inner = Inner::with_methods(
             self.reader,

@@ -73,6 +73,17 @@ async fn latest_is_the_default_block() {
     }
 }
 
+/// Omission selects the local chain. An explicit chain must match it.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_check_the_chain_id() {
+    let (_sim, server, _) = chain().await;
+    for method in ["eth_call", "eth_estimateGas", "eth_createAccessList"] {
+        let ask = async |id| call(&server, method, json!([{"to": CODE, "chainId": id}])).await;
+        assert!(ask(common::CHAIN_ID).await.get("result").is_some());
+        assert_eq!(ask(0).await["error"]["code"], -32602, "{method}");
+    }
+}
+
 /// An estimate may use the gas that the call names, or if that is less than any transaction costs, the
 /// gas limit of the block. The cap bounds both.
 #[tokio::test(flavor = "multi_thread")]

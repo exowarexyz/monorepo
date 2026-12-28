@@ -16,7 +16,7 @@ use crate::{
         height,
         metrics::Limit,
         params::{one, parse},
-        Elements, Inner, Payload, Request, RpcExtensions,
+        Admission, Elements, Inner, Payload, Request, RpcExtensions,
     },
     types::BlockRecord,
 };
@@ -29,7 +29,7 @@ use alloy_rpc_types_trace::{
     parity::LocalizedTransactionTrace,
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 const RESPONSE_EXCEEDS: &str = "response exceeds";
 
@@ -146,10 +146,11 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
             let (hash, options): (B256, Option<GethDebugTracingOptions>) = parse(params, 2)?;
             let not_found = || RpcError::server(format!("transaction {hash} not found"));
             let snapshot = node.snapshot(req).await?.ok_or_else(not_found)?;
-            let found = snapshot.block_of(hash).await?;
-            let (block, index) = found.ok_or_else(not_found)?;
-            let options = options.unwrap_or_default();
-            trace_block_geth(node, req, &snapshot, Arc::new(block), options, Some(index)).await
+            let load = async {
+                let (block, index) = snapshot.block_of(hash).await?.ok_or_else(not_found)?;
+                Ok((block, Some(index)))
+            };
+            trace_block_geth(node, req, &snapshot, load, options.unwrap_or_default()).await
         }
         "debug_traceBlockByNumber" => {
             let (tag, options): (BlockNumberOrTag, Option<GethDebugTracingOptions>) =
@@ -157,20 +158,21 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
             let snapshot = node.snapshot(req).await?;
             let snapshot = snapshot.ok_or_else(|| RpcError::server("block not found"))?;
             let number = height(&snapshot, tag);
-            let block = snapshot.block(number.into()).await?;
-            let block =
-                block.ok_or_else(|| RpcError::server(format!("block #{number} not found")))?;
-            let options = options.unwrap_or_default();
-            trace_block_geth(node, req, &snapshot, Arc::new(block), options, None).await
+            let load = async {
+                let block = snapshot.block(number.into()).await?;
+                let block =
+                    block.ok_or_else(|| RpcError::server(format!("block #{number} not found")))?;
+                Ok((block, None))
+            };
+            trace_block_geth(node, req, &snapshot, load, options.unwrap_or_default()).await
         }
         "debug_traceBlockByHash" => {
             let (hash, options): (B256, Option<GethDebugTracingOptions>) = parse(params, 2)?;
             let not_found = || RpcError::server(format!("block {hash} not found"));
             let snapshot = node.snapshot(req).await?.ok_or_else(not_found)?;
             let at = snapshot.find_block(hash).await?.ok_or_else(not_found)?;
-            let block = snapshot.block(at).await?.ok_or_else(not_found)?;
-            let options = options.unwrap_or_default();
-            trace_block_geth(node, req, &snapshot, Arc::new(block), options, None).await
+            let load = async { Ok((snapshot.block(at).await?.ok_or_else(not_found)?, None)) };
+            trace_block_geth(node, req, &snapshot, load, options.unwrap_or_default()).await
         }
         "debug_traceCall" => trace_call(node, req, params).await,
         "trace_block" => {
@@ -178,6 +180,7 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
             let Some(snapshot) = node.snapshot(req).await? else {
                 return req.result(&Value::Null);
             };
+            let admission = node.admit(req).await?;
             let block = match node.locate(&snapshot, id).await? {
                 Some(at) => snapshot.block(at).await?,
                 None => None,
@@ -186,7 +189,7 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
                 return req.result(&Value::Null);
             };
             let sink = ParitySink::new(req)?;
-            trace_block_parity(node, req, &snapshot, Arc::new(block), None, sink)
+            trace_block_parity(node, req, admission, &snapshot, Arc::new(block), None, sink)
                 .await?
                 .out
                 .finish()
@@ -196,14 +199,23 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
             let Some(snapshot) = node.snapshot(req).await? else {
                 return req.result(&Value::Null);
             };
+            let admission = node.admit(req).await?;
             let Some((block, index)) = snapshot.block_of(hash).await? else {
                 return req.result(&Value::Null);
             };
             let sink = ParitySink::new(req)?;
-            trace_block_parity(node, req, &snapshot, Arc::new(block), Some(index), sink)
-                .await?
-                .out
-                .finish()
+            trace_block_parity(
+                node,
+                req,
+                admission,
+                &snapshot,
+                Arc::new(block),
+                Some(index),
+                sink,
+            )
+            .await?
+            .out
+            .finish()
         }
         "trace_filter" => trace_filter(node, req, &one(params)?).await,
         _ => Err(RpcError::method_not_found(method)),
@@ -215,6 +227,7 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
 async fn replay<R: ExecutionRules, X: RpcExtensions, T: Send + 'static>(
     node: &Inner<R, X>,
     req: &Request,
+    admission: Admission,
     snapshot: &Snapshot,
     (block, txs): (Arc<BlockRecord>, usize),
     job: impl FnOnce(&Request, &BlockRecord, Runner<R>) -> RpcResult<T> + Send + 'static,
@@ -223,7 +236,7 @@ async fn replay<R: ExecutionRules, X: RpcExtensions, T: Send + 'static>(
         let context = call::replay(snapshot, &node.rules, &block, txs).await?;
         Ok((context, Arc::clone(&block)))
     });
-    node.simulate(req, prepare, |req, (context, block), seat| {
+    node.simulate(req, admission, prepare, |req, (context, block), seat| {
         job(req, &block, Runner::new(context, seat))
     })
     .await
@@ -233,13 +246,14 @@ async fn trace_block_geth<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     req: &Request,
     snapshot: &Snapshot,
-    block: Arc<BlockRecord>,
+    load: impl Future<Output = RpcResult<(BlockRecord, Option<usize>)>>,
     options: GethDebugTracingOptions,
-    only: Option<usize>,
 ) -> RpcResult<Payload> {
     let req = with_tracer_timeout(req, options.timeout.as_deref())?;
     let req = &req;
     tracer::check(&options)?;
+    let admission = node.admit(req).await?;
+    let (block, only) = req.within_deadline(load).await?;
     if block.number() == 0 {
         return match only {
             Some(_) => Err(RpcError::internal("a transaction in the genesis block")),
@@ -250,8 +264,9 @@ async fn trace_block_geth<R: ExecutionRules, X: RpcExtensions>(
     replay(
         node,
         req,
+        admission,
         snapshot,
-        (block, txs),
+        (Arc::new(block), txs),
         move |req, block, mut runner| {
             let Some(target) = only else {
                 tracer::run_before(&mut runner, block, 0)?;
@@ -277,6 +292,7 @@ async fn trace_block_geth<R: ExecutionRules, X: RpcExtensions>(
 async fn trace_block_parity<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     req: &Request,
+    admission: Admission,
     snapshot: &Snapshot,
     block: Arc<BlockRecord>,
     only: Option<usize>,
@@ -291,6 +307,7 @@ async fn trace_block_parity<R: ExecutionRules, X: RpcExtensions>(
     replay(
         node,
         req,
+        admission,
         snapshot,
         (block, end),
         move |_, block, mut runner| {
@@ -376,6 +393,7 @@ async fn trace_filter<R: ExecutionRules, X: RpcExtensions>(
             break;
         }
         let at: BlockRef = named.unwrap_or_else(|| number.into());
+        let admission = node.admit(req).await?;
         let block = snapshot.block(at).await?.ok_or_else(|| {
             RpcError::server(if named.is_some() {
                 "unknown block".to_owned()
@@ -386,7 +404,7 @@ async fn trace_filter<R: ExecutionRules, X: RpcExtensions>(
         if block.transactions.is_empty() {
             continue;
         }
-        sink = trace_block_parity(node, req, &snapshot, Arc::new(block), None, sink)
+        sink = trace_block_parity(node, req, admission, &snapshot, Arc::new(block), None, sink)
             .await
             .map_err(|err| {
                 if err.message == TOO_LARGE {

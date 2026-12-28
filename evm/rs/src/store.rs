@@ -40,7 +40,7 @@ const FRAME_ROWS: usize = 4_096;
 /// lists, which are not split, can make a larger frame. The Store ends a frame at about 16 MiB, or
 /// after a single row that is larger. No frame is counted, so the number of concurrent reads bounds
 /// what frames take in memory.
-const STREAM_ROWS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1_023);
+const STREAM_ROWS: NonZeroUsize = NonZeroUsize::new(1_024).unwrap();
 /// Default Store reads allowed in flight concurrently per reader family.
 pub const DEFAULT_READ_CONCURRENCY: usize = 128;
 /// Most reads that one query has in flight.

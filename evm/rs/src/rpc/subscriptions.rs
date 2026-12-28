@@ -224,6 +224,11 @@ impl Outbox {
         }
     }
 
+    pub(crate) fn is_flushing(&self) -> bool {
+        let queue = self.queue.lock();
+        queue.response_flushing_bytes > 0 || queue.notification_flushing_bytes > 0
+    }
+
     pub(crate) async fn wait_for_space(&self) -> bool {
         loop {
             let notified = self.space.notified();
@@ -471,7 +476,7 @@ struct LogNote {
 pub(crate) struct BlockNotes {
     block: Arc<Block>,
     header: OnceLock<Option<Arc<str>>>,
-    logs: OnceLock<Vec<LogNote>>,
+    logs: OnceLock<Arc<[LogNote]>>,
 }
 
 fn encode(value: &impl Serialize) -> Option<Arc<str>> {
@@ -485,7 +490,7 @@ impl BlockNotes {
             .clone()
     }
 
-    fn logs(&self, filter: &Filter) -> Vec<Arc<str>> {
+    fn logs<'a>(&self, filter: &'a Filter) -> impl Iterator<Item = Arc<str>> + 'a {
         let logs = self.logs.get_or_init(|| {
             // The rows were decoded once before the block was sent, so this cannot fail.
             let receipts = self.block.receipts().unwrap_or_default().into_iter();
@@ -497,10 +502,16 @@ impl BlockNotes {
                 })
                 .collect()
         });
-        logs.iter()
-            .filter(|note| filter.matches(&note.log.inner))
-            .filter_map(|note| note.json.get_or_init(|| encode(&note.log)).clone())
-            .collect()
+
+        // Each subscriber holds a position in the shared block while waiting for room.
+        let logs = Arc::clone(logs);
+        (0..logs.len()).filter_map(move |index| {
+            let note = &logs[index];
+            if !filter.matches(&note.log.inner) {
+                return None;
+            }
+            note.json.get_or_init(|| encode(&note.log)).clone()
+        })
     }
 }
 
@@ -583,10 +594,13 @@ pub(crate) async fn subscribe<R: ExecutionRules, X: RpcExtensions>(
                     "pending transaction stream is not configured on this server",
                 ));
             };
-            Feed::Pending {
-                hashes,
-                full: matches!(extra, Some(Params::Bool(true))),
+            let full = matches!(extra, Some(Params::Bool(true)));
+            if full && !inner.extensions.supports_full_pending() {
+                return Err(RpcError::invalid_params(
+                    "full pending transactions are not supported",
+                ));
             }
+            Feed::Pending { hashes, full }
         }
         (SubscriptionKind::Syncing, _) => Feed::Syncing,
         (SubscriptionKind::TransactionReceipts, _) => {
@@ -698,11 +712,10 @@ async fn run<R: ExecutionRules, X: RpcExtensions>(
         Feed::Logs(blocks, filter) => {
             let logs = |block: Arc<Block>| {
                 let bloom = block.header().header.logs_bloom;
-                if bloom.is_zero() || filter.matches_bloom(bloom) {
-                    inner.notifications.of(&block).logs(&filter)
-                } else {
-                    Vec::new()
-                }
+                (bloom.is_zero() || filter.matches_bloom(bloom))
+                    .then(|| inner.notifications.of(&block).logs(&filter))
+                    .into_iter()
+                    .flatten()
             };
             forward(blocks, &id, &outbox, logs).await;
         }
@@ -747,6 +760,29 @@ async fn run<R: ExecutionRules, X: RpcExtensions>(
 mod tests {
     use super::*;
 
+    /// A subscriber waiting for its first send has no references to later matches.
+    #[tokio::test]
+    async fn a_full_queue_stops_log_collection() {
+        let rpc = crate::rpc::tests::server(Default::default());
+        let log: alloy_primitives::Log = Default::default();
+        let (_, prepared) = crate::recent::tests::prepared_with(1, 0, vec![vec![log.clone(), log]]);
+        let block = Arc::new(Block::prepared(&prepared).unwrap());
+        let notes = rpc.inner.notifications.of(&block);
+        let (blocks, items) = broadcast::channel(1);
+        let outbox = Arc::new(Outbox::new(1));
+        let id = Arc::from("id");
+        assert!(outbox.notify(&id, &Arc::from("0")).await);
+
+        // Stop before the first match can enter the queue.
+        blocks.send(block).unwrap();
+        let forward = run(rpc, Feed::Logs(items, Box::default()), id, outbox);
+        tokio::pin!(forward);
+        assert!(futures::poll!(&mut forward).is_pending());
+        let logs = notes.logs.get().unwrap();
+        assert!(logs[0].json.get().is_some());
+        assert!(logs[1].json.get().is_none());
+    }
+
     /// A block with more logs than the buffer holds reaches a client that reads.
     #[tokio::test]
     async fn a_large_block_waits_for_room() {
@@ -758,7 +794,7 @@ mod tests {
         let forwarding = {
             let outbox = Arc::clone(&outbox);
             tokio::spawn(async move {
-                let logs = |count| (0..count).map(log).collect::<Vec<_>>();
+                let logs = |count| (0..count).map(log);
                 forward(items, &Arc::from("0x1"), &outbox, logs).await;
             })
         };

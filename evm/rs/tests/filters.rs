@@ -3,7 +3,7 @@
 mod common;
 
 use alloy_primitives::B256;
-use common::{call, config, rules, space, Chain, Ws};
+use common::{call, config, rules, space, Chain, Recorder, Ws};
 use exoware_evm::{Reader, RpcConfig, RpcExtensions, RpcServer, StandardEvmRules};
 use exoware_sdk::{StoreClient, StoreWriteBatch};
 use serde_json::{json, Value};
@@ -103,21 +103,43 @@ async fn pending_transactions_are_reported_once() {
     assert_eq!(rest, (136..200).map(hash).collect::<Vec<_>>());
 }
 
+/// A hash feed can deliver hashes but cannot promise transaction bodies.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hash_feed_declines_full_pending_transactions() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let chain = Chain::new();
+    let store = space(&StoreClient::new(&url), PREFIX);
+    chain.write(&store, 1).await;
+    let (sender, _) = broadcast::channel(1);
+    let reader = Reader::from_store(store, chain.id);
+    let server = RpcServer::with_extensions(reader, rules(), Pending(sender.clone()), config());
+    let mut ws = Ws::connect(&server).await;
+    let subscribe = |full| json!(["newPendingTransactions", full]);
+    let refused = ws.call("eth_subscribe", subscribe(true)).await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    let subscribed = ws.call("eth_subscribe", subscribe(false)).await;
+    assert!(subscribed["result"].is_string(), "{subscribed}");
+    sender.send(B256::ZERO).unwrap();
+    assert_eq!(ws.next().await["params"]["result"], json!(B256::ZERO));
+}
+
 /// A page of a block filter leaves room for the id of its request.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_id_makes_pages_shorter() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let client = StoreClient::new(&url);
     let chain = Chain::new();
-    let server = |limits| {
-        let reader = Reader::from_store(space(&client, PREFIX), chain.id);
-        RpcServer::new(reader, rules(), limits)
-    };
-    let server = server(RpcConfig {
-        // The largest id, and two of the four hashes.
-        max_response_bytes: 1_024,
-        ..config()
-    });
+    let recorder = Recorder::new(&url);
+    let reader = Reader::from_store(recorder.space(PREFIX), chain.id);
+    let server = RpcServer::new(
+        reader,
+        rules(),
+        RpcConfig {
+            // The id leaves room for ten of the seventeen hashes.
+            max_response_bytes: 1_024,
+            ..config()
+        },
+    );
     let filter = call(&server, "eth_newBlockFilter", json!([])).await["result"].clone();
     let writer = chain.write(&space(&client, PREFIX), 4).await;
     // 17 blocks take 1,173 bytes.
@@ -140,10 +162,13 @@ async fn a_long_id_makes_pages_shorter() {
     let id = json!("i".repeat(250));
     let mut all: Vec<B256> = Vec::new();
     while all.len() < hashes.len() {
+        recorder.take(PREFIX);
         let reply = poll(&server, &id, &filter).await;
         let page: Vec<B256> =
             serde_json::from_value(reply["result"].clone()).unwrap_or_else(|_| panic!("{reply}"));
-        assert!(!page.is_empty());
+        assert_eq!(page.len(), (hashes.len() - all.len()).min(10));
+        let log = recorder.take(PREFIX);
+        assert_eq!(log.reads().iter().filter(|r| **r == "HEAD").count(), 1);
         all.extend(page);
     }
     assert_eq!(all, hashes);

@@ -14,7 +14,7 @@
 //! run 1        gives a placeholder for each value that is not in memory, and notes its key
 //!              nothing noted: this is the answer
 //! request      the accounts, slots, and block hashes that were noted
-//! request      the code that was noted, and that of these accounts, if it is not cached
+//! request      code that was noted, plus uncached code of accounts without overrides
 //! run 2        the same from a clean start, and so on
 //!
 //! run 9        if run 8 noted something too: waits for each further value, one request each
@@ -123,7 +123,7 @@ use std::{
 /// Most accounts and slots remembered for one function of a contract.
 const MAX_HINTED_KEYS: usize = 64;
 /// Most functions remembered. With full lists they take about 20 MiB.
-const MAX_HINTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4_095);
+const MAX_HINTS: NonZeroUsize = NonZeroUsize::new(4_096).unwrap();
 /// Most accounts and slots read before a call. The rest of a longer access list is read when a run
 /// asks for it.
 const MAX_CALL_KEYS: usize = 256;
@@ -503,12 +503,12 @@ impl CallState {
         }
     }
 
-    /// Reads what a run has `noted` in one request, and in one more the code that it noted and that of
-    /// the accounts it noted, since most accounts are asked for to call them.
+    /// Reads what a run has `noted` in one request, and the code in one more. Most account
+    /// reads precede a call, but applying an override alone also reads the account.
     ///
     /// Returns whether a later run gets past the first of `noted`. If not, only a run that waits can
     /// tell what is wrong with it.
-    async fn load(&self, noted: &[Key]) -> bool {
+    async fn load(&self, noted: &[Key], overrides: Option<&StateOverride>) -> bool {
         self.progress().rounds += 1;
         let state = &self.0.state;
         let snapshot = state.snapshot();
@@ -550,7 +550,11 @@ impl CallState {
         // Code that the run asked for comes first, and is read even if it is cached by now, because it
         // may leave the cache again.
         let accounts = noted.iter().filter_map(|key| match key {
-            Key::State(StateKey::Account(address)) => self.missing_code(*address),
+            Key::State(StateKey::Account(address))
+                if !overrides.is_some_and(|map| map.contains_key(address)) =>
+            {
+                self.missing_code(*address)
+            }
             _ => None,
         });
         codes.extend(accounts);
@@ -853,7 +857,7 @@ impl<R: ExecutionRules> ReadyCall<R> {
             if Instant::now() >= deadline {
                 return Err(ExecutionError::TimedOut.into());
             }
-            let load = Box::pin(state.load(&noted));
+            let load = Box::pin(state.load(&noted, call.0.call.state_overrides.as_ref()));
             let load = tokio::time::timeout_at(deadline.into(), load).await;
             guesses = load.map_err(|_| ExecutionError::TimedOut)?;
             rounds += 1;

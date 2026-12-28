@@ -4,12 +4,10 @@ use crate::rpc::{
     limits::{ClientKey, Held, PerClient},
     metrics::{Limit, Metrics},
 };
-use axum::{
-    extract::connect_info::Connected,
-    serve::{IncomingStream, Listener},
-};
+use axum::Router;
+use hyper_util::{rt::TokioIo, server::conn::auto::Builder, service::TowerToHyperService};
 use std::{
-    future::Future as _,
+    future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -20,73 +18,85 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
+    sync::watch,
     time::{Instant, Sleep},
 };
+use tower::Service as _;
 
 pub(crate) const WRITE_STALL: Duration = Duration::from_secs(30);
 const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Peer(pub(crate) SocketAddr);
+tokio::task_local! {
+    static STREAM_DEADLINE: watch::Sender<Option<Instant>>;
+}
 
-impl Connected<IncomingStream<'_, Guarded>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, Guarded>) -> Self {
-        Self(*stream.remote_addr())
+/// Hyper stops polling the body when an HTTP/2 stream has no send credit.
+/// The stream task can still expire without closing other streams on the connection.
+#[derive(Clone, Copy)]
+struct StreamExecutor;
+
+impl<F: Future + Send + 'static> hyper::rt::Executor<F> for StreamExecutor {
+    fn execute(&self, stream: F) {
+        let (deadline, mut armed) = watch::channel(None);
+        tokio::spawn(STREAM_DEADLINE.scope(deadline, async move {
+            let expires = async {
+                let _ = armed.changed().await;
+                let Some(expires) = *armed.borrow() else {
+                    return;
+                };
+                tokio::time::sleep_until(expires).await;
+            };
+            tokio::select! {
+                biased;
+                () = expires => {}
+                _ = stream => {}
+            }
+        }));
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Guarded {
+/// Arms the response deadline if this task serves a single HTTP/2 stream.
+pub(super) fn arm_stream(expires: Instant) -> bool {
+    STREAM_DEADLINE
+        .try_with(|tx| tx.send_replace(Some(expires)))
+        .is_ok()
+}
+
+pub(super) async fn serve(
     listener: TcpListener,
+    router: Router,
     slots: Arc<PerClient>,
     metrics: Arc<Metrics>,
     idle: Duration,
-    stall: Duration,
-}
-
-impl Guarded {
-    pub(crate) const fn new(
-        listener: TcpListener,
-        slots: Arc<PerClient>,
-        metrics: Arc<Metrics>,
-        idle: Duration,
-    ) -> Self {
-        Self {
-            listener,
-            slots,
-            metrics,
-            idle,
-            stall: WRITE_STALL,
-        }
-    }
-}
-
-impl Listener for Guarded {
-    type Io = Conn;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Conn, SocketAddr) {
-        loop {
-            let (stream, peer) = match self.listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(err) => {
-                    accept_failed(&err).await;
-                    continue;
-                }
-            };
-            let Some(slot) = self.slots.acquire(ClientKey::of(peer.ip())) else {
-                self.metrics.refuse(Limit::Connections);
-                tracing::debug!(%peer, "connection refused: at the connection cap");
+) -> io::Result<()> {
+    let mut make = router.into_make_service_with_connect_info::<SocketAddr>();
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                accept_failed(&err).await;
                 continue;
-            };
-            let _ = stream.set_nodelay(true);
-            return (Conn::new(stream, slot, self.idle, self.stall), peer);
-        }
-    }
+            }
+        };
+        let Some(slot) = slots.acquire(ClientKey::of(peer.ip())) else {
+            metrics.refuse(Limit::Connections);
+            tracing::debug!(%peer, "connection refused: at the connection cap");
+            continue;
+        };
 
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        // Keep the connection slot through a WebSocket upgrade.
+        let _ = stream.set_nodelay(true);
+        let io = TokioIo::new(Conn::new(stream, slot, idle, WRITE_STALL));
+        let Ok(service) = make.call(peer).await;
+        tokio::spawn(async move {
+            let mut builder = Builder::new(StreamExecutor);
+            builder.http2().enable_connect_protocol();
+            let service = TowerToHyperService::new(service);
+            if let Err(err) = builder.serve_connection_with_upgrades(io, service).await {
+                tracing::trace!(%peer, %err, "connection ended");
+            }
+        });
     }
 }
 

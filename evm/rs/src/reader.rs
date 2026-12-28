@@ -65,7 +65,7 @@ use tokio::time::Instant;
 
 /// Default bytes of contract code that one [`Reader`] keeps in memory.
 pub const DEFAULT_CODE_CACHE_BYTES: usize = 256 * 1024 * 1024;
-const HASH_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(16_383);
+const HASH_CACHE_CAP: NonZeroUsize = NonZeroUsize::new(16_384).unwrap();
 /// Keys that are always read in one request. See [`Snapshot::stream_keys`].
 const SPLIT_KEYS: usize = 64;
 
@@ -1060,13 +1060,13 @@ async fn check_url(url: &str, allow_insecure: bool) -> Result<(), ReadError> {
         Ok(resolved) => resolved.map(|address| address.ip()).collect(),
         Err(err) => {
             return refuse(format!(
-                "plain http host does not resolve ({err}), so it cannot be shown to be local; use https or allow_insecure"
+                "cannot resolve the HTTP host ({err}) to verify it is local. Use HTTPS or opt in to plain HTTP (--allow-insecure-store in evm-rpc)"
             ));
         }
     };
     if addresses.is_empty() || !addresses.iter().all(|ip| is_local(*ip)) {
         return refuse(
-            "plain http points outside loopback/private networks; use https or allow_insecure"
+            "the HTTP host is outside local and private networks. Use HTTPS or opt in to plain HTTP (--allow-insecure-store in evm-rpc)"
                 .into(),
         );
     }

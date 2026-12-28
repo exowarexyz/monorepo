@@ -140,6 +140,12 @@ pub trait RpcExtensions: Send + Sync + 'static {
         None
     }
 
+    /// Whether [`Self::pending_transaction`] can supply bodies for hashes from
+    /// [`Self::subscribe_pending`] when a subscriber asks for full transactions.
+    fn supports_full_pending(&self) -> bool {
+        false
+    }
+
     /// `(pending, queued)` counts for `txpool_status`. `None` disables `txpool_status` (`-32601`).
     fn pool_status(&self) -> Option<(u64, u64)> {
         None
@@ -201,10 +207,12 @@ impl RpcExtensions for ReadOnlyExtensions {}
 pub struct RpcConfig {
     /// Maximum accepted HTTP/WS request body size in bytes.
     pub max_request_bytes: usize,
-    /// Maximum serialized JSON-RPC response size in bytes (shared across a batch).
+    /// Maximum serialized JSON-RPC response size in bytes, shared across a batch.
+    /// Must fit a refusal with a null ID (157 bytes).
     pub max_response_bytes: usize,
-    /// Maximum memory for requests and responses across all clients (per client:
-    /// `max(max_inflight_bytes / 32, max_response_bytes + 2 * max_request_bytes)`).
+    /// Maximum memory for requests and responses across all clients. Each client gets the
+    /// larger of one thirty-second of this limit and `max_response_bytes + 2 * max_request_bytes`,
+    /// capped at this limit.
     ///
     /// A request counts for twice its bytes, and for the structure of its JSON, which can take far
     /// more. It takes at most about twice what is counted, except while the text of an error about a
@@ -261,7 +269,8 @@ pub struct RpcConfig {
     pub ws_ping_interval: Duration,
     /// Idle connection timeout.
     pub idle_timeout: Duration,
-    /// Maximum simulations that use the CPU at once. One that waits for the Store does not count.
+    /// Maximum simulations that use the CPU at once. Must be positive. One that waits for
+    /// the Store does not count.
     pub max_simulations: usize,
     /// Maximum simulation threads. Each run of a simulation keeps one until it ends, also while it
     /// waits for the Store. A call has none while it reads what a run missed. Never fewer than
@@ -271,7 +280,7 @@ pub struct RpcConfig {
     /// `max_simulation_threads + max_simulation_queue` places from its first run until it ends, also
     /// while a call reads what a run missed. One that finds no place is refused as busy.
     pub max_simulation_queue: usize,
-    /// Maximum simulations one client may have at once. Further ones wait.
+    /// Maximum simulations one client may have at once. Must be positive. Further ones wait.
     ///
     /// One client has the same part of the queue, and that part of `max_simulations` as places in
     /// the line for a CPU slot, but at least one of each. A client alone uses every free CPU slot.
@@ -316,7 +325,7 @@ impl RpcConfig {
     /// The part of `limit` that is open to one client.
     fn client_share(&self, limit: usize) -> usize {
         let share = limit.saturating_mul(self.max_simulations_per_client);
-        (share / self.max_simulation_threads).clamp(1, limit)
+        (share / self.max_simulation_threads).clamp(1, limit.max(1))
     }
 }
 
@@ -392,6 +401,10 @@ impl<R: ExecutionRules, X: RpcExtensions> std::fmt::Debug for RpcServer<R, X> {
 
 impl<R: ExecutionRules> RpcServer<R, ReadOnlyExtensions> {
     /// Creates a read-only JSON-RPC server over `reader`, `rules`, and `config`.
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same conditions as [`Self::with_extensions`].
     pub fn new(reader: Reader, rules: R, config: RpcConfig) -> Self {
         Self::with_extensions(reader, rules, ReadOnlyExtensions, config)
     }
@@ -419,7 +432,7 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
     ///
     /// # Panics
     ///
-    /// Panics if `reader.chain().chain_id != rules.chain_id()`.
+    /// Panics if the chain IDs differ or the limits violate [`RpcBuilder::build`]'s requirements.
     pub fn with_extensions(reader: Reader, rules: R, extensions: X, config: RpcConfig) -> Self {
         Self::builder(reader, rules, extensions, config).build()
     }
@@ -537,6 +550,12 @@ impl Drop for Slot {
     }
 }
 
+/// Held from the first simulation read until the last worker exits.
+struct Admission {
+    permit: Option<ClientPermit>,
+    _counted: CallGuard,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Request {
     pub(crate) client: Option<ClientKey>,
@@ -555,6 +574,12 @@ pub(crate) struct Request {
 pub(crate) struct Payload(pub(crate) String);
 
 impl Request {
+    async fn within_deadline<T>(&self, work: impl Future<Output = RpcResult<T>>) -> RpcResult<T> {
+        tokio::time::timeout_at(self.deadline.into(), work)
+            .await
+            .map_err(|_| RpcError::timed_out())?
+    }
+
     pub(crate) fn new(client: Option<ClientKey>, deadline: Instant, budget: Arc<Budget>) -> Self {
         Self {
             client,
@@ -842,35 +867,22 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         mut config: RpcConfig,
         custom_methods: HashMap<&'static str, RegisteredMethod<R, X>>,
     ) -> Self {
-        config.max_request_bytes = config.max_request_bytes.max(1024);
-        config.max_response_bytes = config.max_response_bytes.max(1024);
+        assert!(
+            config.max_response_bytes >= fallback_bytes("null".len()),
+            "max_response_bytes must fit a refusal with a null ID"
+        );
+        assert!(
+            config.max_simulations > 0,
+            "max_simulations must be positive"
+        );
+        assert!(
+            config.max_simulations_per_client > 0,
+            "max_simulations_per_client must be positive"
+        );
         let min_per_client_inflight = config
             .max_response_bytes
             .saturating_add(config.max_request_bytes.saturating_mul(2));
-        config.max_inflight_bytes = config.max_inflight_bytes.max(min_per_client_inflight);
-        config.max_batch = config.max_batch.max(1);
-        config.max_connections = config.max_connections.max(1);
-        config.max_connections_per_client = config.max_connections_per_client.max(1);
-        config.max_websockets = config.max_websockets.max(1);
-        config.max_websockets_per_client = config.max_websockets_per_client.max(1);
-        config.ws_buffer_bytes = config.ws_buffer_bytes.max(1024);
-        config.max_simulations = config.max_simulations.max(1);
         config.max_simulation_threads = config.max_simulation_threads.max(config.max_simulations);
-        config.max_simulation_queue = config.max_simulation_queue.max(1);
-        config.max_simulations_per_client = config.max_simulations_per_client.max(1);
-        config.max_filters = config.max_filters.max(1);
-        config.max_filters_per_client = config.max_filters_per_client.max(1);
-        config.max_subscriptions = config.max_subscriptions.max(1);
-        config.max_trace_blocks = config.max_trace_blocks.max(1);
-        if config.request_timeout.is_zero() {
-            config.request_timeout = Duration::from_secs(1);
-        }
-        if config.idle_timeout.is_zero() {
-            config.idle_timeout = Duration::from_secs(1);
-        }
-        if config.filter_timeout.is_zero() {
-            config.filter_timeout = Duration::from_secs(1);
-        }
         let log_bytes = config.max_response_bytes - MIN_ARRAY_ENVELOPE;
         let reader = reader
             .with_log_limits(config.max_log_results, log_bytes)
@@ -985,28 +997,23 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         Ok((at.number(), snapshot.at(at.number())?))
     }
 
-    /// Waits until the client of `request` may make another call, and reads what `prepare` does. The
-    /// permit and the guard have to be held until the simulation has ended, and no thread runs it any
-    /// more.
-    async fn admit<C>(
-        &self,
-        request: &Request,
-        prepare: impl Future<Output = RpcResult<C>>,
-    ) -> RpcResult<(Option<ClientPermit>, CallGuard, C)> {
+    /// Wait before fetching a block to replay or the state for a call.
+    async fn admit(&self, request: &Request) -> RpcResult<Admission> {
         let counted = self.metrics.call();
-        let ready = async {
-            let permit = self.simulating.acquire(request.client).await?;
-            Ok((permit, counted, prepare.await?))
-        };
-        tokio::time::timeout_at(request.deadline.into(), ready)
-            .await
-            .map_err(|_| RpcError::timed_out())?
+        let permit = request
+            .within_deadline(self.simulating.acquire(request.client))
+            .await?;
+        Ok(Admission {
+            permit,
+            _counted: counted,
+        })
     }
 
-    /// Runs `job` with what `prepare` reads, once the client of `request` may make another call.
-    pub(crate) async fn simulate<C, T>(
+    /// Runs an admitted job with what `prepare` reads.
+    async fn simulate<C, T>(
         &self,
         request: &Request,
+        admission: Admission,
         prepare: impl Future<Output = RpcResult<C>>,
         job: impl FnOnce(&Request, C, Seat) -> RpcResult<T> + Send + 'static,
     ) -> RpcResult<T>
@@ -1014,12 +1021,12 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
         C: Send + 'static,
         T: Send + 'static,
     {
-        let (permit, counted, ready) = self.admit(request, prepare).await?;
-        let share = permit.as_ref().map(ClientPermit::share);
+        let ready = request.within_deadline(prepare).await?;
+        let share = admission.permit.as_ref().map(ClientPermit::share);
         let (deadline, request) = (request.deadline, request.clone());
         let job = move |seat| {
             // Held until the thread is done, even if nobody waits for the result any more.
-            let _held = (permit, counted);
+            let _held = admission;
             job(&request, ready, seat)
         };
         self.simulations.run(None, share, deadline, job).await
@@ -1097,6 +1104,31 @@ mod tests {
         assert_eq!(config.max_simulation_threads, 16);
         assert_eq!(config.max_simulations_per_client, 4);
         assert_eq!(config.client_share(16), 4);
+    }
+
+    /// A small global budget takes precedence over the default per-client allowance.
+    #[tokio::test]
+    async fn configured_limits_are_not_raised() {
+        let max = 1024 * 1024;
+        let server = server(RpcConfig {
+            max_inflight_bytes: max,
+            max_response_bytes: 256,
+            client_version: "x".repeat(256),
+            max_websockets: 0,
+            max_simulation_queue: 0,
+            ..RpcConfig::default()
+        });
+        assert!(server.inner.in_flight.hold(None, max).is_ok());
+        assert!(server.inner.in_flight.hold(None, max + 1).is_err());
+        assert!(server.inner.websockets.hold(None, 1).is_err());
+        assert_eq!(server.inner.config.max_simulation_queue, 0);
+
+        // The version string fits only if the server raises the response limit.
+        let request = br#"{"jsonrpc":"2.0","id":1,"method":"web3_clientVersion"}"#;
+        let reply = server.handle(request).await.unwrap();
+        assert!(reply.len() <= 256);
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["error"]["code"], -32005);
     }
 
     /// A simulation needs a thread to use a CPU slot.
