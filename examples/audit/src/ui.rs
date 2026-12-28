@@ -1,7 +1,10 @@
-//! Crisp, high-craft ratatui renderer for the tamper-evident QMDB + Exoware audit log.
+//! Terminal UI renderer for the QMDB + Exoware audit dashboard.
 
-use crate::{event::AuditLevel, store::TamperKind, tui::AppState};
-use chrono::{DateTime, Local};
+use crate::{
+    event::{AuditLevel, HexBytes},
+    store::{TamperKind, VerificationReport},
+    tui::{AppState, DisplayEntry},
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -21,644 +24,663 @@ const AMBER: Color = Color::Rgb(210, 153, 34);
 const CYAN: Color = Color::Rgb(88, 166, 255);
 const SELECTION_BG: Color = Color::Rgb(33, 41, 54);
 
-/// Render the full application frame.
-pub fn render(frame: &mut Frame<'_>, state: &AppState) {
-    let root_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(5),
-            Constraint::Min(12),
-            Constraint::Length(2),
-        ])
-        .split(frame.area());
-
-    render_header(frame, root_chunks[0], state);
-
-    let body_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(root_chunks[1]);
-
-    render_audit_feed(frame, body_chunks[0], state);
-
-    let right_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
-        .split(body_chunks[1]);
-
-    render_proof_inspector(frame, right_chunks[0], state);
-    render_tamper_lab(frame, right_chunks[1], state);
-    render_keybar(frame, root_chunks[2], state);
+/// Stateless renderer over an [AppState] snapshot.
+pub struct Dashboard<'a> {
+    state: &'a AppState,
 }
 
-fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let alert = state.is_tamper_detected();
-    let border_color = if alert { BORDER_ALERT } else { BORDER_ACCENT };
-
-    let outer = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color));
-    let inner = outer.inner(area);
-    frame.render_widget(outer, area);
-
-    let header_cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(50), Constraint::Length(38)])
-        .split(inner);
-
-    let pulse_glyph = match state.pulse_frames {
-        9..=12 => Span::styled(
-            "● ",
-            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
-        ),
-        5..=8 => Span::styled("◉ ", Style::default().fg(CYAN)),
-        1..=4 => Span::styled("◎ ", Style::default().fg(TEXT_MUTED)),
-        _ => Span::styled("○ ", Style::default().fg(BORDER_MUTED)),
-    };
-
-    let status_badge = if alert {
-        let blink = (state.tick / 6).is_multiple_of(2);
-        let bg = if blink { RED } else { Color::Rgb(165, 36, 36) };
-        Span::styled(
-            "  TAMPER DETECTED  ",
-            Style::default()
-                .fg(Color::White)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else if state.checkpoints.is_empty() {
-        Span::styled(
-            "  INITIALIZING  ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(AMBER)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            "  VERIFIED  ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(GREEN)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
-
-    let pause_tag = if state.paused {
-        Span::styled(
-            " [PAUSED]",
-            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::raw("")
-    };
-
-    let latest_root = state
-        .checkpoints
-        .last()
-        .map_or_else(|| "pending".to_string(), |cp| short_root(&cp.payload.root));
-    let height = state
-        .checkpoints
-        .last()
-        .map_or(0, |cp| cp.payload.batch_height);
-    let leaves = state.checkpoints.last().map_or(1, |cp| cp.payload.tip + 1);
-
-    let lines = vec![
-        Line::from(vec![
-            pulse_glyph,
-            Span::styled(
-                "EXOWARE AUDIT",
-                Style::default()
-                    .fg(TEXT_BRIGHT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  │  ", Style::default().fg(BORDER_MUTED)),
-            Span::styled(&state.mode_label, Style::default().fg(CYAN)),
-            Span::raw("  "),
-            status_badge,
-            pause_tag,
-        ]),
-        Line::from(vec![
-            Span::styled("Events ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                format!("{}", state.committed_events),
-                Style::default()
-                    .fg(TEXT_BRIGHT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  Batch ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(format!("#{height}"), Style::default().fg(CYAN)),
-            Span::styled("  QMDB Leaves ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(format!("{leaves}"), Style::default().fg(TEXT_BRIGHT)),
-            Span::styled("  Pinned Root ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                latest_root,
-                Style::default()
-                    .fg(if alert { RED } else { GREEN })
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("Exoware ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                format!(
-                    "{} rows ({:.1} KiB) · seq #{} · {:.1}ms/batch · dropped {}",
-                    state.total_exoware_rows,
-                    state.total_exoware_bytes as f64 / 1024.0,
-                    state.last_exoware_seq,
-                    state.last_commit_ms,
-                    state.dropped_events,
-                ),
-                Style::default().fg(TEXT_MUTED),
-            ),
-        ]),
-    ];
-
-    frame.render_widget(Paragraph::new(lines), header_cols[0]);
-
-    let spark_data: Vec<u64> = state.throughput.iter().copied().collect();
-    let peak = spark_data.iter().copied().max().unwrap_or(1).max(1);
-    let spark_block = Block::default()
-        .borders(Borders::LEFT)
-        .border_style(Style::default().fg(BORDER_MUTED))
-        .title(Span::styled(
-            format!(" Throughput (peak {peak}/500ms) "),
-            Style::default().fg(TEXT_MUTED),
-        ));
-    let spark = Sparkline::default()
-        .block(spark_block)
-        .data(&spark_data)
-        .style(Style::default().fg(if alert { AMBER } else { CYAN }));
-    frame.render_widget(spark, header_cols[1]);
-}
-
-fn render_audit_feed(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let tampered_loc = state.tampered_location();
-    let follow_label = if state.auto_follow { "LIVE" } else { "SCROLL" };
-    let title = format!(
-        " Structured tracing Audit Feed ({} events · {follow_label}) ",
-        state.entries.len()
-    );
-
-    let items: Vec<ListItem<'_>> = state
-        .entries
-        .iter()
-        .map(|entry| {
-            let is_tampered = entry.location.is_some() && entry.location == tampered_loc;
-            let glyph = if is_tampered {
-                Span::styled("✗ ", Style::default().fg(RED).add_modifier(Modifier::BOLD))
-            } else if entry.location.is_some() {
-                Span::styled("✓ ", Style::default().fg(GREEN))
-            } else {
-                Span::styled("⋯ ", Style::default().fg(AMBER))
-            };
-
-            let lvl_style = match entry.event.level {
-                AuditLevel::Error => Style::default().fg(RED).add_modifier(Modifier::BOLD),
-                AuditLevel::Warn => Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-                AuditLevel::Info => Style::default().fg(CYAN),
-                AuditLevel::Debug | AuditLevel::Trace => Style::default().fg(TEXT_MUTED),
-            };
-
-            let ts = format_time(entry.event.timestamp_ms);
-            let fields = entry.event.fields_summary();
-            let msg_style = if is_tampered {
-                Style::default().fg(RED).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(TEXT_BRIGHT)
-            };
-
-            let mut spans = vec![
-                glyph,
-                Span::styled(
-                    format!("#{:03} ", entry.event.seq),
-                    Style::default().fg(TEXT_MUTED),
-                ),
-                Span::styled(format!("{ts} "), Style::default().fg(TEXT_MUTED)),
-                Span::styled(format!("{:<5} ", entry.event.level.as_str()), lvl_style),
-                Span::styled(
-                    format!("{} ", entry.event.action),
-                    Style::default().fg(Color::Rgb(165, 214, 255)),
-                ),
-                Span::styled(entry.event.message.clone(), msg_style),
-            ];
-            if !fields.is_empty() {
-                spans.push(Span::styled(
-                    format!("  {fields}"),
-                    Style::default().fg(TEXT_MUTED),
-                ));
-            }
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
-
-    let mut list_state = ListState::default();
-    if !state.entries.is_empty() {
-        list_state.select(Some(state.selected.min(state.entries.len() - 1)));
+impl<'a> Dashboard<'a> {
+    /// Create a dashboard renderer for `state`.
+    pub const fn new(state: &'a AppState) -> Self {
+        Self { state }
     }
 
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(BORDER_MUTED))
-                .title(Span::styled(
-                    title,
+    /// Render the full application layout into `frame`.
+    pub fn render(&self, frame: &mut Frame<'_>) {
+        let root_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(5),
+                Constraint::Min(12),
+                Constraint::Length(2),
+            ])
+            .split(frame.area());
+
+        self.render_header(frame, root_chunks[0]);
+
+        let body_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(root_chunks[1]);
+
+        self.render_audit_feed(frame, body_chunks[0]);
+
+        let right_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+            .split(body_chunks[1]);
+
+        self.render_proof_inspector(frame, right_chunks[0]);
+        self.render_tamper_lab(frame, right_chunks[1]);
+        self.render_keybar(frame, root_chunks[2]);
+    }
+
+    /// Construct a rounded bordered panel block with styled title.
+    fn panel_block(title: String, border: Color, title_color: Color) -> Block<'static> {
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border))
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(title_color)
+                    .add_modifier(Modifier::BOLD),
+            ))
+    }
+
+    /// Format a muted label paired with a colored value on a single line.
+    fn kv_line(label: &'static str, value: impl Into<String>, color: Color) -> Line<'static> {
+        Line::from(vec![
+            Span::styled(label, Style::default().fg(TEXT_MUTED)),
+            Span::styled(value.into(), Style::default().fg(color)),
+        ])
+    }
+
+    /// Format a single keybinding hint for the footer bar.
+    fn key_hint(key: &str, label: &str, color: Color) -> Span<'static> {
+        Span::styled(format!("[{key}] {label}  "), Style::default().fg(color))
+    }
+
+    /// Render the header frame, status summary, and rolling throughput sparkline.
+    fn render_header(&self, frame: &mut Frame<'_>, area: Rect) {
+        let alert = self.state.is_tamper_detected();
+        let outer = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(if alert { BORDER_ALERT } else { BORDER_ACCENT }));
+        let inner = outer.inner(area);
+        frame.render_widget(outer, area);
+
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(50), Constraint::Length(38)])
+            .split(inner);
+
+        self.render_header_summary(frame, cols[0], alert);
+        self.render_sparkline(frame, cols[1], alert);
+    }
+
+    /// Render the live commit pulse glyph.
+    fn pulse_glyph(&self) -> Span<'static> {
+        match self.state.telemetry().commit_pulse_frames() {
+            9..=12 => Span::styled(
+                "● ",
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            ),
+            5..=8 => Span::styled("◉ ", Style::default().fg(CYAN)),
+            1..=4 => Span::styled("◎ ", Style::default().fg(TEXT_MUTED)),
+            _ => Span::styled("○ ", Style::default().fg(BORDER_MUTED)),
+        }
+    }
+
+    /// Render the top-bar status pill.
+    fn status_badge(&self, alert: bool) -> Span<'static> {
+        if alert {
+            let blink = (self.state.telemetry().tick() / 6).is_multiple_of(2);
+            let bg = if blink { RED } else { Color::Rgb(165, 36, 36) };
+            Span::styled(
+                "  TAMPER DETECTED  ",
+                Style::default()
+                    .fg(Color::White)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if self.state.checkpoints().is_empty() {
+            Span::styled(
+                "  INITIALIZING  ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(AMBER)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                "  VERIFIED  ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(GREEN)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }
+    }
+
+    /// Render header title, batch counters, pinned root, and Exoware stats.
+    fn render_header_summary(&self, frame: &mut Frame<'_>, area: Rect, alert: bool) {
+        let latest = self.state.checkpoints().back();
+        let latest_root = latest.map_or_else(
+            || "pending".to_string(),
+            |cp| HexBytes::new(cp.payload.root.as_ref()).head_tail(4, 3),
+        );
+        let height = latest.map_or(0, |cp| cp.payload.batch_height);
+        let leaves = latest.map_or(1, |cp| cp.payload.tip + 1);
+        let telemetry = self.state.telemetry();
+
+        let pause_tag = if self.state.is_paused() {
+            Span::styled(
+                " [PAUSED]",
+                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw("")
+        };
+
+        let lines = vec![
+            Line::from(vec![
+                self.pulse_glyph(),
+                Span::styled(
+                    "EXOWARE AUDIT",
                     Style::default()
                         .fg(TEXT_BRIGHT)
                         .add_modifier(Modifier::BOLD),
-                )),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(SELECTION_BG)
-                .add_modifier(Modifier::BOLD),
-        );
-
-    frame.render_stateful_widget(list, area, &mut list_state);
-}
-
-fn render_proof_inspector(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let mut lines: Vec<Line<'_>> = Vec::new();
-
-    let key_preview = &state.signer_hex[..state.signer_hex.len().min(16)];
-    lines.push(Line::from(vec![
-        Span::styled("Trust Anchor  ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            format!("ed25519:{key_preview}.."),
-            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  ({})", state.endpoint_url),
-            Style::default().fg(TEXT_MUTED),
-        ),
-    ]));
-
-    let chain_str = state
-        .checkpoints
-        .iter()
-        .rev()
-        .take(3)
-        .rev()
-        .map(|cp| {
-            format!(
-                "#{} {}",
-                cp.payload.batch_height,
-                short_root(&cp.payload.root)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" -> ");
-    lines.push(Line::from(vec![
-        Span::styled("Root Chain    ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            if chain_str.is_empty() {
-                "awaiting first batch commit...".to_string()
-            } else {
-                chain_str
-            },
-            Style::default().fg(TEXT_BRIGHT),
-        ),
-    ]));
-    lines.push(Line::raw(""));
-
-    if let Some(report) = &state.report {
-        let eq_span = if report.verified {
-            Span::styled(
-                "MATCH (Computed Root == Pinned Root)",
-                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::styled(
-                "FAILED (Computed != Pinned Root)",
-                Style::default().fg(RED).add_modifier(Modifier::BOLD),
-            )
-        };
-
-        lines.push(Line::from(vec![
-            Span::styled("Inspected     ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                format!(
-                    "seq #{}  loc={}  tip={}  ({} MMR leaves)",
-                    report.target_seq, report.target_location, report.tip, report.leaf_count
                 ),
-                Style::default().fg(TEXT_BRIGHT),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Leaf SHA-256  ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                full_hex_prefix(&report.leaf_digest),
-                Style::default().fg(CYAN),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Pinned Root   ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                full_hex_prefix(&report.expected_root),
-                Style::default().fg(GREEN),
-            ),
-        ]));
-        let computed_str = report.computed_root.map_or_else(
-            || "<unprovable: row missing in Exoware>".to_string(),
-            |r| full_hex_prefix(&r),
-        );
-        lines.push(Line::from(vec![
-            Span::styled("Computed Root ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                computed_str,
-                Style::default().fg(if report.verified { GREEN } else { RED }),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Proof Stats   ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                format!(
-                    "{} sibling hashes · verified in {}us",
-                    report.proof_siblings,
-                    report.latency.as_micros()
+                Span::styled("  │  ", Style::default().fg(BORDER_MUTED)),
+                Span::styled(self.state.mode_label(), Style::default().fg(CYAN)),
+                Span::raw("  "),
+                self.status_badge(alert),
+                pause_tag,
+            ]),
+            Line::from(vec![
+                Span::styled("Events ", Style::default().fg(TEXT_MUTED)),
+                Span::styled(
+                    telemetry.committed_events().to_string(),
+                    Style::default()
+                        .fg(TEXT_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Style::default().fg(TEXT_BRIGHT),
+                Span::styled("  Batch ", Style::default().fg(TEXT_MUTED)),
+                Span::styled(format!("#{height}"), Style::default().fg(CYAN)),
+                Span::styled("  QMDB Leaves ", Style::default().fg(TEXT_MUTED)),
+                Span::styled(leaves.to_string(), Style::default().fg(TEXT_BRIGHT)),
+                Span::styled("  Pinned Root ", Style::default().fg(TEXT_MUTED)),
+                Span::styled(
+                    latest_root,
+                    Style::default()
+                        .fg(if alert { RED } else { GREEN })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Self::kv_line(
+                "Exoware ",
+                format!(
+                    "{} · {} rows ({:.1} KiB) · seq #{} · {:.1}ms/batch · dropped {}",
+                    self.state.endpoint_url(),
+                    telemetry.total_exoware_rows(),
+                    telemetry.total_exoware_bytes() as f64 / 1024.0,
+                    telemetry.last_exoware_seq(),
+                    telemetry.last_commit_ms(),
+                    telemetry.dropped_events(),
+                ),
+                TEXT_MUTED,
             ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Proof Check   ", Style::default().fg(TEXT_MUTED)),
-            eq_span,
-        ]));
-    } else {
-        lines.push(Line::styled(
-            "Waiting for first QMDB commit and Exoware proof verification...",
-            Style::default().fg(TEXT_MUTED),
-        ));
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
     }
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER_MUTED))
-        .title(Span::styled(
-            " Cryptographic Commit & QMDB Merkle Proof Inspector ",
-            Style::default()
-                .fg(TEXT_BRIGHT)
-                .add_modifier(Modifier::BOLD),
-        ));
+    /// Render the rolling 500ms event-throughput sparkline.
+    fn render_sparkline(&self, frame: &mut Frame<'_>, area: Rect, alert: bool) {
+        let data = self.state.telemetry().sparkline_data();
+        let peak = data.iter().copied().max().unwrap_or(1).max(1);
+        let spark = Sparkline::default()
+            .block(
+                Block::default()
+                    .borders(Borders::LEFT)
+                    .border_style(Style::default().fg(BORDER_MUTED))
+                    .title(Span::styled(
+                        format!(" Throughput (peak {peak}/500ms) "),
+                        Style::default().fg(TEXT_MUTED),
+                    )),
+            )
+            .data(data)
+            .style(Style::default().fg(if alert { AMBER } else { CYAN }));
+        frame.render_widget(spark, area);
+    }
 
-    frame.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
-        area,
-    );
-}
-
-fn render_tamper_lab(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let alert = state.is_tamper_detected();
-    let border_color = if alert { BORDER_ALERT } else { BORDER_MUTED };
-    let mut lines: Vec<Line<'_>> = Vec::new();
-
-    if let Some(report) = &state.report {
-        let header_style = if report.verified {
-            Style::default().fg(GREEN).add_modifier(Modifier::BOLD)
+    /// Format one visible audit feed row.
+    fn feed_row(entry: &'a DisplayEntry, tampered_loc: Option<u64>) -> ListItem<'a> {
+        let is_tampered = entry.location.is_some() && entry.location == tampered_loc;
+        let glyph = if is_tampered {
+            Span::styled("✗ ", Style::default().fg(RED).add_modifier(Modifier::BOLD))
+        } else if entry.location.is_some() {
+            Span::styled("✓ ", Style::default().fg(GREEN))
         } else {
-            Style::default().fg(RED).add_modifier(Modifier::BOLD)
+            Span::styled("⋯ ", Style::default().fg(AMBER))
         };
-        lines.push(Line::styled(report.headline.clone(), header_style));
+        let lvl_style = match entry.event.level {
+            AuditLevel::Error => Style::default().fg(RED).add_modifier(Modifier::BOLD),
+            AuditLevel::Warn => Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            AuditLevel::Info => Style::default().fg(CYAN),
+            AuditLevel::Debug | AuditLevel::Trace => Style::default().fg(TEXT_MUTED),
+        };
+        let msg_style = if is_tampered {
+            Style::default().fg(RED).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT_BRIGHT)
+        };
 
-        if let Some(reason) = &report.failure_reason {
-            lines.push(Line::from(vec![
-                Span::styled("Verifier: ", Style::default().fg(AMBER)),
-                Span::styled(reason.clone(), Style::default().fg(RED)),
-            ]));
+        let fields = entry.event.fields_summary();
+        let mut spans = vec![
+            glyph,
+            Span::styled(
+                format!("#{:03} ", entry.event.seq),
+                Style::default().fg(TEXT_MUTED),
+            ),
+            Span::styled(
+                format!("{} ", entry.event.formatted_time()),
+                Style::default().fg(TEXT_MUTED),
+            ),
+            Span::styled(format!("{:<5} ", entry.event.level.as_str()), lvl_style),
+            Span::styled(
+                format!("{} ", entry.event.action),
+                Style::default().fg(Color::Rgb(165, 214, 255)),
+            ),
+            Span::styled(&*entry.event.message, msg_style),
+        ];
+        if !fields.is_empty() {
+            spans.push(Span::styled(
+                format!("  {fields}"),
+                Style::default().fg(TEXT_MUTED),
+            ));
+        }
+        ListItem::new(Line::from(spans))
+    }
+
+    /// Render only the visible window of the scrollable structured audit feed.
+    fn render_audit_feed(&self, frame: &mut Frame<'_>, area: Rect) {
+        let feed = self.state.feed();
+        let total = feed.len();
+        let visible_rows = usize::from(area.height.saturating_sub(2)).max(1);
+        let selected = feed.selected_index();
+        let start = selected.map_or(0, |sel| {
+            let half = visible_rows / 2;
+            let ideal = sel.saturating_sub(half);
+            ideal.min(total.saturating_sub(visible_rows))
+        });
+        let end = (start + visible_rows).min(total);
+
+        let tampered_loc = self.state.tamper().target_location();
+        let items: Vec<ListItem<'_>> = (start..end)
+            .filter_map(|idx| feed.get(idx))
+            .map(|entry| Self::feed_row(entry, tampered_loc))
+            .collect();
+
+        let mut list_state = ListState::default();
+        if let Some(sel) = selected {
+            list_state.select(Some(sel.saturating_sub(start)));
         }
 
-        // Show forensic diff immediately under the verdict so it stays visible on compact terminals.
-        match &state.tamper {
+        let follow = if feed.is_following() {
+            "LIVE"
+        } else {
+            "SCROLL"
+        };
+        let title = format!(" Structured tracing Audit Feed ({total} events · {follow}) ");
+        let list = List::new(items)
+            .block(Self::panel_block(title, BORDER_MUTED, TEXT_BRIGHT))
+            .highlight_style(
+                Style::default()
+                    .bg(SELECTION_BG)
+                    .add_modifier(Modifier::BOLD),
+            );
+        frame.render_stateful_widget(list, area, &mut list_state);
+    }
+
+    /// Build trust-anchor and recent root-chain header lines for the Proof Inspector.
+    fn proof_header_lines(&self) -> Vec<Line<'a>> {
+        let key_preview = HexBytes::new(self.state.signer_fingerprint().as_ref()).prefix(8);
+        let chain_str = self
+            .state
+            .checkpoints()
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(|cp| {
+                format!(
+                    "#{} {}",
+                    cp.payload.batch_height,
+                    HexBytes::new(cp.payload.root.as_ref()).head_tail(4, 3),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" -> ");
+
+        vec![
+            Line::from(vec![
+                Span::styled("Trust Anchor  ", Style::default().fg(TEXT_MUTED)),
+                Span::styled(
+                    format!("ml-dsa-65:{key_preview}.."),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Self::kv_line(
+                "Root Chain    ",
+                if chain_str.is_empty() {
+                    "awaiting first batch commit...".to_string()
+                } else {
+                    chain_str
+                },
+                TEXT_BRIGHT,
+            ),
+        ]
+    }
+
+    /// Build proof inspection lines for a completed [VerificationReport].
+    fn proof_detail_lines(&self, report: &VerificationReport) -> Vec<Line<'static>> {
+        let computed = report.computed_root().map_or_else(
+            || "<unprovable: row missing in Exoware>".to_string(),
+            |r| HexBytes::new(r.as_ref()).head_tail(8, 6),
+        );
+        let verified = report.is_verified();
+        let manual = self.state.telemetry().manual_checks();
+        let manual_tag = if manual > 0 {
+            format!(" · manual #{manual}")
+        } else {
+            String::new()
+        };
+
+        vec![
+            Self::kv_line(
+                "Inspected     ",
+                format!(
+                    "seq #{}  loc={}  tip={}  ({} MMR leaves)",
+                    report.target_seq(),
+                    report.target_location(),
+                    report.tip(),
+                    report.leaf_count(),
+                ),
+                TEXT_BRIGHT,
+            ),
+            Self::kv_line(
+                "Leaf BLAKE3   ",
+                HexBytes::new(report.leaf_digest().as_ref()).head_tail(8, 6),
+                CYAN,
+            ),
+            Self::kv_line(
+                "Pinned Root   ",
+                HexBytes::new(report.expected_root().as_ref()).head_tail(8, 6),
+                GREEN,
+            ),
+            Self::kv_line(
+                "Computed Root ",
+                computed,
+                if verified { GREEN } else { RED },
+            ),
+            Self::kv_line(
+                "Proof Stats   ",
+                format!(
+                    "{} sibling hashes · {}us{manual_tag}",
+                    report.proof_siblings(),
+                    report.latency().as_micros(),
+                ),
+                TEXT_BRIGHT,
+            ),
+            Line::from(vec![
+                Span::styled("Proof Check   ", Style::default().fg(TEXT_MUTED)),
+                Span::styled(
+                    if verified {
+                        "MATCH (Computed Root == Pinned Root)"
+                    } else {
+                        "FAILED (Computed != Pinned Root)"
+                    },
+                    Style::default()
+                        .fg(if verified { GREEN } else { RED })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+        ]
+    }
+
+    /// Render the Cryptographic Commit & QMDB Merkle Proof Inspector panel.
+    fn render_proof_inspector(&self, frame: &mut Frame<'_>, area: Rect) {
+        let mut lines = self.proof_header_lines();
+        if let Some(report) = self.state.report() {
+            lines.extend(self.proof_detail_lines(report));
+        } else {
+            lines.push(Line::styled(
+                "Waiting for first QMDB commit and Exoware proof verification...",
+                Style::default().fg(TEXT_MUTED),
+            ));
+        }
+
+        let border = if self.state.telemetry().is_verify_highlighted() {
+            if self.state.is_tamper_detected() {
+                BORDER_ALERT
+            } else {
+                GREEN
+            }
+        } else {
+            BORDER_MUTED
+        };
+        let block = Self::panel_block(
+            " Cryptographic Commit & QMDB Merkle Proof Inspector ".to_string(),
+            border,
+            TEXT_BRIGHT,
+        );
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+    }
+
+    /// Append forensic diff lines matching the inspected location, or note an active tamper elsewhere.
+    fn push_forensics(&self, report: &VerificationReport, lines: &mut Vec<Line<'a>>) {
+        match self.state.tamper() {
             TamperKind::PayloadMutated {
                 location,
                 original,
                 forged,
-                ..
-            } => {
-                let expected = report.expected_event.as_ref().unwrap_or(original);
-                let received = report.observed_event.as_ref().unwrap_or(forged);
-                lines.push(Line::styled(
-                    format!("Forensic Diff at Exoware loc={location} (row overwritten):"),
-                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-                ));
-                lines.push(Line::from(vec![
-                    Span::styled("  Original: ", Style::default().fg(GREEN)),
-                    Span::styled(
-                        format!(
-                            "[{}] {} ({})",
-                            expected.level.as_str(),
-                            expected.message,
-                            expected.fields_summary()
-                        ),
-                        Style::default().fg(TEXT_BRIGHT),
+            } if report.target_location() == *location => {
+                let expected = report.expected_event().unwrap_or(original);
+                let received = report.observed_event().unwrap_or(forged);
+                lines.extend([
+                    Line::styled(
+                        format!("Forensic Diff at Exoware loc={location} (row overwritten):"),
+                        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
                     ),
-                ]));
-                lines.push(Line::from(vec![
-                    Span::styled("  Exoware:  ", Style::default().fg(RED)),
-                    Span::styled(
-                        format!(
-                            "[{}] {} ({})",
-                            received.level.as_str(),
-                            received.message,
-                            received.fields_summary()
-                        ),
-                        Style::default().fg(RED),
-                    ),
-                ]));
-                lines.push(Line::raw(""));
+                    Line::from(vec![
+                        Span::styled("  Original: ", Style::default().fg(GREEN)),
+                        Span::styled(expected.summary_line(), Style::default().fg(TEXT_BRIGHT)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  Exoware:  ", Style::default().fg(RED)),
+                        Span::styled(received.summary_line(), Style::default().fg(RED)),
+                    ]),
+                    Line::raw(""),
+                ]);
             }
-            TamperKind::EntryErased {
-                location, erased, ..
-            } => {
-                lines.push(Line::styled(
-                    format!("Forensic Evidence at Exoware loc={location} (row pruned):"),
-                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
-                ));
-                lines.push(Line::from(vec![
-                    Span::styled("  Erased:   ", Style::default().fg(RED)),
-                    Span::styled(
-                        format!(
-                            "seq #{} [{}] {} ({})",
-                            erased.seq,
-                            erased.level.as_str(),
-                            erased.message,
-                            erased.fields_summary()
-                        ),
-                        Style::default().fg(RED),
+            TamperKind::EntryErased { location, erased }
+                if report.target_location() == *location =>
+            {
+                lines.extend([
+                    Line::styled(
+                        format!("Forensic Evidence at Exoware loc={location} (row pruned):"),
+                        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
                     ),
-                ]));
-                lines.push(Line::raw(""));
+                    Line::from(vec![
+                        Span::styled("  Erased:   ", Style::default().fg(RED)),
+                        Span::styled(
+                            format!("seq #{} {}", erased.seq, erased.summary_line()),
+                            Style::default().fg(RED),
+                        ),
+                    ]),
+                    Line::raw(""),
+                ]);
+            }
+            TamperKind::PayloadMutated { location, .. }
+            | TamperKind::EntryErased { location, .. } => {
+                lines.extend([
+                    Line::styled(
+                        format!(
+                            "Active tamper elsewhere at loc={location} (select it or press [r] to restore)"
+                        ),
+                        Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(""),
+                ]);
             }
             TamperKind::RootForged { forged_checkpoint } => {
-                lines.push(Line::from(vec![
-                    Span::styled("  Forged Root: ", Style::default().fg(RED)),
-                    Span::styled(
-                        full_hex_prefix(&forged_checkpoint.payload.root),
-                        Style::default().fg(RED),
+                lines.extend([
+                    Self::kv_line(
+                        "  Forged Root: ",
+                        HexBytes::new(forged_checkpoint.payload.root.as_ref()).head_tail(8, 6),
+                        RED,
                     ),
-                ]));
-                lines.push(Line::from(vec![
-                    Span::styled("  Rogue Sig:   ", Style::default().fg(RED)),
-                    Span::styled(
+                    Self::kv_line(
+                        "  Rogue Sig:   ",
                         format!(
-                            "{}.. (rejected by pinned Ed25519 pubkey)",
-                            hex::encode(&forged_checkpoint.signature.as_ref()[..8])
+                            "{}.. (rejected by pinned ML-DSA-65 pubkey)",
+                            HexBytes::new(forged_checkpoint.signature.as_ref().as_ref()).prefix(8),
                         ),
-                        Style::default().fg(RED),
+                        RED,
                     ),
-                ]));
-                lines.push(Line::raw(""));
+                    Line::raw(""),
+                ]);
             }
             TamperKind::None => {}
         }
+    }
 
-        for step in &report.steps {
-            let badge = if step.passed {
-                Span::styled(
-                    "[PASS] ",
-                    Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(
-                    "[FAIL] ",
-                    Style::default().fg(RED).add_modifier(Modifier::BOLD),
-                )
-            };
-            lines.push(Line::from(vec![
-                badge,
-                Span::styled(
-                    format!("{}: ", step.label),
-                    Style::default().fg(TEXT_BRIGHT),
-                ),
-                Span::styled(
-                    step.detail.clone(),
-                    Style::default().fg(if step.passed { TEXT_MUTED } else { RED }),
-                ),
-            ]));
-        }
+    /// Render the Tamper Lab verdict, forensic diff, and verification step trace.
+    fn render_tamper_lab(&self, frame: &mut Frame<'_>, area: Rect) {
+        let alert = self.state.is_tamper_detected();
+        let mut lines: Vec<Line<'_>> = Vec::new();
 
-        if matches!(state.tamper, TamperKind::None) {
-            lines.push(Line::raw(""));
+        if let Some(report) = self.state.report() {
+            let verified = report.is_verified();
             lines.push(Line::styled(
-                "Press [1] Mutate Log, [2] Erase Log, or [3] Forge Root to attack the live Exoware store.",
+                report.headline(),
+                Style::default()
+                    .fg(if verified { GREEN } else { RED })
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if let Some(reason) = report.failure_reason() {
+                lines.push(Line::from(vec![
+                    Span::styled("Verifier: ", Style::default().fg(AMBER)),
+                    Span::styled(reason, Style::default().fg(RED)),
+                ]));
+            }
+
+            self.push_forensics(report, &mut lines);
+
+            for step in report.steps() {
+                let (tag, color) = if step.passed() {
+                    ("[PASS] ", GREEN)
+                } else {
+                    ("[FAIL] ", RED)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(tag, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("{}: ", step.label()),
+                        Style::default().fg(TEXT_BRIGHT),
+                    ),
+                    Span::styled(
+                        step.detail(),
+                        Style::default().fg(if step.passed() { TEXT_MUTED } else { RED }),
+                    ),
+                ]));
+            }
+
+            if !self.state.tamper().is_active() {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    "Press [1] Mutate Log, [2] Erase Log, or [3] Forge Root to attack the live Exoware store.",
+                    Style::default().fg(TEXT_MUTED),
+                ));
+            }
+        } else {
+            lines.push(Line::styled(
+                "Awaiting initial Exoware proof check...",
                 Style::default().fg(TEXT_MUTED),
             ));
         }
-    } else {
-        lines.push(Line::styled(
-            "Awaiting initial Exoware proof check...",
-            Style::default().fg(TEXT_MUTED),
-        ));
+
+        let block = Self::panel_block(
+            " Tamper Lab & Cryptographic Verdict ".to_string(),
+            if alert { BORDER_ALERT } else { BORDER_MUTED },
+            if alert { RED } else { TEXT_BRIGHT },
+        );
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
     }
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .title(Span::styled(
-            " Tamper Lab & Cryptographic Verdict ",
-            Style::default()
-                .fg(if alert { RED } else { TEXT_BRIGHT })
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    frame.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
-        area,
-    );
-}
-
-fn render_keybar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(" ", Style::default()),
-            key_hint("j/k", "Select"),
-            key_hint("v", "Verify"),
-            key_hint("b", "Burst"),
-            key_hint_alert("1", "Mutate Log"),
-            key_hint_alert("2", "Erase Log"),
-            key_hint_alert("3", "Forge Root"),
-            key_hint_ok("r", "Restore"),
-            key_hint("p", "Pause"),
-            key_hint("q", "Quit"),
-        ]),
-        Line::from(vec![
-            Span::styled(" Status: ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                &state.status_note,
-                Style::default().fg(if state.is_tamper_detected() {
-                    RED
-                } else {
-                    TEXT_MUTED
-                }),
-            ),
-        ]),
-    ];
-    frame.render_widget(Paragraph::new(lines), area);
-}
-
-fn key_hint<'a>(key: &'a str, label: &'a str) -> Span<'a> {
-    Span::styled(
-        format!("[{key}] {label}  "),
-        Style::default().fg(TEXT_BRIGHT),
-    )
-}
-
-fn key_hint_alert<'a>(key: &'a str, label: &'a str) -> Span<'a> {
-    Span::styled(format!("[{key}] {label}  "), Style::default().fg(AMBER))
-}
-
-fn key_hint_ok<'a>(key: &'a str, label: &'a str) -> Span<'a> {
-    Span::styled(format!("[{key}] {label}  "), Style::default().fg(GREEN))
-}
-
-fn short_root(root: &[u8; 32]) -> String {
-    let hex_str = hex::encode(root);
-    format!("0x{}..{}", &hex_str[..8], &hex_str[hex_str.len() - 6..])
-}
-
-fn full_hex_prefix(bytes: &[u8; 32]) -> String {
-    let hex_str = hex::encode(bytes);
-    format!("0x{}..{}", &hex_str[..16], &hex_str[hex_str.len() - 12..])
-}
-
-fn format_time(timestamp_ms: i64) -> String {
-    DateTime::from_timestamp_millis(timestamp_ms)
-        .map(|dt| dt.with_timezone(&Local).format("%H:%M:%S%.3f").to_string())
-        .unwrap_or_else(|| "00:00:00.000".to_string())
+    /// Render the footer keybinding legend and status message.
+    fn render_keybar(&self, frame: &mut Frame<'_>, area: Rect) {
+        let lines = vec![
+            Line::from(vec![
+                Span::raw(" "),
+                Self::key_hint("j/k", "Select", TEXT_BRIGHT),
+                Self::key_hint("v", "Verify", TEXT_BRIGHT),
+                Self::key_hint("b", "Burst", TEXT_BRIGHT),
+                Self::key_hint("1", "Mutate Log", AMBER),
+                Self::key_hint("2", "Erase Log", AMBER),
+                Self::key_hint("3", "Forge Root", AMBER),
+                Self::key_hint("r", "Restore", GREEN),
+                Self::key_hint("p", "Pause", TEXT_BRIGHT),
+                Self::key_hint("q", "Quit", TEXT_BRIGHT),
+            ]),
+            Line::from(vec![
+                Span::styled(" Status: ", Style::default().fg(TEXT_MUTED)),
+                Span::styled(
+                    self.state.footer_status(),
+                    Style::default().fg(if self.state.is_tamper_detected() {
+                        RED
+                    } else {
+                        TEXT_MUTED
+                    }),
+                ),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        event::{AuditEvent, AuditField, CheckpointPayload, SignedCheckpoint},
-        store::{VerificationReport, VerificationStep},
-        tui::DisplayEntry,
+        event::{
+            AuditEvent, AuditField, AuditPrivateKey, BoundedText, CheckpointPayload,
+            SignedCheckpoint, ZERO_DIGEST,
+        },
+        store::{CommitReceipt, VerificationOutcome, VerificationStep},
     };
-    use commonware_cryptography::ed25519::PrivateKey;
+    use commonware_cryptography::blake3;
     use commonware_math::algebra::Random as _;
     use commonware_utils::test_rng;
     use ratatui::{backend::TestBackend, Terminal};
     use std::time::Duration;
 
-    fn sample_event() -> AuditEvent {
+    fn sample_event(seq: u64, message: &str) -> AuditEvent {
         AuditEvent {
-            seq: 7,
+            seq,
             timestamp_ms: 1_766_900_000_000,
             level: AuditLevel::Error,
-            target: "audit::shell".to_string(),
-            agent: "agent-sec-03".to_string(),
-            action: "shell.exec".to_string(),
-            message: "Blocked destructive attempt to wipe local audit trail".to_string(),
-            fields: vec![AuditField {
-                key: "cmd".to_string(),
-                value: "rm -rf /var/log/audit/agent-history.log".to_string(),
-            }],
+            target: BoundedText::from("audit::shell"),
+            agent: BoundedText::from("agent-sec-03"),
+            action: BoundedText::from("shell.exec"),
+            message: BoundedText::from(message),
+            fields: vec![AuditField::new(
+                "cmd",
+                "rm -rf /var/log/audit/agent-history.log",
+            )],
         }
     }
 
@@ -675,9 +697,10 @@ mod tests {
     }
 
     #[test]
-    fn renders_verified_and_tampered_frames_cleanly() {
+    fn renders_verified_tampered_and_cross_row_frames_cleanly() {
         let mut rng = test_rng();
-        let key = PrivateKey::random(&mut rng);
+        let key = AuditPrivateKey::random(&mut rng);
+        let root = blake3::Digest([0x12; 32]);
         let cp = SignedCheckpoint::sign(
             &key,
             CheckpointPayload {
@@ -685,74 +708,132 @@ mod tests {
                 start_location: 1,
                 tip: 9,
                 event_count: 8,
-                root: [0x12; 32],
-                prev_root: [0x00; 32],
+                root,
+                prev_root: ZERO_DIGEST,
                 timestamp_ms: 1_766_900_000_000,
             },
         );
-        let event = sample_event();
+        let event = sample_event(7, "Blocked destructive attempt to wipe local audit trail");
+        let other = sample_event(8, "Unrelated honest entry");
         let mut state = AppState::new(
             "Exoware Simulator (RocksDB)".to_string(),
             "http://127.0.0.1:8080".to_string(),
-            "deadbeef0123456789abcdef".to_string(),
+            blake3::Digest([0xDE; 32]),
         );
-        state.checkpoints.push(cp);
-        state.committed_events = 8;
-        state.entries.push(DisplayEntry {
-            event: event.clone(),
-            location: Some(7),
-            batch_height: Some(1),
-        });
-        state.report = Some(VerificationReport {
-            verified: true,
-            target_location: 7,
-            target_seq: 7,
-            batch_height: 1,
-            tip: 9,
-            leaf_count: 10,
-            proof_siblings: 4,
-            leaf_digest: [0x34; 32],
-            expected_root: [0x12; 32],
-            computed_root: Some([0x12; 32]),
-            latency: Duration::from_micros(950),
-            headline: "CRYPTOGRAPHICALLY VERIFIED".to_string(),
-            failure_reason: None,
-            expected_event: Some(event.clone()),
-            observed_event: Some(event.clone()),
-            steps: vec![VerificationStep {
-                label: "Computed Root == Pinned Root".to_string(),
-                passed: true,
-                detail: "MATCH 121212..".to_string(),
-            }],
-        });
+        state.record_pending(event.clone());
+        let receipt = CommitReceipt {
+            checkpoint: cp,
+            committed_events: vec![(7, event.clone())],
+            exoware_rows: 12,
+            exoware_bytes: 2048,
+            exoware_sequence: 1,
+            commit_latency: Duration::from_millis(5),
+        };
+        state.apply_commit(&receipt);
+        state.apply_report(
+            VerificationReport::for_test(
+                VerificationOutcome::Verified {
+                    computed_root: root,
+                },
+                7,
+                7,
+                1,
+                9,
+                10,
+                4,
+                blake3::Digest([0x34; 32]),
+                root,
+                Duration::from_micros(950),
+                Some(event.clone()),
+                Some(event.clone()),
+                vec![VerificationStep::pass(
+                    "Computed Root == Pinned Root",
+                    "MATCH 121212..",
+                )],
+            ),
+            true,
+        );
 
         let mut terminal = Terminal::new(TestBackend::new(140, 40)).expect("test terminal");
-        terminal.draw(|f| render(f, &state)).expect("draw verified");
+        terminal
+            .draw(|f| Dashboard::new(&state).render(f))
+            .expect("draw verified");
         let rendered_ok = buffer_text(&terminal);
         assert!(rendered_ok.contains("EXOWARE AUDIT"));
         assert!(rendered_ok.contains("VERIFIED"));
+        assert!(rendered_ok.contains("ml-dsa-65:"));
+        assert!(rendered_ok.contains("Leaf BLAKE3"));
+        assert!(rendered_ok.contains("manual #1"));
         assert!(rendered_ok.contains("MATCH (Computed Root == Pinned Root)"));
 
-        // Switch to tampered state and ensure alert badge + forensic diff render.
+        // Tampered row displays forensic diff for loc=7.
         let forged = event.forge_benign();
-        state.tamper = TamperKind::PayloadMutated {
+        state.set_tamper(TamperKind::PayloadMutated {
             location: 7,
-            seq: 7,
-            original: event,
+            original: event.clone(),
             forged: forged.clone(),
-        };
-        if let Some(report) = &mut state.report {
-            report.verified = false;
-            report.computed_root = Some([0xFF; 32]);
-            report.headline = "PAYLOAD TAMPERING DETECTED (DIGEST/ROOT MISMATCH)".to_string();
-            report.failure_reason = Some("operation range proof failed verification".to_string());
-            report.observed_event = Some(forged);
-        }
-        terminal.draw(|f| render(f, &state)).expect("draw tampered");
+        });
+        state.apply_report(
+            VerificationReport::for_test(
+                VerificationOutcome::PayloadTampered {
+                    computed_root: Some(blake3::Digest([0xFF; 32])),
+                    error: "operation range proof failed verification".to_string(),
+                },
+                7,
+                7,
+                1,
+                9,
+                10,
+                4,
+                blake3::Digest([0x34; 32]),
+                root,
+                Duration::from_micros(950),
+                Some(event),
+                Some(forged),
+                vec![VerificationStep::fail(
+                    "QMDB range & multi-proof check",
+                    "REJECTED by exoware-qmdb",
+                )],
+            ),
+            false,
+        );
+        terminal
+            .draw(|f| Dashboard::new(&state).render(f))
+            .expect("draw tampered");
         let rendered_bad = buffer_text(&terminal);
         assert!(rendered_bad.contains("TAMPER DETECTED"));
-        assert!(rendered_bad.contains("Forensic Diff"));
+        assert!(rendered_bad.contains("Forensic Diff at Exoware loc=7"));
         assert!(rendered_bad.contains("Routine healthcheck completed"));
-        assert!(rendered_bad.contains("healthcheck ok"));
+
+        // Inspecting another row (loc=8) must not mix loc=8's payload into loc=7's forensic diff.
+        state.apply_report(
+            VerificationReport::for_test(
+                VerificationOutcome::Verified {
+                    computed_root: root,
+                },
+                8,
+                8,
+                1,
+                9,
+                10,
+                4,
+                blake3::Digest([0x55; 32]),
+                root,
+                Duration::from_micros(800),
+                Some(other.clone()),
+                Some(other),
+                vec![VerificationStep::pass(
+                    "Computed Root == Pinned Root",
+                    "MATCH 121212..",
+                )],
+            ),
+            false,
+        );
+        terminal
+            .draw(|f| Dashboard::new(&state).render(f))
+            .expect("draw other row while tampered elsewhere");
+        let rendered_other = buffer_text(&terminal);
+        assert!(rendered_other.contains("Active tamper elsewhere at loc=7"));
+        assert!(!rendered_other.contains("Forensic Diff at Exoware loc=7"));
     }
 }

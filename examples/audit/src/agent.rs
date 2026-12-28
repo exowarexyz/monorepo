@@ -1,16 +1,16 @@
-//! Simulated autonomous AI agent emitting realistic structured tracing audit events.
+//! Simulated autonomous agent emitting structured tracing audit events.
 //!
-//! All events go through standard tracing macros under audit::* targets so
-//! [crate::layer::AuditLayer] captures them transparently.
+//! All events are emitted through standard `tracing` macros under `audit::*` targets
+//! so [crate::layer::AuditLayer] captures them without special hooks.
 
-/// Deterministic workload generator for autonomous agent audit activity.
+/// Deterministic workload generator for simulated agent audit activity.
 #[derive(Default)]
 pub struct AgentSimulator {
     step: usize,
 }
 
 impl AgentSimulator {
-    /// Emit one structured audit event through tracing.
+    /// Emit one structured audit event through `tracing`.
     pub fn emit_next(&mut self) {
         let idx = self.step;
         self.step = self.step.wrapping_add(1);
@@ -108,7 +108,7 @@ impl AgentSimulator {
         }
     }
 
-    /// Emit a burst of count structured events immediately.
+    /// Emit a burst of `count` structured events immediately.
     pub fn emit_burst(&mut self, count: usize) {
         for _ in 0..count {
             self.emit_next();

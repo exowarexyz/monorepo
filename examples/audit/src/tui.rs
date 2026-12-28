@@ -1,21 +1,21 @@
-//! Interactive TUI state machine and async event loop.
+//! Interactive TUI state machines and async event loop.
 //!
 //! Coordinates the non-blocking [crate::layer::AuditLayer] receiver, periodic
-//! QMDB + Exoware batch flushes, simulated agent tracing emission, keyboard
-//! input, and 20fps ratatui rendering.
+//! QMDB + Exoware batch flushes, simulated agent event emission, dedicated
+//! keyboard polling, and 20 FPS `ratatui` rendering.
 
 use crate::{
     agent::AgentSimulator,
-    event::{AuditEvent, AuditLevel, SignedCheckpoint},
+    event::{AuditDigest, AuditEvent, AuditLevel, SignedCheckpoint},
     layer::AuditLayer,
     store::{AuditError, AuditStore, CommitReceipt, TamperKind, VerificationReport},
-    ui,
+    ui::Dashboard,
 };
 use commonware_macros::select;
 use commonware_runtime::{Clock, Metrics, Spawner, Storage};
 use commonware_utils::channel::mpsc;
 use crossterm::{
-    event::{self, Event as CEvent, KeyCode, KeyEvent, KeyModifiers},
+    event::{self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -26,106 +26,93 @@ use std::{
     time::Duration,
 };
 
-/// Target frame interval (~20 FPS) for smooth animations and responsive input.
+/// Target frame interval (20 FPS) for smooth updates and responsive input.
 const UI_TICK: Duration = Duration::from_millis(50);
 
-/// Number of rolling throughput buckets rendered in the header sparkline.
+/// Number of rolling 500ms throughput buckets rendered in the header sparkline.
 const SPARKLINE_BUCKETS: usize = 36;
 
 /// Maximum audit events retained in the TUI scrollback buffer.
 const MAX_DISPLAY_ENTRIES: usize = 500;
 
+/// Maximum checkpoints retained in the TUI root-chain history.
+const MAX_CHECKPOINT_HISTORY: usize = 64;
+
+/// Maximum batch size permitted by CLI configuration.
+const MAX_BATCH_SIZE: usize = 1024;
+
+/// Number of 20 FPS frames to highlight a manual verification check (~2s).
+const VERIFY_PULSE_FRAMES: u8 = 40;
+
 /// Configuration for the interactive TUI session.
 #[derive(Clone, Debug)]
 pub struct TuiConfig {
+    /// Maximum events accumulated before triggering a QMDB + Exoware flush.
     pub batch_size: usize,
+    /// Maximum delay before flushing a partial batch.
     pub flush_interval: Duration,
+    /// Interval between simulated agent tracing events.
     pub emit_interval: Duration,
 }
 
-/// One row displayed in the left-hand audit feed.
+impl TuiConfig {
+    /// Normalize CLI parameters into safe bounded values.
+    pub fn clamped(batch_size: usize, flush_ms: u64, emit_ms: u64) -> Self {
+        Self {
+            batch_size: batch_size.clamp(1, MAX_BATCH_SIZE),
+            flush_interval: Duration::from_millis(flush_ms.max(25)),
+            emit_interval: Duration::from_millis(emit_ms.max(50)),
+        }
+    }
+}
+
+/// One row displayed in the audit feed.
 #[derive(Clone, Debug)]
 pub struct DisplayEntry {
+    /// Captured structured tracing event.
     pub event: AuditEvent,
+    /// Assigned QMDB operation location once committed.
     pub location: Option<u64>,
+    /// Checkpoint height containing this entry once committed.
     pub batch_height: Option<u64>,
 }
 
-/// Full view model rendered by [crate::ui::render].
-pub struct AppState {
-    pub mode_label: String,
-    pub endpoint_url: String,
-    pub signer_hex: String,
-    pub entries: Vec<DisplayEntry>,
-    pub selected: usize,
-    pub auto_follow: bool,
-    pub checkpoints: Vec<SignedCheckpoint>,
-    pub report: Option<VerificationReport>,
-    pub tamper: TamperKind,
-    pub throughput: VecDeque<u64>,
-    pub current_bucket_events: u64,
-    pub committed_events: u64,
-    pub pending_events: usize,
-    pub dropped_events: u64,
-    pub total_exoware_rows: u64,
-    pub total_exoware_bytes: u64,
-    pub last_commit_ms: f64,
-    pub last_exoware_seq: u64,
-    pub pulse_frames: u8,
-    pub tick: u64,
-    pub paused: bool,
-    pub status_note: String,
+/// Encapsulated scrollback, selection, and tail-follow state machine for the audit feed.
+pub struct FeedState {
+    entries: VecDeque<DisplayEntry>,
+    selected: usize,
+    auto_follow: bool,
 }
 
-impl AppState {
-    pub fn new(mode_label: String, endpoint_url: String, signer_hex: String) -> Self {
-        let mut throughput = VecDeque::with_capacity(SPARKLINE_BUCKETS);
-        throughput.resize(SPARKLINE_BUCKETS, 0);
+impl Default for FeedState {
+    fn default() -> Self {
         Self {
-            mode_label,
-            endpoint_url,
-            signer_hex,
-            entries: Vec::new(),
+            entries: VecDeque::with_capacity(MAX_DISPLAY_ENTRIES),
             selected: 0,
             auto_follow: true,
-            checkpoints: Vec::new(),
-            report: None,
-            tamper: TamperKind::None,
-            throughput,
-            current_bucket_events: 0,
-            committed_events: 0,
-            pending_events: 0,
-            dropped_events: 0,
-            total_exoware_rows: 0,
-            total_exoware_bytes: 0,
-            last_commit_ms: 0.0,
-            last_exoware_seq: 0,
-            pulse_frames: 0,
-            tick: 0,
-            paused: false,
-            status_note: "Streaming tracing events into QMDB + Exoware...".to_string(),
         }
     }
+}
 
-    fn record_pending(&mut self, event: AuditEvent) {
-        self.entries.push(DisplayEntry {
+impl FeedState {
+    /// Append a newly captured, not-yet-committed event to the feed.
+    pub fn push_pending(&mut self, event: AuditEvent) {
+        self.entries.push_back(DisplayEntry {
             event,
             location: None,
             batch_height: None,
         });
-        if self.entries.len() > MAX_DISPLAY_ENTRIES {
-            let overflow = self.entries.len() - MAX_DISPLAY_ENTRIES;
-            self.entries.drain(0..overflow);
-            self.selected = self.selected.saturating_sub(overflow);
+        while self.entries.len() > MAX_DISPLAY_ENTRIES {
+            self.entries.pop_front();
+            self.selected = self.selected.saturating_sub(1);
         }
         if self.auto_follow && !self.entries.is_empty() {
             self.selected = self.entries.len() - 1;
         }
-        self.pending_events += 1;
-        self.current_bucket_events += 1;
     }
 
-    fn apply_commit(&mut self, receipt: &CommitReceipt) {
+    /// Annotate feed rows with their committed QMDB locations and batch height.
+    pub fn mark_committed(&mut self, receipt: &CommitReceipt) {
         let height = receipt.checkpoint.payload.batch_height;
         for (loc, ev) in &receipt.committed_events {
             if let Some(entry) = self
@@ -138,43 +125,10 @@ impl AppState {
                 entry.batch_height = Some(height);
             }
         }
-        self.checkpoints.push(receipt.checkpoint.clone());
-        if self.checkpoints.len() > 64 {
-            self.checkpoints.remove(0);
-        }
-        self.committed_events = receipt.checkpoint.payload.event_count;
-        self.pending_events = self
-            .pending_events
-            .saturating_sub(receipt.committed_events.len());
-        self.total_exoware_rows += receipt.exoware_rows as u64;
-        self.total_exoware_bytes += receipt.exoware_bytes as u64;
-        self.last_commit_ms = receipt.commit_latency.as_secs_f64() * 1000.0;
-        self.last_exoware_seq = receipt.exoware_sequence;
-        self.pulse_frames = 12;
-        if self.tamper == TamperKind::None {
-            self.status_note = format!(
-                "Committed batch #{height} ({} events, {} Exoware rows) in {:.1}ms",
-                receipt.committed_events.len(),
-                receipt.exoware_rows,
-                self.last_commit_ms
-            );
-        }
     }
 
-    fn advance_tick(&mut self, dropped_events: u64) {
-        self.tick = self.tick.wrapping_add(1);
-        self.dropped_events = dropped_events;
-        if self.pulse_frames > 0 {
-            self.pulse_frames -= 1;
-        }
-        if self.tick.is_multiple_of(10) {
-            self.throughput.pop_front();
-            self.throughput.push_back(self.current_bucket_events);
-            self.current_bucket_events = 0;
-        }
-    }
-
-    fn move_selection(&mut self, delta: isize) {
+    /// Move selection relative to the current index and update tail-follow mode.
+    pub fn move_selection(&mut self, delta: isize) {
         if self.entries.is_empty() {
             return;
         }
@@ -188,7 +142,35 @@ impl AppState {
         self.auto_follow = next == max_idx;
     }
 
-    /// Location of the currently selected committed entry, falling back to the newest committed entry.
+    /// Jump to the newest event and re-enable live tail-follow.
+    pub fn jump_to_latest(&mut self) {
+        if !self.entries.is_empty() {
+            self.selected = self.entries.len() - 1;
+            self.auto_follow = true;
+        }
+    }
+
+    /// Total retained feed rows.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Borrow a single retained row by index.
+    pub fn get(&self, index: usize) -> Option<&DisplayEntry> {
+        self.entries.get(index)
+    }
+
+    /// Currently highlighted row index, if the feed is non-empty.
+    pub fn selected_index(&self) -> Option<usize> {
+        (!self.entries.is_empty()).then(|| self.selected.min(self.entries.len() - 1))
+    }
+
+    /// True when the feed automatically tracks newly arriving events.
+    pub const fn is_following(&self) -> bool {
+        self.auto_follow
+    }
+
+    /// Location of the selected committed entry, falling back to the newest committed entry.
     pub fn selected_committed_location(&self) -> Option<u64> {
         self.entries
             .get(self.selected)
@@ -196,54 +178,344 @@ impl AppState {
             .or_else(|| self.entries.iter().rev().find_map(|e| e.location))
     }
 
-    /// Prefer a high-severity committed entry when auto-following so tamper demos highlight
-    /// a dramatic command/policy rewrite, or respect an explicit manual selection.
-    fn pick_tamper_target(&mut self) -> Option<u64> {
+    /// Select a committed target for storage tamper actions, preferring high-severity events
+    /// when tail-following or honoring an explicit manual selection.
+    fn pick_tamper_target(&mut self) -> Option<(u64, bool)> {
         if !self.auto_follow {
             if let Some(loc) = self.entries.get(self.selected).and_then(|e| e.location) {
-                return Some(loc);
+                return Some((loc, false));
             }
-        }
-        if let Some((idx, entry)) = self.entries.iter().enumerate().rev().find(|(_, e)| {
-            e.location.is_some() && matches!(e.event.level, AuditLevel::Error | AuditLevel::Warn)
-        }) {
-            self.selected = idx;
-            self.auto_follow = false;
-            return entry.location;
         }
         let (idx, entry) = self
             .entries
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, e)| e.location.is_some())?;
+            .find(|(_, e)| {
+                e.location.is_some()
+                    && matches!(e.event.level, AuditLevel::Error | AuditLevel::Warn)
+            })
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, e)| e.location.is_some())
+            })?;
+        let moved = idx != self.selected || self.auto_follow;
         self.selected = idx;
         self.auto_follow = false;
-        entry.location
-    }
-
-    /// Currently active location under tamper, if any.
-    pub const fn tampered_location(&self) -> Option<u64> {
-        match &self.tamper {
-            TamperKind::PayloadMutated { location, .. }
-            | TamperKind::EntryErased { location, .. } => Some(*location),
-            TamperKind::None | TamperKind::RootForged { .. } => None,
-        }
-    }
-
-    /// True when the latest cryptographic audit report detected tampering.
-    pub fn is_tamper_detected(&self) -> bool {
-        self.report.as_ref().is_some_and(|r| !r.verified)
-            || !matches!(self.tamper, TamperKind::None)
+        entry.location.map(|loc| (loc, moved))
     }
 }
 
-/// RAII guard that restores terminal state even on error or early return.
+/// Encapsulated rolling throughput, commit telemetry, and pulse animation state.
+pub struct TelemetryState {
+    throughput: [u64; SPARKLINE_BUCKETS],
+    current_bucket_events: u64,
+    committed_events: u64,
+    dropped_events: u64,
+    total_exoware_rows: u64,
+    total_exoware_bytes: u64,
+    last_commit_ms: f64,
+    last_exoware_seq: u64,
+    manual_checks: u64,
+    commit_pulse_frames: u8,
+    verify_pulse_frames: u8,
+    tick: u64,
+}
+
+impl Default for TelemetryState {
+    fn default() -> Self {
+        Self {
+            throughput: [0; SPARKLINE_BUCKETS],
+            current_bucket_events: 0,
+            committed_events: 0,
+            dropped_events: 0,
+            total_exoware_rows: 0,
+            total_exoware_bytes: 0,
+            last_commit_ms: 0.0,
+            last_exoware_seq: 0,
+            manual_checks: 0,
+            commit_pulse_frames: 0,
+            verify_pulse_frames: 0,
+            tick: 0,
+        }
+    }
+}
+
+impl TelemetryState {
+    /// Record one newly ingested event in the active 500ms throughput bucket.
+    pub const fn record_event(&mut self) {
+        self.current_bucket_events += 1;
+    }
+
+    /// Record statistics from a completed QMDB + Exoware commit batch.
+    pub fn record_commit(&mut self, receipt: &CommitReceipt) {
+        self.committed_events = receipt.checkpoint.payload.event_count;
+        self.total_exoware_rows += receipt.exoware_rows as u64;
+        self.total_exoware_bytes += receipt.exoware_bytes as u64;
+        self.last_commit_ms = receipt.commit_latency.as_secs_f64() * 1000.0;
+        self.last_exoware_seq = receipt.exoware_sequence;
+        self.commit_pulse_frames = 12;
+    }
+
+    /// Record an explicit manual verification triggered by `[v]`.
+    pub const fn record_manual_check(&mut self) {
+        self.manual_checks += 1;
+        self.verify_pulse_frames = VERIFY_PULSE_FRAMES;
+    }
+
+    /// Advance the 20 FPS UI clock and roll the throughput sparkline every 500ms.
+    pub const fn advance_tick(&mut self, dropped_events: u64) {
+        self.tick = self.tick.wrapping_add(1);
+        self.dropped_events = dropped_events;
+        self.commit_pulse_frames = self.commit_pulse_frames.saturating_sub(1);
+        self.verify_pulse_frames = self.verify_pulse_frames.saturating_sub(1);
+        if self.tick.is_multiple_of(10) {
+            self.throughput.rotate_left(1);
+            self.throughput[SPARKLINE_BUCKETS - 1] = self.current_bucket_events;
+            self.current_bucket_events = 0;
+        }
+    }
+
+    /// Cumulative committed events across all batches.
+    pub const fn committed_events(&self) -> u64 {
+        self.committed_events
+    }
+
+    /// Cumulative events dropped by the non-blocking tracing channel.
+    pub const fn dropped_events(&self) -> u64 {
+        self.dropped_events
+    }
+
+    /// Cumulative Exoware rows written across all batches.
+    pub const fn total_exoware_rows(&self) -> u64 {
+        self.total_exoware_rows
+    }
+
+    /// Cumulative Exoware payload bytes written across all batches.
+    pub const fn total_exoware_bytes(&self) -> u64 {
+        self.total_exoware_bytes
+    }
+
+    /// Most recent batch commit latency in milliseconds.
+    pub const fn last_commit_ms(&self) -> f64 {
+        self.last_commit_ms
+    }
+
+    /// Most recent Exoware ingest sequence number.
+    pub const fn last_exoware_seq(&self) -> u64 {
+        self.last_exoware_seq
+    }
+
+    /// Count of explicit user-triggered `[v]` verifications.
+    pub const fn manual_checks(&self) -> u64 {
+        self.manual_checks
+    }
+
+    /// Remaining commit-pulse animation frames.
+    pub const fn commit_pulse_frames(&self) -> u8 {
+        self.commit_pulse_frames
+    }
+
+    /// True while a manual verification highlight pulse is active.
+    pub const fn is_verify_highlighted(&self) -> bool {
+        self.verify_pulse_frames > 0
+    }
+
+    /// Monotonic 20 FPS tick counter.
+    pub const fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Contiguous slice of rolling throughput buckets for the header sparkline.
+    pub const fn sparkline_data(&self) -> &[u64] {
+        &self.throughput
+    }
+}
+
+/// Encapsulated view model rendered by [Dashboard].
+pub struct AppState {
+    mode_label: String,
+    endpoint_url: String,
+    signer_fingerprint: AuditDigest,
+    feed: FeedState,
+    telemetry: TelemetryState,
+    checkpoints: VecDeque<SignedCheckpoint>,
+    report: Option<VerificationReport>,
+    tamper: TamperKind,
+    paused: bool,
+    status_note: String,
+    last_action: Option<String>,
+}
+
+impl AppState {
+    /// Initialize a fresh TUI view model.
+    pub fn new(mode_label: String, endpoint_url: String, signer_fingerprint: AuditDigest) -> Self {
+        Self {
+            mode_label,
+            endpoint_url,
+            signer_fingerprint,
+            feed: FeedState::default(),
+            telemetry: TelemetryState::default(),
+            checkpoints: VecDeque::with_capacity(MAX_CHECKPOINT_HISTORY),
+            report: None,
+            tamper: TamperKind::None,
+            paused: false,
+            status_note: "Streaming tracing events into QMDB + Exoware...".to_string(),
+            last_action: None,
+        }
+    }
+
+    /// Human-readable backend mode label.
+    pub fn mode_label(&self) -> &str {
+        &self.mode_label
+    }
+
+    /// Active Exoware Store URL.
+    pub fn endpoint_url(&self) -> &str {
+        &self.endpoint_url
+    }
+
+    /// BLAKE3 fingerprint of the ML-DSA-65 trust-anchor public key.
+    pub const fn signer_fingerprint(&self) -> AuditDigest {
+        self.signer_fingerprint
+    }
+
+    /// Scrollback and selection state for the audit feed.
+    pub const fn feed(&self) -> &FeedState {
+        &self.feed
+    }
+
+    /// Rolling throughput, verification count, and commit telemetry.
+    pub const fn telemetry(&self) -> &TelemetryState {
+        &self.telemetry
+    }
+
+    /// Recent pinned checkpoints for the root-chain ticker.
+    pub const fn checkpoints(&self) -> &VecDeque<SignedCheckpoint> {
+        &self.checkpoints
+    }
+
+    /// Most recent cryptographic verification report.
+    pub const fn report(&self) -> Option<&VerificationReport> {
+        self.report.as_ref()
+    }
+
+    /// Currently active tamper scenario.
+    pub const fn tamper(&self) -> &TamperKind {
+        &self.tamper
+    }
+
+    /// True when simulated agent event emission is paused.
+    pub const fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Footer status text, preferring sticky user action feedback over routine commits.
+    pub fn footer_status(&self) -> &str {
+        self.last_action.as_deref().unwrap_or(&self.status_note)
+    }
+
+    /// True when the latest cryptographic audit report detected tampering or an attack is active.
+    pub fn is_tamper_detected(&self) -> bool {
+        self.report.as_ref().is_some_and(|r| !r.is_verified()) || self.tamper.is_active()
+    }
+
+    /// Record a newly arrived tracing event in the feed and throughput tracker.
+    pub fn record_pending(&mut self, event: AuditEvent) {
+        self.feed.push_pending(event);
+        self.telemetry.record_event();
+    }
+
+    /// Record a completed QMDB + Exoware commit batch.
+    pub fn apply_commit(&mut self, receipt: &CommitReceipt) {
+        self.feed.mark_committed(receipt);
+        self.telemetry.record_commit(receipt);
+        self.checkpoints.push_back(receipt.checkpoint.clone());
+        while self.checkpoints.len() > MAX_CHECKPOINT_HISTORY {
+            self.checkpoints.pop_front();
+        }
+        self.status_note = format!(
+            "Committed batch #{} ({} events, {} Exoware rows) in {:.1}ms",
+            receipt.checkpoint.payload.batch_height,
+            receipt.committed_events.len(),
+            receipt.exoware_rows,
+            self.telemetry.last_commit_ms(),
+        );
+    }
+
+    /// Store a verification report and update status when triggered manually or on alert.
+    pub fn apply_report(&mut self, report: VerificationReport, manual: bool) {
+        let latency_us = report.latency().as_micros();
+        if manual {
+            self.telemetry.record_manual_check();
+            let check_num = self.telemetry.manual_checks();
+            self.last_action = Some(if report.is_verified() {
+                format!(
+                    "Manual verify #{check_num}: loc={} VERIFIED against height #{} ({latency_us}us)",
+                    report.target_location(),
+                    report.batch_height(),
+                )
+            } else {
+                format!(
+                    "Manual verify #{check_num}: ALERT {} at loc={} ({latency_us}us)",
+                    report.headline(),
+                    report.target_location(),
+                )
+            });
+        } else if !report.is_verified() {
+            self.last_action = Some(format!(
+                "ALERT: {} at loc={} ({latency_us}us)",
+                report.headline(),
+                report.target_location(),
+            ));
+        }
+        self.report = Some(report);
+    }
+
+    /// Update the synchronized tamper state.
+    pub fn set_tamper(&mut self, tamper: TamperKind) {
+        self.tamper = tamper;
+    }
+
+    /// Set a sticky user-visible action or error message in the footer.
+    pub fn set_action_note(&mut self, note: impl Into<String>) {
+        self.last_action = Some(note.into());
+    }
+
+    /// Toggle simulated agent event emission.
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.last_action = Some(if self.paused {
+            "Agent event stream paused (press [p] to resume)".to_string()
+        } else {
+            "Agent event stream resumed".to_string()
+        });
+    }
+
+    /// Advance frame tick and clear sticky action notes once pulse finishes unless alerted.
+    const fn advance_tick(&mut self, dropped_events: u64) {
+        self.telemetry.advance_tick(dropped_events);
+    }
+}
+
+/// Tamper scenarios triggered from the interactive keybindings.
+#[derive(Clone, Copy)]
+enum TamperAction {
+    MutatePayload,
+    EraseEntry,
+    ForgeRoot,
+}
+
+/// RAII guard that restores terminal raw mode and alternate screen on drop.
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
 }
 
 impl TerminalGuard {
+    /// Enter raw mode and switch stdout to the alternate screen buffer.
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut out = stdout();
@@ -262,281 +534,341 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Run the interactive TUI until the user presses q or Ctrl-C.
-pub async fn run_tui<E>(
-    context: E,
-    mut store: AuditStore<E>,
+/// Interactive audit TUI controller owning the store, simulator, batch buffer, and view state.
+pub struct AuditApp<E>
+where
+    E: Storage + Metrics + Spawner + Clock + rand::CryptoRng + Send + Sync + 'static,
+{
+    store: AuditStore<E>,
     layer: AuditLayer,
-    mut audit_rx: mpsc::Receiver<AuditEvent>,
+    agent: AgentSimulator,
+    pending_batch: Vec<AuditEvent>,
+    state: AppState,
     cfg: TuiConfig,
-) -> Result<(), AuditError>
+}
+
+impl<E> AuditApp<E>
 where
     E: Storage + Metrics + Spawner + Clock + rand::CryptoRng + Send + Sync + 'static,
 {
-    let mut guard = TerminalGuard::enter().map_err(|e| AuditError::Simulator(e.to_string()))?;
+    /// Construct a new interactive TUI controller around an initialized [AuditStore].
+    pub fn new(store: AuditStore<E>, layer: AuditLayer, cfg: TuiConfig) -> Self {
+        let state = AppState::new(
+            store.backend().mode_label().to_string(),
+            store.backend().url().to_string(),
+            store.public_key_fingerprint(),
+        );
+        Self {
+            store,
+            layer,
+            agent: AgentSimulator::default(),
+            pending_batch: Vec::with_capacity(cfg.batch_size),
+            state,
+            cfg,
+        }
+    }
 
-    let (key_tx, mut key_rx) = mpsc::channel::<KeyEvent>(64);
-    context.child("keyboard").spawn(|_| async move {
-        loop {
-            match event::poll(Duration::from_millis(50)) {
-                Ok(true) => match event::read() {
-                    Ok(CEvent::Key(key)) => {
-                        if key_tx.send(key).await.is_err() {
-                            break;
+    /// Spawn a dedicated OS thread for blocking crossterm key polling so worker threads
+    /// stay responsive and shutdown exits cleanly once `key_rx` is dropped.
+    fn spawn_keyboard_reader(context: &E) -> mpsc::Receiver<KeyEvent> {
+        let (key_tx, key_rx) = mpsc::channel::<KeyEvent>(64);
+        context.child("keyboard").dedicated().spawn(|_| async move {
+            while !key_tx.is_closed() {
+                match event::poll(Duration::from_millis(50)) {
+                    Ok(true) => match event::read() {
+                        Ok(CEvent::Key(key)) if key.kind == KeyEventKind::Press => {
+                            if key_tx.send(key).await.is_err() {
+                                break;
+                            }
                         }
-                    }
-                    Ok(_) => {}
+                        Ok(_) => {}
+                        Err(_) => break,
+                    },
+                    Ok(false) => {}
                     Err(_) => break,
+                }
+            }
+        });
+        key_rx
+    }
+
+    /// Run the interactive TUI loop until the user presses `q` or `Ctrl-C`, or a fatal
+    /// storage/upload error occurs.
+    pub async fn run(
+        mut self,
+        context: E,
+        mut audit_rx: mpsc::Receiver<AuditEvent>,
+    ) -> Result<(), AuditError> {
+        let mut guard = TerminalGuard::enter()?;
+        let mut key_rx = Self::spawn_keyboard_reader(&context);
+
+        // Seed an initial burst so the screen opens populated with a verified QMDB batch.
+        self.agent.emit_burst(8);
+
+        let mut next_tick = context.current() + UI_TICK;
+        let mut next_flush = context.current() + self.cfg.flush_interval;
+        let mut next_emit = context.current() + self.cfg.emit_interval;
+
+        loop {
+            let _ = guard
+                .terminal
+                .draw(|frame| Dashboard::new(&self.state).render(frame));
+
+            select! {
+                maybe_event = audit_rx.recv() => {
+                    let Some(ev) = maybe_event else {
+                        break;
+                    };
+                    self.state.record_pending(ev.clone());
+                    self.pending_batch.push(ev);
+                    if self.pending_batch.len() >= self.cfg.batch_size {
+                        if self.commit_pending().await? {
+                            self.verify_selected(false).await;
+                        }
+                        next_flush = context.current() + self.cfg.flush_interval;
+                    }
                 },
-                Ok(false) => {}
-                Err(_) => break,
+                maybe_key = key_rx.recv() => {
+                    let Some(key) = maybe_key else {
+                        break;
+                    };
+                    if self.handle_key(key).await? {
+                        break;
+                    }
+                },
+                _ = context.sleep_until(next_flush) => {
+                    next_flush = context.current() + self.cfg.flush_interval;
+                    if self.commit_pending().await? {
+                        self.verify_selected(false).await;
+                    }
+                },
+                _ = context.sleep_until(next_emit) => {
+                    next_emit = context.current() + self.cfg.emit_interval;
+                    if !self.state.is_paused() {
+                        self.agent.emit_next();
+                    }
+                },
+                _ = context.sleep_until(next_tick) => {
+                    next_tick = context.current() + UI_TICK;
+                    self.state.advance_tick(self.layer.dropped_count());
+                },
             }
         }
-    });
 
-    let signer_hex = hex::encode(store.public_key().as_ref());
-    let mut state = AppState::new(
-        store.backend().mode_label().to_string(),
-        store.backend().url().to_string(),
-        signer_hex,
-    );
-    let mut agent = AgentSimulator::default();
-    let mut pending_batch: Vec<AuditEvent> = Vec::with_capacity(cfg.batch_size);
+        Ok(())
+    }
 
-    // Seed an initial burst so the screen opens populated with a verified QMDB batch.
-    agent.emit_burst(8);
+    /// Commit any buffered events to QMDB and Exoware. Storage failures are fatal.
+    async fn commit_pending(&mut self) -> Result<bool, AuditError> {
+        if self.pending_batch.is_empty() {
+            return Ok(false);
+        }
+        let batch = std::mem::take(&mut self.pending_batch);
+        let receipt = self.store.commit_batch(batch).await?;
+        self.state.apply_commit(&receipt);
+        Ok(true)
+    }
 
-    let mut next_tick = context.current() + UI_TICK;
-    let mut next_flush = context.current() + cfg.flush_interval;
-    let mut next_emit = context.current() + cfg.emit_interval;
+    /// Handle one keypress. Returns `Ok(true)` when the application should exit.
+    async fn handle_key(&mut self, key: KeyEvent) -> Result<bool, AuditError> {
+        if key.code == KeyCode::Char('q')
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            return Ok(true);
+        }
 
-    loop {
-        let _ = guard.terminal.draw(|frame| ui::render(frame, &state));
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.state.feed.move_selection(1);
+                self.verify_selected(false).await;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.state.feed.move_selection(-1);
+                self.verify_selected(false).await;
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.state.feed.jump_to_latest();
+                self.verify_selected(false).await;
+            }
+            KeyCode::Char('v') => {
+                self.commit_pending().await?;
+                self.verify_selected(true).await;
+            }
+            KeyCode::Char('b') => {
+                self.agent.emit_burst(12);
+                self.state
+                    .set_action_note("Emitted 12-event agent burst via tracing");
+            }
+            KeyCode::Char('p') => self.state.toggle_pause(),
+            KeyCode::Char('1') => self.run_tamper(TamperAction::MutatePayload).await?,
+            KeyCode::Char('2') => self.run_tamper(TamperAction::EraseEntry).await?,
+            KeyCode::Char('3') => self.run_tamper(TamperAction::ForgeRoot).await?,
+            KeyCode::Char('r') => self.restore_store().await,
+            _ => {}
+        }
 
-        select! {
-            maybe_event = audit_rx.recv() => {
-                let Some(ev) = maybe_event else {
-                    break;
+        Ok(false)
+    }
+
+    /// Execute one tamper scenario after flushing pending events and clearing prior tampers.
+    async fn run_tamper(&mut self, action: TamperAction) -> Result<(), AuditError> {
+        self.commit_pending().await?;
+        if let Err(err) = self.store.restore_honest_store().await {
+            self.state.set_action_note(format!("Reset failed: {err}"));
+            return Ok(());
+        }
+        self.state.set_tamper(self.store.tamper_state().clone());
+
+        let (label, target_loc, outcome) = match action {
+            TamperAction::MutatePayload => {
+                let Some((loc, moved)) = self.state.feed.pick_tamper_target() else {
+                    self.state
+                        .set_action_note("No committed entries available to mutate");
+                    return Ok(());
                 };
-                state.record_pending(ev.clone());
-                pending_batch.push(ev);
-                if pending_batch.len() >= cfg.batch_size {
-                    flush_batch(&mut store, &mut pending_batch, &mut state).await;
-                    next_flush = context.current() + cfg.flush_interval;
-                }
-            },
-            maybe_key = key_rx.recv() => {
-                let Some(key) = maybe_key else {
-                    break;
+                let res = self.store.inject_payload_tamper(loc).await;
+                let suffix = if moved {
+                    " (selected high-severity row)"
+                } else {
+                    ""
                 };
-                if handle_key(key, &mut store, &mut agent, &mut pending_batch, &mut state).await {
-                    break;
-                }
-            },
-            _ = context.sleep_until(next_flush) => {
-                next_flush = context.current() + cfg.flush_interval;
-                if !pending_batch.is_empty() {
-                    flush_batch(&mut store, &mut pending_batch, &mut state).await;
-                }
-            },
-            _ = context.sleep_until(next_emit) => {
-                next_emit = context.current() + cfg.emit_interval;
-                if !state.paused {
-                    agent.emit_next();
-                }
-            },
-            _ = context.sleep_until(next_tick) => {
-                next_tick = context.current() + UI_TICK;
-                state.advance_tick(layer.dropped_count());
-            },
-        }
-    }
+                (
+                    format!("TAMPER [1]: Mutated Exoware row at loc={loc}{suffix}"),
+                    Some(loc),
+                    res,
+                )
+            }
+            TamperAction::EraseEntry => {
+                let Some((loc, moved)) = self.state.feed.pick_tamper_target() else {
+                    self.state
+                        .set_action_note("No committed entries available to erase");
+                    return Ok(());
+                };
+                let res = self.store.inject_erase_tamper(loc).await;
+                let suffix = if moved {
+                    " (selected high-severity row)"
+                } else {
+                    ""
+                };
+                (
+                    format!("TAMPER [2]: Pruned Exoware row at loc={loc}{suffix}"),
+                    Some(loc),
+                    res,
+                )
+            }
+            TamperAction::ForgeRoot => {
+                let res = self.store.inject_forged_root();
+                (
+                    "TAMPER [3]: Injected forged root + rogue ML-DSA-65 signature".to_string(),
+                    self.state.feed.selected_committed_location(),
+                    res,
+                )
+            }
+        };
 
-    Ok(())
-}
-
-async fn flush_batch<E>(
-    store: &mut AuditStore<E>,
-    pending_batch: &mut Vec<AuditEvent>,
-    state: &mut AppState,
-) where
-    E: Storage + Metrics + Spawner + Clock + rand::CryptoRng + Send + Sync + 'static,
-{
-    if pending_batch.is_empty() {
-        return;
-    }
-    let batch = std::mem::take(pending_batch);
-    match store.commit_batch(batch).await {
-        Ok(receipt) => {
-            state.apply_commit(&receipt);
-            let verify_loc = state
-                .tampered_location()
-                .or_else(|| state.selected_committed_location());
-            if let Some(loc) = verify_loc {
-                if let Ok(report) = store.verify_entry(loc).await {
-                    state.report = Some(report);
-                }
-            }
-        }
-        Err(err) => {
-            state.status_note = format!("Commit error: {err}");
-        }
-    }
-}
-
-/// Handle one keypress. Returns true when the application should exit.
-async fn handle_key<E>(
-    key: KeyEvent,
-    store: &mut AuditStore<E>,
-    agent: &mut AgentSimulator,
-    pending_batch: &mut Vec<AuditEvent>,
-    state: &mut AppState,
-) -> bool
-where
-    E: Storage + Metrics + Spawner + Clock + rand::CryptoRng + Send + Sync + 'static,
-{
-    if key.code == KeyCode::Char('q')
-        || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-    {
-        return true;
-    }
-
-    match key.code {
-        KeyCode::Char('j') | KeyCode::Down => {
-            state.move_selection(1);
-            verify_selected(store, state).await;
-        }
-        KeyCode::Char('k') | KeyCode::Up => {
-            state.move_selection(-1);
-            verify_selected(store, state).await;
-        }
-        KeyCode::Char('G') | KeyCode::End => {
-            if !state.entries.is_empty() {
-                state.selected = state.entries.len() - 1;
-                state.auto_follow = true;
-                verify_selected(store, state).await;
-            }
-        }
-        KeyCode::Char('v') => {
-            flush_batch(store, pending_batch, state).await;
-            verify_selected(store, state).await;
-        }
-        KeyCode::Char('b') => {
-            agent.emit_burst(12);
-            state.status_note = "Emitted 12-event agent burst via tracing!".to_string();
-        }
-        KeyCode::Char('p') => {
-            state.paused = !state.paused;
-            state.status_note = if state.paused {
-                "Agent event stream paused (press [p] to resume)".to_string()
-            } else {
-                "Agent event stream resumed".to_string()
-            };
-        }
-        KeyCode::Char('1') => {
-            flush_batch(store, pending_batch, state).await;
-            if let Err(err) = store.restore_honest_store().await {
-                state.status_note = format!("Reset failed: {err}");
-                return false;
-            }
-            if let Some(loc) = state.pick_tamper_target() {
-                match store.inject_payload_tamper(loc).await {
-                    Ok(()) => {
-                        state.tamper = store.tamper_state().clone();
-                        state.status_note = format!(
-                            "TAMPER [1]: Mutated Exoware row at loc={loc} -> running QMDB verifier..."
-                        );
-                        if let Ok(report) = store.verify_entry(loc).await {
-                            state.report = Some(report);
-                        }
-                    }
-                    Err(err) => state.status_note = format!("Tamper [1] failed: {err}"),
-                }
-            }
-        }
-        KeyCode::Char('2') => {
-            flush_batch(store, pending_batch, state).await;
-            if let Err(err) = store.restore_honest_store().await {
-                state.status_note = format!("Reset failed: {err}");
-                return false;
-            }
-            if let Some(loc) = state.pick_tamper_target() {
-                match store.inject_erase_tamper(loc).await {
-                    Ok(()) => {
-                        state.tamper = store.tamper_state().clone();
-                        state.status_note = format!(
-                            "TAMPER [2]: Pruned Exoware row at loc={loc} -> running QMDB verifier..."
-                        );
-                        if let Ok(report) = store.verify_entry(loc).await {
-                            state.report = Some(report);
-                        }
-                    }
-                    Err(err) => state.status_note = format!("Tamper [2] failed: {err}"),
-                }
-            }
-        }
-        KeyCode::Char('3') => {
-            flush_batch(store, pending_batch, state).await;
-            if let Err(err) = store.restore_honest_store().await {
-                state.status_note = format!("Reset failed: {err}");
-                return false;
-            }
-            match store.inject_forged_root() {
-                Ok(()) => {
-                    state.tamper = store.tamper_state().clone();
-                    state.status_note =
-                        "TAMPER [3]: Injected forged root + rogue signature -> running verifier..."
-                            .to_string();
-                    if let Some(loc) = state.selected_committed_location() {
-                        if let Ok(report) = store.verify_entry(loc).await {
-                            state.report = Some(report);
-                        }
-                    }
-                }
-                Err(err) => state.status_note = format!("Tamper [3] failed: {err}"),
-            }
-        }
-        KeyCode::Char('r') => match store.restore_honest_store().await {
+        self.state.set_tamper(self.store.tamper_state().clone());
+        match outcome {
             Ok(()) => {
-                state.tamper = TamperKind::None;
-                state.status_note =
-                    "Restored honest Exoware store rows -> re-verifying QMDB proofs...".to_string();
-                verify_selected(store, state).await;
+                self.state.set_action_note(label);
+                if let Some(loc) = target_loc {
+                    self.verify_location(loc, false).await;
+                }
             }
-            Err(err) => state.status_note = format!("Restore failed: {err}"),
-        },
-        _ => {}
+            Err(err) => {
+                self.state.set_action_note(format!("{label} failed: {err}"));
+            }
+        }
+        Ok(())
     }
 
-    false
+    /// Restore honest Exoware rows and clear any active forged checkpoint.
+    async fn restore_store(&mut self) {
+        match self.store.restore_honest_store().await {
+            Ok(()) => {
+                self.state.set_tamper(self.store.tamper_state().clone());
+                self.state
+                    .set_action_note("Restored honest Exoware store rows; proofs verified");
+                self.verify_selected(false).await;
+            }
+            Err(err) => {
+                self.state.set_action_note(format!("Restore failed: {err}"));
+            }
+        }
+    }
+
+    /// Verify the currently selected committed entry against Exoware.
+    async fn verify_selected(&mut self, manual: bool) {
+        let Some(loc) = self.state.feed.selected_committed_location() else {
+            if manual {
+                self.state
+                    .set_action_note("No committed entries to verify yet");
+            }
+            return;
+        };
+        self.verify_location(loc, manual).await;
+    }
+
+    /// Run a fresh Exoware proof verification for `loc` and update the view model.
+    async fn verify_location(&mut self, loc: u64, manual: bool) {
+        match self.store.verify_entry(loc).await {
+            Ok(report) => self.state.apply_report(report, manual),
+            Err(err) => {
+                self.state
+                    .set_action_note(format!("Verification error: {err}"));
+            }
+        }
+    }
 }
 
-async fn verify_selected<E>(store: &AuditStore<E>, state: &mut AppState)
-where
-    E: Storage + Metrics + Spawner + Clock + rand::CryptoRng + Send + Sync + 'static,
-{
-    let Some(loc) = state
-        .tampered_location()
-        .or_else(|| state.selected_committed_location())
-    else {
-        return;
-    };
-    match store.verify_entry(loc).await {
-        Ok(report) => {
-            let latency_us = report.latency.as_micros();
-            if report.verified {
-                state.status_note = format!(
-                    "Verified loc={loc} against pinned root (height #{}, {latency_us}us)",
-                    report.batch_height
-                );
-            } else {
-                state.status_note =
-                    format!("ALERT: {} at loc={loc} ({latency_us}us)", report.headline);
-            }
-            state.report = Some(report);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::BoundedText;
+
+    fn dummy_event(seq: u64, level: AuditLevel) -> AuditEvent {
+        AuditEvent {
+            seq,
+            timestamp_ms: 1_766_900_000_000,
+            level,
+            target: BoundedText::from("audit::tool"),
+            agent: BoundedText::from("agent-01"),
+            action: BoundedText::from("tool.run"),
+            message: BoundedText::from("event"),
+            fields: Vec::new(),
         }
-        Err(err) => {
-            state.status_note = format!("Verification error: {err}");
+    }
+
+    #[test]
+    fn feed_state_ring_and_selection_invariants() {
+        let mut feed = FeedState::default();
+        for seq in 1..=(MAX_DISPLAY_ENTRIES as u64 + 5) {
+            feed.push_pending(dummy_event(seq, AuditLevel::Info));
         }
+        assert_eq!(feed.len(), MAX_DISPLAY_ENTRIES);
+        assert_eq!(feed.selected_index(), Some(MAX_DISPLAY_ENTRIES - 1));
+        assert!(feed.is_following());
+
+        feed.move_selection(-3);
+        assert!(!feed.is_following());
+        assert_eq!(feed.selected_index(), Some(MAX_DISPLAY_ENTRIES - 4));
+
+        feed.jump_to_latest();
+        assert!(feed.is_following());
+        assert_eq!(feed.selected_index(), Some(MAX_DISPLAY_ENTRIES - 1));
+    }
+
+    #[test]
+    fn telemetry_tracks_manual_checks_and_rolls_sparkline() {
+        let mut telemetry = TelemetryState::default();
+        telemetry.record_event();
+        telemetry.record_event();
+        for _ in 0..10 {
+            telemetry.advance_tick(0);
+        }
+        assert_eq!(telemetry.sparkline_data()[SPARKLINE_BUCKETS - 1], 2);
+
+        telemetry.record_manual_check();
+        assert_eq!(telemetry.manual_checks(), 1);
+        assert!(telemetry.is_verify_highlighted());
     }
 }

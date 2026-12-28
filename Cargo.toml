@@ -53,6 +53,7 @@ commonware-actor = { git = "https://github.com/commonwarexyz/monorepo", rev = "5
 commonware-allocator = { git = "https://github.com/commonwarexyz/monorepo", rev = "5177cd8af9e72ccce69309689edfd76e56296d4b" }
 commonware-consensus = { git = "https://github.com/commonwarexyz/monorepo", rev = "5177cd8af9e72ccce69309689edfd76e56296d4b" }
 commonware-cryptography = { git = "https://github.com/commonwarexyz/monorepo", rev = "5177cd8af9e72ccce69309689edfd76e56296d4b" }
+commonware-cryptography-ml-dsa = { git = "https://github.com/commonwarexyz/monorepo", rev = "5177cd8af9e72ccce69309689edfd76e56296d4b" }
 commonware-glue = { git = "https://github.com/commonwarexyz/monorepo", rev = "5177cd8af9e72ccce69309689edfd76e56296d4b" }
 commonware-macros = { git = "https://github.com/commonwarexyz/monorepo", rev = "5177cd8af9e72ccce69309689edfd76e56296d4b" }
 commonware-math = { git = "https://github.com/commonwarexyz/monorepo", rev = "5177cd8af9e72ccce69309689edfd76e56296d4b" }

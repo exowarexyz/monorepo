@@ -3285,6 +3285,7 @@ dependencies = [
  "clap",
  "commonware-codec",
  "commonware-cryptography",
+ "commonware-cryptography-ml-dsa",
  "commonware-macros",
  "commonware-math",
  "commonware-parallel",
