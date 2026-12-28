@@ -22,6 +22,8 @@ mod put_retry_tests;
 #[cfg(test)]
 mod read_session_log_tests;
 pub mod retention;
+#[cfg(test)]
+mod runtime_tests;
 pub mod selector;
 pub mod stream_filter;
 pub use credential::API_KEY_ENV;
@@ -31,10 +33,10 @@ extern crate self as exoware_proto;
 
 use crate::proto::{
     transport::{
-        BalancedHttp2Config as ProtoBalancedHttp2Config,
-        BalancedHttp2Transport as ProtoBalancedHttp2Transport,
+        BalancedHttp2Config as ProtoBalancedHttp2Config, Connector as ProtoConnector,
         ErasedClientTransport as ProtoErasedClientTransport,
-        ErasedResponseBody as ProtoErasedResponseBody, DEFAULT_REQUEST_TIMEOUT,
+        ErasedResponseBody as ProtoErasedResponseBody, ErasedRuntime as ProtoErasedRuntime,
+        Runtime as ProtoRuntime, SharedTimer as ProtoSharedTimer, DEFAULT_REQUEST_TIMEOUT,
     },
     zstd_codec::ZstdCodec,
 };
@@ -64,7 +66,12 @@ use exoware_proto::{
     PreferZstdHttpClient as ProtoPreferZstdHttpClient,
     RangeReduceParams as DomainRangeReduceParams,
 };
-use futures::{future::BoxFuture, stream::BoxStream, StreamExt};
+use futures::{
+    future::{BoxFuture, Either},
+    stream::BoxStream,
+    StreamExt,
+};
+use hyper::rt::Timer as _;
 use keys::is_valid_key_size;
 use kv_codec::{KvExpr, KvFieldRef, KvReducedValue};
 use limits::{
@@ -76,16 +83,20 @@ use rustls_platform_verifier::ConfigVerifierExt;
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
+    pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DEFAULT_RETRY_MAX_ATTEMPTS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 const DEFAULT_RETRY_INITIAL_BACKOFF_MS: u64 = 100;
 const DEFAULT_RETRY_MAX_BACKOFF_MS: u64 = 2_000;
+
+/// The largest `connect-timeout-ms` the Connect protocol can carry, which is ten digits.
+const CONNECT_TIMEOUT_MAX_MILLIS: u128 = 9_999_999_999;
 
 /// Converts caller-provided write values into the byte owner stored by
 /// [`StoreWriteBatch`].
@@ -163,10 +174,14 @@ impl ConnectRequestCompression {
 /// Request body compression uses [`ConnectRequestCompression`] (default none);
 /// connectrpc only supports one request encoding per config (see
 /// [`ConnectRequestCompression`]).
+///
+/// connectrpc bounds a call that has a timeout with tokio's timer and tells the server the
+/// deadline. With `advertise_only` it only tells the server, and the caller bounds the call.
 fn store_connect_client_config(
     base_uri: http::Uri,
     request_compression: ConnectRequestCompression,
     timeout: Option<Duration>,
+    advertise_only: bool,
 ) -> ClientConfig {
     let mut compression = proto_connect_compression_registry();
     if let ConnectRequestCompression::Zstd { level } = request_compression {
@@ -178,6 +193,13 @@ fn store_connect_client_config(
         .with_default_max_message_size(MAX_RESPONSE_MESSAGE_BYTES)
         .with_default_element_memory_limit(MAX_RESPONSE_ELEMENT_MEMORY_BYTES);
     let config = match timeout {
+        Some(timeout) if advertise_only => config.with_default_header(
+            connectrpc::Protocol::Connect.timeout_header(),
+            timeout
+                .as_millis()
+                .min(CONNECT_TIMEOUT_MAX_MILLIS)
+                .to_string(),
+        ),
         Some(timeout) => config.with_default_timeout(timeout),
         None => config,
     };
@@ -609,7 +631,7 @@ impl PrefixedStoreClient {
         let (mut stream, first) = self
             .client
             .send_with_retry(|| {
-                within_timeout(self.client.rpc_timeout, async {
+                self.client.wait_timeout().within(async {
                     let response = client.range_many(request.clone()).await?;
                     let mut stream = RangeManyStream::from_connect_stream(
                         response,
@@ -618,7 +640,7 @@ impl PrefixedStoreClient {
                         options.observed_sequence.clone(),
                         self.prefix.clone(),
                         self.client.credential,
-                        self.client.rpc_timeout,
+                        self.client.wait_timeout(),
                     );
                     // Every range reports, so a response with no frames is a failed attempt.
                     let first = stream.read_frame().await?.ok_or_else(|| {
@@ -1229,7 +1251,7 @@ pub struct RangeStream {
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
-    frame_timeout: Duration,
+    frame_timeout: WaitTimeout,
 }
 
 impl RangeStream {
@@ -1241,7 +1263,7 @@ impl RangeStream {
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: Option<StoreKeyPrefix>,
         credential: Credential,
-        frame_timeout: Duration,
+        frame_timeout: WaitTimeout,
     ) -> Self {
         Self {
             stream,
@@ -1298,7 +1320,10 @@ impl RangeStream {
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let Some(frame) = within_timeout(self.frame_timeout, self.stream.message())
+                let Some(frame) = self
+                    .frame_timeout
+                    .clone()
+                    .within(self.stream.message())
                     .await
                     .inspect_err(|err| self.failed = Some(err.clone()))
                     .map_err(|err| client_error_from_connect(err, self.credential))?
@@ -1590,7 +1615,7 @@ pub struct GetManyStream {
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
-    frame_timeout: Duration,
+    frame_timeout: WaitTimeout,
 }
 
 impl GetManyStream {
@@ -1602,7 +1627,7 @@ impl GetManyStream {
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: Option<StoreKeyPrefix>,
         credential: Credential,
-        frame_timeout: Duration,
+        frame_timeout: WaitTimeout,
     ) -> Self {
         Self {
             stream,
@@ -1651,7 +1676,10 @@ impl GetManyStream {
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let Some(frame) = within_timeout(self.frame_timeout, self.stream.message())
+                let Some(frame) = self
+                    .frame_timeout
+                    .clone()
+                    .within(self.stream.message())
                     .await
                     .inspect_err(|err| self.failed = Some(err.clone()))
                     .map_err(|err| client_error_from_connect(err, self.credential))?
@@ -1752,7 +1780,7 @@ pub struct RangeManyStream {
     /// The client's credential, used to explain authentication errors.
     credential: Credential,
     /// Bounds each wait for a frame after the first.
-    frame_timeout: Duration,
+    frame_timeout: WaitTimeout,
 }
 
 impl RangeManyStream {
@@ -1766,7 +1794,7 @@ impl RangeManyStream {
         observed_sequence: Option<Arc<ObservedSequence>>,
         key_prefix: StoreKeyPrefix,
         credential: Credential,
-        frame_timeout: Duration,
+        frame_timeout: WaitTimeout,
     ) -> Self {
         Self {
             stream,
@@ -1812,7 +1840,8 @@ impl RangeManyStream {
         if let Some(chunk) = self.pending.take() {
             return Ok(Some(chunk));
         }
-        let chunk = match within_timeout(self.frame_timeout, self.read_frame()).await {
+        let frame_timeout = self.frame_timeout.clone();
+        let chunk = match frame_timeout.within(self.read_frame()).await {
             Ok(Some(frame)) => self.accept_frame(frame).map(Some),
             Ok(None) => match self.ranges.iter().position(|range| !range.reported) {
                 Some(range) => Err(ClientError::WireFormat(format!(
@@ -2171,6 +2200,10 @@ pub enum ClientBuildError {
     #[error("StoreClientBuilder: failed to configure platform TLS verifier: {0}")]
     TlsConfig(#[source] connectrpc::rustls::Error),
     #[error(
+        "StoreClientBuilder: a runtime other than tokio needs balanced_http2_transport or client_transport"
+    )]
+    MissingTransport,
+    #[error(
         "StoreClientBuilder: API key is not valid in an HTTP header (check for control or non-ASCII characters)"
     )]
     InvalidApiKey,
@@ -2204,6 +2237,7 @@ pub struct StoreClientBuilder {
     api_key: Option<ApiKey>,
     rpc_transport: Option<RpcTransportChoice>,
     request_timeout: Option<Duration>,
+    runtime: Option<ProtoErasedRuntime>,
 }
 
 impl StoreClientBuilder {
@@ -2316,6 +2350,21 @@ impl StoreClientBuilder {
         self
     }
 
+    /// Takes timers, connection tasks, and TCP connections from `runtime` instead of the ambient
+    /// tokio runtime.
+    ///
+    /// The runtime times every deadline and retry backoff and carries the pools of
+    /// [`Self::balanced_http2_transport`]. A transport from [`Self::client_transport`] makes its
+    /// own connections.
+    ///
+    /// The default transport and the health probes need tokio. With any other runtime,
+    /// [`Self::build`] fails unless one of those two transports is set, and
+    /// [`StoreClient::health`] and [`StoreClient::ready`] return an error.
+    pub fn runtime<C: ProtoConnector>(mut self, runtime: ProtoRuntime<C>) -> Self {
+        self.runtime = Some(ProtoErasedRuntime::new(runtime));
+        self
+    }
+
     /// Uses independent HTTP/2 connection pools for each distinct Store RPC origin.
     ///
     /// HTTP origins must accept prior-knowledge h2c. HTTPS origins require HTTP/2 through ALPN.
@@ -2369,7 +2418,9 @@ impl StoreClientBuilder {
             credential::resolve(self.api_key.map(|key| key.0), env_api_key, unusable_env_key)?;
         let credential = resolved.credential;
         let request_timeout = self.request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
+        let runtime = self.runtime.unwrap_or_default();
         let (connect_http, rpc_timeout) = match self.rpc_transport {
+            None if !runtime.is_tokio() => return Err(ClientBuildError::MissingTransport),
             None => {
                 let connect_http = if uses_tls {
                     let tls_config = connectrpc::rustls::ClientConfig::with_platform_verifier()
@@ -2401,12 +2452,8 @@ impl StoreClientBuilder {
                             .map_err(ClientBuildError::TlsConfig)?,
                     ));
                 }
-                let transport =
-                    ProtoBalancedHttp2Transport::new(rpc_uris.into_iter().cloned(), config);
-                (
-                    ProtoErasedClientTransport::new(transport).with_metadata(resolved.header),
-                    rpc_timeout,
-                )
+                let transport = runtime.balanced_http2(rpc_uris.into_iter().cloned(), config);
+                (transport.with_metadata(resolved.header), rpc_timeout)
             }
         };
         Ok(StoreClient {
@@ -2416,8 +2463,10 @@ impl StoreClientBuilder {
             prune_uri,
             retention_uri,
             stream_uri,
-            health_http: new_health_client(),
+            health_http: runtime.is_tokio().then(new_health_client),
             connect_http,
+            enforces_deadlines: !runtime.is_tokio(),
+            timer: runtime.timer,
             rpc_timeout,
             retry_config: self.retry_config,
             connect_request_compression: self.connect_request_compression,
@@ -2436,8 +2485,13 @@ pub struct StoreClient {
     prune_uri: http::Uri,
     retention_uri: http::Uri,
     stream_uri: http::Uri,
-    health_http: reqwest::Client,
+    /// Present on the tokio runtime only, which reqwest needs.
+    health_http: Option<reqwest::Client>,
     connect_http: ProtoErasedClientTransport,
+    timer: ProtoSharedTimer,
+    /// Whether the client bounds unary calls itself. connectrpc bounds them on the tokio
+    /// runtime and cannot on any other.
+    enforces_deadlines: bool,
     rpc_timeout: Duration,
     retry_config: RetryConfig,
     connect_request_compression: ConnectRequestCompression,
@@ -2549,13 +2603,76 @@ impl StoreClient {
             base_uri,
             self.connect_request_compression,
             Some(self.rpc_timeout),
+            self.enforces_deadlines,
         )
     }
 
     // A connectrpc timeout is a deadline for the whole call, which would end a healthy stream
     // that outlives it. Streams carry none and the client bounds each wait instead.
     fn streaming_client_config(&self, base_uri: http::Uri) -> ClientConfig {
-        store_connect_client_config(base_uri, self.connect_request_compression, None)
+        store_connect_client_config(base_uri, self.connect_request_compression, None, false)
+    }
+
+    /// The request timeout of one wait on the server.
+    fn wait_timeout(&self) -> WaitTimeout {
+        WaitTimeout {
+            timer: self.timer.clone(),
+            timeout: self.rpc_timeout,
+        }
+    }
+
+    /// When a call starting now must end. A timeout too long to represent never ends it.
+    fn deadline(&self) -> Option<Instant> {
+        self.timer.now().checked_add(self.rpc_timeout)
+    }
+
+    /// Ends `future` with a deadline error once `deadline` passes.
+    async fn timeout_at<T>(
+        &self,
+        deadline: Instant,
+        future: Pin<&mut impl std::future::Future<Output = Result<T, ConnectError>>>,
+    ) -> Result<T, ConnectError> {
+        self.timer
+            .timeout_at(deadline, future)
+            .await
+            .unwrap_or_else(|| {
+                Err(ConnectError::deadline_exceeded(
+                    "client-side deadline exceeded",
+                ))
+            })
+    }
+
+    /// Bounds a unary call by the request timeout where connectrpc does not.
+    fn with_unary_deadline<'a, T: 'a>(
+        &'a self,
+        future: impl std::future::Future<Output = Result<T, ConnectError>> + Send + 'a,
+    ) -> impl std::future::Future<Output = Result<T, ConnectError>> + Send + 'a {
+        match self.deadline().filter(|_| self.enforces_deadlines) {
+            Some(deadline) => Either::Right(self.enforce_deadline(deadline, future)),
+            None => Either::Left(future),
+        }
+    }
+
+    /// Ends `future` at `deadline` as connectrpc ends a call it bounds: with a deadline error
+    /// once the deadline passes, and also when the call fails as internal at or after it.
+    /// connectrpc has the second rule for a response that fails after its deadline. Left alone,
+    /// it reports such a response as an internal error, which a read would retry.
+    fn enforce_deadline<'a, T: 'a>(
+        &'a self,
+        deadline: Instant,
+        future: impl std::future::Future<Output = Result<T, ConnectError>> + Send + 'a,
+    ) -> BoxFuture<'a, Result<T, ConnectError>> {
+        Box::pin(async move {
+            match self.timeout_at(deadline, pin!(future)).await {
+                Err(error) if error.code == ErrorCode::Internal && self.timer.now() >= deadline => {
+                    Err(ConnectError::deadline_exceeded(format!(
+                        "response failed after the deadline elapsed: {}",
+                        error.message.as_deref().unwrap_or_default()
+                    )))
+                }
+                result => result,
+            }
+        })
     }
 
     async fn put_prepared_physical(&self, kvs: &[(Key, Bytes)]) -> Result<u64, ClientError> {
@@ -2579,15 +2696,18 @@ impl StoreClient {
     }
 
     async fn send_put(&self, kvs: Vec<exoware_proto::common::Entry>) -> Result<u64, ClientError> {
-        let started = tokio::time::Instant::now();
+        let started = self.timer.now();
         let mut request = ProtoPutRequest {
             kvs,
             ..Default::default()
         };
         let operation = async {
             for attempt in 1..=self.retry_config.max_attempts.get() {
-                let remaining = self.rpc_timeout.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
+                let remaining = self
+                    .rpc_timeout
+                    .saturating_sub(self.timer.now().saturating_duration_since(started));
+                // The server is told whole milliseconds, so a budget under one is spent.
+                if remaining.as_millis() == 0 {
                     return Err(ConnectError::deadline_exceeded(
                         "client-side deadline exceeded",
                     ));
@@ -2597,6 +2717,7 @@ impl StoreClient {
                     self.ingest_uri.clone(),
                     self.connect_request_compression,
                     Some(remaining),
+                    self.enforces_deadlines,
                 );
                 let client = IngestServiceClient::new(self.connect_http.clone(), config);
 
@@ -2618,21 +2739,28 @@ impl StoreClient {
                             return Err(err);
                         };
 
-                        tokio::time::sleep(delay).await;
+                        self.timer.sleep(delay).await;
                     }
                 }
             }
             unreachable!("retry configuration always permits one attempt")
         };
-        // A relative timeout saturates, where adding a very large one to an instant would panic.
-        tokio::time::timeout(self.rpc_timeout, operation)
-            .await
-            .unwrap_or_else(|_| {
-                Err(ConnectError::deadline_exceeded(
-                    "client-side deadline exceeded",
-                ))
-            })
-            .map_err(|err| client_error_from_connect(err, self.credential))
+        // A timeout too long to add to an instant is applied relative to now, where it saturates.
+        let result = match started.checked_add(self.rpc_timeout) {
+            Some(deadline) if self.enforces_deadlines => {
+                self.enforce_deadline(deadline, operation).await
+            }
+            _ => self
+                .timer
+                .timeout(self.rpc_timeout, operation)
+                .await
+                .unwrap_or_else(|| {
+                    Err(ConnectError::deadline_exceeded(
+                        "client-side deadline exceeded",
+                    ))
+                }),
+        };
+        result.map_err(|err| client_error_from_connect(err, self.credential))
     }
 
     pub(crate) async fn get(&self, key: &Key) -> Result<Option<Bytes>, ClientError> {
@@ -2677,30 +2805,32 @@ impl StoreClient {
         };
         let mut attempt = 1usize;
         loop {
-            let result = within_timeout(self.rpc_timeout, async {
-                let request = if attempt == max_attempts {
-                    std::mem::take(&mut request)
-                } else {
-                    request.clone()
-                };
-                let response = client.get_many(request).await?;
-                let mut stream = GetManyStream::from_connect_stream(
-                    response,
-                    observed_sequence.clone(),
-                    None,
-                    self.credential,
-                    self.rpc_timeout,
-                );
-                stream.prefetch_first_frame().await?;
-                Ok(stream)
-            })
-            .await;
+            let result = self
+                .wait_timeout()
+                .within(async {
+                    let request = if attempt == max_attempts {
+                        std::mem::take(&mut request)
+                    } else {
+                        request.clone()
+                    };
+                    let response = client.get_many(request).await?;
+                    let mut stream = GetManyStream::from_connect_stream(
+                        response,
+                        observed_sequence.clone(),
+                        None,
+                        self.credential,
+                        self.wait_timeout(),
+                    );
+                    stream.prefetch_first_frame().await?;
+                    Ok(stream)
+                })
+                .await;
             match result {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
                     if attempt < max_attempts && is_retryable_error(&err) {
                         let delay = retry_delay_for_error(&err, attempt, self.retry_config);
-                        tokio::time::sleep(delay).await;
+                        self.timer.sleep(delay).await;
                         attempt += 1;
                         continue;
                     }
@@ -2716,13 +2846,12 @@ impl StoreClient {
     ) -> Result<(), ClientError> {
         let config = self.unary_client_config(self.prune_uri.clone());
         let client = PruneServiceClient::new(self.connect_http.clone(), config);
-        client
-            .prune(ProtoPruneRequest {
-                policies: exoware_proto::to_proto_prune_policies(policies),
-                ..Default::default()
-            })
-            .await
-            .map_err(|err| client_error_from_connect(err, self.credential))?;
+        self.with_unary_deadline(client.prune(ProtoPruneRequest {
+            policies: exoware_proto::to_proto_prune_policies(policies),
+            ..Default::default()
+        }))
+        .await
+        .map_err(|err| client_error_from_connect(err, self.credential))?;
         Ok(())
     }
 
@@ -2771,7 +2900,9 @@ impl StoreClient {
         let config = self.streaming_client_config(self.stream_uri.clone());
         let client =
             exoware_proto::log::stream::v1::ServiceClient::new(self.connect_http.clone(), config);
-        let stream = within_timeout(self.rpc_timeout, client.subscribe(request))
+        let stream = self
+            .wait_timeout()
+            .within(client.subscribe(request))
             .await
             .map_err(|err| client_error_from_connect(err, self.credential))?;
         Ok(StreamSubscription {
@@ -2793,11 +2924,11 @@ impl StoreClient {
         let config = self.unary_client_config(self.stream_uri.clone());
         let client =
             exoware_proto::log::stream::v1::ServiceClient::new(self.connect_http.clone(), config);
-        match client
-            .get(exoware_proto::log::stream::v1::GetRequest {
+        match self
+            .with_unary_deadline(client.get(exoware_proto::log::stream::v1::GetRequest {
                 sequence_number,
                 ..Default::default()
-            })
+            }))
             .await
         {
             Ok(resp) => Ok(Some(resp.into_owned())),
@@ -2830,25 +2961,36 @@ impl StoreClient {
             self.connect_http.clone(),
             config,
         );
-        let response = client
-            .set_retention(request)
+        let response = self
+            .with_unary_deadline(client.set_retention(request))
             .await
             .map_err(|err| client_error_from_connect(err, self.credential))?;
         Ok(response.into_owned().oldest_retained_sequence)
     }
 
+    /// The client for the health probes, which exists on the tokio runtime only.
+    fn health_http(&self) -> Result<&reqwest::Client, ClientError> {
+        self.health_http.as_ref().ok_or_else(|| {
+            ClientError::Rpc(Box::new(ConnectError::unimplemented(
+                "health and readiness probes need the tokio runtime",
+            )))
+        })
+    }
+
+    /// Whether `GET /health` succeeds. Fails as unimplemented on a runtime other than tokio.
     pub async fn health(&self) -> Result<bool, ClientError> {
         let resp = self
-            .health_http
+            .health_http()?
             .get(format!("{}/health", self.health_url))
             .send()
             .await?;
         Ok(resp.status().is_success())
     }
 
+    /// Whether `GET /ready` succeeds. Fails as unimplemented on a runtime other than tokio.
     pub async fn ready(&self) -> Result<bool, ClientError> {
         let resp = self
-            .health_http
+            .health_http()?
             .get(format!("{}/ready", self.health_url))
             .send()
             .await?;
@@ -2878,14 +3020,12 @@ impl StoreClient {
         let config = self.unary_client_config(self.query_uri.clone());
         let client = QueryServiceClient::new(self.connect_http.clone(), config);
         let response = self
-            .send_with_retry(|| async {
-                client
-                    .get(ProtoGetRequest {
-                        key: key.clone(),
-                        min_sequence_number,
-                        ..Default::default()
-                    })
-                    .await
+            .send_with_retry(|| {
+                self.with_unary_deadline(client.get(ProtoGetRequest {
+                    key: key.clone(),
+                    min_sequence_number,
+                    ..Default::default()
+                }))
             })
             .await?;
         // Every borrowed field of an `OwnedView` points into its `bytes()`, so
@@ -2921,30 +3061,32 @@ impl StoreClient {
             // but retrying a transient error while opening the stream or before the
             // first frame arrives is still safe. Treat both phases as a single
             // attempt budget so range opens do not multiply retries quadratically.
-            let result = within_timeout(self.rpc_timeout, async {
-                let response = client
-                    .range(ProtoRangeRequest {
-                        start: start.clone(),
-                        end: end.clone(),
-                        limit: (limit != usize::MAX)
-                            .then(|| u32::try_from(limit).unwrap_or(u32::MAX)),
-                        batch_size: u32::try_from(batch_size.get()).unwrap_or(u32::MAX),
-                        mode: mode.to_proto().into(),
-                        min_sequence_number,
-                        ..Default::default()
-                    })
-                    .await?;
-                let mut stream = RangeStream::from_connect_stream(
-                    response,
-                    options.observed_sequence.clone(),
-                    None,
-                    self.credential,
-                    self.rpc_timeout,
-                );
-                stream.prefetch_first_frame().await?;
-                Ok(stream)
-            })
-            .await;
+            let result = self
+                .wait_timeout()
+                .within(async {
+                    let response = client
+                        .range(ProtoRangeRequest {
+                            start: start.clone(),
+                            end: end.clone(),
+                            limit: (limit != usize::MAX)
+                                .then(|| u32::try_from(limit).unwrap_or(u32::MAX)),
+                            batch_size: u32::try_from(batch_size.get()).unwrap_or(u32::MAX),
+                            mode: mode.to_proto().into(),
+                            min_sequence_number,
+                            ..Default::default()
+                        })
+                        .await?;
+                    let mut stream = RangeStream::from_connect_stream(
+                        response,
+                        options.observed_sequence.clone(),
+                        None,
+                        self.credential,
+                        self.wait_timeout(),
+                    );
+                    stream.prefetch_first_frame().await?;
+                    Ok(stream)
+                })
+                .await;
             match result {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
@@ -2957,7 +3099,7 @@ impl StoreClient {
                             delay_ms = delay.as_millis() as u64,
                             "store client retrying transient stream-open error",
                         );
-                        tokio::time::sleep(delay).await;
+                        self.timer.sleep(delay).await;
                         attempt += 1;
                         continue;
                     }
@@ -2980,7 +3122,7 @@ impl StoreClient {
         let min_sequence_number = options.min_sequence_number;
         let (stream, first) = self
             .send_with_retry(|| {
-                within_timeout(self.rpc_timeout, async {
+                self.wait_timeout().within(async {
                     let mut stream = client
                         .reduce(ProtoWireReduceRequest {
                             start: start.clone(),
@@ -3009,15 +3151,17 @@ impl StoreClient {
             first.view().detail.as_option(),
         );
         let credential = self.credential;
-        let frame_timeout = self.rpc_timeout;
+        let frame_timeout = self.wait_timeout();
         Ok(
             futures::stream::try_unfold((stream, Some(first)), move |(mut stream, first)| {
                 let observed_sequence = observed_sequence.clone();
+                let frame_timeout = frame_timeout.clone();
                 async move {
                     let frame = if let Some(frame) = first {
                         frame
                     } else {
-                        match within_timeout(frame_timeout, stream.message())
+                        match frame_timeout
+                            .within(stream.message())
                             .await
                             .map_err(|err| client_error_from_connect(err, credential))?
                         {
@@ -3051,7 +3195,7 @@ impl StoreClient {
         // As for Reduce: retry opening the stream and its first frame only.
         let (stream, first) = self
             .send_with_retry(|| {
-                within_timeout(self.rpc_timeout, async {
+                self.wait_timeout().within(async {
                     let mut stream = client
                         .reduce_many(ProtoReduceManyRequest {
                             min_sequence_number,
@@ -3086,16 +3230,18 @@ impl StoreClient {
             first.view().detail.as_option(),
         );
         let credential = self.credential;
-        let frame_timeout = self.rpc_timeout;
+        let frame_timeout = self.wait_timeout();
         Ok(futures::stream::try_unfold(
             (stream, Some(first), order),
             move |(mut stream, first, mut order)| {
                 let observed_sequence = observed_sequence.clone();
+                let frame_timeout = frame_timeout.clone();
                 async move {
                     if let Some(frame) = first {
                         return Ok(Some((frame, (stream, None, order))));
                     }
-                    let Some(frame) = within_timeout(frame_timeout, stream.message())
+                    let Some(frame) = frame_timeout
+                        .within(stream.message())
                         .await
                         .map_err(|err| client_error_from_connect(err, credential))?
                     else {
@@ -3134,7 +3280,7 @@ impl StoreClient {
                             delay_ms = delay.as_millis() as u64,
                             "store client retrying transient RPC error",
                         );
-                        tokio::time::sleep(delay).await;
+                        self.timer.sleep(delay).await;
                         attempt += 1;
                         continue;
                     }
@@ -3860,17 +4006,27 @@ impl ReadSession {
     }
 }
 
-/// Bounds one wait on the server by the request timeout.
-///
-/// A stream calls this once per frame, so the timeout ends a stalled stream without limiting how
-/// long a delivering stream may run.
-async fn within_timeout<T>(
+/// The request timeout and the timer that measures it.
+#[derive(Clone, Debug)]
+struct WaitTimeout {
+    timer: ProtoSharedTimer,
     timeout: Duration,
-    future: impl std::future::Future<Output = Result<T, ConnectError>>,
-) -> Result<T, ConnectError> {
-    tokio::time::timeout(timeout, future)
-        .await
-        .map_err(|_| ConnectError::deadline_exceeded("client-side deadline exceeded"))?
+}
+
+impl WaitTimeout {
+    /// Bounds one wait on the server by the request timeout.
+    ///
+    /// A stream calls this once per frame, so the timeout ends a stalled stream without limiting
+    /// how long a delivering stream may run.
+    async fn within<T>(
+        self,
+        future: impl std::future::Future<Output = Result<T, ConnectError>>,
+    ) -> Result<T, ConnectError> {
+        self.timer
+            .timeout(self.timeout, future)
+            .await
+            .ok_or_else(|| ConnectError::deadline_exceeded("client-side deadline exceeded"))?
+    }
 }
 
 fn put_retry_delay_for_error(
@@ -7886,6 +8042,7 @@ mod tests {
             "http://localhost:8080".parse().unwrap(),
             ConnectRequestCompression::None,
             None,
+            false,
         );
         assert_eq!(
             config.default_max_message_size(),

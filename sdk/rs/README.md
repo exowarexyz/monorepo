@@ -139,6 +139,16 @@ with nothing to deliver is healthy. `balanced_http2_transport`
 detects a dead connection under an open subscription with HTTP/2 keepalive
 pings. The default transport does not.
 
+The client runs on the ambient tokio runtime by default. To run it on another
+runtime, pass `.runtime(...)` a `Runtime` from the
+[transport module](https://docs.rs/exoware-sdk/latest/exoware_sdk/transport/index.html),
+built from that runtime's `hyper::rt::Executor`, its `hyper::rt::Timer`, and a
+connector that opens plain TCP connections, and choose
+`balanced_http2_transport` or a custom transport. The client then takes its
+deadlines, retry backoff, connection tasks, and connections from that runtime.
+The default transport needs tokio, so the builder rejects it on another
+runtime, where the `health` and `ready` probes return an error.
+
 ## Status
 
 `exoware-sdk` is **ALPHA** software and is not yet recommended for production use.
