@@ -54,7 +54,7 @@ pub(crate) type Key = exoware_sdk::Key;
 ///
 /// Rows of two versions never share a deployment prefix. A build with another layout has another
 /// version.
-pub const FORMAT_VERSION: u8 = 1;
+pub const FORMAT_VERSION: u8 = 0;
 
 const META: u8 = 0x00;
 const HEAD: u8 = 0x01;
@@ -528,11 +528,11 @@ mod tests {
     fn chain_marker_layout() {
         let chain = ChainIdentity::new(0x0102, B256::repeat_byte(0xab));
         let value = chain_value(chain);
-        let mut expected = vec![1, 0, 0, 0, 0, 0, 0, 1, 2];
+        let mut expected = vec![0, 0, 0, 0, 0, 0, 0, 1, 2];
         expected.extend([0xab; 32]);
         assert_eq!(meta_chain().as_ref(), b"\x00chain");
         assert_eq!(value.as_ref(), expected);
-        assert_eq!(decode_version(&value).unwrap(), 1);
+        assert_eq!(decode_version(&value).unwrap(), 0);
         assert_eq!(decode_chain(&value).unwrap(), chain);
 
         assert!(decode_version(&[]).is_err());

@@ -170,7 +170,7 @@ anything else is rejected.
 
 ### Store keyspace
 
-The rows are format version `1`. Every reader and writer of version `1` agrees on each byte of
+The rows are format version `0`. Every reader and writer of version `0` agrees on each byte of
 the keys and values, on their order, and on how rows are split. A build with another format has
 another version, refuses this one, and needs another prefix. A later release may bring a new
 version, and the data must then be written again (see [Status](#status)).
@@ -286,7 +286,7 @@ address | 300 | 3 logs: 0, 1, 204
 address | 506 | 1 log: 1
 ```
 
-A reader of version 1 never reads a `HEAD` or `ITEM` row of another kind, an `ITEM` row of a
+A reader of version 0 never reads a `HEAD` or `ITEM` row of another kind, an `ITEM` row of a
 part other than `0`, or a row of another tag, and it skips the extensions. So a later writer can
 add those without a new version. `HEAD` kinds `0x00` and `0x02` to `0x04`, `ITEM` kinds from
 `0x03`, and the tags `0x10` and `0x20` to `0x2f` are kept for that. A reader rejects a row with a

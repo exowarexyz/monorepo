@@ -1488,7 +1488,7 @@ async fn other_format_versions_fail_closed() {
     let space = client.prefixed(StoreKeyPrefix::identity());
     let chain = ChainIdentity::new(1, B256::repeat_byte(0xaa));
 
-    // Start a valid chain, then replace its marker with one of version 2.
+    // Start a valid chain, then replace its marker with one of version 1.
     let mut batch = StoreWriteBatch::new();
     let writer = Writer::create(space.clone(), chain, &mut batch)
         .await
@@ -1503,7 +1503,7 @@ async fn other_format_versions_fail_closed() {
         .push(
             &space,
             &Key::from_static(b"\x00chain"),
-            b"\x02future".as_slice(),
+            b"\x01future".as_slice(),
         )
         .unwrap();
     let seq = marker.commit(&client).await.unwrap();
@@ -1527,8 +1527,8 @@ async fn other_format_versions_fail_closed() {
             matches!(
                 result,
                 Err(ReadError::VersionMismatch {
-                    found: 2,
-                    supported: 1
+                    found: 1,
+                    supported: 0
                 })
             ),
             "{result:?}"
@@ -1543,8 +1543,8 @@ async fn other_format_versions_fail_closed() {
         assert!(matches!(
             result,
             Err(WriteError::Read(ReadError::VersionMismatch {
-                found: 2,
-                supported: 1
+                found: 1,
+                supported: 0
             }))
         ));
     }
