@@ -9,7 +9,9 @@ use common::{
     builder, call, config, rules, samples, space, until, Chain, Recorder, Scraper, Ws, BOB,
     CONTRACT_ADDR, DELETED, RECREATED,
 };
-use exoware_evm::{rpc::methods, Override, Reader, RpcConfig, RpcServer, Runner, StandardEvmRules};
+use exoware_evm::{
+    rpc::methods, Override, Reader, RpcConfig, RpcError, RpcServer, Runner, StandardEvmRules,
+};
 use exoware_sdk::{StoreClient, StoreWriteBatch};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -190,6 +192,9 @@ async fn handlers_count_for_their_method() {
             ctx.head().await?;
             Ok(Override::Continue)
         })
+        .method("test_fails", async |_, ()| {
+            Err::<u64, _>(RpcError::new(-32603, "it broke"))
+        })
         .build();
     let mut metrics = Scraper::new(&server);
     let read = json!([{"to": RECREATED}, "latest"]);
@@ -212,6 +217,11 @@ async fn handlers_count_for_their_method() {
         let expected: Vec<_> = expected.iter().map(|(name, by)| (&**name, *by)).collect();
         metrics.moved(&["request"], &expected, method);
     }
+
+    // An internal error is a failure, also without a detail.
+    call(&server, "test_fails", json!([])).await;
+    let failed = r#"requests_failed_total{method="test_fails"}"#;
+    metrics.moved(&["requests_failed"], &[(failed, 1.0)], "a failure");
 }
 
 #[tokio::test(flavor = "multi_thread")]

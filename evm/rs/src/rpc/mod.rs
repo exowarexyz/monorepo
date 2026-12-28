@@ -17,6 +17,7 @@ pub mod methods;
 pub(crate) mod metrics;
 mod params;
 mod server;
+mod socket;
 mod subscriptions;
 
 use crate::{
@@ -60,7 +61,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, Once,
     },
     time::{Duration, Instant},
 };
@@ -110,6 +111,10 @@ pub enum ExtensionError {
 /// unsupported so those methods return JSON-RPC `-32601`.
 pub trait RpcExtensions: Send + Sync + 'static {
     /// Whether `eth_sendRawTransaction` / `eth_sendRawTransactionSync` are supported.
+    ///
+    /// The latter hears of new blocks only from [`RpcServer::start_head_task`] or
+    /// [`RpcServer::notify_block`]. Without both, it finds only a transaction that is published at
+    /// once.
     fn supports_submit(&self) -> bool {
         false
     }
@@ -198,8 +203,12 @@ pub struct RpcConfig {
     pub max_request_bytes: usize,
     /// Maximum serialized JSON-RPC response size in bytes (shared across a batch).
     pub max_response_bytes: usize,
-    /// Maximum request and response bytes held in memory across all clients (per client:
+    /// Maximum memory for requests and responses across all clients (per client:
     /// `max(max_inflight_bytes / 32, max_response_bytes + 2 * max_request_bytes)`).
+    ///
+    /// A request counts for twice its bytes, and for the structure of its JSON, which can take far
+    /// more. It takes at most about twice what is counted, except while the text of an error about a
+    /// long string is made.
     pub max_inflight_bytes: usize,
     /// Maximum calls per JSON-RPC batch.
     pub max_batch: usize,
@@ -210,9 +219,10 @@ pub struct RpcConfig {
     /// Allowed browser origins for HTTP CORS and WebSocket `Origin` checks (empty or `"*"`
     /// allows any origin; non-browser WebSocket clients without an `Origin` header are allowed).
     pub cors_origins: Vec<String>,
-    /// Enabled JSON-RPC namespaces. See [`NAMESPACES`] and [`PUBLIC_NAMESPACES`].
+    /// Enabled JSON-RPC namespaces. See [`NAMESPACES`] and [`PUBLIC_NAMESPACES`]. Methods registered
+    /// with [`RpcBuilder`] in any other namespace are always served.
     pub namespaces: BTreeSet<String>,
-    /// Per-request deadline (enforced on simulations and reads).
+    /// Per-request deadline (enforced on simulations and reads). A request has as long to arrive.
     pub request_timeout: Duration,
     /// Gas cap for `eth_call` / `eth_estimateGas` (further bounded by EIP-7825 per-tx cap). A call
     /// whose values are not in memory may run up to nine times, each time up to this cap.
@@ -237,13 +247,15 @@ pub struct RpcConfig {
     pub max_subscriptions: usize,
     /// Maximum concurrent TCP connections (HTTP + WebSocket).
     pub max_connections: usize,
-    /// Maximum concurrent TCP connections per client IP.
+    /// Maximum concurrent TCP connections per client IP. Does not apply with `trust_forwarded_for`,
+    /// because all connections then come from the proxy.
     pub max_connections_per_client: usize,
     /// Maximum concurrent WebSocket connections.
     pub max_websockets: usize,
     /// Maximum concurrent WebSocket connections per client IP.
     pub max_websockets_per_client: usize,
-    /// Per-WebSocket byte cap applied independently to queued notifications and queued replies.
+    /// Per-WebSocket byte cap applied independently to queued notifications and queued replies. More
+    /// wait for room.
     pub ws_buffer_bytes: usize,
     /// WebSocket server ping interval.
     pub ws_ping_interval: Duration,
@@ -278,7 +290,8 @@ pub struct RpcConfig {
     /// does, `latest` can lag by this long. At least 50 ms.
     pub head_poll_interval: Duration,
     /// Memory for the rows of recent blocks, in bytes. Requests about these blocks do not read
-    /// them from the Store. `0` keeps none.
+    /// them from the Store. `0` keeps none. The last 16 blocks that WebSocket clients heard of are
+    /// kept apart from this, with their messages.
     pub recent_block_bytes: usize,
     /// Value returned by `web3_clientVersion`.
     pub client_version: String,
@@ -480,6 +493,8 @@ pub(crate) struct Inner<R: ExecutionRules, X: RpcExtensions> {
     pub(crate) ws_queued: Arc<AtomicUsize>,
     pub(crate) notifications: Notifications,
     pub(crate) health_cache: Mutex<Option<(Instant, Option<u64>)>>,
+    /// Runs when a request has no address of its client.
+    pub(crate) no_address: Once,
     pub(crate) custom_methods: HashMap<&'static str, RegisteredMethod<R, X>>,
     simulations: SimPool,
     simulating: Arc<ClientCalls>,
@@ -585,6 +600,12 @@ impl Request {
         self.budget
             .remaining()
             .saturating_add(self.reserved.load(Ordering::Acquire))
+    }
+
+    /// How many elements of `bytes` each, with a comma, fit in the reply as a list.
+    pub(crate) fn room_for(&self, bytes: usize) -> usize {
+        let envelope = self.prefix().len().saturating_add("[]}".len());
+        self.remaining().saturating_sub(envelope) / bytes
     }
 
     pub(crate) fn reverted(&self, output: &Bytes) -> RpcError {
@@ -902,6 +923,7 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
             ws_queued: Arc::new(AtomicUsize::new(0)),
             notifications: Notifications::default(),
             health_cache: Mutex::new(None),
+            no_address: Once::new(),
             custom_methods,
             simulations: SimPool::new(
                 config.max_simulations,
@@ -1055,6 +1077,17 @@ mod tests {
     use crate::{ChainIdentity, ForkSchedule, StandardEvmRules};
     use exoware_sdk::StoreClient;
 
+    /// A server whose Store does not answer.
+    pub(super) fn server(config: RpcConfig) -> RpcServer<StandardEvmRules> {
+        let store = StoreClient::new("http://127.0.0.1:1").unprefixed();
+        let reader = Reader::from_store(store, ChainIdentity::new(1, B256::ZERO));
+        RpcServer::new(
+            reader,
+            StandardEvmRules::new(1, ForkSchedule::osaka()),
+            config,
+        )
+    }
+
     /// Eight threads for each CPU slot, at most 256. One client may have a quarter of the threads,
     /// and the same part of the queue and of the line for a CPU slot, but one place in each.
     #[test]
@@ -1087,15 +1120,11 @@ mod tests {
     /// A simulation needs a thread to use a CPU slot.
     #[tokio::test]
     async fn every_cpu_slot_has_a_thread() {
-        let store = StoreClient::new("http://127.0.0.1:1").unprefixed();
-        let reader = Reader::from_store(store, ChainIdentity::new(1, B256::ZERO));
-        let rules = StandardEvmRules::new(1, ForkSchedule::osaka());
-        let config = RpcConfig {
+        let server = server(RpcConfig {
             max_simulations: 64,
             max_simulation_threads: 16,
             ..RpcConfig::default()
-        };
-        let server = RpcServer::new(reader, rules, config);
+        });
         assert_eq!(server.inner.config.max_simulation_threads, 64);
     }
 }

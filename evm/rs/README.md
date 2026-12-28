@@ -575,6 +575,23 @@ after it subscribed. If you mount `RpcServer::router` yourself, call
 task, each request looks up the head in the Store first. The task stops with the last
 clone of the server.
 
+A router of your own must also tell the server the address of each client, or no limit applies to
+each client: not the rate limit, and no `per_client` setting. The server then says so in its log,
+once. Mount it like this, or behind a proxy that you trust with `trust_forwarded_for`:
+
+```rust,no_run
+use exoware_evm::{RpcServer, StandardEvmRules};
+use std::net::SocketAddr;
+
+async fn mount(rpc: RpcServer<StandardEvmRules>, address: SocketAddr) -> std::io::Result<()> {
+    rpc.start_head_task();
+    rpc.ready().await;
+    let router = axum::Router::new().nest("/evm", rpc.router());
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await
+}
+```
+
 `GET /health` returns the head and how many milliseconds ago it last moved or the Store
 last had no newer one, such as `{"confirmed_ms_ago":812,"head":501}`. The status is
 `503` if the Store cannot be asked, or the head has neither moved nor been confirmed for
@@ -659,8 +676,9 @@ fn build_custom_rpc(
 ```
 
 All overridden and custom methods automatically run across HTTP single calls,
-HTTP batches, and WebSockets under the same namespace gate (`RpcConfig::namespaces`),
-rate limiter, request timeout, and response byte budget.
+HTTP batches, and WebSockets under the same rate limiter, request timeout, and response byte
+budget. `RpcConfig::namespaces` applies to all methods in the namespaces of the built-in ones. A
+method in a namespace of your own, such as `mychain_ping`, is always served.
 
 A request has one head, also with a handler of your own. All that the handler reads
 through its context, and all that the built-in method reads after `Override::Continue`
@@ -769,7 +787,8 @@ version, before binding.
 ### Metrics
 
 `evm-rpc --metrics-addr 127.0.0.1:9090` serves Prometheus metrics at `GET /metrics` on that address.
-By default they are not served. The JSON-RPC port never serves them. The names start with `evm_rpc_`:
+By default they are not served. The JSON-RPC port never serves them. The address has no limits and
+no access control, so use one that only a private network reaches. The names start with `evm_rpc_`:
 
 | Question | Metric | Meaning |
 | --- | --- | --- |
@@ -784,7 +803,7 @@ By default they are not served. The JSON-RPC port never serves them. The names s
 | Is memory helping? | `memory_lookups_total{memory,result}` | Reads that memory answered (`hit`) or the Store had to (`miss`): recent `blocks`, `state` at the head, and `code` |
 | Are calls struggling? | `call_runs` | Histogram of how often a call ran. More than once means that a run missed values |
 | | `call_single_reads_total` | Values that calls and replays read one at a time |
-| | `calls{state}` | Calls and replays that use the CPU (`running`), or wait for a turn or the Store (`waiting`) |
+| | `calls{state}` | Calls and replays that use the CPU (`running`), or wait for a turn or the Store (`waiting`). Not among them are those for which the server still looks up the head and the block, which comes first |
 | Is it refusing work? | `requests_refused_total{limit}` | Requests and connections refused, by the setting that refused them, such as `max_batch` |
 
 - Each request of a batch counts, from when the server starts on it, and so do requests over a
@@ -803,9 +822,10 @@ By default they are not served. The JSON-RPC port never serves them. The names s
 - A limit has one label for all clients and for one client. `log_memory` is `--log-memory-bytes`, and
   `max_log_candidates` is the fixed number of logs and receipts that a query may read to find the
   ones that match. A log query that alone needs more log memory than one client may hold counts
-  for `max_response_bytes`. Not counted are a WebSocket message over `max_request_bytes` and a
-  subscriber over `ws_buffer_bytes`, which close the connection, and a filter over
-  `max_filter_addresses` or `max_filter_topics`, which is answered as wrong parameters.
+  for `max_response_bytes`. Not counted are a WebSocket message that is over `max_request_bytes` or
+  does not arrive in time, and a subscriber that falls behind, which close the connection, and a
+  filter over `max_filter_addresses` or `max_filter_topics`, which is answered as wrong
+  parameters.
 - There are no `head_` metrics while the server holds no head.
 
 ```text
@@ -871,7 +891,7 @@ Ethereum JSON-RPC method lists.
 | `eth_estimateGas` | Supported | Supports `StateOverride` and `BlockOverrides` |
 | `eth_createAccessList` | Supported | Supports `StateOverride` |
 | `eth_getLogs` | Supported | By address, topics, or both, for a range or a `blockHash` |
-| `eth_newFilter` | Supported | Polled log filter with idle timeout |
+| `eth_newFilter` | Supported | Polled log filter with idle timeout. Without `fromBlock`, or from `latest`, `pending`, `safe`, or `finalized`, it starts after the head |
 | `eth_newBlockFilter` | Supported | Polled new-block hash filter |
 | `eth_uninstallFilter` | Supported | |
 | `eth_getFilterChanges` | Supported | |
@@ -910,9 +930,9 @@ Ethereum JSON-RPC method lists.
 | Method | Extension hook |
 | --- | --- |
 | `eth_sendRawTransaction` | `RpcExtensions::submit_raw_transaction` |
-| `eth_sendRawTransactionSync` (EIP-7966) | `RpcExtensions::submit_raw_transaction` (waits for receipt up to `send_sync_max_timeout`) |
+| `eth_sendRawTransactionSync` (EIP-7966) | `RpcExtensions::submit_raw_transaction` (waits for receipt up to `send_sync_max_timeout`). It hears of new blocks only from the head task or `RpcServer::notify_block`. Without both it finds only a transaction that is published at once |
 | `eth_getProof` | `RpcExtensions::supports_proof` / `get_proof` |
-| `eth_newPendingTransactionFilter` | `RpcExtensions::subscribe_pending` |
+| `eth_newPendingTransactionFilter` | `RpcExtensions::subscribe_pending`. A poll reports at most 10,000 transactions, and the next one goes on. It fails once if the channel dropped transactions since the last one, and says how many |
 | `eth_subscribe` (`newPendingTransactions`) | `RpcExtensions::subscribe_pending` |
 | `txpool_status` | `RpcExtensions::pool_status` |
 | `txpool_content` | `RpcExtensions::pool_content` |
@@ -948,7 +968,7 @@ Geth tracing (`debug_trace*`) is powered by `evm2-inspectors::DebugInspector`:
 | Code | Meaning |
 | --- | --- |
 | `-32700` | Parse error (invalid JSON) |
-| `-32600` | Invalid JSON-RPC 2.0 request (missing/invalid `jsonrpc`, `method`, or empty batch) |
+| `-32600` | Invalid JSON-RPC 2.0 request (missing/invalid `jsonrpc`, `method`, or `id`, or empty batch). An `id` is a string, null, or an integer of 64 bits. No string may start with `$serde_json::private::`, which the JSON library keeps for itself |
 | `-32601` | Method not found, disabled namespace, or unsupported extension method |
 | `-32602` | Invalid method parameters or unsupported tracer |
 | `-32603` | Internal error (Store/transport error, malformed record, chain or format version mismatch) |
@@ -966,10 +986,10 @@ All limits are configurable through `RpcConfig`:
 | --- | --- | --- |
 | `max_request_bytes` | `5 MiB` | Maximum HTTP or WebSocket request body |
 | `max_response_bytes` | `25 MiB` | Maximum serialized JSON-RPC response (shared across a batch) |
-| `max_inflight_bytes` | `512 MiB` | Global in-flight request/response memory cap (per-client share: `max(1/32, max_response_bytes + 2 × max_request_bytes)`, 35 MiB default) |
+| `max_inflight_bytes` | `512 MiB` | Global in-flight request/response memory cap (per-client share: `max(1/32, max_response_bytes + 2 × max_request_bytes)`, 35 MiB default). See [below](#memory-of-requests) |
 | `max_batch` | `100` | Maximum calls per JSON-RPC batch |
 | `rate_limit_per_sec` | `500` | Per-client weighted cost units/sec (`0` disables) |
-| `request_timeout` | `30s` | Per-request execution and Store read deadline |
+| `request_timeout` | `30s` | Per-request execution and Store read deadline. A request has as long to arrive, over HTTP and WebSocket |
 | `gas_cap` | `50,000,000` | Gas cap for `eth_call` and `eth_estimateGas` (further bounded by EIP-7825). A call whose values are not in memory may run up to nine times, each time up to this cap |
 | `max_log_blocks` | `10,000` | Maximum block span for `eth_getLogs` (`0` = unlimited) |
 | `max_log_results` | `10,000` | Maximum logs returned by one `eth_getLogs` call |
@@ -979,18 +999,42 @@ All limits are configurable through `RpcConfig`:
 | `filter_timeout` | `300s` | Idle expiration for installed filters |
 | `max_filters` / `max_filters_per_client` | `10,000` / `100` | Installed filter caps |
 | `max_subscriptions` | `128` | Concurrent subscriptions per WebSocket |
-| `max_connections` / `max_connections_per_client` | `4,096` / `128` | Concurrent TCP connections |
+| `max_connections` / `max_connections_per_client` | `4,096` / `128` | Concurrent TCP connections. With `trust_forwarded_for`, only the first applies, because all connections come from the proxy |
 | `max_websockets` / `max_websockets_per_client` | `2,048` / `32` | Concurrent WebSocket connections |
-| `ws_buffer_bytes` | `1 MiB` | Queued notification/reply byte cap per WebSocket |
+| `ws_buffer_bytes` | `1 MiB` | Queued notification/reply byte cap per WebSocket. More wait for room. A client that does not read, or falls 256 blocks behind, is cut off |
 | `max_simulations` | `(cores / 2).clamp(2, 32)` | Simulations that use the CPU at once |
 | `max_simulation_threads` | `8 × max_simulations`, at most `256` | Simulations that run or wait for the Store. Never fewer than `max_simulations` |
 | `max_simulation_queue` | `max_simulations` | Simulations that wait for a thread. A simulation has one of `max_simulation_threads + max_simulation_queue` places from its first run until it ends, also while a call reads what a run missed. One that finds no place is refused as busy |
 | `max_simulations_per_client` | a quarter of the threads | Simulations one client has at once. Further ones wait. One client has the same part of the queue, and that part of `max_simulations` as places in the line for a CPU slot, but at least one of each |
 | `head_poll_interval` | `2s` | How often to ask the Store for the newest block, next to the subscription. The longest `latest` can lag while the subscription is stalled |
-| `recent_block_bytes` | `64 MiB` | Memory for the rows of recent blocks (`0` = none) |
+| `recent_block_bytes` | `64 MiB` | Memory for the rows of recent blocks (`0` = none). The last 16 blocks that WebSocket clients heard of are kept apart from it, with their messages |
 
 `RpcConfig::with_simulations(cpus, threads)` sets the four limits on simulations to match each
 other.
+
+### Memory of requests
+
+`max_inflight_bytes` counts what a request takes, from its first byte to its answer:
+
+```text
+twice its bytes                          as it arrives, also of a WebSocket message that is not complete
+32 bytes      for each string            before it is parsed
+640 bytes     for each JSON object
+144 bytes     for each list, and for each comma in an object or a list
+its response                             as it is written
+```
+
+A request takes at most about twice what is counted, whatever it looks like, together with the typed
+parameters that are made from it. An `eth_call` with 100 KiB of data counts as about 202 KiB. A
+request with many small values counts for much more than its bytes: state overrides for 10,000
+accounts, each with a balance, have about 800 KB, and count for about 10 MB. A request that alone
+needs more than the share of a client is refused each time with `-32005`. In-process calls with
+`RpcServer::handle` have no client, so only the whole cap applies. Not counted is the text of an error
+while it is made: a long string where another type belongs can take several times its bytes until the
+text is cut.
+
+A request that finds no memory is refused. Only a WebSocket message that is still arriving waits for
+it instead, for up to `request_timeout`. Then the connection is closed.
 
 ### Limits for calls and memory
 

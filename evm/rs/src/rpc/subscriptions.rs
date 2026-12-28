@@ -34,15 +34,15 @@ use std::{
 use tokio::{
     sync::{
         broadcast::{self, error::RecvError},
-        watch, Notify, OwnedSemaphorePermit,
+        watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit,
     },
-    task::AbortHandle,
+    task::JoinHandle,
 };
 
 const SYNC_POLL: Duration = Duration::from_secs(1);
 const NOTIFIED_BLOCKS: usize = 16;
 
-pub(crate) type Subscriptions = Arc<Mutex<HashMap<String, AbortHandle>>>;
+pub(crate) type Subscriptions = Arc<Mutex<HashMap<String, JoinHandle<()>>>>;
 
 #[derive(Debug)]
 pub(crate) enum BytesGuard {
@@ -175,9 +175,7 @@ impl Drop for FlushBatch<'_> {
             .saturating_sub(self.notification_bytes);
         self.outbox.sub_tracked(total);
         drop(queue);
-        if self.response_bytes > 0 {
-            self.outbox.space.notify_waiters();
-        }
+        self.outbox.space.notify_waiters();
     }
 }
 
@@ -207,6 +205,8 @@ pub(crate) struct Outbox {
     tracked: Arc<AtomicUsize>,
     ready: Notify,
     space: Notify,
+    /// Held by the notification that is next. The others wait for it in order.
+    next: AsyncMutex<()>,
     closed: watch::Sender<bool>,
 }
 
@@ -218,6 +218,7 @@ impl Outbox {
             tracked,
             ready: Notify::new(),
             space: Notify::new(),
+            next: AsyncMutex::new(()),
             closed: watch::Sender::new(false),
         }
     }
@@ -362,16 +363,35 @@ impl Outbox {
         }
     }
 
-    pub(crate) fn notify(&self, subscription: &Arc<str>, result: &Arc<str>) -> bool {
+    /// Queues a notification, and waits for its turn and for room before. Returns `false` if the
+    /// connection is closed.
+    ///
+    /// The wait ends. A client that does not read is cut off once a write takes too long, and that
+    /// closes the outbox.
+    pub(crate) async fn notify(&self, subscription: &Arc<str>, result: &Arc<str>) -> bool {
+        let _next = self.next.lock().await;
+        loop {
+            let notified = self.space.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(queued) = self.try_notify(subscription, result) {
+                return queued;
+            }
+            notified.await;
+        }
+    }
+
+    /// Queues a notification if there is room for it, or no other one is buffered. Returns `None` if
+    /// there is not, and `false` if the connection is closed.
+    fn try_notify(&self, subscription: &Arc<str>, result: &Arc<str>) -> Option<bool> {
         let mut queue = self.queue.lock();
         if queue.closed {
-            return false;
+            return Some(false);
         }
         let len = result.len();
-        if queue.notification_buffered_bytes().saturating_add(len) > self.max_bytes {
-            drop(queue);
-            self.close_with_reason("websocket send buffer exceeded");
-            return false;
+        let buffered = queue.notification_buffered_bytes();
+        if buffered > 0 && buffered.saturating_add(len) > self.max_bytes {
+            return None;
         }
         queue.notification_queued_bytes = queue.notification_queued_bytes.saturating_add(len);
         queue.items.push_back(Out::Notification(
@@ -381,7 +401,7 @@ impl Outbox {
         self.add_tracked(len);
         drop(queue);
         self.ready.notify_one();
-        true
+        Some(true)
     }
 
     fn pop_for_write(queue: &mut Queue, flushing: &mut FlushBatch<'_>) -> Option<Out> {
@@ -648,7 +668,7 @@ pub(crate) async fn subscribe<R: ExecutionRules, X: RpcExtensions>(
                     Arc::from(id.as_str()),
                     Arc::clone(outbox),
                 ));
-                subs.insert(id, task.abort_handle());
+                subs.insert(id, task);
                 return Ok(());
             }
             Err((text, returned_guard)) => {
@@ -660,11 +680,17 @@ pub(crate) async fn subscribe<R: ExecutionRules, X: RpcExtensions>(
     }
 }
 
-pub(crate) fn unsubscribe(params: Value, subscriptions: &Subscriptions) -> RpcResult<bool> {
+/// Ends a subscription. It sends nothing more once this returns.
+pub(crate) async fn unsubscribe(params: Value, subscriptions: &Subscriptions) -> RpcResult<bool> {
     let id: String = one(params)?;
     let removed = subscriptions.lock().remove(&id.to_lowercase());
-    removed.iter().for_each(AbortHandle::abort);
-    Ok(removed.is_some())
+    let Some(task) = removed else {
+        return Ok(false);
+    };
+    task.abort();
+    // It may be about to send on another thread, and ends only when it yields.
+    let _ = task.await;
+    Ok(true)
 }
 
 async fn forward<T: Clone, R: IntoIterator<Item = Arc<str>>>(
@@ -681,11 +707,10 @@ async fn forward<T: Clone, R: IntoIterator<Item = Arc<str>>>(
         };
         match next {
             Ok(item) => {
-                if !results(item)
-                    .into_iter()
-                    .all(|result| outbox.notify(id, &result))
-                {
-                    return;
+                for result in results(item) {
+                    if !outbox.notify(id, &result).await {
+                        return;
+                    }
                 }
             }
             Err(RecvError::Lagged(skipped)) => {
@@ -750,12 +775,107 @@ async fn run<R: ExecutionRules, X: RpcExtensions>(
                     continue;
                 }
                 if let Some(result) = now.as_ref().and_then(encode) {
-                    if !outbox.notify(&id, &result) {
+                    if !outbox.notify(&id, &result).await {
                         return;
                     }
                 }
                 last = now;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block with more logs than the buffer holds reaches a client that reads.
+    #[tokio::test]
+    async fn a_large_block_waits_for_room() {
+        const LOGS: usize = 50;
+        let tracked = Arc::new(AtomicUsize::new(0));
+        let outbox = Arc::new(Outbox::new(1_000, Arc::clone(&tracked)));
+        let (blocks, items) = broadcast::channel(4);
+        let log = |at: usize| -> Arc<str> { format!("{at:0300}").into() };
+        let forwarding = {
+            let outbox = Arc::clone(&outbox);
+            tokio::spawn(async move {
+                let logs = |count| (0..count).map(log).collect::<Vec<_>>();
+                forward(items, &Arc::from("0x1"), &outbox, logs).await;
+            })
+        };
+        blocks.send(LOGS).unwrap();
+        blocks.send(1).unwrap();
+        for at in (0..LOGS).chain([0]) {
+            let mut flushing = outbox.flushing();
+            let next = outbox.next_for_write(&mut flushing).await;
+            assert!(tracked.load(Ordering::Acquire) <= 1_000);
+            let Some(Out::Notification(_, result)) = next else {
+                panic!("log {at}: {next:?}");
+            };
+            assert_eq!(result, log(at));
+        }
+
+        // One that is larger than the buffer goes alone.
+        let large: Arc<str> = "1".repeat(5_000).into();
+        assert!(outbox.notify(&Arc::from("0x1"), &large).await);
+        blocks.send(1).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(tracked.load(Ordering::Acquire), 5_000);
+
+        // Nobody waits for room in a connection that is closed.
+        outbox.close();
+        forwarding.await.unwrap();
+    }
+
+    /// One that needs an empty buffer gets it, however many others there are.
+    #[tokio::test]
+    async fn notifications_wait_in_order() {
+        let outbox = Arc::new(Outbox::new(1_000));
+        let notify = |len: usize| {
+            let (outbox, result) = (Arc::clone(&outbox), Arc::from("1".repeat(len)));
+            async move { outbox.notify(&Arc::from("0x1"), &result).await }
+        };
+        assert!(notify(600).await);
+        for len in [5_000, 300, 300, 300] {
+            tokio::spawn(notify(len));
+        }
+        for len in [600, 5_000, 300, 300, 300] {
+            tokio::task::yield_now().await;
+            let mut flushing = outbox.flushing();
+            let next = outbox.next_for_write(&mut flushing).await;
+            let Some(Out::Notification(_, result)) = next else {
+                panic!("{next:?}");
+            };
+            assert_eq!(result.len(), len);
+        }
+    }
+
+    /// A subscription may be about to send when its end is asked for. The answer comes after that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_follows_the_answer_to_unsubscribe() {
+        let (busy, started) = tokio::sync::oneshot::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let sent = Arc::new(OnceLock::new());
+        let task = {
+            let sent = Arc::clone(&sent);
+            tokio::spawn(async move {
+                busy.send(()).unwrap();
+                // Nothing yields here, so it cannot be aborted yet.
+                wait.recv().unwrap();
+                sent.set(()).unwrap();
+                std::future::pending().await
+            })
+        };
+        started.await.unwrap();
+        let subscriptions = Subscriptions::default();
+        subscriptions.lock().insert("0x1".into(), task);
+        let mut end = Box::pin(unsubscribe(serde_json::json!(["0x1"]), &subscriptions));
+        let waits = futures::poll!(&mut end).is_pending();
+        go.send(()).unwrap();
+        assert!(waits, "it may still send");
+        assert!(subscriptions.lock().is_empty());
+        assert!(end.await.unwrap());
+        assert!(sent.get().is_some());
     }
 }

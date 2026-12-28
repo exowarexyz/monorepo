@@ -1,6 +1,6 @@
 //! Positional JSON-RPC parameter parsing with automatic trailing-optional padding.
 
-use crate::rpc::error::{RpcError, RpcResult};
+use crate::rpc::error::{cut, RpcError, RpcResult};
 use serde::de::{value::SeqDeserializer, DeserializeOwned};
 use serde_json::Value;
 
@@ -13,6 +13,10 @@ static NULL: Value = Value::Null;
 /// - Positional tuples `(A,)` through `(A, B, C, D, E, F)` (pads omitted trailing `Option<T>`
 ///   elements with `null` and rejects excess or non-array arguments with `-32602`)
 /// - [`serde_json::Value`] as a raw escape hatch for arbitrary JSON parameter shapes
+///
+/// [`RpcConfig::max_inflight_bytes`](crate::RpcConfig::max_inflight_bytes) counts the JSON values, not
+/// what is made from them. So a type of your own should not take much more than the values do, which
+/// is about 640 bytes for an object, and 144 for an element of a list.
 pub trait RpcParams: Sized + Send + 'static {
     /// Parses `params` into `Self`, returning JSON-RPC `-32602` (`Invalid params`) on mismatch.
     fn parse(params: &Value) -> RpcResult<Self>;
@@ -35,7 +39,7 @@ fn positional<T: DeserializeOwned>(params: &Value, arity: usize) -> RpcResult<T>
         .iter()
         .chain(std::iter::repeat_n(&NULL, arity - items.len()));
     T::deserialize(SeqDeserializer::<_, serde_json::Error>::new(padded))
-        .map_err(|err| RpcError::invalid_params(format!("invalid argument: {err}")))
+        .map_err(|err| RpcError::invalid_params(cut(format_args!("invalid argument: {err}"))))
 }
 
 impl RpcParams for () {

@@ -74,7 +74,8 @@ struct Cli {
     #[arg(long, env = "EVM_RPC_NAMESPACES")]
     namespaces: Option<String>,
 
-    /// Trust the rightmost X-Forwarded-For header for per-client limits.
+    /// Trust the rightmost X-Forwarded-For header for per-client limits. The limit on connections
+    /// for each client does not apply then.
     #[arg(long, env = "EVM_RPC_TRUST_FORWARDED_FOR", default_value_t = false)]
     trust_forwarded_for: bool,
 
@@ -142,7 +143,7 @@ struct Cli {
     code_cache_bytes: usize,
 
     /// Address to serve Prometheus metrics on, at `GET /metrics` (default: not served). Anyone who
-    /// can reach it can read them.
+    /// can reach it can read them, and it has no limits, so use one that only a private network reaches.
     #[arg(long, env = "EVM_RPC_METRICS_ADDR")]
     metrics_addr: Option<SocketAddr>,
 }

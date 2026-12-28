@@ -109,6 +109,7 @@ pub(crate) struct Conn {
     _slot: Held,
     idle: Duration,
     stall: Duration,
+    /// When the peer last sent bytes, or took some.
     heard: Instant,
     received_any: bool,
     idle_timer: Pin<Box<Sleep>>,
@@ -156,6 +157,8 @@ impl Conn {
         result: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         if result.is_ready() {
+            // A peer that takes a long reply sends nothing meanwhile.
+            self.heard = Instant::now();
             self.stall_timer = None;
             return result;
         }
@@ -228,5 +231,43 @@ impl AsyncWrite for Conn {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        time::advance,
+    };
+
+    /// The idle time starts again with each byte that the peer sends or takes.
+    #[tokio::test]
+    async fn a_connection_with_a_reply_under_way_is_not_idle() {
+        const IDLE: Duration = Duration::from_secs(120);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let slots = PerClient::new(1, 1);
+        let slot = slots.acquire(ClientKey::of(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let mut conn = Conn::new(stream, slot.unwrap(), IDLE, WRITE_STALL);
+        peer.write_all(b"?").await.unwrap();
+        assert_eq!(conn.read_u8().await.unwrap(), b'?');
+
+        tokio::time::pause();
+        let short = Duration::from_secs(1);
+        for _ in 0..3 {
+            advance(IDLE - 2 * short).await;
+            assert!(futures::poll!(Box::pin(conn.read_u8())).is_pending());
+            conn.write_all(b"!").await.unwrap();
+            advance(short).await;
+            assert!(futures::poll!(Box::pin(conn.read_u8())).is_pending());
+        }
+        advance(IDLE).await;
+        let idle = futures::poll!(Box::pin(conn.read_u8()));
+        assert!(matches!(idle, Poll::Ready(Err(_))));
     }
 }

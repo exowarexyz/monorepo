@@ -319,6 +319,11 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcBuilder<R, X> {
     #[track_caller]
     fn insert(&mut self, name: &'static str, cost: u32, handler: MethodHandler<R, X>) {
         assert!(!name.is_empty(), "JSON-RPC method name must not be empty");
+        // The name is a label of the metrics, whose encoder does not escape it.
+        assert!(
+            !name.contains(|c: char| c == '"' || c == '\\' || c.is_control()),
+            "{name:?}: a JSON-RPC method name must not have quotes, backslashes, or control characters"
+        );
         assert!(
             !is_reserved_ws(name),
             "{name}: eth_subscribe and eth_unsubscribe are reserved WebSocket lifecycle methods"
@@ -344,6 +349,7 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcBuilder<R, X> {
     /// - `spec` is a `&'static str` matching any built-in method name (case-insensitively) — use
     ///   its typed descriptor in [`crate::rpc::methods`] instead
     /// - `spec` targets `eth_subscribe` or `eth_unsubscribe`
+    /// - the name is empty, or has a quote, a backslash, or a control character
     /// - the method is already registered on this builder
     #[must_use]
     #[track_caller]
@@ -455,5 +461,31 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcBuilder<R, X> {
         RpcServer {
             inner: Arc::new(inner),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{rpc::tests::server, StandardEvmRules};
+
+    /// The names of methods are labels of the metrics.
+    #[tokio::test]
+    async fn names_that_break_a_label_are_refused() {
+        let server = server(RpcConfig::default());
+        let register = |name: &'static str| {
+            let reader = server.reader().clone();
+            let rules = StandardEvmRules::clone(&server.inner.rules);
+            let config = RpcConfig::default();
+            let builder = RpcBuilder::new(reader, rules, crate::ReadOnlyExtensions, config);
+            let register = move || {
+                let _ = builder.method(name, |_, ()| async { Ok(1) });
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(register))
+        };
+        for name in ["", "my_\"quote", "my_\\slash", "my_\nline", "my_\u{7f}"] {
+            assert!(register(name).is_err(), "{name:?}");
+        }
+        assert!(register("my_method.v2").is_ok());
     }
 }

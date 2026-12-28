@@ -21,6 +21,7 @@ use crate::{
 use alloy_primitives::{Bytes, U256};
 use serde::Serialize;
 use serde_json::Value;
+use std::fmt::{self, Write as _};
 
 /// JSON-RPC parse error (`-32700`).
 pub const PARSE_ERROR: i64 = -32_700;
@@ -45,6 +46,31 @@ pub const PRUNED_HISTORY: i64 = 4_444;
 
 /// Minimum serialized JSON bytes of a revert error response (`id` + framing + `"0x"` + hex).
 pub(crate) const REVERT_RESPONSE_OVERHEAD: usize = 85;
+
+/// Longest text of an error about parameters, which can repeat them.
+const MAX_TEXT: usize = 1_000;
+
+/// The first [`MAX_TEXT`] bytes of `text`. Never holds more of it.
+pub(crate) fn cut(text: impl fmt::Display) -> String {
+    struct Start(String);
+
+    impl fmt::Write for Start {
+        fn write_str(&mut self, part: &str) -> fmt::Result {
+            let end = part.floor_char_boundary(MAX_TEXT - self.0.len());
+            self.0.push_str(&part[..end]);
+            if end < part.len() {
+                return Err(fmt::Error);
+            }
+            Ok(())
+        }
+    }
+
+    let mut start = Start(String::new());
+    if write!(start, "{text}").is_err() {
+        start.0.push_str("...");
+    }
+    start.0
+}
 
 const ERROR_STRING_SELECTOR: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
 
@@ -154,15 +180,21 @@ impl Serialize for RpcError {
 }
 
 impl RpcError {
-    /// Constructs an error with `code` and `message`.
+    /// Constructs an error with `code` and `message`. One with [`INTERNAL_ERROR`] is a failure of the
+    /// server, which the metrics count.
     pub fn new(code: i64, message: impl Into<String>) -> Self {
+        let cause = if code == INTERNAL_ERROR {
+            Cause::Server
+        } else {
+            Cause::Request
+        };
         Self {
             code,
             message: message.into(),
             data: None,
             raw_data: None,
             detail: None,
-            cause: Cause::Request,
+            cause,
         }
     }
 
@@ -176,11 +208,15 @@ impl RpcError {
         self
     }
 
-    /// Attaches internal diagnostic detail for server logs, which makes it a failure of the server.
+    /// Attaches internal diagnostic detail for server logs. This makes a generic server error
+    /// (`-32000`) a failure of the server.
     #[must_use]
     pub fn with_detail(mut self, detail: impl std::fmt::Display) -> Self {
         self.detail = Some(detail.to_string());
-        self.with_cause(Cause::Server)
+        if self.code == SERVER_ERROR {
+            self.cause = Cause::Server;
+        }
+        self
     }
 
     /// Attaches structured JSON `data`.
@@ -190,9 +226,9 @@ impl RpcError {
         self
     }
 
-    /// `-32602` invalid params.
+    /// `-32602` invalid params. A long message is cut after 1,000 bytes.
     pub fn invalid_params(message: impl Into<String>) -> Self {
-        Self::new(INVALID_PARAMS, message)
+        Self::new(INVALID_PARAMS, cut(message.into()))
     }
 
     /// `-32603` internal error with server-side detail.
@@ -377,5 +413,9 @@ mod tests {
         assert!(matches!(reverted.cause(), Cause::Request));
         let detailed = RpcError::server("unavailable").with_detail("why");
         assert!(matches!(detailed.cause(), Cause::Server));
+        let internal = RpcError::new(INTERNAL_ERROR, "it broke");
+        assert!(matches!(internal.cause(), Cause::Server));
+        let wrong = RpcError::invalid_params("too many").with_detail("why");
+        assert!(matches!(wrong.cause(), Cause::Request));
     }
 }

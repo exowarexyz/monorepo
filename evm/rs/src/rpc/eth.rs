@@ -19,7 +19,7 @@ use crate::{
     rpc::{
         convert, debug,
         error::{Cause, RpcError, RpcResult, LIMIT_EXCEEDED, METHOD_NOT_FOUND, SYNC_TIMEOUT},
-        filters::{Kind, Poll},
+        filters::{Kind, PendingHashes, Poll},
         height,
         limits::{ClientPermit, Exhausted},
         metrics::Limit,
@@ -56,6 +56,8 @@ const MAX_FEE_HISTORY: u64 = 1_024;
 const MAX_REWARD_PERCENTILES: usize = 100;
 const YIELD_EVERY: u64 = 16;
 const SYNC_MARGIN: Duration = Duration::from_secs(1);
+/// A hash in a list: `"0x<64 hex>",`.
+const HASH_JSON_BYTES: usize = 69;
 
 type CallParams = (
     TransactionRequest,
@@ -544,8 +546,9 @@ async fn blocks<R: ExecutionRules, X: RpcExtensions>(
             let snapshot = node.snapshot(req).await?;
             let next = match (&snapshot, from_block) {
                 (_, Some(BlockNumberOrTag::Number(number))) => number,
-                (Some(snapshot), Some(tag)) => height(snapshot, tag),
-                (Some(snapshot), None) => snapshot.head().number.saturating_add(1),
+                (Some(snapshot), Some(BlockNumberOrTag::Earliest)) => snapshot.head().first,
+                // The other tags name the head, whose logs are there already.
+                (Some(snapshot), _) => snapshot.head().number.saturating_add(1),
                 (None, _) => 0,
             };
             if let Some(snapshot) = &snapshot {
@@ -578,7 +581,7 @@ async fn blocks<R: ExecutionRules, X: RpcExtensions>(
                 ));
             }
             req.reserve_for_result(68)?;
-            req.result(&node.filters.install(req.client, Kind::Pending { hashes })?)
+            req.result(&node.filters.install(req.client, Kind::pending(hashes))?)
         }
         "eth_uninstallFilter" => req.result(&node.filters.uninstall(one(params)?)),
         "eth_getFilterChanges" => filter_changes(node, req, one(params)?).await,
@@ -905,10 +908,7 @@ async fn filter_changes<R: ExecutionRules, X: RpcExtensions>(
     let _guard = lock.lock().await;
     let snapshot = node.snapshot(req).await?;
     match node.filters.poll(id)? {
-        Poll::Pending(hashes) => {
-            let changes: FilterChanges = FilterChanges::Hashes(hashes);
-            req.result(&changes)
-        }
+        Poll::Pending(hashes) => new_pending(req, &mut hashes.lock()),
         Poll::Blocks { next } => match snapshot {
             Some(snapshot) => new_blocks(node, req, id, next, &snapshot).await,
             None => {
@@ -926,6 +926,27 @@ async fn filter_changes<R: ExecutionRules, X: RpcExtensions>(
     }
 }
 
+/// Reports as many hashes as fit. The next poll has the rest, or all of them if the reply fails.
+fn new_pending(req: &Request, pending: &mut PendingHashes) -> RpcResult<Payload> {
+    let max = req.room_for(HASH_JSON_BYTES).max(1);
+    let hashes = match pending.next(max) {
+        Ok(hashes) => hashes.to_vec(),
+        Err(missed) => {
+            let err = RpcError::server(format!(
+                "the filter missed {missed} pending transactions because it was polled too late; the next poll goes on after them"
+            ));
+            req.reserve_for_error(&err)?;
+            pending.told();
+            return Err(err);
+        }
+    };
+    let count = hashes.len();
+    let changes: FilterChanges = FilterChanges::Hashes(hashes);
+    let payload = req.result(&changes)?;
+    pending.reported(count);
+    Ok(payload)
+}
+
 async fn new_blocks<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     req: &Request,
@@ -940,10 +961,7 @@ async fn new_blocks<R: ExecutionRules, X: RpcExtensions>(
         let changes: FilterChanges = FilterChanges::Hashes(Vec::new());
         return req.result(&changes);
     }
-    // Each serialized 32-byte hash is `"0x<64 hex>",` (69 bytes), plus JSON-RPC envelope overhead.
-    const HASH_JSON_BYTES: usize = 69;
-    const ENVELOPE_OVERHEAD: usize = 96;
-    let budget = req.remaining();
+    let fits = req.room_for(HASH_JSON_BYTES).max(1);
     let max_span = if node.config.max_log_blocks == 0 {
         10_000
     } else {
@@ -951,18 +969,13 @@ async fn new_blocks<R: ExecutionRules, X: RpcExtensions>(
     };
     let end = head.min(next.saturating_add(max_span.saturating_sub(1)));
     let mut hashes = Vec::new();
-    let mut estimated = ENVELOPE_OVERHEAD;
     let mut reported = next;
-    for number in next..=end {
-        if !hashes.is_empty() && estimated.saturating_add(HASH_JSON_BYTES) > budget {
-            break;
-        }
+    for number in (next..=end).take(fits) {
         breathe(number).await;
         let Some(hash) = snapshot.block_hash(number).await? else {
             break;
         };
         hashes.push(hash);
-        estimated = estimated.saturating_add(HASH_JSON_BYTES);
         reported = number.saturating_add(1);
     }
     let changes: FilterChanges = FilterChanges::Hashes(hashes);
