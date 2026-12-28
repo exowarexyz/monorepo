@@ -1,0 +1,44 @@
+[package]
+name = "exoware-audit"
+version.workspace = true
+edition.workspace = true
+publish = false
+license.workspace = true
+description = "Tamper-evident structured tracing audit logs backed by Commonware QMDB and Exoware."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/exowarexyz/monorepo/tree/main/examples/audit"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+chrono = "0.4"
+clap = { workspace = true, features = ["derive"] }
+commonware-codec = { workspace = true }
+commonware-cryptography = { workspace = true }
+commonware-macros = { workspace = true }
+commonware-math = { workspace = true }
+commonware-parallel = { workspace = true }
+commonware-runtime = { workspace = true }
+commonware-storage = { workspace = true }
+commonware-utils = { workspace = true }
+crossterm = "0.29.0"
+exoware-qmdb = { workspace = true }
+exoware-sdk = { workspace = true }
+exoware-simulator = { path = "../simulator" }
+futures = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+ratatui = "0.30.2"
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["registry"] }
+
+[[bin]]
+name = "exoware-audit"
+path = "src/main.rs"
+bench = false

@@ -2,6 +2,7 @@
 members = [
     "server",
     "sdk/rs",
+    "examples/audit",
     "examples/simulator",
     "qmdb/rs",
     "qmdb/rs/wasm",
