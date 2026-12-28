@@ -96,15 +96,15 @@ async fn publish_blocks(
 }
 ```
 
-`Writer::create` and `Writer::open` read the Store's chain marker first, so a
-writer never adds rows to a prefix that holds another chain or format version:
+`Writer::create` and `Writer::open` check the chain ID and genesis fingerprint
+before staging rows under a prefix.
 
 ```text
 marker found        Writer::create             Writer::open
 none                stages the marker          WriteError::Uninitialized
 same chain          resumes                    resumes
 other chain         ReadError::ChainMismatch   ReadError::ChainMismatch
-other version       ReadError::VersionMismatch ReadError::VersionMismatch
+malformed marker    ReadError::Malformed       ReadError::Malformed
 ```
 
 A `ReadError`, including a failed read of the marker, arrives inside
@@ -171,17 +171,15 @@ anything else is rejected.
 
 ### Store keyspace
 
-The rows are format version `0`. Every reader and writer of version `0` agrees on each byte of
-the keys and values, on their order, and on how rows are split. A build with another format has
-another version, refuses this one, and needs another prefix. A later release may bring a new
-version, and the data must then be written again (see [Status](#status)).
+Readers and writers sharing a prefix must agree on the row layout. If the layout
+changes incompatibly, write the history again under a fresh prefix.
 
 All keys live under the caller's `StoreKeyPrefix` and begin with a single-byte
 family tag. `META` is written once. Every other row belongs to one block, except `CODE`:
 
 | Tag | Family | Key layout (big-endian integers) | Value |
 | --- | --- | --- | --- |
-| `0x00` | `META` | `0x00 \|\| "chain"` | `format_version (1) \|\| chain_id (8) \|\| genesis_hash (32)` |
+| `0x00` | `META` | `0x00 \|\| "chain"` | `chain_id (8) \|\| genesis_fingerprint (32)` |
 | `0x01` | `HEAD` | `0x01 \|\| kind (1) \|\| height (8)` | `block_hash (32)` (publication marker). The only kind is `0x01`, final and executed |
 | `0x02` | `HEADER` | `0x02 \|\| height (8)` | Header, with the block's hash, size, and transaction count |
 | `0x03` | `BLOCK_HASH` | `0x03 \|\| block_hash (32) \|\| height (8)` | Empty |
@@ -287,20 +285,18 @@ address | 300 | 3 logs: 0, 1, 204
 address | 506 | 1 log: 1
 ```
 
-A reader of version 0 never reads a `HEAD` or `ITEM` row of another kind, an `ITEM` row of a
-part other than `0`, or a row of another tag, and it skips the extensions. So a later writer can
-add those without a new version. `HEAD` kinds `0x00` and `0x02` to `0x04`, `ITEM` kinds from
-`0x03`, and the tags `0x10` and `0x20` to `0x2f` are kept for that. A reader rejects a row with a
-flag bit or a transaction type that it does not know, so these cannot carry new data to readers
-that are in use.
+Readers skip extensions, unknown row tags, other `HEAD` and `ITEM` kinds and `ITEM` parts
+other than `0`. The reserved values are `HEAD` kinds `0x00` and `0x02` to `0x04`, `ITEM`
+kinds from `0x03`, and tags `0x10` and `0x20` to `0x2f`. Readers reject rows with an
+unknown flag bit or transaction type.
 
 ### Reader and `latest` consistency
 
 `Reader` enforces three invariants on every read path:
 
-1. **Chain and format verification**: Every uncached Store read checks `META/chain`
-   against the configured `ChainIdentity` and the supported format version. It
-   fails with `ReadError::ChainMismatch` or `ReadError::VersionMismatch`.
+1. **Chain verification.** Each uncached history read checks `META/chain` against
+   the configured `ChainIdentity`. A different chain ID or genesis fingerprint
+   returns `ReadError::ChainMismatch`.
 2. **Publication gating**: Blocks, hash lookups (`BLOCK_HASH`), transaction
    lookups (`TX`), fees (`EXEC`), log queries (`LOG_*`), and historical state (`ACCOUNT`,
    `STORAGE`, `ACCOUNT_CLEAR`) only expose heights at or below the latest
@@ -789,8 +785,8 @@ needs `--spec osaka`),
 `--metrics-addr` [below](#metrics), and the
 flags for calls and memory [below](#limits-for-calls-and-memory) (every
 flag also supports an `EVM_RPC_*` environment variable; run `evm-rpc --help` for the full list).
-Before binding, `evm-rpc` reads the Store's `META/chain` marker. It exits if the marker names
-another chain or format version. If there is no marker, it logs a warning with the prefix, and
+Before binding, `evm-rpc` reads the Store's `META/chain` marker. It exits if the marker is
+malformed or names another chain. If there is no marker, it logs a warning with the prefix and
 serves without blocks until a chain starts there.
 
 ### Metrics
@@ -993,7 +989,7 @@ Geth tracing (`debug_trace*`) is powered by `evm2-inspectors::DebugInspector`:
 | `-32600` | Invalid JSON-RPC 2.0 request (missing/invalid `jsonrpc`, `method`, or `id`, or empty batch). An `id` is a string, null, or an integer of 64 bits. No string may start with `$serde_json::private::`, which the JSON library keeps for itself |
 | `-32601` | Method not found, disabled namespace, or unsupported extension method |
 | `-32602` | Invalid method parameters or unsupported tracer |
-| `-32603` | Internal error (Store/transport error, malformed record, chain or format version mismatch) |
+| `-32603` | Internal error (Store/transport error, malformed record, chain mismatch) |
 | `-32000` | Server error (block/state not found, request timeout, invalid transaction) |
 | `-32005` | Limit exceeded (rate limit, response/in-flight byte cap, log/trace range or result cap, filter/subscription cap, busy simulation pool) |
 | `3` | Execution reverted (`message` includes decoded `Error(string)` / `Panic(uint256)` when present; `data` holds raw `0x`-prefixed revert bytes) |

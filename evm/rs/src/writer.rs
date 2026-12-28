@@ -7,15 +7,14 @@
 //!
 //! # Starting and resuming a chain
 //!
-//! A writer exists only after a check of the `META/chain` marker, so it cannot add rows to a
-//! prefix that holds another chain or format version:
+//! Both constructors check `META/chain` before staging rows under the prefix.
 //!
 //! ```text
 //! marker found        Writer::create             Writer::open
 //! none                stages the marker          WriteError::Uninitialized
 //! same chain          resumes                    resumes
 //! other chain         ReadError::ChainMismatch   ReadError::ChainMismatch
-//! other version       ReadError::VersionMismatch ReadError::VersionMismatch
+//! malformed marker    ReadError::Malformed       ReadError::Malformed
 //! ```
 //!
 //! A [`ReadError`], including a failed read of the marker, arrives inside [`WriteError::Read`].
@@ -79,7 +78,7 @@ use std::collections::BTreeMap;
 /// Errors returned while opening a [`Writer`] or staging rows into a [`StoreWriteBatch`].
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
-    /// The chain marker could not be read, or the Store holds another chain or format version.
+    /// The chain marker could not be read or names another chain.
     #[error(transparent)]
     Read(#[from] ReadError),
     /// The Store (under this key prefix) holds no chain. Start one with [`Writer::create`].
@@ -115,7 +114,7 @@ impl Writer {
     /// Store without the marker. If the marker already names `chain`, for example because an
     /// earlier start was interrupted, nothing is staged.
     ///
-    /// Fails without touching `batch` if the namespace holds another chain or format version.
+    /// Fails without touching `batch` if the marker is malformed or names another chain.
     pub async fn create(
         store: PrefixedStoreClient,
         chain: ChainIdentity,
@@ -134,7 +133,7 @@ impl Writer {
 
     /// Resumes `chain`, which must already have been started under `store`'s namespace.
     ///
-    /// Fails if the namespace holds no chain, another chain, or another format version.
+    /// Fails if the marker is missing, malformed or names another chain.
     pub async fn open(
         store: PrefixedStoreClient,
         chain: ChainIdentity,

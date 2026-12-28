@@ -5,7 +5,7 @@
 //!
 //! | Family | Key (after the family byte) | Value |
 //! | --- | --- | --- |
-//! | `META` (`0x00`) | `"chain"` | format version (1) ‖ chain id (8) ‖ genesis fingerprint (32) |
+//! | `META` (`0x00`) | `"chain"` | chain ID (8) ‖ genesis fingerprint (32) |
 //! | `HEAD` (`0x01`) | kind (1) ‖ number (8) | block hash (32). Written on publication. The highest key is the published head |
 //! | `HEADER` (`0x02`) | number (8) | [`HeaderRecord`](crate::types::HeaderRecord) |
 //! | `BLOCK_HASH` (`0x03`) | block hash (32) ‖ number (8) | empty |
@@ -49,12 +49,6 @@ use evm2::evm::AccountInfo;
 use exoware_sdk::{kv_codec::Utf8, selector::Selector, stream_filter::StreamFilter};
 
 pub(crate) type Key = exoware_sdk::Key;
-
-/// Version of the row format this build reads and writes, stored in `META/chain`.
-///
-/// Rows of two versions never share a deployment prefix. A build with another layout has another
-/// version.
-pub const FORMAT_VERSION: u8 = 0;
 
 const META: u8 = 0x00;
 const HEAD: u8 = 0x01;
@@ -308,20 +302,11 @@ pub(crate) fn decode_transaction(key: &[u8], value: &[u8]) -> Result<TxLocation,
 }
 
 pub(crate) fn chain_value(chain: ChainIdentity) -> Bytes {
-    (FORMAT_VERSION, chain.chain_id, chain.genesis.0).encode()
+    (chain.chain_id, chain.genesis.0).encode()
 }
 
-/// Reads the format version, the only part of `META/chain` that is the same in every format.
-pub(crate) fn decode_version(value: &[u8]) -> Result<u8, Malformed> {
-    value
-        .first()
-        .copied()
-        .ok_or_else(|| Malformed("chain marker is empty".into()))
-}
-
-/// Decodes a `META/chain` value whose version is [`FORMAT_VERSION`].
 pub(crate) fn decode_chain(value: &[u8]) -> Result<ChainIdentity, Malformed> {
-    let (_, chain_id, genesis) = <(u8, u64, [u8; 32])>::decode_cfg(Copying(value), &((), (), ()))
+    let (chain_id, genesis) = <(u64, [u8; 32])>::decode_cfg(Copying(value), &((), ()))
         .map_err(|err| Malformed(format!("chain marker: {err}")))?;
     Ok(ChainIdentity::new(chain_id, genesis.into()))
 }
@@ -526,17 +511,15 @@ mod tests {
 
     #[test]
     fn chain_marker_layout() {
-        let chain = ChainIdentity::new(0x0102, B256::repeat_byte(0xab));
+        let chain = ChainIdentity::new(0x0102_0304_0506_0708, B256::repeat_byte(0xab));
         let value = chain_value(chain);
-        let mut expected = vec![0, 0, 0, 0, 0, 0, 0, 1, 2];
+        let mut expected = vec![1, 2, 3, 4, 5, 6, 7, 8];
         expected.extend([0xab; 32]);
         assert_eq!(meta_chain().as_ref(), b"\x00chain");
         assert_eq!(value.as_ref(), expected);
-        assert_eq!(decode_version(&value).unwrap(), 0);
         assert_eq!(decode_chain(&value).unwrap(), chain);
 
-        assert!(decode_version(&[]).is_err());
-        assert!(decode_chain(&expected[..40]).is_err());
+        assert!(decode_chain(&expected[..39]).is_err());
         expected.push(0);
         assert!(decode_chain(&expected).is_err());
     }

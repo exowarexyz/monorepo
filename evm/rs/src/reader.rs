@@ -1,7 +1,6 @@
 //! Publication-gated, chain-verified EVM history reader backed by an Exoware Store.
 //!
-//! Every read verifies `META/chain` against the configured [`ChainIdentity`] and
-//! [`FORMAT_VERSION`].
+//! Store reads verify `META/chain` against the configured [`ChainIdentity`].
 //!
 //! A request first learns the published head, then makes every read as a `Snapshot` at that head:
 //!
@@ -39,7 +38,7 @@ use crate::{
     head::{Head, Memory},
     logs::{self, LogMemory, DEFAULT_LOG_MEMORY_BYTES},
     metrics::Lookups,
-    schema::{self, Key, Malformed, FORMAT_VERSION},
+    schema::{self, Key, Malformed},
     state::HistoricalDatabase,
     store::{ConnectError, Store, StoreConfig},
     types::{ChainIdentity, HeaderRecord},
@@ -95,17 +94,6 @@ pub enum ReadError {
         found_chain: u64,
         /// Genesis fingerprint found in the Store.
         found_genesis: B256,
-    },
-    /// The Store (under this key prefix) holds rows of another format version.
-    #[error(
-        "the store holds rows of format version {found}, but this build supports only version \
-         {supported}"
-    )]
-    VersionMismatch {
-        /// Format version found in the Store.
-        found: u8,
-        /// [`FORMAT_VERSION`] of this build.
-        supported: u8,
     },
     /// The requested block is above the published cursor (or nothing is published yet).
     #[error(
@@ -445,12 +433,8 @@ impl Reader {
 
     /// Returns the [`ChainIdentity`] stored in `META/chain`, if present.
     pub async fn chain_marker(&self) -> Result<Option<ChainIdentity>, ReadError> {
-        self.store
-            .get(&schema::meta_chain())
-            .await?
-            .as_deref()
-            .map(decode_chain_marker)
-            .transpose()
+        let marker = self.store.get(&schema::meta_chain()).await?;
+        Ok(marker.as_deref().map(schema::decode_chain).transpose()?)
     }
 
     /// Reads the newest published block, and the sequence it was read at. Reads the lowest one with
@@ -945,18 +929,7 @@ impl Snapshot {
     }
 }
 
-fn decode_chain_marker(marker: &[u8]) -> Result<ChainIdentity, ReadError> {
-    let found = schema::decode_version(marker)?;
-    if found != FORMAT_VERSION {
-        return Err(ReadError::VersionMismatch {
-            found,
-            supported: FORMAT_VERSION,
-        });
-    }
-    Ok(schema::decode_chain(marker)?)
-}
-
-/// Checks that a `META/chain` value, if there is one, names `chain` and this build's format.
+/// Checks that a `META/chain` value, if present, names `chain`.
 pub(crate) fn check_chain_marker(
     chain: ChainIdentity,
     marker: Option<&[u8]>,
@@ -964,7 +937,7 @@ pub(crate) fn check_chain_marker(
     let Some(marker) = marker else {
         return Ok(ChainMatch::Uninitialized);
     };
-    let found = decode_chain_marker(marker)?;
+    let found = schema::decode_chain(marker)?;
     if found != chain {
         return Err(ReadError::ChainMismatch {
             chain: chain.chain_id,

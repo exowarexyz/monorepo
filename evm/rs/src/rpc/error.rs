@@ -301,7 +301,6 @@ impl From<ReadError> for RpcError {
                 Self::timed_out()
             }
             ReadError::ChainMismatch { .. }
-            | ReadError::VersionMismatch { .. }
             | ReadError::MissingCode(_)
             | ReadError::Malformed(_)
             | ReadError::Store(_)

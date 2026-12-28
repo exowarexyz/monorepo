@@ -1375,7 +1375,7 @@ async fn chain_mismatch_and_prefix_isolation() {
     let space_b = client.prefixed(StoreKeyPrefix::new(b"chain-b/".to_vec()).unwrap());
 
     let chain_a = ChainIdentity::new(1, B256::repeat_byte(0xaa));
-    let chain_b = ChainIdentity::new(2, B256::repeat_byte(0xbb));
+    let chain_b = ChainIdentity::new(2, chain_a.genesis);
     let mut batch = StoreWriteBatch::new();
     let writer_a = Writer::create(space_a.clone(), chain_a, &mut batch)
         .await
@@ -1401,36 +1401,42 @@ async fn chain_mismatch_and_prefix_isolation() {
 
     let reader_a = Reader::from_store(space_a.clone(), chain_a);
     let reader_b = Reader::from_store(space_b, chain_b);
-    let wrong_reader = Reader::from_store(space_a.clone(), chain_b);
     reader_a.advance_min_sequence(seq);
     reader_b.advance_min_sequence(seq);
-    wrong_reader.advance_min_sequence(seq);
-
     assert_eq!(reader_a.cursor().await.unwrap(), Some(0));
     assert_eq!(reader_b.cursor().await.unwrap(), Some(0));
-    assert!(matches!(
-        wrong_reader.cursor().await,
-        Err(ReadError::ChainMismatch {
-            chain: 2,
-            found_chain: 1,
-            ..
-        })
-    ));
 
-    // A writer for another chain cannot be built, whether it resumes or starts.
+    // Each field of the identity must match, even when the other one agrees.
     let mut batch = StoreWriteBatch::new();
-    for result in [
-        Writer::open(space_a.clone(), chain_b).await,
-        Writer::create(space_a.clone(), chain_b, &mut batch).await,
-    ] {
-        assert!(matches!(
-            result,
-            Err(WriteError::Read(ReadError::ChainMismatch {
-                chain: 2,
-                found_chain: 1,
-                ..
-            }))
-        ));
+    let other_genesis = ChainIdentity::new(chain_a.chain_id, B256::repeat_byte(0xbb));
+    for other in [chain_b, other_genesis] {
+        let check = |err| {
+            let ReadError::ChainMismatch {
+                chain,
+                genesis,
+                found_chain,
+                found_genesis,
+            } = err
+            else {
+                panic!("expected a chain mismatch, got {err:?}");
+            };
+            assert_eq!(ChainIdentity::new(chain, genesis), other);
+            assert_eq!(ChainIdentity::new(found_chain, found_genesis), chain_a);
+        };
+        let reader = Reader::from_store(space_a.clone(), other);
+        reader.advance_min_sequence(seq);
+        assert_eq!(reader.chain_marker().await.unwrap(), Some(chain_a));
+        check(reader.cursor().await.unwrap_err());
+        for result in [
+            Writer::open(space_a.clone(), other).await,
+            Writer::create(space_a.clone(), other, &mut batch).await,
+        ] {
+            let Err(WriteError::Read(err)) = result else {
+                panic!("expected a chain mismatch, got {result:?}");
+            };
+            check(err);
+        }
+        assert!(batch.is_empty());
     }
 
     // Starting a chain that was already started resumes it.
@@ -1474,61 +1480,36 @@ async fn chain_mismatch_and_prefix_isolation() {
     assert!(batch.is_empty());
 }
 
-/// Rows of another format version are refused before anything else in them is interpreted.
+/// A malformed marker cannot be mistaken for a fresh prefix.
 #[tokio::test(flavor = "multi_thread")]
-async fn other_format_versions_fail_closed() {
+async fn a_malformed_chain_marker_is_refused() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let client = StoreClient::new(&url);
-    let space = client.prefixed(StoreKeyPrefix::identity());
+    let space = client.unprefixed();
     let chain = ChainIdentity::new(1, B256::repeat_byte(0xaa));
 
-    // Start a valid chain, then replace its marker with one of version 1.
+    // The marker has a chain ID but no genesis fingerprint.
     let mut batch = StoreWriteBatch::new();
-    let writer = Writer::create(space.clone(), chain, &mut batch)
-        .await
-        .unwrap();
-    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
-    writer
-        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
-        .unwrap();
-    batch.commit(&client).await.unwrap();
-    let mut marker = StoreWriteBatch::new();
-    marker
+    batch
         .push(
             &space,
             &Key::from_static(b"\x00chain"),
-            b"\x01future".as_slice(),
+            chain.chain_id.to_be_bytes().as_slice(),
         )
         .unwrap();
-    let seq = marker.commit(&client).await.unwrap();
-
+    let seq = batch.commit(&client).await.unwrap();
     let reader = Reader::from_store(space.clone(), chain);
     reader.advance_min_sequence(seq);
-    let address = Address::repeat_byte(1);
-    for result in [
-        reader.check_chain().await.map(|_| ()),
-        reader.chain_marker().await.map(|_| ()),
-        reader.cursor().await.map(|_| ()),
-        reader.block_hash(0).await.map(|_| ()),
-        reader.block_by_number(0).await.map(|_| ()),
-        reader.block_by_hash(b0.hash).await.map(|_| ()),
-        reader.transaction_location(b0.hash).await.map(|_| ()),
-        reader.balance_at(address, 0).await.map(|_| ()),
-        reader.storage_at(address, U256::ZERO, 0).await.map(|_| ()),
-        reader.get_logs(&Filter::new(), 0, 0).await.map(|_| ()),
-    ] {
-        assert!(
-            matches!(
-                result,
-                Err(ReadError::VersionMismatch {
-                    found: 1,
-                    supported: 0
-                })
-            ),
-            "{result:?}"
-        );
-    }
+    assert!(matches!(
+        reader.chain_marker().await,
+        Err(ReadError::Malformed(_))
+    ));
+    assert!(matches!(
+        reader.cursor().await,
+        Err(ReadError::Malformed(_))
+    ));
 
+    // Neither constructor may replace it.
     let mut batch = StoreWriteBatch::new();
     for result in [
         Writer::open(space.clone(), chain).await,
@@ -1536,10 +1517,7 @@ async fn other_format_versions_fail_closed() {
     ] {
         assert!(matches!(
             result,
-            Err(WriteError::Read(ReadError::VersionMismatch {
-                found: 1,
-                supported: 0
-            }))
+            Err(WriteError::Read(ReadError::Malformed(_)))
         ));
     }
     assert!(batch.is_empty());

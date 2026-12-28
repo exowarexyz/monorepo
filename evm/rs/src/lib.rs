@@ -45,7 +45,7 @@ pub use rpc::{
     RpcBuilder, RpcConfig, RpcError, RpcExtensions, RpcMethod, RpcModule, RpcParams, RpcResult,
     RpcServer, NAMESPACES, PUBLIC_NAMESPACES,
 };
-pub use schema::{Malformed, FORMAT_VERSION};
+pub use schema::Malformed;
 pub use state::HistoricalDatabase;
 pub use store::{ConnectError, StoreConfig, DEFAULT_READ_CONCURRENCY};
 pub use types::{
