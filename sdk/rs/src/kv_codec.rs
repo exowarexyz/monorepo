@@ -564,7 +564,7 @@ pub fn extract_stored_field(
             KvReducedValue::Decimal256(raw)
         }
         (KvFieldKind::FixedSizeBinary(width), StoredValue::Bytes(bytes)) => {
-            if bytes.as_slice().len() != usize::from(width) {
+            if bytes.len() != usize::from(width) {
                 return Err("invalid FixedSizeBinary byte width".to_string());
             }
             KvReducedValue::FixedSizeBinary(Bytes::copy_from_slice(bytes))

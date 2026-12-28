@@ -22,7 +22,7 @@ mod validate;
 pub use connect::{
     connect_limits, connect_stack, consistency_not_ready_error, ingest_service, prune_service,
     query_service, query_stack, retention_service, stream_service, worker_not_ready_error,
-    AppState, IngestState, PruneState, QueryState, RetentionState, StreamState,
+    AppState, IngestState, PruneState, QueryInputCount, QueryState, RetentionState, StreamState,
     MAX_CONNECTRPC_BODY_BYTES, MAX_CONNECTRPC_ELEMENT_MEMORY_BYTES, MAX_CONNECTRPC_MESSAGE_BYTES,
 };
 pub use engine::{
