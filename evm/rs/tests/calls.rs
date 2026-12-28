@@ -455,6 +455,142 @@ async fn a_method_context_calls_like_eth_call() {
     assert_eq!(requests("test_simulate").await.reads(), one_by_one);
 }
 
+/// Reads the slots that BASEFEE and BLOBBASEFEE name, so that an access list shows both. Then returns
+/// the two values, or if `reverts`, reverts with them, so that a failed gas estimate shows them.
+fn fees(reverts: bool) -> Bytes {
+    let mut code = bytes!("4854504a5450485f524a60205260405f").to_vec();
+    code.push(if reverts { 0xfd } else { 0xf3 });
+    code.into()
+}
+
+/// In a call that pays nothing for gas, BASEFEE is zero, and in one that offers nothing for its blobs,
+/// BLOBBASEFEE is. That is so however the call is made, and whatever the block or an override of it
+/// says. The prices are those of Geth's `ToMessage`: `gasPrice`, or else `maxPriorityFeePerGas` more
+/// than the base fee, up to `maxFeePerGas`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_without_a_price_sees_no_base_fee() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let state = Alloc::from([
+        (TOKEN, contract(fees(false), &[])),
+        (PROXY, contract(fees(true), &[])),
+    ]);
+    let states = States::new(&[state]);
+    let space = space(&StoreClient::new(&url), PREFIX);
+    states.write(&space, 1).await;
+    let blobs = json!([format!("0x01{}", "00".repeat(31))]);
+    let block = json!({"baseFeePerGas": "0x64", "blobBaseFee": "0x32"});
+    let free = json!({"baseFeePerGas": "0x0"});
+    // The base fee of the block is 7, and that for blobs is 1.
+    for (fields, overrides, base_fee, blob_base_fee) in [
+        (json!({}), None, 0, 1),
+        (json!({"gasPrice": "0x0"}), None, 0, 1),
+        (json!({"gasPrice": "0x9"}), None, 7, 1),
+        (json!({"maxFeePerGas": "0x0"}), None, 0, 1),
+        (
+            json!({"maxFeePerGas": "0x0", "maxPriorityFeePerGas": "0x0"}),
+            None,
+            0,
+            1,
+        ),
+        (json!({"maxFeePerGas": "0x7"}), None, 7, 1),
+        (
+            json!({"maxFeePerGas": "0x9", "maxPriorityFeePerGas": "0x1"}),
+            None,
+            7,
+            1,
+        ),
+        (json!({"blobVersionedHashes": blobs}), None, 0, 0),
+        (
+            json!({"blobVersionedHashes": blobs, "maxFeePerBlobGas": "0x0", "maxFeePerGas": "0x9"}),
+            None,
+            7,
+            0,
+        ),
+        (
+            json!({"blobVersionedHashes": blobs, "maxFeePerBlobGas": "0x5"}),
+            None,
+            0,
+            1,
+        ),
+        (json!({}), Some(&block), 0, 50),
+        (json!({"gasPrice": "0xc8"}), Some(&block), 100, 50),
+        (json!({"maxFeePerGas": "0xc8"}), Some(&block), 100, 50),
+        (json!({"blobVersionedHashes": blobs}), Some(&block), 0, 0),
+        (
+            json!({"blobVersionedHashes": blobs, "maxFeePerBlobGas": "0x3c"}),
+            Some(&block),
+            0,
+            50,
+        ),
+        (json!({"gasPrice": "0x9"}), Some(&free), 0, 1),
+    ] {
+        let what = format!("{fields}, {overrides:?}");
+        let to = |contract: Address| {
+            let mut request = fields.clone();
+            request["from"] = json!(SENDER);
+            request["to"] = json!(contract);
+            request
+        };
+        let [base_fee, blob_base_fee] =
+            [base_fee, blob_base_fee].map(|fee| B256::from(U256::from(fee)));
+        let both = json!(Bytes::from([base_fee.0, blob_base_fee.0].concat()));
+        let overrides = overrides.cloned().unwrap_or_default();
+
+        // Nothing is in memory at first, so a call runs more than once.
+        let server = builder(space.clone(), states.id, config())
+            .method("test_call", async |ctx, (request, block)| {
+                let block: BlockOverrides = block;
+                let block = Some(Box::new(block));
+                output(ctx.call(request, BlockId::latest(), None, block).await?)
+            })
+            .build();
+        let block = if overrides.is_null() {
+            json!({})
+        } else {
+            overrides
+        };
+        let params = json!([to(TOKEN), "latest", {}, block]);
+        let reply = call(&server, "eth_call", params).await;
+        assert_eq!(reply["result"], both, "{what}: {reply}");
+        assert_eq!(server.reader().call_reads().runs, 2, "{what}");
+        let reply = call(&server, "test_call", json!([to(TOKEN), block])).await;
+        assert_eq!(reply["result"], both, "{what}: {reply}");
+        let params = json!([to(PROXY), "latest", {}, block]);
+        let reply = call(&server, "eth_estimateGas", params).await;
+        assert_eq!(reply["error"]["data"], both, "{what}: {reply}");
+        let options = json!({"tracer": "callTracer", "blockOverrides": block});
+        let params = json!([to(TOKEN), "latest", options]);
+        let reply = call(&server, "debug_traceCall", params).await;
+        assert_eq!(reply["result"]["output"], both, "{what}: {reply}");
+
+        let executor = Executor::new(Reader::from_store(space.clone(), states.id), rules());
+        let request: TransactionRequest = serde_json::from_value(to(TOKEN)).unwrap();
+        let of_block = serde_json::from_value(block.clone()).unwrap();
+        let outcome = executor.call(request, 0, None, Some(of_block)).await;
+        let outcome = output(outcome.unwrap()).unwrap();
+        assert_eq!(json!(outcome), both, "{what}");
+
+        // An access list has no overrides.
+        if block == json!({}) {
+            let params = json!([to(TOKEN), "latest"]);
+            let reply = call(&server, "eth_createAccessList", params).await;
+            let mut slots = vec![base_fee, blob_base_fee];
+            slots.sort_unstable();
+            slots.dedup();
+            let list = &reply["result"]["accessList"];
+            assert_eq!(list[0]["storageKeys"], json!(slots), "{what}: {reply}");
+        }
+    }
+
+    // A tip alone is above the price, which is zero then.
+    let server = builder(space, states.id, config()).build();
+    let request = json!({"to": TOKEN, "maxPriorityFeePerGas": "0x1"});
+    for method in ["eth_call", "eth_estimateGas", "eth_createAccessList"] {
+        let reply = call(&server, method, json!([request, "latest"])).await;
+        assert_eq!(reply["error"]["code"], -32_602, "{method}: {reply}");
+    }
+}
+
 /// A call reads at most 256 accounts and slots before it runs. What its list names beyond them takes
 /// a request when the call uses it.
 #[tokio::test(flavor = "multi_thread")]

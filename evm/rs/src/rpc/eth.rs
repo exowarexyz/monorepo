@@ -1114,6 +1114,8 @@ fn ratio(used: u64, limit: u64) -> f64 {
     }
 }
 
+/// The tip at each of `percentiles` of the block's gas, cheapest first. The gas of a percentile is
+/// rounded down to a whole number, as in Geth.
 fn block_rewards(exec: &Exec, percentiles: &[f64]) -> Vec<u128> {
     let mut txs: Vec<(u128, u64)> = exec.txs.iter().map(|tx| (tx.tip, tx.gas_used)).collect();
     txs.sort_unstable_by_key(|(tip, _)| *tip);
@@ -1125,8 +1127,8 @@ fn block_rewards(exec: &Exec, percentiles: &[f64]) -> Vec<u128> {
     percentiles
         .iter()
         .map(|percentile| {
-            let threshold = total * percentile / 100.0;
-            while gas_f64(cumulative) < threshold {
+            let threshold = (total * percentile / 100.0) as u64;
+            while cumulative < threshold {
                 let Some((next_tip, gas)) = rest.next() else {
                     break;
                 };
@@ -1148,4 +1150,40 @@ fn by_sender<T>(
         out.entry(sender).or_default().insert(nonce, entry(tx));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rows::TxFee;
+
+    /// Geth drops the part of a gas from the threshold: `uint64(float64(gasUsed) * p / 100)`.
+    #[test]
+    fn a_reward_threshold_is_a_whole_number() {
+        let tx = |tip| TxFee {
+            tip,
+            gas_used: 21_000,
+            sampled: true,
+        };
+        let exec = Exec {
+            gas_used: 63_000,
+            gas_limit: 30_000_000,
+            base_fee: 7,
+            blob_gas_used: 0,
+            blob_gas_limit: 0,
+            blob_base_fee: 0,
+            txs: vec![tx(30), tx(10), tx(20)],
+        };
+        // 33.334 % are 21,000.42 gas, which the cheapest transaction covers. 33.335 % are 21,001.05.
+        for (percentile, tip) in [
+            (0.0, 10),
+            (33.334, 10),
+            (33.335, 20),
+            (66.667, 20),
+            (66.669, 30),
+            (100.0, 30),
+        ] {
+            assert_eq!(block_rewards(&exec, &[percentile]), [tip], "{percentile}");
+        }
+    }
 }

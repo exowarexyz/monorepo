@@ -176,6 +176,13 @@ pub fn parse_spec_id(name: &str) -> Option<SpecId> {
 /// fork schedules, or custom system calls during `eth_call`, `eth_estimateGas`,
 /// `eth_createAccessList`, and `debug_trace*` / `trace_*` block replay.
 ///
+/// A call that names no gas price, or zero, runs with a `basefee` of zero, and one that offers nothing
+/// for its blobs with a `blob_basefee` of zero, like in Geth. The rules get such a block through
+/// [`Self::configure_evm`], in the same way as one with overrides, and only in call mode. Whether a
+/// call pays depends on the most that it offers, not on how the chain sets its price. If the chain
+/// shows its contracts another base fee than the one that calls pay, keep that in the
+/// `BlockEnvExt`, which is not changed.
+///
 /// A simulated call may run more than once before it is answered, and early runs may see zero, empty
 /// code, or no account instead of what the chain has. So everything here must depend on nothing but
 /// its arguments. The handlers, precompiles, and inspectors that it gives the EVM must depend on

@@ -170,14 +170,11 @@ impl CallTx {
                 "cannot specify both gasPrice and maxFeePerGas/maxPriorityFeePerGas".into(),
             ));
         }
-        if let (Some(max_fee), Some(max_priority)) =
-            (request.max_fee_per_gas, request.max_priority_fee_per_gas)
-        {
-            if max_priority > max_fee {
-                return Err(ExecutionError::InvalidParams(
-                    "maxPriorityFeePerGas cannot exceed maxFeePerGas".into(),
-                ));
-            }
+        // Without maxFeePerGas, it is zero.
+        if request.max_priority_fee_per_gas > Some(request.max_fee_per_gas.unwrap_or_default()) {
+            return Err(ExecutionError::InvalidParams(
+                "maxPriorityFeePerGas cannot exceed maxFeePerGas".into(),
+            ));
         }
         let nonce = match request.nonce {
             Some(nonce) => nonce,
@@ -213,6 +210,21 @@ impl CallTx {
         self.request
             .gas
             .map_or(self.gas_cap, |gas| gas.min(self.gas_cap))
+    }
+
+    /// Whether the call pays nothing for gas, whatever the base fee is.
+    fn is_free(&self) -> bool {
+        let request = &self.request;
+        let cap = request.gas_price.or(request.max_fee_per_gas);
+        cap.unwrap_or_default() == 0
+    }
+
+    /// Whether the call has blobs and pays nothing for them.
+    fn has_free_blobs(&self) -> bool {
+        let request = &self.request;
+        let blobs = request.blob_versioned_hashes.as_ref();
+        blobs.is_some_and(|blobs| !blobs.is_empty())
+            && request.max_fee_per_blob_gas.unwrap_or_default() == 0
     }
 
     fn transfer_target(&self) -> Option<Address> {
@@ -653,11 +665,30 @@ impl<R: ExecutionRules> Runner<R> {
         overrides: &BlockOverrides,
     ) -> Result<(), ExecutionError> {
         let mut env = self.env;
+        apply_block_overrides::<R::Types, _>(&mut env, self.db_mut()?, overrides);
+        self.set_env(env)
+    }
+
+    /// Sets the base fee to zero if `call` pays nothing for gas, and the one for blobs if it has blobs
+    /// and pays nothing for them, like Geth. So a contract does not see a base fee that nobody pays.
+    ///
+    /// Overrides of the block come first, because this holds for a base fee of theirs too.
+    pub(crate) fn waive_fees(&mut self, call: &CallTx) -> Result<(), ExecutionError> {
+        let mut env = self.env;
+        if call.is_free() {
+            env.basefee = U256::ZERO;
+        }
+        if call.has_free_blobs() {
+            env.blob_basefee = U256::ZERO;
+        }
+        self.set_env(env)
+    }
+
+    fn set_env(&mut self, env: BlockEnv<R::Types>) -> Result<(), ExecutionError> {
         let evm = self
             .evm
             .as_mut()
             .ok_or_else(|| ExecutionError::Internal("simulation EVM already released".into()))?;
-        apply_block_overrides::<R::Types, _>(&mut env, evm.overlay_db_mut(), overrides);
         self.rules
             .configure_evm(evm, self.spec, env, self.mode == SimMode::Call);
         self.env = env;

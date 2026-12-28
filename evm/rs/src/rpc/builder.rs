@@ -162,7 +162,8 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
     ///
     /// `f` may do anything, so it runs once, and is never given a placeholder for a value that is not
     /// in memory. It waits for each such account, slot, and code, which costs one Store request each.
-    /// For a single call, [`Self::call`] is faster.
+    /// For a single call, [`Self::call`] is faster. It also sets the base fee to zero for a call without
+    /// a gas price, like `eth_call`. Here, the base fee is always that of `block` or `overrides`.
     pub async fn simulate<T, F>(
         &self,
         block: impl Into<BlockId>,

@@ -861,7 +861,8 @@ impl<R: ExecutionRules> ReadyCall<R> {
     }
 
     /// Runs the call once from a clean start: over an empty overlay, with the overrides applied and the
-    /// transaction built from what this run is given. That may be placeholders if it `guesses`.
+    /// transaction built from what this run is given. That may be placeholders if it `guesses`. The
+    /// base fees depend only on the request and the block, so they are the same in every run.
     fn execute<T, E: From<ExecutionError>>(
         &self,
         seat: Seat,
@@ -894,6 +895,7 @@ impl<R: ExecutionRules> ReadyCall<R> {
         let request = call.request.clone();
         let tx = CallTx::new(request, runner.chain_id(), gas_cap, runner.db_mut()?)?
             .with_spec(runner.spec());
+        runner.waive_fees(&tx)?;
         let result = run(&mut runner, tx);
         if let Some(function) = self.function.filter(|_| runner.finished()) {
             let mut hint = std::mem::take(&mut self.state.progress().run.reads.hint);

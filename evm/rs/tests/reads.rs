@@ -449,7 +449,7 @@ impl Expected<'_> {
         }
     }
 
-    /// Tips at `percentiles` of the block's gas, cheapest first.
+    /// Tips at `percentiles` of the block's gas, cheapest first. A part of a gas is dropped, as in Geth.
     fn rewards(&self, percentiles: &[f64]) -> Vec<u128> {
         let base_fee = u128::from(self.0.header.base_fee_per_gas.unwrap_or_default());
         let receipts = self.receipts().into_iter();
@@ -458,11 +458,11 @@ impl Expected<'_> {
             .collect();
         tips.sort_unstable();
         let reward = |percentile: &f64| {
-            let threshold = self.0.header.gas_used as f64 * percentile / 100.0;
+            let threshold = (self.0.header.gas_used as f64 * percentile / 100.0) as u64;
             let mut gas = 0;
             let reached = tips.iter().find(|(_, used)| {
                 gas += used;
-                gas as f64 >= threshold
+                gas >= threshold
             });
             reached.or(tips.last()).map_or(0, |(tip, _)| *tip)
         };
