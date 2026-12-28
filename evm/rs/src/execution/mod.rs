@@ -9,11 +9,13 @@ pub(crate) mod call;
 pub mod sim;
 pub mod simpool;
 pub mod trace;
+pub(crate) mod tracer;
 
 use crate::reader::ReadError;
 use alloy_consensus::{Header, Transaction as _, TxEnvelope as ConsensusTxEnvelope};
 use alloy_eips::{
-    eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS, eip7840::BlobParams,
+    eip1559::INITIAL_BASE_FEE, eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS,
+    eip7840::BlobParams,
 };
 use alloy_primitives::{Bytes, U256};
 use evm2::{
@@ -206,18 +208,15 @@ pub trait ExecutionRules: Send + Sync + 'static {
         let mut env = self.block_env(head);
         env.number = U256::from(head.number.saturating_add(1));
         env.basefee = U256::from(self.next_base_fee(head));
+        env.blob_basefee = U256::from(self.next_blob_base_fee(head).max(1));
         env
     }
 
     /// Expected base fee of the block following `parent` (used by `eth_gasPrice`,
-    /// `eth_feeHistory`, and `"pending"` simulations). Defaults to standard EIP-1559.
+    /// `eth_feeHistory`, and `"pending"` simulations). Defaults to standard EIP-1559, which starts at
+    /// 1 gwei in the first London block. Zero before that.
     fn next_base_fee(&self, parent: &Header) -> u64 {
-        standard_next_base_fee(
-            parent.base_fee_per_gas.unwrap_or_default(),
-            parent.gas_used,
-            parent.gas_limit,
-            0,
-        )
+        eip1559_next_base_fee(self, parent, 0)
     }
 
     /// Maximum per-transaction gas limit enforced by the chain at `spec` (defaults to the
@@ -259,7 +258,8 @@ pub trait ExecutionRules: Send + Sync + 'static {
             .unwrap_or(0)
     }
 
-    /// Expected blob base fee of the block following `parent` (used by `eth_feeHistory`).
+    /// Expected blob base fee of the block following `parent` (used by `eth_feeHistory` and `"pending"`
+    /// simulations).
     fn next_blob_base_fee(&self, parent: &Header) -> u128 {
         let (Some(excess), Some(used)) = (parent.excess_blob_gas, parent.blob_gas_used) else {
             return 0;
@@ -339,6 +339,26 @@ pub trait ExecutionRules: Send + Sync + 'static {
         }
         calls
     }
+}
+
+/// Base fee of the block after `parent`, at least `min`. Zero if that block is before London.
+fn eip1559_next_base_fee<R: ExecutionRules + ?Sized>(rules: &R, parent: &Header, min: u64) -> u64 {
+    let has_base_fee = |number| {
+        let spec = rules.spec_at(number, parent.timestamp);
+        spec.unwrap_or(SpecId::OSAKA).enables(SpecId::LONDON)
+    };
+    if !has_base_fee(parent.number.saturating_add(1)) {
+        return 0;
+    }
+    if !has_base_fee(parent.number) {
+        return INITIAL_BASE_FEE.max(min);
+    }
+    standard_next_base_fee(
+        parent.base_fee_per_gas.unwrap_or_default(),
+        parent.gas_used,
+        parent.gas_limit,
+        min,
+    )
 }
 
 /// Standard Ethereum EIP-1559 next-block base fee calculation (elasticity 2, denominator 8).
@@ -512,12 +532,7 @@ impl ExecutionRules for StandardEvmRules {
     }
 
     fn next_base_fee(&self, parent: &Header) -> u64 {
-        standard_next_base_fee(
-            parent.base_fee_per_gas.unwrap_or_default(),
-            parent.gas_used,
-            parent.gas_limit,
-            self.min_base_fee,
-        )
+        eip1559_next_base_fee(self, parent, self.min_base_fee)
     }
 
     fn build_evm<'a>(
@@ -685,6 +700,60 @@ mod tests {
             let rules = StandardEvmRules::new(1, ForkSchedule::fixed(spec));
             assert_eq!(rules.blob_params(spec, u64::MAX), params);
         }
+    }
+
+    #[test]
+    fn the_base_fee_starts_with_london() {
+        let forks = ForkSchedule::fixed(SpecId::BERLIN)
+            .with_fork(ForkActivation::Block(10), SpecId::LONDON);
+        let rules = StandardEvmRules::new(1, forks);
+        let after = |rules: &StandardEvmRules, number, base_fee_per_gas| {
+            rules.next_base_fee(&Header {
+                number,
+                gas_limit: 30_000_000,
+                gas_used: 30_000_000,
+                base_fee_per_gas,
+                ..Header::default()
+            })
+        };
+        // Block 10 is the first of London. The gas used before it does not matter.
+        assert_eq!(after(&rules, 8, None), 0);
+        assert_eq!(after(&rules, 9, None), 1_000_000_000);
+        assert_eq!(after(&rules, 10, Some(1_000_000_000)), 1_125_000_000);
+
+        let floor = |min| rules.clone().with_min_base_fee(min);
+        assert_eq!(after(&floor(5), 8, None), 0);
+        assert_eq!(after(&floor(5), 9, None), 1_000_000_000);
+        assert_eq!(after(&floor(2_000_000_000), 9, None), 2_000_000_000);
+
+        // A chain that starts after London has no first block of it, whatever its headers say.
+        let osaka = StandardEvmRules::new(1, ForkSchedule::osaka());
+        assert_eq!(after(&osaka, 0, None), 1);
+        assert_eq!(after(&osaka, 0, Some(800)), 900);
+    }
+
+    /// A pending block has the prices that come after the head. On mainnet, those of the block after
+    /// this head.
+    #[test]
+    fn a_pending_block_has_the_next_prices() {
+        let head = Header {
+            number: 20,
+            timestamp: 1_798_222_139,
+            excess_blob_gas: Some(176_660_415),
+            blob_gas_used: Some(786_432),
+            base_fee_per_gas: Some(68_856_691),
+            gas_limit: 30_000_000,
+            gas_used: 15_000_000,
+            ..Header::default()
+        };
+        let env = StandardEvmRules::new(1, ForkSchedule::osaka()).pending_block_env(&head);
+        assert_eq!(env.number, U256::from(21));
+        assert_eq!(env.basefee, U256::from(68_856_691));
+        assert_eq!(env.blob_basefee, U256::from(3_765_623));
+
+        // Without a price for blobs, it is the lowest one, as in every other block.
+        let berlin = StandardEvmRules::new(1, ForkSchedule::fixed(SpecId::BERLIN));
+        assert_eq!(berlin.pending_block_env(&head).blob_basefee, U256::ONE);
     }
 
     #[test]

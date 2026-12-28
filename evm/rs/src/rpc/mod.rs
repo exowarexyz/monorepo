@@ -787,12 +787,6 @@ pub(crate) struct Elements {
     empty: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Mark {
-    len: usize,
-    empty: bool,
-}
-
 impl Elements {
     pub(crate) fn push<T: Serialize + ?Sized>(&mut self, value: &T) -> RpcResult<()> {
         let separator = if self.empty { "" } else { "," };
@@ -803,24 +797,6 @@ impl Elements {
         self.out.push_str(&encoded);
         self.empty = false;
         Ok(())
-    }
-
-    pub(crate) const fn mark(&self) -> Mark {
-        Mark {
-            len: self.out.len(),
-            empty: self.empty,
-        }
-    }
-
-    pub(crate) fn rollback(&mut self, mark: Mark) {
-        let before = self.out.len().max(self.credit);
-        self.out.truncate(mark.len);
-        self.empty = mark.empty;
-        let after = self.out.len().max(self.credit);
-        let removed = before.saturating_sub(after);
-        if removed > 0 {
-            self.budget.give_back(removed);
-        }
     }
 
     pub(crate) fn remaining(&self) -> usize {

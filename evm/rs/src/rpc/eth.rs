@@ -330,7 +330,7 @@ async fn transactions<R: ExecutionRules, X: RpcExtensions>(
                 node,
                 req,
                 request,
-                block.unwrap_or_else(BlockId::pending),
+                block.unwrap_or_default(),
                 state,
                 overrides,
                 run,
@@ -390,7 +390,7 @@ async fn transaction_at<R: ExecutionRules, X: RpcExtensions>(
     .await
 }
 
-pub(crate) async fn find_transaction<R: ExecutionRules, X: RpcExtensions>(
+async fn find_transaction<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     req: &Request,
     hash: B256,
@@ -427,7 +427,7 @@ async fn transaction_by_hash<R: ExecutionRules, X: RpcExtensions>(
     req.result(&pending.map(convert::pending_transaction))
 }
 
-async fn raw_transaction_by_hash<R: ExecutionRules, X: RpcExtensions>(
+pub(crate) async fn raw_transaction_by_hash<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     req: &Request,
     hash: B256,
@@ -696,7 +696,7 @@ async fn fee_history<R: ExecutionRules, X: RpcExtensions>(
     let Some(snapshot) = node.snapshot(req).await? else {
         return req.result(&history);
     };
-    let newest = height(&snapshot, newest_tag).min(snapshot.head().number);
+    let newest = height(&snapshot, newest_tag);
     snapshot.require(newest)?;
     let oldest = newest.saturating_add(1).saturating_sub(count);
     let oldest = oldest.max(snapshot.head().first);
@@ -1106,7 +1106,7 @@ async fn create_access_list<R: ExecutionRules, X: RpcExtensions>(
         node,
         req,
         request,
-        block.unwrap_or_else(BlockId::pending),
+        block.unwrap_or_default(),
         state,
         None,
         run,

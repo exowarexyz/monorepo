@@ -267,7 +267,7 @@ impl BlockRecord {
     }
 
     /// Block-wide log index of the first log emitted by transaction `index`.
-    pub fn first_log_index(&self, index: usize) -> u64 {
+    pub(crate) fn first_log_index(&self, index: usize) -> u64 {
         let logs: usize = self
             .receipts
             .iter()

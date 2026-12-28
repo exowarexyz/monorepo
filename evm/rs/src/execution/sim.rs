@@ -37,6 +37,10 @@ use std::{
 /// Geth's `params.CallStipend`, added to the optimistic first gas-estimate probe.
 const CALL_STIPEND: u64 = 2_300;
 
+/// Most runs to find an access list. What the list of one run costs and saves can change what the next
+/// one reads.
+const ACCESS_LIST_RUNS: usize = 16;
+
 thread_local! {
     /// Per-thread reusable `Evm` cache keyed by `(R, R::Types)`, keeping interpreter pools,
     /// precompile tables, and registries warm across requests without leaking custom rules
@@ -870,17 +874,18 @@ pub fn verify_replay_receipt(
 }
 
 /// Geth-compatible `eth_estimateGas` binary search with an exact-usage probe first.
+///
+/// The estimate is at most the gas that the call names, or the gas limit of the block if it names none
+/// or less than any transaction costs. The gas cap bounds both.
 pub fn estimate_gas<R: ExecutionRules>(
     runner: &mut Runner<R>,
     call: &CallTx,
 ) -> Result<u64, ExecutionError> {
     let base_gas = runner.rules().tx_base_stipend(runner.spec());
     let block_limit = u64::try_from(runner.env.gas_limit).unwrap_or(u64::MAX);
-    let mut hi = if block_limit > 0 {
-        call.gas().min(block_limit)
-    } else {
-        call.gas()
-    };
+    let named = call.request.gas.filter(|gas| *gas >= base_gas);
+    let of_block = (block_limit > 0).then_some(block_limit);
+    let mut hi = named.or(of_block).unwrap_or(u64::MAX).min(call.gas_cap);
     if hi >= base_gas {
         if let Some(to) = call.transfer_target() {
             let account = DynDatabase::get_account(runner.db_mut()?, &to)
@@ -947,33 +952,33 @@ pub fn estimate_gas<R: ExecutionRules>(
 }
 
 /// Computes an EIP-2930 access list and its resulting [`Outcome`] via Geth's fixed-point loop.
+///
+/// Fails if the list still changes after 16 runs, because no outcome is then that of a call with its
+/// own list.
 pub fn compute_access_list<R: ExecutionRules>(
     runner: &mut Runner<R>,
     call: &mut CallTx,
 ) -> Result<(AccessList, Outcome), ExecutionError> {
     let chain_id = runner.chain_id();
     let mut previous = None;
-    let mut outcome = None;
-    for _ in 0..16 {
+    for _ in 0..ACCESS_LIST_RUNS {
         let tx = call.build_for_spec(call.gas(), runner.spec())?;
         let mut inspector = AccessListInspector::new(call.access_list())
             .with_excluded_from_tx(tx.inner(), chain_id);
         let result = runner.run(&tx, Some(&mut inspector))?;
         let access_list = inspector.into_access_list();
-        outcome = Some(Outcome::from_result::<R::Types>(&result.result));
-        if access_list.is_empty() && !call.has_access_list() {
-            call.set_access_list(access_list);
-            break;
-        }
-        if previous.as_ref() == Some(&access_list) && call.has_access_list() {
-            break;
-        }
+        let settled = previous.as_ref() == Some(&access_list)
+            || (access_list.is_empty() && !call.has_access_list());
         call.set_access_list(access_list.clone());
+        if settled {
+            let outcome = Outcome::from_result::<R::Types>(&result.result);
+            return Ok((access_list, outcome));
+        }
         previous = Some(access_list);
     }
-    let outcome =
-        outcome.ok_or_else(|| ExecutionError::Internal("no access list iteration ran".into()))?;
-    Ok((call.access_list(), outcome))
+    Err(ExecutionError::Execution(format!(
+        "the access list still changes after {ACCESS_LIST_RUNS} runs"
+    )))
 }
 
 /// Decodes a raw EIP-2718 mined transaction into `evm2`'s [`TxEnvelope`] using its stored

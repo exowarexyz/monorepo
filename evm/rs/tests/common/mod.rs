@@ -309,7 +309,7 @@ pub fn execute_block_directly<R: ExecutionRules>(
         direct_geth_traces.push(geth_trace);
 
         evm.overlay_db_mut().commit_pending(&res.pending_state);
-        direct_parity_traces.push((idx, *tx_hash, tx_gas, parity_insp));
+        direct_parity_traces.push((idx, *tx_hash, parity_insp));
     }
 
     header.gas_used = cumulative_gas;
@@ -317,7 +317,7 @@ pub fn execute_block_directly<R: ExecutionRules>(
     let block_hash = header.hash_slow();
 
     let mut parity_localized = Vec::new();
-    for (idx, tx_hash, tx_gas, insp) in direct_parity_traces {
+    for (idx, tx_hash, insp) in direct_parity_traces {
         let info = alloy_rpc_types_eth::TransactionInfo {
             hash: Some(tx_hash),
             index: Some(u64::try_from(idx).unwrap()),
@@ -328,7 +328,6 @@ pub fn execute_block_directly<R: ExecutionRules>(
         };
         parity_localized.extend(
             insp.into_parity_builder()
-                .with_transaction_gas_used(tx_gas)
                 .into_localized_transaction_traces(info),
         );
     }

@@ -933,6 +933,16 @@ fn context<R: ExecutionRules>(
         );
     }
     if let Some(overrides) = overrides {
+        // Only a block that is built from scratch has these, as in Geth.
+        for (name, set) in [
+            ("beaconRoot", overrides.beacon_root.is_some()),
+            ("withdrawals", overrides.withdrawals.is_some()),
+        ] {
+            if set {
+                let refused = format!("block override {name} is not supported");
+                return Err(ExecutionError::InvalidParams(refused));
+            }
+        }
         if let Some(number) = overrides.number {
             let too_large = "block number override exceeds u64";
             spec_at.0 = u64::try_from(number)

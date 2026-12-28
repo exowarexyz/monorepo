@@ -2207,7 +2207,7 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
     assert_eq!(block_parity, direct_parity);
 }
 
-/// 10. Log planner (>64 addresses), destroyed account storage without zero diffs,
+/// 10. Log queries with many addresses, destroyed account storage without zero diffs,
 ///     concurrent filter polling, conflicting fee fields, batch/content-type/health hardening.
 #[tokio::test(flavor = "multi_thread")]
 async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
@@ -2291,7 +2291,7 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
         vec![U256::ZERO]
     );
 
-    // Log planner handles >64 addresses (70 addresses) via index and returns exact match.
+    // A query with 70 addresses finds the log of one of them.
     let mut addrs: Vec<Address> = (1u8..70u8).map(Address::repeat_byte).collect();
     addrs.push(target_emitter);
     let filter = Filter::new().address(addrs).event_signature(topic0);

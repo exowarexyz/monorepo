@@ -860,7 +860,7 @@ Ethereum JSON-RPC method lists.
 | `eth_protocolVersion` | Supported | Returns `0x45` (69) |
 | `eth_gasPrice` | Supported | Next base fee + suggested priority fee |
 | `eth_maxPriorityFeePerGas` | Supported | 60th-percentile tip over last 20 blocks (floored by `min_priority_fee`) |
-| `eth_feeHistory` | Supported | Up to 1,024 blocks and 100 reward percentiles |
+| `eth_feeHistory` | Supported | Up to 1,024 blocks and 100 reward percentiles. The newest block must be published |
 | `eth_blobBaseFee` | Supported | Computed from the latest block header via `ExecutionRules::blob_base_fee` (`0x0` when pre-Cancun) |
 | `eth_coinbase` | Supported | Beneficiary of the latest published block |
 | `eth_accounts` | Supported | Returns `[]` (no managed keys) |
@@ -892,8 +892,8 @@ Ethereum JSON-RPC method lists.
 | Method | Status | Notes |
 | --- | --- | --- |
 | `eth_call` | Supported | Supports `StateOverride` and `BlockOverrides`; returns code `3` with decoded revert reason + raw bytes |
-| `eth_estimateGas` | Supported | Supports `StateOverride` and `BlockOverrides` |
-| `eth_createAccessList` | Supported | Supports `StateOverride` |
+| `eth_estimateGas` | Supported | Supports `StateOverride` and `BlockOverrides`. Uses up to the `gas` of the call, or up to the gas limit of the block if `gas` is missing or below 21,000 |
+| `eth_createAccessList` | Supported | Supports `StateOverride`. An error if the list still changes after 16 runs |
 | `eth_getLogs` | Supported | By address, topics, or both, for a range or a `blockHash` |
 | `eth_newFilter` | Supported | Polled log filter with idle timeout. Without `fromBlock`, or from `latest`, `pending`, `safe`, or `finalized`, it starts after the head |
 | `eth_newBlockFilter` | Supported | Polled new-block hash filter |
@@ -903,6 +903,12 @@ Ethereum JSON-RPC method lists.
 | `eth_subscribe` | Supported (WS) | `newHeads`, `logs` (with address/topic filter), `syncing`; `newPendingTransactions` when plugged in |
 | `eth_unsubscribe` | Supported (WS) | |
 
+Without a block, calls and estimates run in the latest one. In `pending`, they see the next block's
+number, base fee, and blob base fee. In every block, the base fee is zero in a call that names no gas
+price, or zero, and so is the blob base fee if a call has blobs and offers nothing for them, as in
+Geth. The block overrides `withdrawals` and `beaconRoot` are refused
+with `-32602`, because no call can use them.
+
 #### `debug` and `trace` — Raw encodings, Geth tracers, and Parity traces
 
 | Method | Status | Notes |
@@ -910,7 +916,7 @@ Ethereum JSON-RPC method lists.
 | `debug_getRawHeader` | Supported | RLP-encoded block header |
 | `debug_getRawBlock` | Supported | RLP-encoded block |
 | `debug_getRawReceipts` | Supported | RLP-encoded receipts |
-| `debug_getRawTransaction` | Supported | EIP-2718 raw transaction bytes |
+| `debug_getRawTransaction` | Supported | EIP-2718 raw transaction bytes, also of `RpcExtensions::pending_transaction` |
 | `debug_traceTransaction` | Supported | Replays block from parent state + system calls + preceding txs |
 | `debug_traceCall` | Supported | Supports `StateOverride` and `BlockOverrides` |
 | `debug_traceBlockByNumber` | Supported | |
@@ -962,10 +968,17 @@ Geth tracing (`debug_trace*`) is powered by `evm2-inspectors::DebugInspector`:
   - `4byteTracer`
   - `flatCallTracer` (`convertParityErrors`, `includePrecompiles`)
   - `noopTracer`
-  - `muxTracer` (combining multiple built-in tracers)
-- **Not supported**: custom JavaScript tracers (rejected with `-32602`).
+  - `muxTracer` (several of the tracers above, but not the default logger)
+- **Not supported**: all others, also JavaScript tracers (rejected with `-32602`).
+- **Limits**: `timeout` can only shorten the request timeout. A trace that does not fit the response is an
+  error. In `debug_traceBlock*` that is the entry of its transaction, and the others are traced. For the
+  default logger, `limit` asks for less, and `0` for as much as fits. `Executor` has the same rules, with
+  `with_max_trace_bytes` for each trace. While it is recorded, a trace can take more memory than its
+  limit, because what inner calls return is not counted. Only the gas bounds that, to about 8 bytes for
+  each gas.
+- **Log index**: `withLog` numbers the logs of a transaction as in its receipt, and those of a call from 0.
 - **Call trace options**: `stateOverrides` and `blockOverrides` on `debug_traceCall`.
-- **Parity tracing** (`trace_block`, `trace_transaction`, `trace_filter`): powered by `evm2-inspectors::TracingInspector` in default Parity mode (`call`, `create`, `suicide` traces with `traceAddress` and `subtraces`).
+- **Parity tracing** (`trace_block`, `trace_transaction`, `trace_filter`): powered by `evm2-inspectors::TracingInspector` in default Parity mode (`call`, `create`, `suicide` traces with `traceAddress` and `subtraces`). Gas is that of each frame. So `gas` and `gasUsed` of the first trace leave out what the transaction pays before it runs, and refunds do not lower `gasUsed`.
 
 ## JSON-RPC error codes
 
