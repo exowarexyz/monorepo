@@ -6,7 +6,7 @@ use alloy_eips::BlockId;
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::TransactionRequest;
 use common::{
-    builder, call, config, rules, samples, space, until, Chain, Recorder, Scraper, Ws, BOB,
+    binary, builder, call, config, rules, samples, space, until, Chain, Recorder, Scraper, Ws, BOB,
     CONTRACT_ADDR, DELETED, RECREATED,
 };
 use exoware_evm::{
@@ -17,13 +17,11 @@ use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    process::Stdio,
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
-    process::Command,
 };
 use tokio_tungstenite::connect_async;
 
@@ -553,20 +551,10 @@ async fn the_binary_serves_metrics_apart() {
     chain
         .write(&space(&StoreClient::new(&url), PREFIX), 3)
         .await;
-    let mut binary = Command::new(env!("CARGO_BIN_EXE_evm-rpc"))
-        .args(["--store-url", &url, "--prefix", PREFIX, "--port", "0"])
-        .args(["--chain-id", &chain.id.chain_id.to_string()])
-        .args(["--genesis-hash", &chain.id.genesis.to_string()])
-        .args(["--metrics-addr", "127.0.0.1:0"])
-        .env("RUST_LOG", "info")
-        .env("NO_COLOR", "1")
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let args = ["--metrics-addr", "127.0.0.1:0"];
+    let (_binary, mut lines) = binary(&url, PREFIX, chain.id, &args);
 
     // It logs both addresses.
-    let mut lines = BufReader::new(binary.stdout.take().unwrap()).lines();
     let mut address = async |what: &str| loop {
         let line = lines.next_line().await.unwrap().expect("it runs");
         if line.contains(what) {

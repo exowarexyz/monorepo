@@ -10,9 +10,9 @@ use axum::{
 };
 use clap::Parser;
 use exoware_evm::{
-    parse_spec_id, ChainIdentity, ForkSchedule, Reader, RpcConfig, RpcServer, StandardEvmRules,
-    StoreConfig, DEFAULT_CODE_CACHE_BYTES, DEFAULT_LOG_MEMORY_BYTES, DEFAULT_READ_CONCURRENCY,
-    PUBLIC_NAMESPACES,
+    parse_spec_id, ChainIdentity, ChainMatch, ForkSchedule, Reader, RpcConfig, RpcServer,
+    StandardEvmRules, StoreConfig, DEFAULT_CODE_CACHE_BYTES, DEFAULT_LOG_MEMORY_BYTES,
+    DEFAULT_READ_CONCURRENCY, PUBLIC_NAMESPACES,
 };
 use prometheus_client::{encoding::text, registry::Registry};
 use std::{
@@ -107,8 +107,9 @@ struct Cli {
     #[arg(long, env = "EVM_RPC_MAX_TRACE_BLOCKS", default_value_t = 100)]
     max_trace_blocks: u64,
 
-    /// How often to ask the Store for the newest block, in milliseconds, next to the subscription
-    /// that reports new blocks. `latest` can lag by this long if the subscription stalls.
+    /// Time between two checks for the newest block, in milliseconds, next to the subscription that
+    /// reports new blocks. If the subscription stalls, `latest` can lag by this time and that of a
+    /// check, or longer if checks fail.
     #[arg(long, env = "EVM_RPC_HEAD_POLL_MS", default_value_t = 2_000)]
     head_poll_ms: u64,
 
@@ -194,7 +195,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let store_config = StoreConfig {
         url: cli.store_url,
-        write_url: None,
         prefix: cli.prefix,
     };
     Reader::check_transport(&store_config, cli.allow_insecure_store).await?;
@@ -204,7 +204,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_read_concurrency(cli.store_read_concurrency)
         .with_log_memory(cli.log_memory_bytes)
         .with_code_cache(cli.code_cache_bytes);
-    reader.check_chain().await?;
+    if reader.check_chain().await? == ChainMatch::Uninitialized {
+        tracing::warn!(
+            prefix = store_config.prefix.unwrap_or_default(),
+            "no chain under this store prefix yet, so there are no blocks to serve until one starts"
+        );
+    }
     let mut rules = StandardEvmRules::new(cli.chain_id, ForkSchedule::fixed(spec));
     if let Some(forks) = cli.blob_forks {
         rules = rules.with_blob_forks(forks);

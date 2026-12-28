@@ -312,6 +312,8 @@ that are in use.
    No read after that returns anything of a block above it, whether by number, by hash,
    or by range. Each read also names the Store sequence at which the head was seen, so a
    replica that has not caught up refuses to answer instead of returning older state.
+   Code that is looked up by its own hash is the exception. It belongs to no block, so it is
+   found as soon as it is written. The code of an account is that at the block.
 
 Block reads fetch only the rows a method needs, in one request together with the
 block's `HEAD` row. For example, a receipt by hash takes two requests after the head
@@ -329,8 +331,9 @@ Without a server, each `Reader` call first asks the Store for the head, which is
 more request. To read several things at one block, open a `HistoricalDatabase` with
 `Reader::at_latest()` or `Reader::at(height)`. It implements
 `evm2::evm::r#async::AsyncDatabase`. Even if newer blocks commit mid-request, every
-account, storage, code, and `BLOCKHASH` read through it stays at that height. It keeps
-the accounts and slots it has read, so it asks the Store for each of them once.
+account, its code, storage, and `BLOCKHASH` read through it stays at that height. Only
+`code_by_hash` is not bound to it. It keeps up to 100,000 of the accounts and slots it has
+read, and asks the Store for each of these once.
 
 With `Reader::connect`, a read that fails before its first answer is made again, and how
 soon depends on why it failed:
@@ -781,8 +784,9 @@ needs `--spec osaka`),
 `--metrics-addr` [below](#metrics), and the
 flags for calls and memory [below](#limits-for-calls-and-memory) (every
 flag also supports an `EVM_RPC_*` environment variable; run `evm-rpc --help` for the full list).
-On startup, `evm-rpc` verifies the Store's `META/chain` marker, including the format
-version, before binding.
+Before binding, `evm-rpc` reads the Store's `META/chain` marker. It exits if the marker names
+another chain or format version. If there is no marker, it logs a warning with the prefix, and
+serves without blocks until a chain starts there.
 
 ### Metrics
 
@@ -1006,11 +1010,11 @@ All limits are configurable through `RpcConfig`:
 | `max_simulation_threads` | `8 × max_simulations`, at most `256` | Simulations that run or wait for the Store. Never fewer than `max_simulations` |
 | `max_simulation_queue` | `max_simulations` | Simulations that wait for a thread. A simulation has one of `max_simulation_threads + max_simulation_queue` places from its first run until it ends, also while a call reads what a run missed. One that finds no place is refused as busy |
 | `max_simulations_per_client` | a quarter of the threads | Simulations one client has at once. Further ones wait. One client has the same part of the queue, and that part of `max_simulations` as places in the line for a CPU slot, but at least one of each |
-| `head_poll_interval` | `2s` | How often to ask the Store for the newest block, next to the subscription. The longest `latest` can lag while the subscription is stalled |
+| `head_poll_interval` | `2s` | Time between two checks for the newest block, next to the subscription. While the subscription is stalled, `latest` can lag by this time and that of a check, or longer if checks fail |
 | `recent_block_bytes` | `64 MiB` | Memory for the rows of recent blocks (`0` = none). The last 16 blocks that WebSocket clients heard of are kept apart from it, with their messages |
 
 `RpcConfig::with_simulations(cpus, threads)` sets the four limits on simulations to match each
-other.
+other. It takes at least `cpus` threads.
 
 ### Memory of requests
 

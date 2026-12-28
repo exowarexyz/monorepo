@@ -5,8 +5,8 @@
 //! receipts. Historical state is indexed from the block's [`StateDiff`].
 
 use crate::schema::Malformed;
-use alloy_consensus::{Header, ReceiptEnvelope, TxEnvelope};
-use alloy_eips::{eip2718::Decodable2718 as _, eip4895::Withdrawal};
+use alloy_consensus::{Header, ReceiptEnvelope};
+use alloy_eips::eip4895::Withdrawal;
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_rlp::Encodable as _;
 use std::collections::BTreeMap;
@@ -109,13 +109,6 @@ pub struct TxLocation {
     pub height: u64,
     /// Zero-based index of the transaction in the block.
     pub index: u32,
-}
-
-impl TxLocation {
-    /// Returns `(height, index)`.
-    pub const fn key(self) -> (u64, u32) {
-        (self.height, self.index)
-    }
 }
 
 /// Post-block account state. `exists == false` records a deletion tombstone (EIP-161 empty
@@ -263,12 +256,6 @@ impl BlockRecord {
         )))
     }
 
-    /// Decodes transaction `index` as an EIP-2718 [`TxEnvelope`].
-    pub fn transaction(&self, index: usize) -> Option<TxEnvelope> {
-        let raw = self.transactions.get(index)?;
-        TxEnvelope::decode_2718(&mut raw.as_ref()).ok()
-    }
-
     /// Gas used by transaction `index` alone (difference of cumulative gas used).
     pub fn gas_used(&self, index: usize) -> Option<u64> {
         let cumulative = self.receipts.get(index)?.cumulative_gas_used();
@@ -321,18 +308,13 @@ impl BlockRecord {
     }
 }
 
-/// Conservative JSON byte estimate for a log with `topics` topics and `data_bytes` payload bytes.
-pub const fn log_json_bytes_parts(topics: usize, data_bytes: usize) -> usize {
+/// Conservative JSON byte estimate for one primitive log in an RPC response.
+pub(crate) fn log_json_bytes(log: &alloy_primitives::Log) -> usize {
     const OVERHEAD: usize = 400;
     const TOPIC: usize = 69;
     OVERHEAD
-        .saturating_add(topics.saturating_mul(TOPIC))
-        .saturating_add(data_bytes.saturating_mul(2))
-}
-
-/// Conservative JSON byte estimate for one primitive log in an RPC response.
-pub fn log_json_bytes(log: &alloy_primitives::Log) -> usize {
-    log_json_bytes_parts(log.topics().len(), log.data.data.len())
+        .saturating_add(log.topics().len().saturating_mul(TOPIC))
+        .saturating_add(log.data.data.len().saturating_mul(2))
 }
 
 #[cfg(test)]

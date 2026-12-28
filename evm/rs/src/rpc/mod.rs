@@ -284,10 +284,12 @@ pub struct RpcConfig {
     pub send_sync_max_timeout: Duration,
     /// Floor for `eth_maxPriorityFeePerGas`.
     pub min_priority_fee: u128,
-    /// How often the head task asks the Store for the newest block, next to its subscription.
+    /// Time from the end of one check for the newest block to the start of the next. The head task
+    /// makes these checks next to its subscription.
     ///
     /// The subscription delivers new blocks at once, but cannot tell that it stalled. While it
-    /// does, `latest` can lag by this long. At least 50 ms.
+    /// does, `latest` can lag by this time and that of a check, which finds the block and loads it.
+    /// A check that fails is made again after the same time. At least 50 ms.
     pub head_poll_interval: Duration,
     /// Memory for the rows of recent blocks, in bytes. Requests about these blocks do not read
     /// them from the Store. `0` keeps none. The last 16 blocks that WebSocket clients heard of are
@@ -299,11 +301,11 @@ pub struct RpcConfig {
 
 impl RpcConfig {
     /// Sets `max_simulations` to `cpus`, and the other limits on simulations to match: eight times
-    /// as many threads, or 256 if that is less, unless `threads` says how many, a queue of `cpus`,
-    /// and a quarter of the threads for one client.
+    /// as many threads, or 256 if that is less, unless `threads` says how many, but never fewer than
+    /// `cpus`, a queue of `cpus`, and a quarter of the threads for one client.
     #[must_use]
     pub fn with_simulations(mut self, cpus: usize, threads: Option<usize>) -> Self {
-        let threads = threads.unwrap_or_else(|| default_threads(cpus));
+        let threads = threads.unwrap_or_else(|| default_threads(cpus)).max(cpus);
         self.max_simulations = cpus;
         self.max_simulation_threads = threads;
         self.max_simulation_queue = cpus;
@@ -490,7 +492,6 @@ pub(crate) struct Inner<R: ExecutionRules, X: RpcExtensions> {
     pub(crate) in_flight: Arc<PerClient>,
     pub(crate) connections: Arc<PerClient>,
     pub(crate) websockets: Arc<PerClient>,
-    pub(crate) ws_queued: Arc<AtomicUsize>,
     pub(crate) notifications: Notifications,
     pub(crate) health_cache: Mutex<Option<(Instant, Option<u64>)>>,
     /// Runs when a request has no address of its client.
@@ -920,7 +921,6 @@ impl<R: ExecutionRules, X: RpcExtensions> Inner<R, X> {
                 config.max_connections,
             ),
             websockets: PerClient::new(config.max_websockets_per_client, config.max_websockets),
-            ws_queued: Arc::new(AtomicUsize::new(0)),
             notifications: Notifications::default(),
             health_cache: Mutex::new(None),
             no_address: Once::new(),
@@ -1115,6 +1115,12 @@ mod tests {
         };
         assert_eq!(config.max_simulation_threads, 10);
         assert_eq!(config.client_share(4), 4);
+
+        // Every CPU slot has a thread, and one client gets a quarter of these.
+        let config = RpcConfig::default().with_simulations(16, Some(4));
+        assert_eq!(config.max_simulation_threads, 16);
+        assert_eq!(config.max_simulations_per_client, 4);
+        assert_eq!(config.client_share(16), 4);
     }
 
     /// A simulation needs a thread to use a CPU slot.

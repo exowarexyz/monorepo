@@ -12,8 +12,8 @@ use axum::{
 };
 use buffa::Message as _;
 use common::{
-    add_calldata, call, config, rules, space, until, Chain, Recorder, StoreRequest, Ws, BOB,
-    CONTRACT_ADDR, DELETED, EVENT_TOPIC, LOAD, RECREATED,
+    add_calldata, binary, call, config, rules, space, until, Chain, Recorder, StoreRequest, Ws,
+    BOB, CONTRACT_ADDR, DELETED, EVENT_TOPIC, LOAD, RECREATED,
 };
 use exoware_evm::{Reader, RpcConfig, RpcServer, StandardEvmRules, StoreConfig};
 use exoware_sdk::{proto::query::RangeManyRequest, Key, StoreClient, StoreWriteBatch};
@@ -996,7 +996,6 @@ async fn a_connected_reader_waits_briefly_for_a_replica() {
     let listener = tokio::net::TcpListener::bind(any).await.unwrap();
     let config = StoreConfig {
         url: format!("http://{}", listener.local_addr().unwrap()),
-        write_url: None,
         prefix: Some(PREFIX.to_owned()),
     };
     tokio::spawn(async move { axum::serve(listener, proxy).await });
@@ -1127,4 +1126,27 @@ async fn a_server_can_start_before_the_chain() {
     stream.heads(PREFIX, sequence, &[&chain.blocks[0], &chain.blocks[1]]);
     assert_eq!(ws.heads(2).await, ["0x0", "0x1"]);
     assert_eq!(latest(&server).await, "0x1");
+}
+
+/// The binary serves a prefix without a chain too, but says so, since the prefix may be wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_warns_of_a_prefix_without_a_chain() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let chain = Chain::new();
+    publish(&url, &chain, 0, 1).await;
+    for (prefix, warns) in [(PREFIX, false), ("chian/", true)] {
+        let (_binary, mut lines) = binary(&url, prefix, chain.id, &[]);
+        let mut warnings = Vec::new();
+        loop {
+            let line = lines.next_line().await.unwrap().expect("it runs");
+            if line.contains("json-rpc listening") {
+                break;
+            }
+            // It can also warn of the certificates of the machine.
+            if line.contains("WARN") && line.contains(prefix) {
+                warnings.push(line);
+            }
+        }
+        assert_eq!(warnings.len(), usize::from(warns), "{prefix}: {warnings:?}");
+    }
 }

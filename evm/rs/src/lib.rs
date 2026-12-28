@@ -49,7 +49,7 @@ pub use schema::{Malformed, FORMAT_VERSION};
 pub use state::HistoricalDatabase;
 pub use store::{ConnectError, StoreConfig, DEFAULT_READ_CONCURRENCY};
 pub use types::{
-    alloc_from_alloy_genesis, log_json_bytes, log_json_bytes_parts, AccountDiff, BlockRecord,
-    ChainIdentity, CodeDiff, GenesisAccount, HeaderRecord, StateDiff, StorageDiff, TxLocation,
+    alloc_from_alloy_genesis, AccountDiff, BlockRecord, ChainIdentity, CodeDiff, GenesisAccount,
+    HeaderRecord, StateDiff, StorageDiff, TxLocation,
 };
 pub use writer::{WriteError, Writer};

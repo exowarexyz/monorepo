@@ -118,8 +118,6 @@ impl Retries {
 pub struct StoreConfig {
     /// Base URL of the Store API (`http://` or `https://`).
     pub url: String,
-    /// Optional separate ingest URL when writes go to a different origin.
-    pub write_url: Option<String>,
     /// Namespace prefix prepended to every key so multiple chains or subsystems can share one Store.
     pub prefix: Option<String>,
 }
@@ -213,14 +211,11 @@ fn deadline_exceeded(message: &'static str) -> ClientError {
 
 impl Store {
     pub(crate) fn connect(config: &StoreConfig) -> Result<Self, ConnectError> {
-        let mut builder = StoreClient::builder()
+        let client = StoreClient::builder()
             .url(&config.url)
             .request_timeout(REQUEST_TIMEOUT)
-            .retry_config(RetryConfig::disabled());
-        if let Some(write_url) = &config.write_url {
-            builder = builder.ingest_url(write_url);
-        }
-        let client = builder.build()?;
+            .retry_config(RetryConfig::disabled())
+            .build()?;
         let prefix = match &config.prefix {
             Some(prefix) => StoreKeyPrefix::new(Bytes::copy_from_slice(prefix.as_bytes()))?,
             None => StoreKeyPrefix::identity(),

@@ -43,8 +43,10 @@
 //! ```
 //!
 //! When the head skips blocks, the newest is loaded first. A second loop then loads the skipped ones
-//! in order for WebSocket clients, and for them reads a head that is too large for memory whole. A
-//! third one loads the blocks before the first head once.
+//! in order for WebSocket clients, and for them reads a head that is too large for memory whole. It
+//! reads at one head until all blocks up to it are sent, so a replica that always trails the newest
+//! head holds it up only for as long as it trails. A third one loads the blocks before the first head
+//! once.
 //!
 //! When the task ends, the head is dropped, so readers that outlive the server look it up again.
 
@@ -583,11 +585,21 @@ impl Follower {
         let mut delay = FIRST_RETRY;
         loop {
             self.feed.behind.notified().await;
-            while let Some(head) = self.reader.memory().head() {
-                let Some(number) = self.feed.missing(head.first, head.number) else {
+            let mut kept: Option<Arc<Head>> = None;
+            while let Some(newest) = self.reader.memory().head() {
+                let Some(number) = self.feed.missing(newest.first, newest.number) else {
                     break;
                 };
-                match self.send(head, number).await {
+                // A replica that always trails never has the write of the newest head. It gets to
+                // that of one head, which stays until all blocks up to it are sent:
+                //
+                //     to send            7     7     7     8 .. 20     21
+                //     newest head        20    21    22    22          22
+                //     read at            20    20    20    20          22
+                //     replica has it     no    no    yes   yes         no, and so on
+                let head = kept.take().filter(|head| head.number >= number);
+                let head = kept.insert(head.unwrap_or(newest));
+                match self.send(Arc::clone(head), number).await {
                     Ok(()) => delay = FIRST_RETRY,
                     Err(err) => {
                         tracing::warn!(%err, number, "cannot load a block to announce; will retry");
@@ -667,8 +679,23 @@ mod tests {
         types::{BlockRecord, ChainIdentity, StateDiff},
     };
     use alloy_consensus::Header;
-    use exoware_sdk::{RetryConfig, StoreClient};
-    use tokio::sync::broadcast::{error::TryRecvError, Receiver};
+    use buffa::Message as _;
+    use bytes::Bytes;
+    use exoware_sdk::{
+        proto::{
+            common::Entry,
+            query::{Detail, RangeManyFrame, RangeManyRequest, RangeManyResult},
+        },
+        transport::{BoxFuture, ClientBody, ClientTransport, Request, Response},
+        ConnectError, Key, RetryConfig, StoreClient,
+    };
+    use http::header::CONTENT_TYPE;
+    use http_body_util::{BodyExt as _, Full};
+    use std::{collections::BTreeMap, future::pending};
+    use tokio::{
+        sync::broadcast::{error::TryRecvError, Receiver},
+        time::sleep_until,
+    };
 
     fn head(number: u64) -> Head {
         Head {
@@ -681,15 +708,108 @@ mod tests {
         }
     }
 
-    fn block(number: u64) -> Arc<Block> {
+    fn prepared(number: u64) -> PreparedBlock {
         let header = Header {
             number,
             ..Header::default()
         };
         let block = BlockRecord::new(header, vec![], vec![], vec![]);
         let rules = StandardEvmRules::new(1, ForkSchedule::osaka());
-        let block = PreparedBlock::ethereum(&block, &StateDiff::default(), &rules).unwrap();
-        Arc::new(Block::prepared(&block).unwrap())
+        PreparedBlock::ethereum(&block, &StateDiff::default(), &rules).unwrap()
+    }
+
+    fn block(number: u64) -> Arc<Block> {
+        Arc::new(Block::prepared(&prepared(number)).unwrap())
+    }
+
+    /// A Store to which write `n` adds block `n`. Its only replica shows each write some time later.
+    #[derive(Clone)]
+    struct Trailing {
+        rows: Arc<BTreeMap<Key, Bytes>>,
+        started: Instant,
+    }
+
+    impl Trailing {
+        /// Time between two writes.
+        const WRITE: Duration = Duration::from_millis(100);
+        /// Time from a write until the replica shows it.
+        const LAG: Duration = Duration::from_secs(1);
+
+        fn new(chain: ChainIdentity, blocks: u64) -> Self {
+            let mut rows = BTreeMap::from([(schema::meta_chain(), schema::chain_value(chain))]);
+            for block in (1..=blocks).map(prepared) {
+                rows.extend(block.rows().iter().cloned());
+                let hash = Bytes::copy_from_slice(block.hash().as_slice());
+                rows.insert(schema::head(block.number()), hash);
+            }
+            Self {
+                rows: Arc::new(rows),
+                started: Instant::now(),
+            }
+        }
+
+        /// When write `number` is made.
+        fn written(&self, number: u64) -> Instant {
+            self.started + Self::WRITE * number as u32
+        }
+
+        fn answer(&self, body: &[u8]) -> Result<Response<Full<Bytes>>, ConnectError> {
+            // Flags and a length come before the message.
+            let request = RangeManyRequest::decode_from_slice(&body[5..]).unwrap();
+            let sequence = request.min_sequence_number.expect("the load names a write");
+            if (self.written(sequence) + Self::LAG) > Instant::now() {
+                return Err(ConnectError::aborted("the replica lags"));
+            }
+            let results = (0u32..).zip(request.ranges).map(|(range_index, range)| {
+                let limit = range.limit.map_or(usize::MAX, |limit| limit as usize);
+                let rows = self.rows.range(range.start..=range.end).take(limit);
+                let entries = rows.map(|(key, value)| Entry {
+                    key: key.clone(),
+                    value: value.clone(),
+                    ..Entry::default()
+                });
+                RangeManyResult {
+                    range_index,
+                    entries: entries.collect(),
+                    ..RangeManyResult::default()
+                }
+            });
+            let detail = Detail {
+                sequence_number: sequence,
+                ..Detail::default()
+            };
+            let frame = RangeManyFrame {
+                results: results.collect(),
+                detail: detail.into(),
+                ..RangeManyFrame::default()
+            };
+            let mut reply = Vec::new();
+            for (flags, message) in [(0, frame.encode_to_vec()), (2, b"{}".to_vec())] {
+                reply.push(flags);
+                reply.extend((message.len() as u32).to_be_bytes());
+                reply.extend(message);
+            }
+            let reply = Response::builder()
+                .header(CONTENT_TYPE, "application/connect+proto")
+                .body(Full::new(reply.into()));
+            Ok(reply.unwrap())
+        }
+    }
+
+    impl ClientTransport for Trailing {
+        type ResponseBody = Full<Bytes>;
+        type Error = ConnectError;
+
+        fn send(
+            &self,
+            request: Request<ClientBody>,
+        ) -> BoxFuture<'static, Result<Response<Full<Bytes>>, ConnectError>> {
+            let store = self.clone();
+            Box::pin(async move {
+                let body = request.into_body().collect().await?.to_bytes();
+                store.answer(&body)
+            })
+        }
     }
 
     fn held(memory: &Memory) -> Option<u64> {
@@ -878,6 +998,56 @@ mod tests {
         };
         tokio::select! {
             () = follower.backfill() => unreachable!(),
+            () = receive => {}
+        }
+    }
+
+    /// This process publishes blocks faster than the replica shows them, and has told the server of
+    /// all but the first. Without memory, that one and all that the head went past have to be read.
+    #[tokio::test(start_paused = true)]
+    async fn clients_hear_of_skipped_blocks_from_a_replica_that_trails() {
+        const BLOCKS: u64 = 100;
+        let chain = ChainIdentity::new(1, B256::ZERO);
+        let store = Trailing::new(chain, BLOCKS);
+        let client = StoreClient::builder()
+            .url("http://127.0.0.1:1")
+            .client_transport(store.clone())
+            .retry_config(RetryConfig::disabled())
+            .build()
+            .unwrap();
+        let reader = Reader::from_store(client.unprefixed(), chain).with_memory(0);
+        reader.memory().learn_first(1);
+        let feed = Arc::new(Feed::default());
+        feed.start(1);
+        let mut blocks = feed.subscribe();
+        let follower = Follower::new(reader.clone(), Arc::clone(&feed), Duration::MAX);
+
+        let publish = async {
+            for number in 2..=BLOCKS {
+                sleep_until(store.written(number)).await;
+                assert!(install(
+                    &reader,
+                    &feed,
+                    number,
+                    Loaded::Whole(block(number))
+                ));
+            }
+            pending::<()>().await;
+        };
+        // A load succeeds at most 1.55 s after its first try, given the lag and the waits between
+        // tries. A block waits for one round of loads before its own.
+        let longest = Duration::from_millis(3_100) + Trailing::WRITE;
+        let receive = async {
+            for number in 1..=BLOCKS {
+                assert_eq!(blocks.recv().await.unwrap().number(), number);
+                assert!(held(reader.memory()) >= Some(number));
+                let late = store.written(number).elapsed();
+                assert!(late <= longest, "block {number} after {late:?}");
+            }
+        };
+        tokio::select! {
+            () = follower.backfill() => unreachable!(),
+            () = publish => unreachable!(),
             () = receive => {}
         }
     }

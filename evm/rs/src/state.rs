@@ -17,7 +17,7 @@
 //!
 //! # Values in memory
 //!
-//! Published state never changes, so a value read once at a block answers every later read there:
+//! Published state never changes, so a value in memory answers every later read at its block:
 //!
 //! ```text
 //! read at                kept in                  shared by
@@ -25,6 +25,8 @@
 //! an older block, or     a map of its own         the clones of one database
 //! without a held head
 //! ```
+//!
+//! A map takes up to 100,000 values. When it is full, any other value is read each time.
 //!
 //! The next head starts with an empty map, so no value outlives the block it was read at. Only what
 //! the Store returned goes in. The overrides and writes of a call stay in the overlay of its EVM,
@@ -176,10 +178,11 @@ fn decode_slot(clear: &Rows, slot: &Rows) -> Result<U256, Malformed> {
 /// An `evm2` [`AsyncDatabase`] pinned to the post-state of published block `block`.
 ///
 /// Obtain one from [`Reader::at`](crate::Reader::at) or
-/// [`Reader::at_latest`](crate::Reader::at_latest). Because every query scans only
-/// `0..=self.block`, subsequent blocks published while a call is running never bleed into reads
-/// made through this handle. Every read goes to a Store replica that has the block, unless the value
-/// was read at the block before and is still in memory.
+/// [`Reader::at_latest`](crate::Reader::at_latest). Because every query for an account, a slot, or a
+/// block hash scans only `0..=self.block`, subsequent blocks published while a call is running never
+/// bleed into reads made through this handle. Only [`Self::code_by_hash`] is not bound to the block.
+/// Every read goes to a Store replica that has the block, unless the value was read at the block
+/// before and is still in memory.
 #[derive(Clone, Debug)]
 pub struct HistoricalDatabase {
     snapshot: Snapshot,
@@ -364,6 +367,9 @@ impl HistoricalDatabase {
     }
 
     /// Contract bytecode by hash. Empty code hash and zero hash return empty bytes.
+    ///
+    /// This looks code up by its content, not by block. It also finds code that no account has at
+    /// `self.block`, even that of a block that is not published. [`Self::code`] is bound to the block.
     pub async fn code_by_hash(&self, code_hash: B256) -> Result<Bytes, ReadError> {
         let held = self.held_code(code_hash);
         if !is_empty_code(code_hash) {

@@ -427,10 +427,7 @@ impl Reader {
         config: &StoreConfig,
         allow_insecure: bool,
     ) -> Result<(), ReadError> {
-        for url in std::iter::once(&config.url).chain(&config.write_url) {
-            check_url(url, allow_insecure).await?;
-        }
-        Ok(())
+        check_url(&config.url, allow_insecure).await
     }
 
     pub(crate) fn verify_chain_marker(

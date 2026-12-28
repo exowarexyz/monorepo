@@ -25,10 +25,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -162,8 +159,7 @@ impl FlushBatch<'_> {
 
 impl Drop for FlushBatch<'_> {
     fn drop(&mut self) {
-        let total = self.total_bytes();
-        if total == 0 {
+        if self.total_bytes() == 0 {
             return;
         }
         let mut queue = self.outbox.queue.lock();
@@ -173,7 +169,6 @@ impl Drop for FlushBatch<'_> {
         queue.notification_flushing_bytes = queue
             .notification_flushing_bytes
             .saturating_sub(self.notification_bytes);
-        self.outbox.sub_tracked(total);
         drop(queue);
         self.outbox.space.notify_waiters();
     }
@@ -202,7 +197,6 @@ impl Drop for WaiterGuard<'_> {
 pub(crate) struct Outbox {
     queue: Mutex<Queue>,
     max_bytes: usize,
-    tracked: Arc<AtomicUsize>,
     ready: Notify,
     space: Notify,
     /// Held by the notification that is next. The others wait for it in order.
@@ -211,31 +205,14 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
-    pub(crate) fn new(max_bytes: usize, tracked: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             queue: Mutex::new(Queue::default()),
             max_bytes,
-            tracked,
             ready: Notify::new(),
             space: Notify::new(),
             next: AsyncMutex::new(()),
             closed: watch::Sender::new(false),
-        }
-    }
-
-    fn add_tracked(&self, bytes: usize) {
-        if bytes > 0 {
-            self.tracked.fetch_add(bytes, Ordering::AcqRel);
-        }
-    }
-
-    fn sub_tracked(&self, bytes: usize) {
-        if bytes > 0 {
-            let _ = self
-                .tracked
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                    Some(current.saturating_sub(bytes))
-                });
         }
     }
 
@@ -303,7 +280,6 @@ impl Outbox {
         let len = text.len();
         queue.response_queued_bytes = queue.response_queued_bytes.saturating_add(len);
         queue.items.push_back(Out::Response(text, guard));
-        self.add_tracked(len);
         drop(queue);
         self.ready.notify_one();
         Ok(())
@@ -333,7 +309,6 @@ impl Outbox {
         let len = text.len();
         queue.response_queued_bytes = queue.response_queued_bytes.saturating_add(len);
         queue.items.push_back(Out::Response(text, guard));
-        self.add_tracked(len);
         let wake_readers = queue.has_reader_space(self.max_bytes);
         drop(queue);
         self.ready.notify_one();
@@ -398,7 +373,6 @@ impl Outbox {
             Arc::clone(subscription),
             Arc::clone(result),
         ));
-        self.add_tracked(len);
         drop(queue);
         self.ready.notify_one();
         Some(true)
@@ -465,12 +439,8 @@ impl Outbox {
             queue.close_reason = reason;
         }
         queue.items.clear();
-        let dropped = queue
-            .response_queued_bytes
-            .saturating_add(queue.notification_queued_bytes);
         queue.response_queued_bytes = 0;
         queue.notification_queued_bytes = 0;
-        self.sub_tracked(dropped);
         drop(queue);
         self.closed.send_replace(true);
         self.ready.notify_one();
@@ -488,18 +458,6 @@ impl Outbox {
     pub(crate) async fn closed(&self) {
         let mut closed = self.closed.subscribe();
         let _ = closed.wait_for(|closed| *closed).await;
-    }
-}
-
-impl Drop for Outbox {
-    fn drop(&mut self) {
-        let queue = self.queue.get_mut();
-        let remaining = queue
-            .response_queued_bytes
-            .saturating_add(queue.notification_queued_bytes);
-        queue.response_queued_bytes = 0;
-        queue.notification_queued_bytes = 0;
-        self.sub_tracked(remaining);
     }
 }
 
@@ -793,8 +751,8 @@ mod tests {
     #[tokio::test]
     async fn a_large_block_waits_for_room() {
         const LOGS: usize = 50;
-        let tracked = Arc::new(AtomicUsize::new(0));
-        let outbox = Arc::new(Outbox::new(1_000, Arc::clone(&tracked)));
+        let outbox = Arc::new(Outbox::new(1_000));
+        let buffered = || outbox.queue.lock().notification_buffered_bytes();
         let (blocks, items) = broadcast::channel(4);
         let log = |at: usize| -> Arc<str> { format!("{at:0300}").into() };
         let forwarding = {
@@ -809,7 +767,7 @@ mod tests {
         for at in (0..LOGS).chain([0]) {
             let mut flushing = outbox.flushing();
             let next = outbox.next_for_write(&mut flushing).await;
-            assert!(tracked.load(Ordering::Acquire) <= 1_000);
+            assert!(buffered() <= 1_000);
             let Some(Out::Notification(_, result)) = next else {
                 panic!("log {at}: {next:?}");
             };
@@ -821,7 +779,7 @@ mod tests {
         assert!(outbox.notify(&Arc::from("0x1"), &large).await);
         blocks.send(1).unwrap();
         tokio::task::yield_now().await;
-        assert_eq!(tracked.load(Ordering::Acquire), 5_000);
+        assert_eq!(buffered(), 5_000);
 
         // Nobody waits for room in a connection that is closed.
         outbox.close();

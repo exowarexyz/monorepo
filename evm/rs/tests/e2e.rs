@@ -145,7 +145,6 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     let reader = Reader::connect(
         &StoreConfig {
             url: url.clone(),
-            write_url: None,
             prefix: Some("evm/".into()),
         },
         chain,
@@ -298,7 +297,6 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     let reader = Reader::connect(
         &StoreConfig {
             url: url.clone(),
-            write_url: None,
             prefix: Some("evm/".into()),
         },
         chain,
@@ -546,7 +544,6 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
     let reader = Reader::connect(
         &StoreConfig {
             url: sim_url.clone(),
-            write_url: None,
             prefix: Some("chain/".into()),
         },
         chain,

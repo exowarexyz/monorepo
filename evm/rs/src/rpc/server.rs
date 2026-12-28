@@ -28,7 +28,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -336,18 +336,6 @@ pub(crate) const fn held_for(len: usize) -> usize {
 }
 
 impl<R: ExecutionRules, X: RpcExtensions> RpcServer<R, X> {
-    /// Request and response bytes currently reserved in flight across all clients.
-    #[must_use]
-    pub fn in_flight_bytes(&self) -> usize {
-        self.inner.in_flight.used()
-    }
-
-    /// Bytes currently queued or flushing across all open WebSocket outboxes.
-    #[must_use]
-    pub fn ws_buffered_bytes(&self) -> usize {
-        self.inner.ws_queued.load(Ordering::Acquire)
-    }
-
     /// Builds the Axum router (`POST /`, `GET /` WebSocket upgrade, `GET /health`).
     ///
     /// Does not start the head task. Without [`Self::start_head_task`], each request looks up the
@@ -1003,10 +991,7 @@ async fn connection<R: ExecutionRules, X: RpcExtensions>(
     let config = &rpc.inner.config;
     let (sink, mut stream) = socket.split();
     let ws = Arc::new(Ws {
-        outbox: Arc::new(Outbox::new(
-            config.ws_buffer_bytes,
-            Arc::clone(&rpc.inner.ws_queued),
-        )),
+        outbox: Arc::new(Outbox::new(config.ws_buffer_bytes)),
         subscriptions: Arc::default(),
     });
     let mut writer = tokio::spawn(write(sink, Arc::clone(&ws.outbox), config.ws_ping_interval));
@@ -1611,7 +1596,7 @@ mod tests {
         let (io, mut client) = tokio::io::duplex(1_000);
         let socket = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
         let (sink, mut stream) = socket.split();
-        let outbox = Arc::new(Outbox::new(1_000, Arc::default()));
+        let outbox = Arc::new(Outbox::new(1_000));
         tokio::spawn(write(sink, Arc::clone(&outbox), Duration::from_secs(30)));
         // Characters of three bytes, which no power of two divides.
         let text = "€".repeat(300_000);
@@ -1668,7 +1653,7 @@ mod tests {
         let (io, mut client) = tokio::io::duplex(64);
         let socket = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
         let (sink, _stream) = socket.split();
-        let outbox = Arc::new(Outbox::new(1_000, Arc::default()));
+        let outbox = Arc::new(Outbox::new(1_000));
         let writer = tokio::spawn(write(sink, Arc::clone(&outbox), Duration::from_secs(30)));
         let (id, result) = (Arc::from("0x1"), Arc::from("1".repeat(300)));
         let started = tokio::time::Instant::now();

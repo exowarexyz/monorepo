@@ -49,11 +49,14 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     net::{Ipv4Addr, SocketAddr},
+    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
+    io::{AsyncBufReadExt as _, BufReader, Lines},
     net::TcpStream,
+    process::{Child, ChildStdout, Command},
     sync::{
         mpsc::{self, UnboundedReceiver, UnboundedSender},
         Semaphore,
@@ -784,6 +787,29 @@ pub async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     };
     let result = tokio::time::timeout(Duration::from_secs(60), wait).await;
     result.unwrap_or_else(|_| panic!("timed out: {what}"));
+}
+
+/// The `evm-rpc` binary on a free port, for the chain `id` under `prefix`. It logs to the lines that
+/// are returned, and ends when it is dropped.
+pub fn binary(
+    url: &str,
+    prefix: &str,
+    id: ChainIdentity,
+    args: &[&str],
+) -> (Child, Lines<BufReader<ChildStdout>>) {
+    let mut binary = Command::new(env!("CARGO_BIN_EXE_evm-rpc"))
+        .args(["--store-url", url, "--prefix", prefix, "--port", "0"])
+        .args(["--chain-id", &id.chain_id.to_string()])
+        .args(["--genesis-hash", &id.genesis.to_string()])
+        .args(args)
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(binary.stdout.take().unwrap()).lines();
+    (binary, lines)
 }
 
 /// The reply to one call.
