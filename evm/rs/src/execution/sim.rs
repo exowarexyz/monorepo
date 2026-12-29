@@ -271,6 +271,13 @@ impl CallTx {
         spec: SpecId,
     ) -> Result<Recovered<TxEnvelope>, ExecutionError> {
         let request = &self.request;
+        if let Some(ty) = request.transaction_type {
+            if alloy_consensus::TxType::try_from(ty).is_err() {
+                return Err(ExecutionError::InvalidParams(format!(
+                    "unsupported custom transaction type 0x{ty:02x} for eth_call simulation"
+                )));
+            }
+        }
         let to = request.to.unwrap_or(TxKind::Create);
         let value = request.value.unwrap_or_default();
         let input = request.input.input().cloned().unwrap_or_default();

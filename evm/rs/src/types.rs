@@ -243,6 +243,29 @@ impl BlockRecord {
             .or_else(|| self.receipts.get(index).map(|r| r.tx_type() as u8))
     }
 
+    /// Returns the standard Ethereum [`ReceiptEnvelope`] for receipt `index`, or `None` if the
+    /// index is out of bounds or the stored receipt uses a custom EIP-2718 type (`> 0x04`).
+    pub fn try_eth_receipt(&self, index: usize) -> Option<&ReceiptEnvelope> {
+        let ty = self.receipt_tx_type(index)?;
+        alloy_consensus::TxType::try_from(ty).ok()?;
+        self.receipts.get(index)
+    }
+
+    /// Returns the canonical EIP-2718 encoded bytes for receipt `index`, preserving the exact
+    /// stored `tx_type` byte (including custom types such as `0x7a`) so callers can compute the
+    /// exact consensus `receipts_root`.
+    pub fn receipt_encoded_2718(&self, index: usize) -> Option<Vec<u8>> {
+        let ty = self.receipt_tx_type(index)?;
+        let envelope = self.receipts.get(index)?;
+        let with_bloom = envelope.as_receipt_with_bloom()?;
+        let mut out = Vec::new();
+        if ty != 0 {
+            out.push(ty);
+        }
+        alloy_rlp::Encodable::encode(with_bloom, &mut out);
+        Some(out)
+    }
+
     /// Attaches post-Shanghai EIP-4895 `withdrawals` to this block record.
     #[must_use]
     pub fn with_withdrawals(mut self, withdrawals: Vec<Withdrawal>) -> Self {

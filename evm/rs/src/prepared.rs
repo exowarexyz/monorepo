@@ -318,9 +318,38 @@ impl PreparedBlock {
 
         for (index, raw) in block.transactions.iter().enumerate() {
             let invalid = |err| Malformed(format!("block {number} tx {index} {err}"));
+            if raw.is_empty() {
+                return Err(invalid("has empty raw transaction bytes".into()).into());
+            }
             let meta = codec
                 .decode_tx_meta(raw, header, rules)
                 .map_err(|Malformed(err)| invalid(err))?;
+            // Independently verify the outer EIP-2718 discriminator byte matches `meta.tx_type`:
+            // untagged legacy RLP lists begin with `>= 0xc0` (type `0x00`), while typed EIP-2718
+            // envelopes begin with their type byte in `0x01..=0x7f`.
+            let first = raw[0];
+            if first >= 0xc0 {
+                if meta.tx_type != 0 {
+                    return Err(invalid(format!(
+                        "legacy RLP bytes (0x{first:02x}) decoded as non-legacy type 0x{:02x}",
+                        meta.tx_type
+                    ))
+                    .into());
+                }
+            } else if first <= 0x7f {
+                if first == 0 || first != meta.tx_type {
+                    return Err(invalid(format!(
+                        "outer EIP-2718 type byte 0x{first:02x} does not match decoded type 0x{:02x}",
+                        meta.tx_type
+                    ))
+                    .into());
+                }
+            } else {
+                return Err(invalid(format!(
+                    "invalid EIP-2718 leading byte 0x{first:02x} (expected 0x01..=0x7f or >= 0xc0)"
+                ))
+                .into());
+            }
             let actual_hash = keccak256(raw);
             if meta.tx_hash != actual_hash {
                 return Err(invalid(format!(

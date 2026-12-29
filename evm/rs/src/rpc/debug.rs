@@ -124,9 +124,7 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
         "debug_getRawBlock" => {
             let read = async |snapshot: Snapshot, at| snapshot.body(at).await;
             of_block(node, req, one::<BlockId>(params)?, read, |body| {
-                Ok(Bytes::from(alloy_rlp::encode(convert::consensus_block(
-                    body,
-                )?)))
+                Ok(Bytes::from(convert::encode_raw_block_rlp(body)?))
             })
             .await
         }

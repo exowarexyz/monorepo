@@ -53,7 +53,9 @@ pub(crate) type Key = exoware_sdk::Key;
 /// Version of the row format this build reads and writes, stored in `META/chain`.
 ///
 /// Rows of two versions never share a deployment prefix. A build with another layout has another
-/// version.
+/// version. Standard Ethereum (`0x00..=0x04`) rows remain byte-for-byte identical across Format v0
+/// builds; chains enabling custom EIP-2718 transaction types (`> 0x04`, such as `0x7a`) must
+/// deploy updated readers before writing blocks containing custom types to a shared prefix.
 pub const FORMAT_VERSION: u8 = 0;
 
 const META: u8 = 0x00;

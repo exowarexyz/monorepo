@@ -30,8 +30,11 @@ impl ChainCodec for DemoPqAaCodec {
         rules: &R,
     ) -> Result<DecodedTxMeta, Malformed> {
         if raw.first().copied() == Some(TX_AA_NATIVE_TYPE) {
-            if raw.len() < 1 + 20 + 8 + 16 {
-                return Err(Malformed("truncated 0x7a demo tx".into()));
+            if raw.len() != 1 + 20 + 8 + 16 {
+                return Err(Malformed(format!(
+                    "expected exact 45-byte 0x7a demo tx, got {} bytes",
+                    raw.len()
+                )));
             }
             let to = Address::from_slice(&raw[1..21]);
             let nonce = u64::from_be_bytes(raw[21..29].try_into().expect("8 bytes"));
@@ -291,10 +294,18 @@ async fn rpc_serves_0x7a_receipt_transaction_block_and_logs_end_to_end() {
 
     // Spin up standalone stateless RpcServer over the Exoware simulator Store!
     let reader = Reader::from_store(space, chain);
-    // Verify public block reads preserve the exact stored 0x7a receipt type byte!
+    // Verify public block reads preserve the exact stored 0x7a receipt type byte & 2718 encoding!
     let decoded_b1 = reader.block_by_number(1).await.unwrap().expect("block 1");
     assert_eq!(decoded_b1.receipt_types, vec![TX_AA_NATIVE_TYPE]);
     assert_eq!(decoded_b1.receipt_tx_type(0), Some(TX_AA_NATIVE_TYPE));
+    assert!(
+        decoded_b1.try_eth_receipt(0).is_none(),
+        "0x7a receipt must not silently convert to standard Ethereum ReceiptEnvelope"
+    );
+    let encoded_r0 = decoded_b1
+        .receipt_encoded_2718(0)
+        .expect("encoded 2718 receipt");
+    assert_eq!(encoded_r0[0], TX_AA_NATIVE_TYPE);
 
     let mut rpc_cfg = RpcConfig::default();
     rpc_cfg.namespaces.insert("debug".to_string());
@@ -348,5 +359,33 @@ async fn rpc_serves_0x7a_receipt_transaction_block_and_logs_end_to_end() {
     assert!(
         raw0.starts_with("0x7a"),
         "raw EIP-2718 receipt must start with 0x7a, got {raw0}"
+    );
+    assert_eq!(
+        raw0,
+        format!("0x{}", alloy_primitives::hex::encode(&encoded_r0))
+    );
+
+    // 6. debug_getRawBlock succeeds cleanly for blocks containing 0x7a transactions!
+    let raw_block = call("debug_getRawBlock", json!(["0x1"])).await;
+    let raw_block_hex = raw_block.as_str().expect("hex block");
+    assert!(raw_block_hex.starts_with("0x"));
+    assert!(raw_block_hex.len() > 20);
+
+    // 7. eth_call with explicit `type: "0x7a"` returns InvalidParams instead of silently executing
+    //    as EIP-1559!
+    let bad_call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "eth_call",
+        "params": [{"type": "0x7a", "to": format!("{target:#x}"), "data": "0x"}, "latest"]
+    });
+    let bad_call_raw = server
+        .handle(bad_call_req.to_string().as_bytes())
+        .await
+        .unwrap();
+    let bad_call_parsed: Value = serde_json::from_str(&bad_call_raw).unwrap();
+    assert!(
+        bad_call_parsed.get("error").is_some(),
+        "eth_call with explicit 0x7a type must return an error: {bad_call_parsed}"
     );
 }

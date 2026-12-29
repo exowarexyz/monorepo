@@ -787,7 +787,7 @@ async fn wait_included<R: ExecutionRules, X: RpcExtensions>(
     req: &Request,
     hash: B256,
     mut blocks: broadcast::Receiver<Arc<Block>>,
-) -> RpcResult<serde_json::Value> {
+) -> RpcResult<convert::RpcReceipt> {
     let mut found = find_new_receipt(node, req, hash).await?;
     loop {
         if let Some(receipt) = found {
