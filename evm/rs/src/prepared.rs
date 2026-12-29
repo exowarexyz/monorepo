@@ -3,15 +3,18 @@
 use crate::{
     execution::ExecutionRules,
     rows::{
-        self, AddressLog, AddressLogs, Exec, Receipt, ReceiptChunk, TopicGroup, TopicLogs, Tx,
-        TxChunk, TxFee, TxHashes, Withdrawals, BLOCK_CHUNK_BYTES, LOG_CHUNK_BYTES,
+        self, AddressLog, AddressLogs, BlobGas, Exec, Receipt, ReceiptChunk, TopicGroup, TopicLogs,
+        Tx, TxChunk, TxFee, TxHashes, Withdrawals, BLOCK_CHUNK_BYTES, LOG_CHUNK_BYTES,
     },
     schema::{self, Account, Key, Malformed, MAX_TOPICS},
     types::{BlockRecord, HeaderRecord, StateDiff},
 };
-use alloy_consensus::{proofs::calculate_withdrawals_root, Transaction as _, TxEnvelope};
-use alloy_eips::eip2718::Decodable2718 as _;
-use alloy_primitives::{keccak256, Address, B256};
+use alloy_consensus::{
+    proofs::calculate_withdrawals_root, Eip658Value, Header, Transaction as _, TxEnvelope,
+    Typed2718 as _,
+};
+use alloy_eips::{eip2718::Decodable2718 as _, eip4895::Withdrawal};
+use alloy_primitives::{keccak256, Address, Bloom, Log, TxKind, B256};
 use bytes::Bytes;
 use commonware_codec::{DecodeExt as _, Encode as _};
 use exoware_sdk::limits::MAX_VALUE_LEN;
@@ -33,6 +36,100 @@ pub enum PrepareError {
         /// Hash stored in `block.hash`.
         claimed: B256,
     },
+}
+
+/// Metadata extracted from one raw EIP-2718 transaction by a [`ChainCodec`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedTxMeta {
+    /// EIP-2718 transaction type byte (`0x00..=0x04` or custom e.g. `0x7a`).
+    pub tx_type: u8,
+    /// Canonical transaction hash (`keccak256(raw)`).
+    pub tx_hash: B256,
+    /// Call target or contract creation.
+    pub kind: TxKind,
+    /// Sender nonce used for `CREATE` address derivation when `kind == TxKind::Create`.
+    pub nonce: u64,
+    /// Effective gas price paid in this block.
+    pub effective_gas_price: u128,
+    /// Max fee per gas (used to decide whether to include the tx in fee-history sampling).
+    pub max_fee_per_gas: u128,
+    /// Optional `(blob_gas_used, blob_gas_price)` for blob-carrying transactions.
+    pub blob_gas: Option<(u64, u128)>,
+}
+
+/// Chain-specific transaction metadata decoder used by [`PreparedBlock::with_codec`].
+///
+/// [`EthereumCodec`] implements standard Ethereum EIP-2718 (`0x00..=0x04`). Chains with custom
+/// transaction types (such as `0x7a` Post-Quantum / Native AA envelopes) implement this trait so
+/// [`PreparedBlock::with_codec`] can index them into Format v0 rows with zero wire-format changes.
+pub trait ChainCodec: Send + Sync + 'static {
+    /// Extracts receipt/index metadata from one raw EIP-2718 transaction in `header`.
+    fn decode_tx_meta<R: ExecutionRules>(
+        &self,
+        raw: &[u8],
+        header: &Header,
+        rules: &R,
+    ) -> Result<DecodedTxMeta, Malformed>;
+}
+
+/// Default [`ChainCodec`] supporting standard Ethereum EIP-2718 envelopes (`0x00..=0x04`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EthereumCodec;
+
+impl ChainCodec for EthereumCodec {
+    fn decode_tx_meta<R: ExecutionRules>(
+        &self,
+        raw: &[u8],
+        header: &Header,
+        rules: &R,
+    ) -> Result<DecodedTxMeta, Malformed> {
+        let tx = ethereum_tx(raw).map_err(Malformed)?;
+        Ok(DecodedTxMeta {
+            tx_type: tx.ty(),
+            tx_hash: *tx.tx_hash(),
+            kind: tx.kind(),
+            nonce: tx.nonce(),
+            effective_gas_price: rules.effective_gas_price(&tx, header),
+            max_fee_per_gas: tx.max_fee_per_gas(),
+            blob_gas: tx
+                .blob_gas_used()
+                .map(|used| (used, rules.blob_base_fee(header))),
+        })
+    }
+}
+
+/// Receipt input for [`PreparedBlock::with_codec`], supporting arbitrary EIP-2718 `tx_type: u8`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomReceiptInput {
+    /// EIP-2718 transaction type byte (must match `DecodedTxMeta::tx_type`).
+    pub tx_type: u8,
+    /// Post-Byzantium success status or pre-Byzantium state root.
+    pub status: Eip658Value,
+    /// Cumulative gas used in the block after this transaction.
+    pub cumulative_gas_used: u64,
+    /// Logs emitted by this transaction.
+    pub logs: Vec<Log>,
+    /// Receipt logs bloom (must be either `Bloom::ZERO` or exact `logs_bloom(&logs)`).
+    pub logs_bloom: Bloom,
+}
+
+/// Block input for [`PreparedBlock::with_codec`], allowing chains with custom EIP-2718
+/// transaction types (such as `0x7a`) to stage Format v0 rows without wrapping receipts in
+/// `alloy_consensus::ReceiptEnvelope`.
+#[derive(Clone, Debug)]
+pub struct CustomBlockInput<'a> {
+    /// Consensus block header.
+    pub header: &'a Header,
+    /// Block hash (`header.hash_slow()`).
+    pub hash: B256,
+    /// Raw EIP-2718 encoded transactions.
+    pub transactions: &'a [alloy_primitives::Bytes],
+    /// Pre-recovered senders parallel to `transactions`.
+    pub senders: &'a [Address],
+    /// Execution receipts parallel to `transactions`.
+    pub receipts: &'a [CustomReceiptInput],
+    /// EIP-4895 withdrawals.
+    pub withdrawals: &'a [Withdrawal],
 }
 
 /// A block that passed its chain's checks, encoded as Store rows.
@@ -164,6 +261,161 @@ impl PreparedBlock {
             return Err(Malformed(err.into()).into());
         }
         Ok(Self::encode(block, diff, receipts, &exec)?)
+    }
+
+    /// Prepares a block whose transactions may include custom EIP-2718 types (such as `0x7a`
+    /// Post-Quantum / Native AA) decoded by `codec`.
+    ///
+    /// Enforces the exact same Format v0 storage invariants as [`Self::ethereum`] (header hash,
+    /// withdrawals root, unique transaction hashes, matching receipt types and blooms, code hash
+    /// integrity, deduplicated account/storage diffs, empty block-0 diff, header RLP round-trip,
+    /// and `MAX_VALUE_LEN`), producing 100% Format v0 compatible Store rows.
+    pub fn with_codec<R: ExecutionRules, C: ChainCodec>(
+        block: &CustomBlockInput<'_>,
+        diff: &StateDiff,
+        rules: &R,
+        codec: &C,
+    ) -> Result<Self, PrepareError> {
+        let number = block.header.number;
+        if block.transactions.len() != block.senders.len()
+            || block.transactions.len() != block.receipts.len()
+        {
+            return Err(Malformed(format!(
+                "block {number} list lengths differ: {} txs, {} senders, {} receipts",
+                block.transactions.len(),
+                block.senders.len(),
+                block.receipts.len()
+            ))
+            .into());
+        }
+        let computed = block.header.hash_slow();
+        if computed != block.hash {
+            return Err(PrepareError::HashMismatch {
+                number,
+                computed,
+                claimed: block.hash,
+            });
+        }
+
+        let committed = block.header.withdrawals_root;
+        if committed.is_some() || !block.withdrawals.is_empty() {
+            let computed = calculate_withdrawals_root(block.withdrawals);
+            if committed != Some(computed) {
+                return Err(Malformed(format!(
+                    "block {number} withdrawals hash to root {computed}, but the header commits \
+                     to {committed:?}"
+                ))
+                .into());
+            }
+        }
+
+        let header = block.header;
+        let base_fee = header.base_fee_per_gas.unwrap_or_default();
+        let mut receipts = Vec::with_capacity(block.receipts.len());
+        let mut fees = Vec::with_capacity(block.receipts.len());
+        let mut hashes = BTreeSet::new();
+        let mut prev_cumulative = 0u64;
+
+        for (index, raw) in block.transactions.iter().enumerate() {
+            let invalid = |err| Malformed(format!("block {number} tx {index} {err}"));
+            let meta = codec
+                .decode_tx_meta(raw, header, rules)
+                .map_err(|Malformed(err)| invalid(err))?;
+            if !hashes.insert(meta.tx_hash) {
+                return Err(invalid("is in the block twice".into()).into());
+            }
+            let r_in = &block.receipts[index];
+            if meta.tx_type != r_in.tx_type {
+                return Err(invalid(format!(
+                    "type 0x{:02x} has a receipt of type 0x{:02x}",
+                    meta.tx_type, r_in.tx_type
+                ))
+                .into());
+            }
+            let gas_used = r_in
+                .cumulative_gas_used
+                .checked_sub(prev_cumulative)
+                .ok_or_else(|| invalid("cumulative gas decreased".into()))?;
+            prev_cumulative = r_in.cumulative_gas_used;
+
+            let receipt = Receipt::from_custom(
+                meta.tx_type,
+                r_in.status,
+                r_in.cumulative_gas_used,
+                r_in.logs.clone(),
+                r_in.logs_bloom,
+                meta.tx_hash,
+                block.senders[index],
+                meta.kind,
+                meta.nonce,
+                meta.effective_gas_price,
+                meta.blob_gas.map(|(used, price)| BlobGas { used, price }),
+            )
+            .map_err(|Malformed(err)| invalid(err))?;
+            fees.push(TxFee {
+                tip: receipt.gas_price.saturating_sub(base_fee.into()),
+                gas_used,
+                sampled: meta.max_fee_per_gas != 0,
+            });
+            receipts.push(receipt);
+        }
+
+        let exec = Exec {
+            gas_used: header.gas_used,
+            gas_limit: header.gas_limit,
+            base_fee,
+            blob_gas_used: header.blob_gas_used.unwrap_or_default(),
+            blob_gas_limit: rules.blob_gas_limit(header),
+            blob_base_fee: rules.blob_base_fee(header),
+            txs: fees,
+        };
+
+        for code in &diff.code {
+            let actual = keccak256(&code.code);
+            if actual != code.hash {
+                return Err(Malformed(format!(
+                    "block {number} code hash mismatch: declared {}, actual {actual}",
+                    code.hash
+                ))
+                .into());
+            }
+        }
+        let mut accounts = BTreeSet::new();
+        if let Some(twice) = diff.accounts.iter().find(|a| !accounts.insert(a.address)) {
+            return Err(Malformed(format!(
+                "block {number} has two entries for account {}",
+                twice.address
+            ))
+            .into());
+        }
+        let mut slots = BTreeSet::new();
+        if let Some(twice) = diff
+            .storage
+            .iter()
+            .find(|s| !slots.insert((s.address, s.slot)))
+        {
+            return Err(Malformed(format!(
+                "block {number} has two entries for slot {} of {}",
+                twice.slot, twice.address
+            ))
+            .into());
+        }
+        if number == 0 && *diff != StateDiff::default() {
+            let err = "block 0 has a state diff, but its state is the genesis allocation";
+            return Err(Malformed(err.into()).into());
+        }
+
+        // Materialize a temporary BlockRecord shell for `Self::encode` (receipts are already
+        // encoded in `receipts` above; `encode` only reads header, hash, size, transactions,
+        // senders, and withdrawals from `block`).
+        let mut record = BlockRecord::new(
+            block.header.clone(),
+            block.transactions.to_vec(),
+            block.senders.to_vec(),
+            Vec::new(),
+        );
+        record.withdrawals = block.withdrawals.to_vec();
+        Ok(Self::encode(&record, diff, receipts, &exec)?)
     }
 
     /// Encodes the rows of a checked block. Fails only if the block does not fit the row format.

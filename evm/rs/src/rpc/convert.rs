@@ -55,16 +55,6 @@ pub(crate) fn hashed_block(
     block(record, BlockTransactions::Hashes(hashes), withdrawals)
 }
 
-/// Builds the RPC [`Block`] with whole transactions.
-pub(crate) fn full_block<R: ExecutionRules>(body: Body, rules: &R) -> Result<Block, Malformed> {
-    let transactions = (0u32..)
-        .zip(body.txs)
-        .map(|(index, tx)| transaction(&body.header, rules, index, tx))
-        .collect::<Result<_, _>>()?;
-    let transactions = BlockTransactions::Full(transactions);
-    Ok(block(body.header, transactions, body.withdrawals))
-}
-
 /// Builds the canonical Ethereum consensus block for `debug_getRawBlock`.
 pub(crate) fn consensus_block(body: Body) -> Result<alloy_consensus::Block<TxEnvelope>, Malformed> {
     let transactions = body.txs.iter().map(envelope).collect::<Result<_, _>>()?;
@@ -113,6 +103,64 @@ pub(crate) const fn pending_transaction(tx: Recovered<TxEnvelope>) -> Transactio
         effective_gas_price: None,
         block_timestamp: None,
     }
+}
+
+/// Builds the RPC [`Transaction`] JSON for `tx`, delegating custom EIP-2718 envelopes (such as
+/// `0x7a`) to [`ExecutionRules::format_custom_tx_json`] when provided.
+pub(crate) fn transaction_json<R: ExecutionRules>(
+    record: &HeaderRecord,
+    rules: &R,
+    index: u32,
+    tx: Tx,
+) -> Result<serde_json::Value, Malformed> {
+    if let Some(custom) = rules.format_custom_tx_json(record, index, tx.sender, &tx.raw) {
+        return custom;
+    }
+    let standard = transaction(record, rules, index, tx)?;
+    serde_json::to_value(standard)
+        .map_err(|err| Malformed(format!("failed to serialize transaction: {err}")))
+}
+
+/// Builds a full RPC block JSON object whose transactions may include custom EIP-2718 types.
+pub(crate) fn full_block_json<R: ExecutionRules>(
+    body: Body,
+    rules: &R,
+) -> Result<serde_json::Value, Malformed> {
+    let mut tx_values = Vec::with_capacity(body.txs.len());
+    for (index, tx) in (0u32..).zip(body.txs) {
+        tx_values.push(transaction_json(&body.header, rules, index, tx)?);
+    }
+    let shell = block(
+        body.header,
+        BlockTransactions::Hashes(Vec::new()),
+        body.withdrawals,
+    );
+    let mut value = serde_json::to_value(shell)
+        .map_err(|err| Malformed(format!("failed to serialize block: {err}")))?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "transactions".to_owned(),
+            serde_json::Value::Array(tx_values),
+        );
+    }
+    Ok(value)
+}
+
+/// Builds the RPC [`TransactionReceipt`] JSON, preserving custom EIP-2718 `type` bytes (e.g.
+/// `"0x7a"`) verbatim in the JSON `"type"` field.
+pub(crate) fn receipt_json(mined: MinedReceipt) -> serde_json::Value {
+    let raw_tx_type = mined.receipt.tx_type;
+    let standard = receipt(mined);
+    let mut value = serde_json::to_value(standard).expect("TransactionReceipt serializes");
+    if alloy_consensus::TxType::try_from(raw_tx_type).is_err() {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "type".to_owned(),
+                serde_json::Value::String(format!("0x{raw_tx_type:x}")),
+            );
+        }
+    }
+    value
 }
 
 /// Builds the RPC [`TransactionReceipt`] of a stored receipt.

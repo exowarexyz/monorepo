@@ -3,7 +3,7 @@
 
 use crate::{
     execution::{
-        sim::{decode_mined_tx, verify_replay_receipt, CallTx, Runner},
+        sim::{verify_replay_receipt, CallTx, Runner},
         ExecutionError, ExecutionRules,
     },
     types::BlockRecord,
@@ -15,7 +15,7 @@ use alloy_rpc_types_trace::{
     geth::{GethDebugTracingOptions, GethTrace, TraceResult},
     parity::LocalizedTransactionTrace,
 };
-use evm2::{ethereum::TxEnvelope, TxResultWithState};
+use evm2::TxResultWithState;
 use evm2_inspectors::tracing::{
     DebugInspector, DebugInspectorError, MuxError, TraceLimitBehavior, TraceLimits,
     TracingInspector, TracingInspectorConfig, TransactionContext,
@@ -167,7 +167,7 @@ fn finish<R: ExecutionRules>(
     tracer: &mut DebugInspector,
     options: &GethDebugTracingOptions,
     context: Option<TransactionContext>,
-    tx: &Recovered<TxEnvelope>,
+    tx: &Recovered<<R::Types as evm2::EvmTypesHost>::Tx>,
     result: &TxResultWithState<R::Types>,
 ) -> Result<Traced, ExecutionError> {
     let env = runner.env;
@@ -195,23 +195,30 @@ pub(crate) fn trace_call<R: ExecutionRules>(
     call: &CallTx,
 ) -> Result<Traced, ExecutionError> {
     let tx = call.build(call.gas())?;
+    let typed = Recovered::new_unchecked(tx.inner().clone().into(), tx.signer());
     let mut tracer = tracer(options, bytes)?;
-    match runner.run(&tx, Some(&mut tracer)) {
-        Ok(result) => finish(runner, &mut tracer, options, None, &tx, &result),
+    match runner.run_typed(&typed, Some(&mut tracer)) {
+        Ok(result) => finish(runner, &mut tracer, options, None, &typed, &result),
         Err(err) if hit_record_limit(&err) => Ok(Err(TOO_LARGE.to_owned())),
         Err(err) => Err(err),
     }
 }
 
-/// Transaction `index` of `block`, and its hash.
-fn mined(
+type DecodedMinedTx<R> = (
+    B256,
+    Recovered<<<R as ExecutionRules>::Types as evm2::EvmTypesHost>::Tx>,
+);
+
+/// Transaction `index` of `block`, decoded via `rules`, and its hash.
+fn mined<R: ExecutionRules>(
+    rules: &R,
     block: &BlockRecord,
     index: usize,
-) -> Result<(B256, Recovered<TxEnvelope>), ExecutionError> {
+) -> Result<DecodedMinedTx<R>, ExecutionError> {
     let missing = || ExecutionError::Internal(format!("no transaction {index} in the block"));
     let raw = block.transactions.get(index).ok_or_else(missing)?;
     let sender = *block.senders.get(index).ok_or_else(missing)?;
-    Ok((keccak256(raw), decode_mined_tx(raw, sender)?))
+    Ok((keccak256(raw), rules.decode_mined_tx(raw, sender)?))
 }
 
 /// Applies what comes before transaction `index` of `block`: its system calls, and all earlier
@@ -223,8 +230,8 @@ pub(crate) fn run_before<R: ExecutionRules>(
 ) -> Result<(), ExecutionError> {
     runner.system_calls(&block.header)?;
     for index in 0..index {
-        let (_, tx) = mined(block, index)?;
-        runner.apply_verified(block, index, &tx)?;
+        let (_, tx) = mined(runner.rules(), block, index)?;
+        runner.apply_verified_typed(block, index, &tx)?;
     }
     Ok(())
 }
@@ -241,11 +248,11 @@ pub(crate) fn trace_mined<R: ExecutionRules>(
     block: &BlockRecord,
     index: usize,
 ) -> Result<TraceResult, ExecutionError> {
-    let (hash, tx) = mined(block, index)?;
+    let (hash, tx) = mined(runner.rules(), block, index)?;
     let mut tracer = tracer(options, bytes)?;
     let first_log = block.first_log_index(index);
     tracer.set_next_log_index(usize::try_from(first_log).unwrap_or(usize::MAX));
-    let traced = match runner.run(&tx, Some(&mut tracer)) {
+    let traced = match runner.run_typed(&tx, Some(&mut tracer)) {
         Ok(result) => {
             verify(block, index, &result)?;
             let context = TransactionContext::default()
@@ -257,7 +264,7 @@ pub(crate) fn trace_mined<R: ExecutionRules>(
             traced
         }
         Err(err) => {
-            runner.apply_verified(block, index, &tx)?;
+            runner.apply_verified_typed(block, index, &tx)?;
             if hit_record_limit(&err) {
                 Err(TOO_LARGE.to_owned())
             } else {
@@ -284,10 +291,10 @@ pub(crate) fn trace_parity<R: ExecutionRules>(
     block: &BlockRecord,
     index: usize,
 ) -> Result<Vec<LocalizedTransactionTrace>, ExecutionError> {
-    let (hash, tx) = mined(block, index)?;
+    let (hash, tx) = mined(runner.rules(), block, index)?;
     let config = TracingInspectorConfig::default_parity();
     let mut tracer = TracingInspector::new(config).with_limits(limits(bytes));
-    let result = runner.run(&tx, Some(&mut tracer)).map_err(|err| {
+    let result = runner.run_typed(&tx, Some(&mut tracer)).map_err(|err| {
         if hit_record_limit(&err) {
             ExecutionError::Execution(TOO_LARGE.to_owned())
         } else {

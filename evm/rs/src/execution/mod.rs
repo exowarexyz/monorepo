@@ -11,13 +11,15 @@ pub mod simpool;
 pub mod trace;
 pub(crate) mod tracer;
 
-use crate::reader::ReadError;
-use alloy_consensus::{Header, Transaction as _, TxEnvelope as ConsensusTxEnvelope};
-use alloy_eips::{
-    eip1559::INITIAL_BASE_FEE, eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS,
-    eip7840::BlobParams,
+use crate::{reader::ReadError, schema::Malformed, types::HeaderRecord};
+use alloy_consensus::{
+    transaction::Recovered, Header, Transaction, TxEnvelope as ConsensusTxEnvelope,
 };
-use alloy_primitives::{Bytes, U256};
+use alloy_eips::{
+    eip1559::INITIAL_BASE_FEE, eip2718::Decodable2718 as _, eip2930::AccessList,
+    eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS, eip7840::BlobParams,
+};
+use alloy_primitives::{Address, Bytes, U256};
 use evm2::{
     env::BlockEnv,
     ethereum::{ethereum_tx_registry, TxEnvelope},
@@ -192,10 +194,50 @@ pub fn parse_spec_id(name: &str) -> Option<SpecId> {
 /// has discarded a transaction.
 pub trait ExecutionRules: Send + Sync + 'static {
     /// `evm2` type family for this chain (`BaseEvmTypes` for standard Ethereum).
-    type Types: EvmTypes<SpecId = SpecId, Tx = TxEnvelope, BlockEnvExt: Send + Sync> + 'static;
+    ///
+    /// Custom chains (e.g. `commonware-evm` with `0x7a` PQ/AA envelopes) may supply any
+    /// `EvmTypes` whose `Tx` implements `alloy_consensus::Transaction` and `From<TxEnvelope>`.
+    type Types: EvmTypes<SpecId = SpecId, Tx: Transaction + From<TxEnvelope>, BlockEnvExt: Send + Sync>
+        + 'static;
 
     /// EIP-155 chain ID.
     fn chain_id(&self) -> u64;
+
+    /// Decodes a raw mined EIP-2718 transaction and pairs it with its stored `sender` for block
+    /// replay and tracing. Defaults to standard Ethereum `0x00..=0x04` envelopes.
+    fn decode_mined_tx(
+        &self,
+        raw: &Bytes,
+        sender: Address,
+    ) -> Result<Recovered<<Self::Types as evm2::EvmTypesHost>::Tx>, ExecutionError> {
+        let eth = sim::decode_mined_tx(raw, sender)?;
+        let (tx, signer) = eth.into_parts();
+        Ok(Recovered::new_unchecked(tx.into(), signer))
+    }
+
+    /// Extracts `(to, access_list)` prefetch hints from a raw mined transaction before replay.
+    /// Defaults to standard Ethereum EIP-2718 decoding.
+    fn tx_prefetch_hints(&self, raw: &[u8]) -> (Option<Address>, Option<AccessList>) {
+        let mut slice = raw;
+        let Ok(tx) = ConsensusTxEnvelope::decode_2718(&mut slice) else {
+            return (None, None);
+        };
+        (tx.to(), tx.access_list().cloned())
+    }
+
+    /// Optional JSON formatter for custom EIP-2718 transactions (such as `0x7a` PQ/AA) served by
+    /// `eth_getTransactionByHash`, `eth_getTransactionByBlock*`, and `eth_getBlockBy*`.
+    ///
+    /// Returning `None` falls back to standard Ethereum `TxEnvelope` JSON formatting.
+    fn format_custom_tx_json(
+        &self,
+        _record: &HeaderRecord,
+        _index: u32,
+        _sender: Address,
+        _raw: &[u8],
+    ) -> Option<Result<serde_json::Value, Malformed>> {
+        None
+    }
 
     /// Resolves the `evm2` [`SpecId`] for a block at `(number, timestamp)`.
     fn spec_at(&self, number: u64, timestamp: u64) -> Result<SpecId, ExecutionError>;

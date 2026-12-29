@@ -707,20 +707,15 @@ impl<R: ExecutionRules> Runner<R> {
         apply_state_overrides(self.db_mut()?, overrides)
     }
 
-    /// Executes `tx` (optionally with an inspector) and returns its result + pending state without
-    /// committing to the overlay database.
-    ///
-    /// The inspector sees at most one execution of `tx`, and no placeholder. A call may execute `tx`
-    /// without it first, to find out what it has to read.
-    pub fn run(
+    /// Executes a chain-typed `tx` (standard Ethereum or custom EIP-2718) and returns its result
+    /// and pending state without committing to the overlay database.
+    pub fn run_typed(
         &mut self,
-        tx: &Recovered<TxEnvelope>,
+        tx: &Recovered<<R::Types as evm2::EvmTypesHost>::Tx>,
         inspector: Option<&mut dyn Inspector<R::Types>>,
     ) -> Result<TxResultWithState<R::Types>, ExecutionError> {
         if inspector.is_some() && self.guesses.is_some() {
-            // If this got no placeholder, the overlay has all that it read, and the run below gives
-            // its own result or error.
-            let _ = self.call(tx);
+            let _ = self.call_typed(tx);
             self.check_guesses()?;
         }
         self.execute(|evm| {
@@ -734,14 +729,37 @@ impl<R: ExecutionRules> Runner<R> {
         })
     }
 
-    /// Calls `tx` without committing state changes (reads remain cached in the overlay).
-    pub fn call(&mut self, tx: &Recovered<TxEnvelope>) -> Result<Outcome, ExecutionError> {
+    /// Executes `tx` (optionally with an inspector) and returns its result + pending state without
+    /// committing to the overlay database.
+    ///
+    /// The inspector sees at most one execution of `tx`, and no placeholder. A call may execute `tx`
+    /// without it first, to find out what it has to read.
+    pub fn run(
+        &mut self,
+        tx: &Recovered<TxEnvelope>,
+        inspector: Option<&mut dyn Inspector<R::Types>>,
+    ) -> Result<TxResultWithState<R::Types>, ExecutionError> {
+        let converted = Recovered::new_unchecked(tx.inner().clone().into(), tx.signer());
+        self.run_typed(&converted, inspector)
+    }
+
+    /// Calls a chain-typed `tx` without committing state changes.
+    pub fn call_typed(
+        &mut self,
+        tx: &Recovered<<R::Types as evm2::EvmTypesHost>::Tx>,
+    ) -> Result<Outcome, ExecutionError> {
         let result = self.execute(|evm| {
             let result = evm.call_tx(tx)?;
             let completed = completed::<R::Types>(&result);
             Ok((result, completed))
         })?;
         Ok(Outcome::from_result::<R::Types>(&result))
+    }
+
+    /// Calls `tx` without committing state changes (reads remain cached in the overlay).
+    pub fn call(&mut self, tx: &Recovered<TxEnvelope>) -> Result<Outcome, ExecutionError> {
+        let converted = Recovered::new_unchecked(tx.inner().clone().into(), tx.signer());
+        self.call_typed(&converted)
     }
 
     /// Commits a transaction's pending state into the overlay cache for subsequent transactions.
@@ -756,6 +774,24 @@ impl<R: ExecutionRules> Runner<R> {
         self.commit(&result)
     }
 
+    /// Executes a chain-typed `tx`, verifies its status and gas used against
+    /// `block.receipts[index]`, and commits its state changes into the overlay cache.
+    pub fn apply_verified_typed(
+        &mut self,
+        block: &BlockRecord,
+        index: usize,
+        tx: &Recovered<<R::Types as evm2::EvmTypesHost>::Tx>,
+    ) -> Result<(), ExecutionError> {
+        let result = self.run_typed(tx, None)?;
+        verify_replay_receipt(
+            block,
+            index,
+            result.result.is_success(),
+            result.result.tx_gas_used(),
+        )?;
+        self.commit(&result)
+    }
+
     /// Executes `tx`, verifies its status and gas used against `block.receipts[index]`, and
     /// commits its state changes into the overlay cache.
     pub fn apply_verified(
@@ -764,14 +800,8 @@ impl<R: ExecutionRules> Runner<R> {
         index: usize,
         tx: &Recovered<TxEnvelope>,
     ) -> Result<(), ExecutionError> {
-        let result = self.run(tx, None)?;
-        verify_replay_receipt(
-            block,
-            index,
-            result.result.is_success(),
-            result.result.tx_gas_used(),
-        )?;
-        self.commit(&result)
+        let converted = Recovered::new_unchecked(tx.inner().clone().into(), tx.signer());
+        self.apply_verified_typed(block, index, &converted)
     }
 
     /// Applies all pre-block system calls defined by [`ExecutionRules::system_calls`].
