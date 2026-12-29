@@ -10,7 +10,7 @@ use crate::{
     layer::AuditLayer,
     store::{
         AuditError, CommitReceipt, StoreCommand, StoreMetadata, StoreUpdate, TamperAction,
-        TamperKind, VerificationReport,
+        TamperKind, VerificationReport, VerifyAfter,
     },
     ui::Dashboard,
 };
@@ -661,12 +661,28 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Deferred user action waiting for any in-flight or pending batch commit to finish first.
+#[derive(Clone, Copy)]
+enum PendingAction {
+    ManualVerify,
+    Tamper(TamperKey),
+    Restore,
+}
+
 /// Interactive audit TUI controller communicating asynchronously with [crate::store::StoreActor].
+///
+/// Enforces a single-command-in-flight protocol so bounded actor channels can never deadlock
+/// and user actions (`[v]`, `[1]`, `[2]`, `[3]`, `[r]`) always pick targets after pending
+/// commits have updated [FeedState].
 pub struct AuditApp {
     cmd_tx: mpsc::Sender<StoreCommand>,
     layer: AuditLayer,
     agent: AgentSimulator,
     pending_batch: Vec<AuditEvent>,
+    in_flight: bool,
+    flush_requested: bool,
+    verify_requested: bool,
+    pending_action: Option<PendingAction>,
     state: AppState,
     cfg: TuiConfig,
 }
@@ -684,6 +700,10 @@ impl AuditApp {
             layer,
             agent: AgentSimulator::default(),
             pending_batch: Vec::with_capacity(cfg.batch_size),
+            in_flight: false,
+            flush_requested: false,
+            verify_requested: false,
+            pending_action: None,
             state: AppState::new(metadata),
             cfg,
         }
@@ -744,7 +764,8 @@ impl AuditApp {
                     self.state.record_pending(ev.clone());
                     self.pending_batch.push(ev);
                     if self.pending_batch.len() >= self.cfg.batch_size {
-                        self.flush_pending().await;
+                        self.flush_requested = true;
+                        self.drive_store();
                         next_flush = context.current() + self.cfg.flush_interval;
                     }
                 },
@@ -758,13 +779,16 @@ impl AuditApp {
                     let Some(key) = maybe_key else {
                         break;
                     };
-                    if self.handle_key(key).await {
+                    if self.handle_key(key) {
                         break;
                     }
                 },
                 _ = context.sleep_until(next_flush) => {
                     next_flush = context.current() + self.cfg.flush_interval;
-                    self.flush_pending().await;
+                    if !self.pending_batch.is_empty() {
+                        self.flush_requested = true;
+                        self.drive_store();
+                    }
                 },
                 _ = context.sleep_until(next_emit) => {
                     next_emit = context.current() + self.cfg.emit_interval;
@@ -789,33 +813,95 @@ impl AuditApp {
             StoreUpdate::Verified { report, manual } => self.state.apply_report(*report, manual),
             StoreUpdate::TamperChanged(tamper) => self.state.set_tamper(tamper),
             StoreUpdate::ActionNote(note) => self.state.set_action_note(note),
+            StoreUpdate::CommandDone => {
+                self.in_flight = false;
+                self.drive_store();
+            }
             StoreUpdate::Fatal(err) => return Err(err),
         }
         Ok(())
     }
 
-    /// Dispatch any buffered events to the storage actor as one batch.
-    async fn flush_pending(&mut self) {
-        if self.pending_batch.is_empty() {
+    /// Non-blocking single-command-in-flight dispatcher.
+    ///
+    /// Flushes pending batches before executing deferred user actions so `[v]` and tamper
+    /// commands always select against freshly committed feed locations, and never blocks on
+    /// `cmd_tx`.
+    fn drive_store(&mut self) {
+        if self.in_flight {
             return;
         }
-        let events = std::mem::take(&mut self.pending_batch);
-        let verify_location = if self.state.feed.is_following() {
-            None
-        } else {
-            self.state.feed.selected_committed_location()
-        };
-        let _ = self
-            .cmd_tx
-            .send(StoreCommand::CommitBatch {
+
+        let needs_flush = self.flush_requested
+            || (!self.pending_batch.is_empty()
+                && matches!(
+                    self.pending_action,
+                    Some(PendingAction::ManualVerify | PendingAction::Tamper(_))
+                ));
+        if needs_flush && !self.pending_batch.is_empty() {
+            self.flush_requested = false;
+            let events = std::mem::take(&mut self.pending_batch);
+            let verify_after = if self.pending_action.is_some() {
+                VerifyAfter::Skip
+            } else if self.state.feed.is_following() {
+                VerifyAfter::Latest
+            } else {
+                self.state
+                    .feed
+                    .selected_committed_location()
+                    .map_or(VerifyAfter::Latest, VerifyAfter::Location)
+            };
+            self.dispatch(StoreCommand::CommitBatch {
                 events,
-                verify_location,
-            })
-            .await;
+                verify_after,
+            });
+            return;
+        }
+        self.flush_requested = false;
+
+        if let Some(action) = self.pending_action.take() {
+            self.verify_requested = false;
+            match action {
+                PendingAction::ManualVerify => {
+                    if let Some(location) = self.state.feed.selected_committed_location() {
+                        self.dispatch(StoreCommand::Verify {
+                            location,
+                            manual: true,
+                        });
+                    } else {
+                        self.state
+                            .set_action_note("No committed entries to verify yet");
+                    }
+                }
+                PendingAction::Tamper(kind) => self.dispatch_tamper(kind),
+                PendingAction::Restore => {
+                    let verify_location = self.state.feed.selected_committed_location();
+                    self.dispatch(StoreCommand::Restore { verify_location });
+                }
+            }
+            return;
+        }
+
+        if self.verify_requested {
+            self.verify_requested = false;
+            if let Some(location) = self.state.feed.selected_committed_location() {
+                self.dispatch(StoreCommand::Verify {
+                    location,
+                    manual: false,
+                });
+            }
+        }
     }
 
-    /// Handle one keypress. Returns `true` when the application should exit.
-    async fn handle_key(&mut self, key: KeyEvent) -> bool {
+    /// Send one command non-blockingly under the single-in-flight invariant.
+    fn dispatch(&mut self, cmd: StoreCommand) {
+        if self.cmd_tx.try_send(cmd).is_ok() {
+            self.in_flight = true;
+        }
+    }
+
+    /// Handle one keypress synchronously. Returns `true` when the application should exit.
+    fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.code == KeyCode::Char('q')
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
@@ -825,19 +911,22 @@ impl AuditApp {
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
                 self.state.feed.move_selection(1);
-                self.request_verify(false).await;
+                self.verify_requested = true;
+                self.drive_store();
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.state.feed.move_selection(-1);
-                self.request_verify(false).await;
+                self.verify_requested = true;
+                self.drive_store();
             }
             KeyCode::Char('G') | KeyCode::End => {
                 self.state.feed.jump_to_latest();
-                self.request_verify(false).await;
+                self.verify_requested = true;
+                self.drive_store();
             }
             KeyCode::Char('v') => {
-                self.flush_pending().await;
-                self.request_verify(true).await;
+                self.pending_action = Some(PendingAction::ManualVerify);
+                self.drive_store();
             }
             KeyCode::Char('b') => {
                 self.agent.emit_burst(12);
@@ -845,15 +934,21 @@ impl AuditApp {
                     .set_action_note("Emitted 12-event agent burst via tracing");
             }
             KeyCode::Char('p') => self.state.toggle_pause(),
-            KeyCode::Char('1') => self.request_tamper(TamperKey::Mutate).await,
-            KeyCode::Char('2') => self.request_tamper(TamperKey::Erase).await,
-            KeyCode::Char('3') => self.request_tamper(TamperKey::ForgeRoot).await,
+            KeyCode::Char('1') => {
+                self.pending_action = Some(PendingAction::Tamper(TamperKey::Mutate));
+                self.drive_store();
+            }
+            KeyCode::Char('2') => {
+                self.pending_action = Some(PendingAction::Tamper(TamperKey::Erase));
+                self.drive_store();
+            }
+            KeyCode::Char('3') => {
+                self.pending_action = Some(PendingAction::Tamper(TamperKey::ForgeRoot));
+                self.drive_store();
+            }
             KeyCode::Char('r') => {
-                let verify_location = self.state.feed.selected_committed_location();
-                let _ = self
-                    .cmd_tx
-                    .send(StoreCommand::Restore { verify_location })
-                    .await;
+                self.pending_action = Some(PendingAction::Restore);
+                self.drive_store();
             }
             _ => {}
         }
@@ -861,28 +956,11 @@ impl AuditApp {
         false
     }
 
-    /// Request a fresh Exoware proof verification for the currently selected committed row.
-    async fn request_verify(&mut self, manual: bool) {
-        let Some(location) = self.state.feed.selected_committed_location() else {
-            if manual {
-                self.state
-                    .set_action_note("No committed entries to verify yet");
-            }
-            return;
-        };
-        let _ = self
-            .cmd_tx
-            .send(StoreCommand::Verify { location, manual })
-            .await;
-    }
-
-    /// Pick the target row (if needed) and dispatch a tamper command to the storage actor.
-    async fn request_tamper(&mut self, kind: TamperKey) {
-        let pending_events = std::mem::take(&mut self.pending_batch);
+    /// Pick a committed target from the up-to-date feed and dispatch a tamper command.
+    fn dispatch_tamper(&mut self, kind: TamperKey) {
         let (action, verify_location, note) = match kind {
             TamperKey::Mutate => {
                 let Some((loc, moved)) = self.state.feed.pick_tamper_target() else {
-                    self.pending_batch = pending_events;
                     self.state
                         .set_action_note("No committed entries available to mutate");
                     return;
@@ -900,7 +978,6 @@ impl AuditApp {
             }
             TamperKey::Erase => {
                 let Some((loc, moved)) = self.state.feed.pick_tamper_target() else {
-                    self.pending_batch = pending_events;
                     self.state
                         .set_action_note("No committed entries available to erase");
                     return;
@@ -922,15 +999,11 @@ impl AuditApp {
                 "TAMPER [3]: Injected forged root + rogue ML-DSA-65 signature".to_string(),
             ),
         };
-        let _ = self
-            .cmd_tx
-            .send(StoreCommand::InjectTamper {
-                pending_events,
-                action,
-                verify_location,
-                note,
-            })
-            .await;
+        self.dispatch(StoreCommand::InjectTamper {
+            action,
+            verify_location,
+            note,
+        });
     }
 }
 
@@ -946,10 +1019,12 @@ enum TamperKey {
 mod tests {
     use super::*;
     use crate::{
-        event::{BoundedText, ZERO_DIGEST},
+        event::{AuditPrivateKey, BoundedText, CheckpointPayload, SignedCheckpoint, ZERO_DIGEST},
         store::{VerificationOutcome, VerificationStep},
     };
     use commonware_cryptography::blake3;
+    use commonware_math::algebra::Random as _;
+    use commonware_utils::test_rng;
 
     fn dummy_event(seq: u64, level: AuditLevel) -> AuditEvent {
         AuditEvent {
@@ -1076,5 +1151,110 @@ mod tests {
             state.footer_status(),
             "Streaming tracing events into QMDB + Exoware..."
         );
+    }
+
+    #[test]
+    fn deferred_manual_verify_and_tamper_pick_targets_after_commit() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (layer, _rx) = AuditLayer::new(16);
+        let cfg = TuiConfig::clamped(8, 200, 450);
+        let mut app = AuditApp::new(test_metadata(), cmd_tx, layer, cfg);
+
+        // Buffer an uncommitted critical event and press [v].
+        let ev1 = dummy_event(1, AuditLevel::Error);
+        app.state.record_pending(ev1.clone());
+        app.pending_batch.push(ev1.clone());
+        assert!(!app.handle_key(KeyEvent::from(KeyCode::Char('v'))));
+
+        // First command must flush the pending batch (not verify stale empty state).
+        let first = cmd_rx.try_recv().expect("commit command dispatched");
+        assert!(matches!(
+            first,
+            StoreCommand::CommitBatch {
+                verify_after: VerifyAfter::Skip,
+                ..
+            }
+        ));
+        assert!(cmd_rx.try_recv().is_err(), "single command in flight");
+
+        let mut rng = test_rng();
+        let key = AuditPrivateKey::random(&mut rng);
+        let receipt = CommitReceipt {
+            checkpoint: SignedCheckpoint::sign(
+                &key,
+                CheckpointPayload {
+                    batch_height: 1,
+                    start_location: 1,
+                    tip: 2,
+                    event_count: 1,
+                    root: blake3::Digest([0xAA; 32]),
+                    prev_root: ZERO_DIGEST,
+                    timestamp_ms: 1_766_900_000_000,
+                },
+            ),
+            committed_events: vec![(1, ev1)],
+            exoware_rows: 4,
+            exoware_bytes: 256,
+            exoware_sequence: 1,
+            commit_latency: Duration::from_millis(2),
+        };
+        app.apply_store_update(StoreUpdate::Committed(receipt))
+            .expect("apply committed");
+        app.apply_store_update(StoreUpdate::CommandDone)
+            .expect("apply done");
+
+        // After CommitBatch finishes, [v] immediately dispatches manual Verify for loc=1.
+        let second = cmd_rx.try_recv().expect("manual verify dispatched");
+        assert!(matches!(
+            second,
+            StoreCommand::Verify {
+                location: 1,
+                manual: true
+            }
+        ));
+        app.apply_store_update(StoreUpdate::CommandDone)
+            .expect("finish verify");
+
+        // Buffer a newer high-severity event and press [1]; tamper must land on newly committed loc=3.
+        let ev2 = dummy_event(2, AuditLevel::Error);
+        app.state.record_pending(ev2.clone());
+        app.pending_batch.push(ev2.clone());
+        assert!(!app.handle_key(KeyEvent::from(KeyCode::Char('1'))));
+
+        let flush_cmd = cmd_rx.try_recv().expect("flush before tamper");
+        assert!(matches!(flush_cmd, StoreCommand::CommitBatch { .. }));
+        let receipt2 = CommitReceipt {
+            checkpoint: SignedCheckpoint::sign(
+                &key,
+                CheckpointPayload {
+                    batch_height: 2,
+                    start_location: 3,
+                    tip: 4,
+                    event_count: 2,
+                    root: blake3::Digest([0xBB; 32]),
+                    prev_root: blake3::Digest([0xAA; 32]),
+                    timestamp_ms: 1_766_900_000_500,
+                },
+            ),
+            committed_events: vec![(3, ev2)],
+            exoware_rows: 4,
+            exoware_bytes: 256,
+            exoware_sequence: 2,
+            commit_latency: Duration::from_millis(2),
+        };
+        app.apply_store_update(StoreUpdate::Committed(receipt2))
+            .expect("apply receipt 2");
+        app.apply_store_update(StoreUpdate::CommandDone)
+            .expect("done flushing");
+
+        let tamper_cmd = cmd_rx.try_recv().expect("tamper dispatched");
+        assert!(matches!(
+            tamper_cmd,
+            StoreCommand::InjectTamper {
+                action: TamperAction::MutatePayload(3),
+                verify_location: Some(3),
+                ..
+            }
+        ));
     }
 }

@@ -1448,14 +1448,25 @@ pub enum TamperAction {
     ForgeRoot,
 }
 
+/// Post-commit verification behavior for [StoreCommand::CommitBatch].
+#[derive(Clone, Copy, Debug)]
+pub enum VerifyAfter {
+    /// Skip automatic verification (for example, when a manual verify or tamper follows).
+    Skip,
+    /// Verify the newest entry committed by this batch.
+    Latest,
+    /// Verify a specific previously committed location.
+    Location(u64),
+}
+
 /// Commands processed sequentially by [StoreActor].
 pub enum StoreCommand {
-    /// Commit a batch of events to QMDB and Exoware, then verify `verify_location` (or tip).
+    /// Commit a batch of events to QMDB and Exoware, then optionally verify.
     CommitBatch {
         /// Buffered tracing events to commit.
         events: Vec<AuditEvent>,
-        /// Optional location to verify immediately after the batch commits.
-        verify_location: Option<u64>,
+        /// Verification action to execute after the commit succeeds.
+        verify_after: VerifyAfter,
     },
     /// Run a fresh cryptographic proof verification for `location`.
     Verify {
@@ -1464,10 +1475,8 @@ pub enum StoreCommand {
         /// True when explicitly triggered by the user via `[v]`.
         manual: bool,
     },
-    /// Flush pending events, clear prior tampers, inject `action`, and verify.
+    /// Clear prior tampers, inject `action`, and verify `verify_location`.
     InjectTamper {
-        /// Pending tracing events to flush before tampering.
-        pending_events: Vec<AuditEvent>,
         /// Tamper scenario to apply.
         action: TamperAction,
         /// Location to verify after injecting the tamper.
@@ -1497,6 +1506,8 @@ pub enum StoreUpdate {
     TamperChanged(TamperKind),
     /// Non-fatal user-facing action or error banner.
     ActionNote(String),
+    /// Signals that the active [StoreCommand] finished and the actor is ready for the next one.
+    CommandDone,
     /// Fatal storage or upload error terminating the audit session.
     Fatal(AuditError),
 }
@@ -1520,8 +1531,9 @@ where
         context: &E,
         store: AuditStore<E>,
     ) -> (mpsc::Sender<StoreCommand>, mpsc::Receiver<StoreUpdate>) {
-        let (cmd_tx, cmd_rx) = mpsc::channel(64);
-        let (update_tx, update_rx) = mpsc::channel(64);
+        // Single-command-in-flight protocol: at most 1 command and <=5 updates are live at once.
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (update_tx, update_rx) = mpsc::channel(16);
         let actor = Self {
             store,
             cmd_rx,
@@ -1531,11 +1543,14 @@ where
         (cmd_tx, update_rx)
     }
 
-    /// Process commands in FIFO order until the UI drops its command channel or a fatal error occurs.
+    /// Process commands sequentially until the UI drops its command channel or a fatal error occurs.
     async fn run(mut self) {
         while let Some(cmd) = self.cmd_rx.recv().await {
             if let Err(err) = self.handle_command(cmd).await {
                 let _ = self.update_tx.send(StoreUpdate::Fatal(err)).await;
+                break;
+            }
+            if self.update_tx.send(StoreUpdate::CommandDone).await.is_err() {
                 break;
             }
         }
@@ -1547,15 +1562,19 @@ where
         match cmd {
             StoreCommand::CommitBatch {
                 events,
-                verify_location,
+                verify_after,
             } => {
                 if events.is_empty() {
                     return Ok(());
                 }
                 let receipt = self.store.commit_batch(events).await?;
-                let default_loc = receipt.committed_events.last().map(|(loc, _)| *loc);
+                let target = match verify_after {
+                    VerifyAfter::Skip => None,
+                    VerifyAfter::Latest => receipt.committed_events.last().map(|(loc, _)| *loc),
+                    VerifyAfter::Location(loc) => Some(loc),
+                };
                 let _ = self.update_tx.send(StoreUpdate::Committed(receipt)).await;
-                if let Some(loc) = verify_location.or(default_loc) {
+                if let Some(loc) = target {
                     self.emit_verification(loc, false).await;
                 }
             }
@@ -1563,13 +1582,11 @@ where
                 self.emit_verification(location, manual).await;
             }
             StoreCommand::InjectTamper {
-                pending_events,
                 action,
                 verify_location,
                 note,
             } => {
-                self.handle_tamper(pending_events, action, verify_location, note)
-                    .await?;
+                self.handle_tamper(action, verify_location, note).await;
             }
             StoreCommand::Restore { verify_location } => {
                 match self.store.restore_honest_store().await {
@@ -1602,24 +1619,19 @@ where
         Ok(())
     }
 
-    /// Flush any pending events, clear prior tamper state, apply `action`, and verify.
+    /// Clear prior tamper state, apply `action`, and verify `verify_location`.
     async fn handle_tamper(
         &mut self,
-        pending_events: Vec<AuditEvent>,
         action: TamperAction,
         verify_location: Option<u64>,
         note: String,
-    ) -> Result<(), AuditError> {
-        if !pending_events.is_empty() {
-            let receipt = self.store.commit_batch(pending_events).await?;
-            let _ = self.update_tx.send(StoreUpdate::Committed(receipt)).await;
-        }
+    ) {
         if let Err(err) = self.store.restore_honest_store().await {
             let _ = self
                 .update_tx
                 .send(StoreUpdate::ActionNote(format!("Reset failed: {err}")))
                 .await;
-            return Ok(());
+            return;
         }
         let _ = self
             .update_tx
@@ -1654,7 +1666,6 @@ where
                     .await;
             }
         }
-        Ok(())
     }
 
     /// Verify `location` against Exoware and forward either the report or an error note.
