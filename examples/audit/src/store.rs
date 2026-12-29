@@ -81,6 +81,9 @@ pub enum AuditError {
     /// Invalid Exoware namespace prefix.
     #[error("invalid Exoware namespace prefix: {0}")]
     Prefix(#[from] exoware_sdk::StoreKeyPrefixError),
+    /// Target Exoware namespace already contains committed audit data.
+    #[error("Exoware namespace '{0}' already contains audit data; choose a fresh --namespace")]
+    NamespaceInUse(String),
     /// Embedded simulator startup or compaction error.
     #[error("embedded Exoware simulator error: {0}")]
     Simulator(String),
@@ -999,13 +1002,14 @@ where
 {
     /// Open a local QMDB and connect to an embedded simulator (default) or a remote
     /// Exoware Store URL.
+    #[commonware_macros::boxed]
     pub async fn open(
         mut context: E,
         store_url: Option<String>,
         namespace: String,
     ) -> Result<Self, AuditError> {
         let backend = StoreBackend::open(store_url).await?;
-        let prefix = StoreKeyPrefix::new(namespace.into_bytes())?;
+        let prefix = StoreKeyPrefix::new(namespace.as_bytes().to_vec())?;
         let store = StoreClient::new(backend.url()).prefixed(prefix);
         let qmdb = LocalQmdb::init(context.child("storage"), "audit").await?;
         let checkpoints = CheckpointChain::new(&mut context);
@@ -1018,10 +1022,37 @@ where
             tamper: TamperLab::default(),
         };
 
+        // Refuse to overwrite an existing audit stream when reusing an explicit --namespace.
+        audit.ensure_namespace_empty(&namespace).await?;
+
         // Upload QMDB's initial genesis commit at location 0 so Exoware holds the
         // complete contiguous prefix [0, 1) before the first event batch arrives.
         audit.upload_genesis_commit().await?;
         Ok(audit)
+    }
+
+    /// Reject startup if Exoware already holds a watermark or genesis operation row under
+    /// this namespace so restarts cannot overwrite prior audit logs.
+    async fn ensure_namespace_empty(&self, namespace: &str) -> Result<(), AuditError> {
+        let reader = ExoKeylessReader::<mmr::Family, Blake3, Vec<u8>>::new(
+            self.store.clone(),
+            ((0..=MAX_EVENT_BYTES).into(), ()),
+        );
+        let genesis_key = OperationRowKey::encode(0);
+        let query = self.store.query();
+        let (watermark, genesis_row) = futures::try_join!(
+            async {
+                reader
+                    .latest_published_watermark()
+                    .await
+                    .map_err(AuditError::from)
+            },
+            async { query.get(&genesis_key).await.map_err(AuditError::from) },
+        )?;
+        if watermark.is_some() || genesis_row.is_some() {
+            return Err(AuditError::NamespaceInUse(namespace.to_string()));
+        }
+        Ok(())
     }
 
     /// Upload QMDB's initial genesis operation range `[0, end)` to Exoware.
@@ -1549,6 +1580,44 @@ mod tests {
             assert!(report.is_verified());
             assert_eq!(report.batch_height(), 2);
             assert_eq!(report.tip(), r2.checkpoint.payload.tip);
+        });
+    }
+
+    #[test]
+    fn reused_namespace_is_rejected_without_overwriting_existing_logs() {
+        let (_dir1, cfg1) = test_runtime_config();
+        let (_dir2, cfg2) = test_runtime_config();
+        cw_tokio::Runner::new(cfg1).start(|context| async move {
+            let mut store = AuditStore::open(context, None, "audit/shared/".to_string())
+                .await
+                .expect("open primary store");
+
+            let receipt = store
+                .commit_batch(collect_simulated_events(3))
+                .await
+                .expect("commit batch");
+            let loc = receipt.committed_events[0].0;
+            let url = store.backend().url().to_string();
+
+            // Simulate a second process with a fresh local QMDB trying to reuse the same namespace.
+            let second_err = std::thread::spawn(move || {
+                cw_tokio::Runner::new(cfg2).start(|ctx2| async move {
+                    AuditStore::open(ctx2, Some(url), "audit/shared/".to_string())
+                        .await
+                        .err()
+                })
+            })
+            .join()
+            .expect("join second runner")
+            .expect("reused namespace must fail");
+            assert!(matches!(second_err, AuditError::NamespaceInUse(ns) if ns == "audit/shared/"));
+
+            // Original data must remain completely intact and verifiable.
+            let report = store
+                .verify_entry(loc)
+                .await
+                .expect("verify original entry");
+            assert!(report.is_verified());
         });
     }
 }

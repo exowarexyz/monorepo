@@ -44,6 +44,9 @@ const MAX_BATCH_SIZE: usize = 1024;
 /// Number of 20 FPS frames to highlight a manual verification check (~2s).
 const VERIFY_PULSE_FRAMES: u8 = 40;
 
+/// Number of 20 FPS frames to display a temporary user-action status banner (~3s).
+const ACTION_BANNER_FRAMES: u8 = 60;
+
 /// Configuration for the interactive TUI session.
 #[derive(Clone, Debug)]
 pub struct TuiConfig {
@@ -335,6 +338,12 @@ impl TelemetryState {
     }
 }
 
+/// Timed footer message shown briefly after explicit user actions.
+struct ActionBanner {
+    text: String,
+    remaining_frames: u8,
+}
+
 /// Encapsulated view model rendered by [Dashboard].
 pub struct AppState {
     mode_label: String,
@@ -347,7 +356,8 @@ pub struct AppState {
     tamper: TamperKind,
     paused: bool,
     status_note: String,
-    last_action: Option<String>,
+    alert_note: Option<String>,
+    action_banner: Option<ActionBanner>,
 }
 
 impl AppState {
@@ -364,7 +374,8 @@ impl AppState {
             tamper: TamperKind::None,
             paused: false,
             status_note: "Streaming tracing events into QMDB + Exoware...".to_string(),
-            last_action: None,
+            alert_note: None,
+            action_banner: None,
         }
     }
 
@@ -413,9 +424,12 @@ impl AppState {
         self.paused
     }
 
-    /// Footer status text, preferring sticky user action feedback over routine commits.
+    /// Footer status text, prioritizing timed user actions, then active alerts, then commit notes.
     pub fn footer_status(&self) -> &str {
-        self.last_action.as_deref().unwrap_or(&self.status_note)
+        if let Some(banner) = &self.action_banner {
+            return &banner.text;
+        }
+        self.alert_note.as_deref().unwrap_or(&self.status_note)
     }
 
     /// True when the latest cryptographic audit report detected tampering or an attack is active.
@@ -446,13 +460,22 @@ impl AppState {
         );
     }
 
-    /// Store a verification report and update status when triggered manually or on alert.
+    /// Store a verification report and update banner/alert state accordingly.
     pub fn apply_report(&mut self, report: VerificationReport, manual: bool) {
         let latency_us = report.latency().as_micros();
+        if report.is_verified() {
+            self.alert_note = None;
+        } else {
+            self.alert_note = Some(format!(
+                "ALERT: {} at loc={} ({latency_us}us)",
+                report.headline(),
+                report.target_location(),
+            ));
+        }
         if manual {
             self.telemetry.record_manual_check();
             let check_num = self.telemetry.manual_checks();
-            self.last_action = Some(if report.is_verified() {
+            let msg = if report.is_verified() {
                 format!(
                     "Manual verify #{check_num}: loc={} VERIFIED against height #{} ({latency_us}us)",
                     report.target_location(),
@@ -464,40 +487,47 @@ impl AppState {
                     report.headline(),
                     report.target_location(),
                 )
-            });
-        } else if !report.is_verified() {
-            self.last_action = Some(format!(
-                "ALERT: {} at loc={} ({latency_us}us)",
-                report.headline(),
-                report.target_location(),
-            ));
+            };
+            self.set_action_note(msg);
         }
         self.report = Some(report);
     }
 
     /// Update the synchronized tamper state.
     pub fn set_tamper(&mut self, tamper: TamperKind) {
+        if !tamper.is_active() {
+            self.alert_note = None;
+        }
         self.tamper = tamper;
     }
 
-    /// Set a sticky user-visible action or error message in the footer.
+    /// Show a timed user-visible action or error banner in the footer.
     pub fn set_action_note(&mut self, note: impl Into<String>) {
-        self.last_action = Some(note.into());
+        self.action_banner = Some(ActionBanner {
+            text: note.into(),
+            remaining_frames: ACTION_BANNER_FRAMES,
+        });
     }
 
     /// Toggle simulated agent event emission.
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
-        self.last_action = Some(if self.paused {
-            "Agent event stream paused (press [p] to resume)".to_string()
+        self.set_action_note(if self.paused {
+            "Agent event stream paused (press [p] to resume)"
         } else {
-            "Agent event stream resumed".to_string()
+            "Agent event stream resumed"
         });
     }
 
-    /// Advance frame tick and clear sticky action notes once pulse finishes unless alerted.
-    const fn advance_tick(&mut self, dropped_events: u64) {
+    /// Advance frame tick and expire finished action banners back to live status.
+    fn advance_tick(&mut self, dropped_events: u64) {
         self.telemetry.advance_tick(dropped_events);
+        if let Some(banner) = &mut self.action_banner {
+            banner.remaining_frames = banner.remaining_frames.saturating_sub(1);
+            if banner.remaining_frames == 0 {
+                self.action_banner = None;
+            }
+        }
     }
 }
 
@@ -509,28 +539,54 @@ enum TamperAction {
     ForgeRoot,
 }
 
-/// RAII guard that restores terminal raw mode and alternate screen on drop.
+/// RAII guard that restores terminal raw mode and alternate screen even on partial setup failure.
 struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
+    raw_mode: bool,
+    alt_screen: bool,
 }
 
 impl TerminalGuard {
     /// Enter raw mode and switch stdout to the alternate screen buffer.
     fn enter() -> io::Result<Self> {
+        let mut guard = Self {
+            terminal: None,
+            raw_mode: false,
+            alt_screen: false,
+        };
         enable_raw_mode()?;
+        guard.raw_mode = true;
+
         let mut out = stdout();
         execute!(out, EnterAlternateScreen)?;
+        guard.alt_screen = true;
+
         let backend = CrosstermBackend::new(out);
-        let terminal = Terminal::new(backend)?;
-        Ok(Self { terminal })
+        guard.terminal = Some(Terminal::new(backend)?);
+        Ok(guard)
+    }
+
+    /// Borrow the initialized ratatui terminal.
+    const fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
+        self.terminal
+            .as_mut()
+            .expect("terminal initialized during TerminalGuard::enter")
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
-        let _ = self.terminal.show_cursor();
+        if let Some(terminal) = &mut self.terminal {
+            if self.alt_screen {
+                let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+            }
+            let _ = terminal.show_cursor();
+        } else if self.alt_screen {
+            let _ = execute!(stdout(), LeaveAlternateScreen);
+        }
+        if self.raw_mode {
+            let _ = disable_raw_mode();
+        }
     }
 }
 
@@ -611,7 +667,7 @@ where
 
         loop {
             let _ = guard
-                .terminal
+                .terminal_mut()
                 .draw(|frame| Dashboard::new(&self.state).render(frame));
 
             select! {
@@ -823,7 +879,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::BoundedText;
+    use crate::{
+        event::{BoundedText, ZERO_DIGEST},
+        store::{VerificationOutcome, VerificationStep},
+    };
+    use commonware_cryptography::blake3;
 
     fn dummy_event(seq: u64, level: AuditLevel) -> AuditEvent {
         AuditEvent {
@@ -870,5 +930,70 @@ mod tests {
         telemetry.record_manual_check();
         assert_eq!(telemetry.manual_checks(), 1);
         assert!(telemetry.is_verify_highlighted());
+    }
+
+    #[test]
+    fn footer_banner_expires_and_clears_stale_alert() {
+        let mut state = AppState::new(
+            "Exoware Simulator (RocksDB)".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+            ZERO_DIGEST,
+        );
+
+        // Timed action banner displays immediately, then expires back to routine status_note.
+        state.set_action_note("Manual verify #1: ok");
+        assert_eq!(state.footer_status(), "Manual verify #1: ok");
+        for _ in 0..ACTION_BANNER_FRAMES {
+            state.advance_tick(0);
+        }
+        assert_eq!(
+            state.footer_status(),
+            "Streaming tracing events into QMDB + Exoware..."
+        );
+
+        // A failing automatic verification sets an alert, and a later passing verification clears it.
+        let root = blake3::Digest([0x11; 32]);
+        let failed = VerificationReport::for_test(
+            VerificationOutcome::EntryErased {
+                error: "missing row".to_string(),
+            },
+            3,
+            3,
+            1,
+            5,
+            6,
+            2,
+            ZERO_DIGEST,
+            root,
+            Duration::from_micros(500),
+            None,
+            None,
+            vec![VerificationStep::fail("check", "missing")],
+        );
+        state.apply_report(failed, false);
+        assert!(state.footer_status().starts_with("ALERT:"));
+
+        let passed = VerificationReport::for_test(
+            VerificationOutcome::Verified {
+                computed_root: root,
+            },
+            3,
+            3,
+            1,
+            5,
+            6,
+            2,
+            ZERO_DIGEST,
+            root,
+            Duration::from_micros(500),
+            None,
+            None,
+            vec![VerificationStep::pass("check", "ok")],
+        );
+        state.apply_report(passed, false);
+        assert_eq!(
+            state.footer_status(),
+            "Streaming tracing events into QMDB + Exoware..."
+        );
     }
 }

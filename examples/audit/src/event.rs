@@ -25,8 +25,20 @@ pub const MAX_STRING_BYTES: usize = 512;
 /// Maximum number of structured key-value fields attached to one [AuditEvent].
 pub const MAX_FIELDS: usize = 32;
 
-/// Maximum byte length of an encoded [AuditEvent] accepted by QMDB and Exoware.
-pub const MAX_EVENT_BYTES: usize = 16_384;
+/// Maximum byte width of a `commonware-codec` varint length prefix.
+const MAX_LENGTH_PREFIX_BYTES: usize = 9;
+
+/// Maximum encoded byte length of one [BoundedText] field.
+const MAX_BOUNDED_TEXT_ENCODED_BYTES: usize = MAX_LENGTH_PREFIX_BYTES + MAX_STRING_BYTES;
+
+/// Maximum byte length of an encoded [AuditEvent] accepted by QMDB and Exoware,
+/// sized to hold a worst-case event with [MAX_FIELDS] full-length fields.
+pub const MAX_EVENT_BYTES: usize = u64::SIZE
+    + i64::SIZE
+    + AuditLevel::SIZE
+    + 4 * MAX_BOUNDED_TEXT_ENCODED_BYTES
+    + MAX_LENGTH_PREFIX_BYTES
+    + MAX_FIELDS * 2 * MAX_BOUNDED_TEXT_ENCODED_BYTES;
 
 /// BLAKE3 digest used for QMDB roots and leaf hashes.
 pub type AuditDigest = blake3::Digest;
@@ -519,6 +531,33 @@ mod tests {
         let encoded = event.encode();
         assert_eq!(encoded.len(), event.encode_size());
         let decoded = AuditEvent::decode(Copying(encoded.as_ref())).expect("decode audit event");
+        assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn max_shaped_audit_event_fits_within_max_event_bytes() {
+        let full = "x".repeat(MAX_STRING_BYTES);
+        let event = AuditEvent {
+            seq: u64::MAX,
+            timestamp_ms: i64::MAX,
+            level: AuditLevel::Error,
+            target: BoundedText::new(full.clone()),
+            agent: BoundedText::new(full.clone()),
+            action: BoundedText::new(full.clone()),
+            message: BoundedText::new(full.clone()),
+            fields: (0..MAX_FIELDS)
+                .map(|_| AuditField::new(full.clone(), full.clone()))
+                .collect(),
+        };
+
+        let encoded = event.encode();
+        assert!(
+            encoded.len() <= MAX_EVENT_BYTES,
+            "encoded max-shaped event ({}) exceeded MAX_EVENT_BYTES ({MAX_EVENT_BYTES})",
+            encoded.len()
+        );
+        let op = KeylessOperation::<mmr::Family, Vec<u8>>::Append(encoded.to_vec()).encode();
+        let decoded = AuditEvent::decode_operation(op.as_ref()).expect("decode max-shaped op");
         assert_eq!(decoded, event);
     }
 

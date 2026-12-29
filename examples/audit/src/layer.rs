@@ -16,7 +16,7 @@ use std::{
 };
 use tracing::{
     field::{Field, Visit},
-    span::{Attributes, Id},
+    span::{Attributes, Id, Record},
     Event, Subscriber,
 };
 use tracing_subscriber::{layer::Context, registry::LookupSpan, Layer};
@@ -76,10 +76,20 @@ where
         if let Some(span) = ctx.span(id) {
             let mut visitor = SpanVisitor::default();
             attrs.record(&mut visitor);
-            if visitor.agent.is_some() {
-                span.extensions_mut().insert(SpanMetadata {
-                    agent: visitor.agent,
-                });
+            if let Some(agent) = visitor.agent {
+                span.extensions_mut()
+                    .replace(SpanMetadata { agent: Some(agent) });
+            }
+        }
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            let mut visitor = SpanVisitor::default();
+            values.record(&mut visitor);
+            if let Some(agent) = visitor.agent {
+                span.extensions_mut()
+                    .replace(SpanMetadata { agent: Some(agent) });
             }
         }
     }
@@ -239,5 +249,21 @@ mod tests {
         });
 
         assert!(layer.dropped_count() >= 2);
+    }
+
+    #[test]
+    fn captures_late_recorded_span_agent() {
+        let (layer, mut rx) = AuditLayer::new(16);
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        with_default(subscriber, || {
+            let span = tracing::info_span!("turn", agent = tracing::field::Empty);
+            let _entered = span.enter();
+            span.record("agent", "late-bot-9");
+            tracing::info!(target: "audit::tool", action = "tool.run", "ran after record");
+        });
+
+        let captured = rx.try_recv().expect("captured audit event");
+        assert_eq!(&*captured.agent, "late-bot-9");
     }
 }
