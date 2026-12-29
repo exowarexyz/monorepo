@@ -200,7 +200,6 @@ async fn seed(
                 grafted_metadata_partition: "current-ordered-variable-mmb-seed-grafted-metadata"
                     .into(),
                 translator: TwoCap,
-                init_cache: None,
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(1),
             };

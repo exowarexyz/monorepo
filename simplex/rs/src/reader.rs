@@ -5,8 +5,11 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::{Decode, Read};
-use commonware_consensus::Block;
-use commonware_cryptography::{certificate, Digest};
+use commonware_consensus::{types::Epoch, Block};
+use commonware_cryptography::{
+    certificate::{ScopeCfg, Verifier},
+    Digest,
+};
 use exoware_sdk::{keys::Key, PrefixedStoreClient, RangeMode, ReadSession};
 
 /// Session-backed reader for Commonware Simplex blocks and certificates.
@@ -120,7 +123,7 @@ impl SimplexReader {
     ) -> Result<Option<Notarized<B, S, D>>, SimplexError>
     where
         B: Block<Digest = D> + Read,
-        S: certificate::Scheme,
+        S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
         D: Digest,
     {
         self.decode_indexed(
@@ -137,7 +140,7 @@ impl SimplexReader {
     ) -> Result<Option<Finalized<B, S, D>>, SimplexError>
     where
         B: Block<Digest = D> + Read,
-        S: certificate::Scheme,
+        S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
         D: Digest,
     {
         self.decode_indexed(
@@ -154,7 +157,7 @@ impl SimplexReader {
     ) -> Result<Option<Finalized<B, S, D>>, SimplexError>
     where
         B: Block<Digest = D> + Read,
-        S: certificate::Scheme,
+        S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
         D: Digest,
     {
         self.decode_indexed(
@@ -170,7 +173,7 @@ impl SimplexReader {
     ) -> Result<Option<Finalized<B, S, D>>, SimplexError>
     where
         B: Block<Digest = D> + Read,
-        S: certificate::Scheme,
+        S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
         D: Digest,
     {
         let Some((key, value)) = self.latest_finalized_row().await? else {

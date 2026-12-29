@@ -13,7 +13,7 @@ record and upload it through a prefixed Store client:
 
 ```rust
 use commonware_consensus::{simplex::types::Finalization, Block};
-use commonware_cryptography::{certificate::Scheme, Digest};
+use commonware_cryptography::{certificate::Verifier, Digest};
 use exoware_sdk::{StoreClient, StoreKeyPrefix};
 use exoware_simplex::{Finalized, SimplexError, SimplexWriter, UploadReceipt};
 
@@ -25,7 +25,7 @@ async fn upload_finalization<B, S, D>(
 ) -> Result<UploadReceipt, SimplexError>
 where
     B: Block<Digest = D>,
-    S: Scheme,
+    S: Verifier,
     D: Digest,
 {
     let store = StoreClient::new(store_url).prefixed(prefix);
