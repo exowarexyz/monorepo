@@ -24,6 +24,7 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
+    collections::VecDeque,
     io::{self, stdout, Stdout},
     time::Duration,
 };
@@ -48,6 +49,9 @@ const VERIFY_PULSE_FRAMES: u8 = 40;
 
 /// Number of 20 FPS frames to display a temporary user-action status banner (~3s).
 const ACTION_BANNER_FRAMES: u8 = 60;
+
+/// Maximum deferred user actions queued while a store command is in flight.
+const MAX_PENDING_ACTIONS: usize = 16;
 
 /// Fixed-capacity ring buffer with O(1) push and `const fn` length queries.
 pub struct RingBuffer<T> {
@@ -682,7 +686,7 @@ pub struct AuditApp {
     in_flight: bool,
     flush_requested: bool,
     verify_requested: bool,
-    pending_action: Option<PendingAction>,
+    pending_actions: VecDeque<PendingAction>,
     state: AppState,
     cfg: TuiConfig,
 }
@@ -703,7 +707,7 @@ impl AuditApp {
             in_flight: false,
             flush_requested: false,
             verify_requested: false,
-            pending_action: None,
+            pending_actions: VecDeque::with_capacity(MAX_PENDING_ACTIONS),
             state: AppState::new(metadata),
             cfg,
         }
@@ -835,13 +839,13 @@ impl AuditApp {
         let needs_flush = self.flush_requested
             || (!self.pending_batch.is_empty()
                 && matches!(
-                    self.pending_action,
+                    self.pending_actions.front(),
                     Some(PendingAction::ManualVerify | PendingAction::Tamper(_))
                 ));
         if needs_flush && !self.pending_batch.is_empty() {
             self.flush_requested = false;
             let events = std::mem::take(&mut self.pending_batch);
-            let verify_after = if self.pending_action.is_some() {
+            let verify_after = if !self.pending_actions.is_empty() {
                 VerifyAfter::Skip
             } else if self.state.feed.is_following() {
                 VerifyAfter::Latest
@@ -859,7 +863,7 @@ impl AuditApp {
         }
         self.flush_requested = false;
 
-        if let Some(action) = self.pending_action.take() {
+        while let Some(action) = self.pending_actions.pop_front() {
             self.verify_requested = false;
             match action {
                 PendingAction::ManualVerify => {
@@ -879,7 +883,9 @@ impl AuditApp {
                     self.dispatch(StoreCommand::Restore { verify_location });
                 }
             }
-            return;
+            if self.in_flight {
+                return;
+            }
         }
 
         if self.verify_requested {
@@ -891,6 +897,17 @@ impl AuditApp {
                 });
             }
         }
+    }
+
+    /// Enqueue a deferred user action in FIFO order up to [MAX_PENDING_ACTIONS].
+    fn enqueue_action(&mut self, action: PendingAction) {
+        if self.pending_actions.len() >= MAX_PENDING_ACTIONS {
+            self.state
+                .set_action_note("Action queue full; wait for pending operations to finish");
+            return;
+        }
+        self.pending_actions.push_back(action);
+        self.drive_store();
     }
 
     /// Send one command non-blockingly under the single-in-flight invariant.
@@ -924,32 +941,17 @@ impl AuditApp {
                 self.verify_requested = true;
                 self.drive_store();
             }
-            KeyCode::Char('v') => {
-                self.pending_action = Some(PendingAction::ManualVerify);
-                self.drive_store();
-            }
+            KeyCode::Char('v') => self.enqueue_action(PendingAction::ManualVerify),
             KeyCode::Char('b') => {
                 self.agent.emit_burst(12);
                 self.state
                     .set_action_note("Emitted 12-event agent burst via tracing");
             }
             KeyCode::Char('p') => self.state.toggle_pause(),
-            KeyCode::Char('1') => {
-                self.pending_action = Some(PendingAction::Tamper(TamperKey::Mutate));
-                self.drive_store();
-            }
-            KeyCode::Char('2') => {
-                self.pending_action = Some(PendingAction::Tamper(TamperKey::Erase));
-                self.drive_store();
-            }
-            KeyCode::Char('3') => {
-                self.pending_action = Some(PendingAction::Tamper(TamperKey::ForgeRoot));
-                self.drive_store();
-            }
-            KeyCode::Char('r') => {
-                self.pending_action = Some(PendingAction::Restore);
-                self.drive_store();
-            }
+            KeyCode::Char('1') => self.enqueue_action(PendingAction::Tamper(TamperKey::Mutate)),
+            KeyCode::Char('2') => self.enqueue_action(PendingAction::Tamper(TamperKey::Erase)),
+            KeyCode::Char('3') => self.enqueue_action(PendingAction::Tamper(TamperKey::ForgeRoot)),
+            KeyCode::Char('r') => self.enqueue_action(PendingAction::Restore),
             _ => {}
         }
 
@@ -1254,6 +1256,33 @@ mod tests {
                 action: TamperAction::MutatePayload(3),
                 verify_location: Some(3),
                 ..
+            }
+        ));
+
+        // While the tamper command is still in flight, queueing [v] then [r] must execute both in FIFO order.
+        assert!(!app.handle_key(KeyEvent::from(KeyCode::Char('v'))));
+        assert!(!app.handle_key(KeyEvent::from(KeyCode::Char('r'))));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "still waiting on in-flight tamper"
+        );
+
+        app.apply_store_update(StoreUpdate::CommandDone)
+            .expect("finish tamper");
+        assert!(matches!(
+            cmd_rx.try_recv().expect("manual verify dispatched next"),
+            StoreCommand::Verify {
+                location: 3,
+                manual: true
+            }
+        ));
+
+        app.apply_store_update(StoreUpdate::CommandDone)
+            .expect("finish manual verify");
+        assert!(matches!(
+            cmd_rx.try_recv().expect("restore dispatched last"),
+            StoreCommand::Restore {
+                verify_location: Some(3)
             }
         ));
     }
