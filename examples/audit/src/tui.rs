@@ -464,7 +464,9 @@ impl AppState {
     pub fn apply_report(&mut self, report: VerificationReport, manual: bool) {
         let latency_us = report.latency().as_micros();
         if report.is_verified() {
-            self.alert_note = None;
+            if !self.tamper.is_active() {
+                self.alert_note = None;
+            }
         } else {
             self.alert_note = Some(format!(
                 "ALERT: {} at loc={} ({latency_us}us)",
@@ -990,6 +992,16 @@ mod tests {
             None,
             vec![VerificationStep::pass("check", "ok")],
         );
+        // While a tamper remains active, a passing check on another honest row must keep ALERT.
+        state.set_tamper(TamperKind::EntryErased {
+            location: 3,
+            erased: dummy_event(3, AuditLevel::Error),
+        });
+        state.apply_report(passed.clone(), false);
+        assert!(state.footer_status().starts_with("ALERT:"));
+
+        // Clearing the tamper and re-verifying clears the alert cleanly.
+        state.set_tamper(TamperKind::None);
         state.apply_report(passed, false);
         assert_eq!(
             state.footer_status(),
