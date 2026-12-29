@@ -1,7 +1,5 @@
 //! Tamper-evident structured Rust tracing audit log backed by Commonware QMDB and Exoware.
 
-#![recursion_limit = "256"]
-
 use clap::Parser;
 use commonware_runtime::{tokio as cw_tokio, Runner as _, Supervisor as _};
 use tempfile::tempdir;
@@ -15,7 +13,7 @@ mod layer;
 use layer::AuditLayer;
 
 mod store;
-use store::{AuditError, AuditStore};
+use store::{AuditError, AuditStore, StoreActor};
 
 mod tui;
 use tui::{AuditApp, TuiConfig};
@@ -69,9 +67,11 @@ fn main() -> Result<(), AuditError> {
 
     cw_tokio::Runner::new(runtime_cfg).start(|context| async move {
         let store = AuditStore::open(context.child("audit"), cli.store_url, namespace).await?;
+        let metadata = store.metadata();
+        let (cmd_tx, update_rx) = StoreActor::spawn(&context, store);
         let cfg = TuiConfig::clamped(cli.batch_size, cli.flush_ms, cli.emit_ms);
-        AuditApp::new(store, audit_layer, cfg)
-            .run(context, audit_rx)
+        AuditApp::new(metadata, cmd_tx, audit_layer, cfg)
+            .run(context, audit_rx, update_rx)
             .await
     })
 }

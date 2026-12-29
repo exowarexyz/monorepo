@@ -341,10 +341,8 @@ impl<'a> Dashboard<'a> {
         let chain_str = self
             .state
             .checkpoints()
-            .iter()
-            .rev()
-            .take(3)
-            .rev()
+            .tail(3)
+            .into_iter()
             .map(|cp| {
                 format!(
                     "#{} {}",
@@ -660,7 +658,7 @@ mod tests {
             AuditEvent, AuditField, AuditPrivateKey, BoundedText, CheckpointPayload,
             SignedCheckpoint, ZERO_DIGEST,
         },
-        store::{CommitReceipt, VerificationOutcome, VerificationStep},
+        store::{CommitReceipt, StoreMetadata, VerificationOutcome, VerificationStep},
     };
     use commonware_cryptography::blake3;
     use commonware_math::algebra::Random as _;
@@ -715,11 +713,11 @@ mod tests {
         );
         let event = sample_event(7, "Blocked destructive attempt to wipe local audit trail");
         let other = sample_event(8, "Unrelated honest entry");
-        let mut state = AppState::new(
-            "Exoware Simulator (RocksDB)".to_string(),
-            "http://127.0.0.1:8080".to_string(),
-            blake3::Digest([0xDE; 32]),
-        );
+        let mut state = AppState::new(StoreMetadata {
+            mode_label: "Exoware Simulator (RocksDB)".to_string(),
+            endpoint_url: "http://127.0.0.1:8080".to_string(),
+            signer_fingerprint: blake3::Digest([0xDE; 32]),
+        });
         state.record_pending(event.clone());
         let receipt = CommitReceipt {
             checkpoint: cp,

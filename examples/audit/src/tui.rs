@@ -1,18 +1,21 @@
 //! Interactive TUI state machines and async event loop.
 //!
-//! Coordinates the non-blocking [crate::layer::AuditLayer] receiver, periodic
-//! QMDB + Exoware batch flushes, simulated agent event emission, dedicated
-//! keyboard polling, and 20 FPS `ratatui` rendering.
+//! Coordinates the non-blocking [crate::layer::AuditLayer] receiver, the
+//! background [crate::store::StoreActor] channels, simulated agent event
+//! emission, dedicated keyboard polling, and 20 FPS `ratatui` rendering.
 
 use crate::{
     agent::AgentSimulator,
     event::{AuditDigest, AuditEvent, AuditLevel, SignedCheckpoint},
     layer::AuditLayer,
-    store::{AuditError, AuditStore, CommitReceipt, TamperKind, VerificationReport},
+    store::{
+        AuditError, CommitReceipt, StoreCommand, StoreMetadata, StoreUpdate, TamperAction,
+        TamperKind, VerificationReport,
+    },
     ui::Dashboard,
 };
 use commonware_macros::select;
-use commonware_runtime::{Clock, Metrics, Spawner, Storage};
+use commonware_runtime::{Clock, Spawner};
 use commonware_utils::channel::mpsc;
 use crossterm::{
     event::{self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -21,7 +24,6 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
-    collections::VecDeque,
     io::{self, stdout, Stdout},
     time::Duration,
 };
@@ -46,6 +48,88 @@ const VERIFY_PULSE_FRAMES: u8 = 40;
 
 /// Number of 20 FPS frames to display a temporary user-action status banner (~3s).
 const ACTION_BANNER_FRAMES: u8 = 60;
+
+/// Fixed-capacity ring buffer with O(1) push and `const fn` length queries.
+pub struct RingBuffer<T> {
+    buf: Vec<T>,
+    head: usize,
+    capacity: usize,
+}
+
+impl<T> RingBuffer<T> {
+    /// Allocate a ring buffer retaining at most `capacity` items.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+            head: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Append `item`, overwriting the oldest entry when full. Returns `true` if evicted.
+    pub fn push(&mut self, item: T) -> bool {
+        if self.buf.len() < self.capacity {
+            self.buf.push(item);
+            false
+        } else {
+            self.buf[self.head] = item;
+            self.head = (self.head + 1) % self.capacity;
+            true
+        }
+    }
+
+    /// Number of items currently stored.
+    pub const fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// True when no items are stored.
+    pub const fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Borrow the item at logical index `idx` (0 = oldest, `len - 1` = newest).
+    pub fn get(&self, idx: usize) -> Option<&T> {
+        if idx >= self.buf.len() {
+            return None;
+        }
+        Some(&self.buf[(self.head + idx) % self.buf.len()])
+    }
+
+    /// Borrow the newest item, if any.
+    pub fn back(&self) -> Option<&T> {
+        self.buf.len().checked_sub(1).and_then(|idx| self.get(idx))
+    }
+
+    /// Iterate over retained items from newest to oldest.
+    pub fn iter_rev(&self) -> impl Iterator<Item = &T> {
+        let len = self.buf.len();
+        (0..len).rev().filter_map(move |idx| self.get(idx))
+    }
+
+    /// Return up to `count` newest items in chronological order (oldest to newest).
+    pub fn tail(&self, count: usize) -> Vec<&T> {
+        let len = self.buf.len();
+        let start = len.saturating_sub(count);
+        (start..len).filter_map(|idx| self.get(idx)).collect()
+    }
+
+    /// Find the newest item matching `pred` and pass a mutable reference to `update`.
+    pub fn update_newest_matching(
+        &mut self,
+        pred: impl Fn(&T) -> bool,
+        update: impl FnOnce(&mut T),
+    ) {
+        let len = self.buf.len();
+        for logical in (0..len).rev() {
+            let physical = (self.head + logical) % len;
+            if pred(&self.buf[physical]) {
+                update(&mut self.buf[physical]);
+                return;
+            }
+        }
+    }
+}
 
 /// Configuration for the interactive TUI session.
 #[derive(Clone, Debug)]
@@ -82,7 +166,7 @@ pub struct DisplayEntry {
 
 /// Encapsulated scrollback, selection, and tail-follow state machine for the audit feed.
 pub struct FeedState {
-    entries: VecDeque<DisplayEntry>,
+    entries: RingBuffer<DisplayEntry>,
     selected: usize,
     auto_follow: bool,
 }
@@ -90,7 +174,7 @@ pub struct FeedState {
 impl Default for FeedState {
     fn default() -> Self {
         Self {
-            entries: VecDeque::with_capacity(MAX_DISPLAY_ENTRIES),
+            entries: RingBuffer::with_capacity(MAX_DISPLAY_ENTRIES),
             selected: 0,
             auto_follow: true,
         }
@@ -100,13 +184,11 @@ impl Default for FeedState {
 impl FeedState {
     /// Append a newly captured, not-yet-committed event to the feed.
     pub fn push_pending(&mut self, event: AuditEvent) {
-        self.entries.push_back(DisplayEntry {
+        if self.entries.push(DisplayEntry {
             event,
             location: None,
             batch_height: None,
-        });
-        while self.entries.len() > MAX_DISPLAY_ENTRIES {
-            self.entries.pop_front();
+        }) {
             self.selected = self.selected.saturating_sub(1);
         }
         if self.auto_follow && !self.entries.is_empty() {
@@ -118,15 +200,14 @@ impl FeedState {
     pub fn mark_committed(&mut self, receipt: &CommitReceipt) {
         let height = receipt.checkpoint.payload.batch_height;
         for (loc, ev) in &receipt.committed_events {
-            if let Some(entry) = self
-                .entries
-                .iter_mut()
-                .rev()
-                .find(|item| item.event.seq == ev.seq)
-            {
-                entry.location = Some(*loc);
-                entry.batch_height = Some(height);
-            }
+            let seq = ev.seq;
+            self.entries.update_newest_matching(
+                |item| item.event.seq == seq,
+                |entry| {
+                    entry.location = Some(*loc);
+                    entry.batch_height = Some(height);
+                },
+            );
         }
     }
 
@@ -146,8 +227,7 @@ impl FeedState {
     }
 
     /// Jump to the newest event and re-enable live tail-follow.
-    #[allow(clippy::missing_const_for_fn)]
-    pub fn jump_to_latest(&mut self) {
+    pub const fn jump_to_latest(&mut self) {
         if !self.entries.is_empty() {
             self.selected = self.entries.len() - 1;
             self.auto_follow = true;
@@ -155,8 +235,7 @@ impl FeedState {
     }
 
     /// Total retained feed rows.
-    #[allow(clippy::missing_const_for_fn)]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.entries.len()
     }
 
@@ -180,7 +259,7 @@ impl FeedState {
         self.entries
             .get(self.selected)
             .and_then(|e| e.location)
-            .or_else(|| self.entries.iter().rev().find_map(|e| e.location))
+            .or_else(|| self.entries.iter_rev().find_map(|e| e.location))
     }
 
     /// Select a committed target for storage tamper actions, preferring high-severity events
@@ -191,26 +270,25 @@ impl FeedState {
                 return Some((loc, false));
             }
         }
-        let (idx, entry) = self
-            .entries
-            .iter()
-            .enumerate()
+        let len = self.entries.len();
+        let target = (0..len)
             .rev()
-            .find(|(_, e)| {
-                e.location.is_some()
-                    && matches!(e.event.level, AuditLevel::Error | AuditLevel::Warn)
+            .find_map(|idx| {
+                let entry = self.entries.get(idx)?;
+                let loc = entry.location?;
+                matches!(entry.event.level, AuditLevel::Error | AuditLevel::Warn)
+                    .then_some((idx, loc))
             })
             .or_else(|| {
-                self.entries
-                    .iter()
-                    .enumerate()
+                (0..len)
                     .rev()
-                    .find(|(_, e)| e.location.is_some())
+                    .find_map(|idx| self.entries.get(idx)?.location.map(|loc| (idx, loc)))
             })?;
+        let (idx, loc) = target;
         let moved = idx != self.selected || self.auto_follow;
         self.selected = idx;
         self.auto_follow = false;
-        entry.location.map(|loc| (loc, moved))
+        Some((loc, moved))
     }
 }
 
@@ -353,7 +431,7 @@ pub struct AppState {
     signer_fingerprint: AuditDigest,
     feed: FeedState,
     telemetry: TelemetryState,
-    checkpoints: VecDeque<SignedCheckpoint>,
+    checkpoints: RingBuffer<SignedCheckpoint>,
     report: Option<VerificationReport>,
     tamper: TamperKind,
     paused: bool,
@@ -363,15 +441,15 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Initialize a fresh TUI view model.
-    pub fn new(mode_label: String, endpoint_url: String, signer_fingerprint: AuditDigest) -> Self {
+    /// Initialize a fresh TUI view model from [StoreMetadata].
+    pub fn new(metadata: StoreMetadata) -> Self {
         Self {
-            mode_label,
-            endpoint_url,
-            signer_fingerprint,
+            mode_label: metadata.mode_label,
+            endpoint_url: metadata.endpoint_url,
+            signer_fingerprint: metadata.signer_fingerprint,
             feed: FeedState::default(),
             telemetry: TelemetryState::default(),
-            checkpoints: VecDeque::with_capacity(MAX_CHECKPOINT_HISTORY),
+            checkpoints: RingBuffer::with_capacity(MAX_CHECKPOINT_HISTORY),
             report: None,
             tamper: TamperKind::None,
             paused: false,
@@ -407,7 +485,7 @@ impl AppState {
     }
 
     /// Recent pinned checkpoints for the root-chain ticker.
-    pub const fn checkpoints(&self) -> &VecDeque<SignedCheckpoint> {
+    pub const fn checkpoints(&self) -> &RingBuffer<SignedCheckpoint> {
         &self.checkpoints
     }
 
@@ -449,10 +527,7 @@ impl AppState {
     pub fn apply_commit(&mut self, receipt: &CommitReceipt) {
         self.feed.mark_committed(receipt);
         self.telemetry.record_commit(receipt);
-        self.checkpoints.push_back(receipt.checkpoint.clone());
-        while self.checkpoints.len() > MAX_CHECKPOINT_HISTORY {
-            self.checkpoints.pop_front();
-        }
+        self.checkpoints.push(receipt.checkpoint.clone());
         self.status_note = format!(
             "Committed batch #{} ({} events, {} Exoware rows) in {:.1}ms",
             receipt.checkpoint.payload.batch_height,
@@ -535,14 +610,6 @@ impl AppState {
     }
 }
 
-/// Tamper scenarios triggered from the interactive keybindings.
-#[derive(Clone, Copy)]
-enum TamperAction {
-    MutatePayload,
-    EraseEntry,
-    ForgeRoot,
-}
-
 /// RAII guard that restores terminal raw mode and alternate screen even on partial setup failure.
 struct TerminalGuard {
     terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
@@ -594,12 +661,9 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Interactive audit TUI controller owning the store, simulator, batch buffer, and view state.
-pub struct AuditApp<E>
-where
-    E: Storage + Metrics + Spawner + Clock + rand::CryptoRng + Send + Sync + 'static,
-{
-    store: AuditStore<E>,
+/// Interactive audit TUI controller communicating asynchronously with [crate::store::StoreActor].
+pub struct AuditApp {
+    cmd_tx: mpsc::Sender<StoreCommand>,
     layer: AuditLayer,
     agent: AgentSimulator,
     pending_batch: Vec<AuditEvent>,
@@ -607,30 +671,27 @@ where
     cfg: TuiConfig,
 }
 
-impl<E> AuditApp<E>
-where
-    E: Storage + Metrics + Spawner + Clock + rand::CryptoRng + Send + Sync + 'static,
-{
-    /// Construct a new interactive TUI controller around an initialized [AuditStore].
-    pub fn new(store: AuditStore<E>, layer: AuditLayer, cfg: TuiConfig) -> Self {
-        let state = AppState::new(
-            store.backend().mode_label().to_string(),
-            store.backend().url().to_string(),
-            store.public_key_fingerprint(),
-        );
+impl AuditApp {
+    /// Construct a new interactive TUI controller wired to a spawned [crate::store::StoreActor].
+    pub fn new(
+        metadata: StoreMetadata,
+        cmd_tx: mpsc::Sender<StoreCommand>,
+        layer: AuditLayer,
+        cfg: TuiConfig,
+    ) -> Self {
         Self {
-            store,
+            cmd_tx,
             layer,
             agent: AgentSimulator::default(),
             pending_batch: Vec::with_capacity(cfg.batch_size),
-            state,
+            state: AppState::new(metadata),
             cfg,
         }
     }
 
     /// Spawn a dedicated OS thread for blocking crossterm key polling so worker threads
     /// stay responsive and shutdown exits cleanly once `key_rx` is dropped.
-    fn spawn_keyboard_reader(context: &E) -> mpsc::Receiver<KeyEvent> {
+    fn spawn_keyboard_reader<E: Spawner>(context: &E) -> mpsc::Receiver<KeyEvent> {
         let (key_tx, key_rx) = mpsc::channel::<KeyEvent>(64);
         context.child("keyboard").dedicated().spawn(|_| async move {
             while !key_tx.is_closed() {
@@ -652,13 +713,13 @@ where
         key_rx
     }
 
-    /// Run the interactive TUI loop until the user presses `q` or `Ctrl-C`, or a fatal
-    /// storage/upload error occurs.
-    #[commonware_macros::boxed]
-    pub async fn run(
+    /// Run the interactive 20 FPS TUI loop until the user presses `q` or `Ctrl-C`,
+    /// or the storage actor reports a fatal error.
+    pub async fn run<E: Clock + Spawner>(
         mut self,
         context: E,
         mut audit_rx: mpsc::Receiver<AuditEvent>,
+        mut update_rx: mpsc::Receiver<StoreUpdate>,
     ) -> Result<(), AuditError> {
         let mut guard = TerminalGuard::enter()?;
         let mut key_rx = Self::spawn_keyboard_reader(&context);
@@ -683,25 +744,27 @@ where
                     self.state.record_pending(ev.clone());
                     self.pending_batch.push(ev);
                     if self.pending_batch.len() >= self.cfg.batch_size {
-                        if self.commit_pending().await? {
-                            self.verify_selected(false).await;
-                        }
+                        self.flush_pending().await;
                         next_flush = context.current() + self.cfg.flush_interval;
                     }
+                },
+                maybe_update = update_rx.recv() => {
+                    let Some(update) = maybe_update else {
+                        break;
+                    };
+                    self.apply_store_update(update)?;
                 },
                 maybe_key = key_rx.recv() => {
                     let Some(key) = maybe_key else {
                         break;
                     };
-                    if self.handle_key(key).await? {
+                    if self.handle_key(key).await {
                         break;
                     }
                 },
                 _ = context.sleep_until(next_flush) => {
                     next_flush = context.current() + self.cfg.flush_interval;
-                    if self.commit_pending().await? {
-                        self.verify_selected(false).await;
-                    }
+                    self.flush_pending().await;
                 },
                 _ = context.sleep_until(next_emit) => {
                     next_emit = context.current() + self.cfg.emit_interval;
@@ -719,41 +782,62 @@ where
         Ok(())
     }
 
-    /// Commit any buffered events to QMDB and Exoware. Storage failures are fatal.
-    async fn commit_pending(&mut self) -> Result<bool, AuditError> {
-        if self.pending_batch.is_empty() {
-            return Ok(false);
+    /// Apply a [StoreUpdate] emitted by the background storage actor.
+    fn apply_store_update(&mut self, update: StoreUpdate) -> Result<(), AuditError> {
+        match update {
+            StoreUpdate::Committed(receipt) => self.state.apply_commit(&receipt),
+            StoreUpdate::Verified { report, manual } => self.state.apply_report(*report, manual),
+            StoreUpdate::TamperChanged(tamper) => self.state.set_tamper(tamper),
+            StoreUpdate::ActionNote(note) => self.state.set_action_note(note),
+            StoreUpdate::Fatal(err) => return Err(err),
         }
-        let batch = std::mem::take(&mut self.pending_batch);
-        let receipt = self.store.commit_batch(batch).await?;
-        self.state.apply_commit(&receipt);
-        Ok(true)
+        Ok(())
     }
 
-    /// Handle one keypress. Returns `Ok(true)` when the application should exit.
-    async fn handle_key(&mut self, key: KeyEvent) -> Result<bool, AuditError> {
+    /// Dispatch any buffered events to the storage actor as one batch.
+    async fn flush_pending(&mut self) {
+        if self.pending_batch.is_empty() {
+            return;
+        }
+        let events = std::mem::take(&mut self.pending_batch);
+        let verify_location = if self.state.feed.is_following() {
+            None
+        } else {
+            self.state.feed.selected_committed_location()
+        };
+        let _ = self
+            .cmd_tx
+            .send(StoreCommand::CommitBatch {
+                events,
+                verify_location,
+            })
+            .await;
+    }
+
+    /// Handle one keypress. Returns `true` when the application should exit.
+    async fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.code == KeyCode::Char('q')
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
-            return Ok(true);
+            return true;
         }
 
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
                 self.state.feed.move_selection(1);
-                self.verify_selected(false).await;
+                self.request_verify(false).await;
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.state.feed.move_selection(-1);
-                self.verify_selected(false).await;
+                self.request_verify(false).await;
             }
             KeyCode::Char('G') | KeyCode::End => {
                 self.state.feed.jump_to_latest();
-                self.verify_selected(false).await;
+                self.request_verify(false).await;
             }
             KeyCode::Char('v') => {
-                self.commit_pending().await?;
-                self.verify_selected(true).await;
+                self.flush_pending().await;
+                self.request_verify(true).await;
             }
             KeyCode::Char('b') => {
                 self.agent.emit_burst(12);
@@ -761,124 +845,101 @@ where
                     .set_action_note("Emitted 12-event agent burst via tracing");
             }
             KeyCode::Char('p') => self.state.toggle_pause(),
-            KeyCode::Char('1') => self.run_tamper(TamperAction::MutatePayload).await?,
-            KeyCode::Char('2') => self.run_tamper(TamperAction::EraseEntry).await?,
-            KeyCode::Char('3') => self.run_tamper(TamperAction::ForgeRoot).await?,
-            KeyCode::Char('r') => self.restore_store().await,
+            KeyCode::Char('1') => self.request_tamper(TamperKey::Mutate).await,
+            KeyCode::Char('2') => self.request_tamper(TamperKey::Erase).await,
+            KeyCode::Char('3') => self.request_tamper(TamperKey::ForgeRoot).await,
+            KeyCode::Char('r') => {
+                let verify_location = self.state.feed.selected_committed_location();
+                let _ = self
+                    .cmd_tx
+                    .send(StoreCommand::Restore { verify_location })
+                    .await;
+            }
             _ => {}
         }
 
-        Ok(false)
+        false
     }
 
-    /// Execute one tamper scenario after flushing pending events and clearing prior tampers.
-    async fn run_tamper(&mut self, action: TamperAction) -> Result<(), AuditError> {
-        self.commit_pending().await?;
-        if let Err(err) = self.store.restore_honest_store().await {
-            self.state.set_action_note(format!("Reset failed: {err}"));
-            return Ok(());
-        }
-        self.state.set_tamper(self.store.tamper_state().clone());
-
-        let (label, target_loc, outcome) = match action {
-            TamperAction::MutatePayload => {
-                let Some((loc, moved)) = self.state.feed.pick_tamper_target() else {
-                    self.state
-                        .set_action_note("No committed entries available to mutate");
-                    return Ok(());
-                };
-                let res = self.store.inject_payload_tamper(loc).await;
-                let suffix = if moved {
-                    " (selected high-severity row)"
-                } else {
-                    ""
-                };
-                (
-                    format!("TAMPER [1]: Mutated Exoware row at loc={loc}{suffix}"),
-                    Some(loc),
-                    res,
-                )
-            }
-            TamperAction::EraseEntry => {
-                let Some((loc, moved)) = self.state.feed.pick_tamper_target() else {
-                    self.state
-                        .set_action_note("No committed entries available to erase");
-                    return Ok(());
-                };
-                let res = self.store.inject_erase_tamper(loc).await;
-                let suffix = if moved {
-                    " (selected high-severity row)"
-                } else {
-                    ""
-                };
-                (
-                    format!("TAMPER [2]: Pruned Exoware row at loc={loc}{suffix}"),
-                    Some(loc),
-                    res,
-                )
-            }
-            TamperAction::ForgeRoot => {
-                let res = self.store.inject_forged_root();
-                (
-                    "TAMPER [3]: Injected forged root + rogue ML-DSA-65 signature".to_string(),
-                    self.state.feed.selected_committed_location(),
-                    res,
-                )
-            }
-        };
-
-        self.state.set_tamper(self.store.tamper_state().clone());
-        match outcome {
-            Ok(()) => {
-                self.state.set_action_note(label);
-                if let Some(loc) = target_loc {
-                    self.verify_location(loc, false).await;
-                }
-            }
-            Err(err) => {
-                self.state.set_action_note(format!("{label} failed: {err}"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Restore honest Exoware rows and clear any active forged checkpoint.
-    async fn restore_store(&mut self) {
-        match self.store.restore_honest_store().await {
-            Ok(()) => {
-                self.state.set_tamper(self.store.tamper_state().clone());
-                self.state
-                    .set_action_note("Restored honest Exoware store rows; proofs verified");
-                self.verify_selected(false).await;
-            }
-            Err(err) => {
-                self.state.set_action_note(format!("Restore failed: {err}"));
-            }
-        }
-    }
-
-    /// Verify the currently selected committed entry against Exoware.
-    async fn verify_selected(&mut self, manual: bool) {
-        let Some(loc) = self.state.feed.selected_committed_location() else {
+    /// Request a fresh Exoware proof verification for the currently selected committed row.
+    async fn request_verify(&mut self, manual: bool) {
+        let Some(location) = self.state.feed.selected_committed_location() else {
             if manual {
                 self.state
                     .set_action_note("No committed entries to verify yet");
             }
             return;
         };
-        self.verify_location(loc, manual).await;
+        let _ = self
+            .cmd_tx
+            .send(StoreCommand::Verify { location, manual })
+            .await;
     }
 
-    /// Run a fresh Exoware proof verification for `loc` and update the view model.
-    async fn verify_location(&mut self, loc: u64, manual: bool) {
-        match self.store.verify_entry(loc).await {
-            Ok(report) => self.state.apply_report(report, manual),
-            Err(err) => {
-                self.state
-                    .set_action_note(format!("Verification error: {err}"));
+    /// Pick the target row (if needed) and dispatch a tamper command to the storage actor.
+    async fn request_tamper(&mut self, kind: TamperKey) {
+        let pending_events = std::mem::take(&mut self.pending_batch);
+        let (action, verify_location, note) = match kind {
+            TamperKey::Mutate => {
+                let Some((loc, moved)) = self.state.feed.pick_tamper_target() else {
+                    self.pending_batch = pending_events;
+                    self.state
+                        .set_action_note("No committed entries available to mutate");
+                    return;
+                };
+                let suffix = if moved {
+                    " (selected high-severity row)"
+                } else {
+                    ""
+                };
+                (
+                    TamperAction::MutatePayload(loc),
+                    Some(loc),
+                    format!("TAMPER [1]: Mutated Exoware row at loc={loc}{suffix}"),
+                )
             }
-        }
+            TamperKey::Erase => {
+                let Some((loc, moved)) = self.state.feed.pick_tamper_target() else {
+                    self.pending_batch = pending_events;
+                    self.state
+                        .set_action_note("No committed entries available to erase");
+                    return;
+                };
+                let suffix = if moved {
+                    " (selected high-severity row)"
+                } else {
+                    ""
+                };
+                (
+                    TamperAction::EraseEntry(loc),
+                    Some(loc),
+                    format!("TAMPER [2]: Pruned Exoware row at loc={loc}{suffix}"),
+                )
+            }
+            TamperKey::ForgeRoot => (
+                TamperAction::ForgeRoot,
+                self.state.feed.selected_committed_location(),
+                "TAMPER [3]: Injected forged root + rogue ML-DSA-65 signature".to_string(),
+            ),
+        };
+        let _ = self
+            .cmd_tx
+            .send(StoreCommand::InjectTamper {
+                pending_events,
+                action,
+                verify_location,
+                note,
+            })
+            .await;
     }
+}
+
+/// Interactive tamper hotkeys mapped to [TamperAction].
+#[derive(Clone, Copy)]
+enum TamperKey {
+    Mutate,
+    Erase,
+    ForgeRoot,
 }
 
 #[cfg(test)]
@@ -903,6 +964,14 @@ mod tests {
         }
     }
 
+    fn test_metadata() -> StoreMetadata {
+        StoreMetadata {
+            mode_label: "Exoware Simulator (RocksDB)".to_string(),
+            endpoint_url: "http://127.0.0.1:8080".to_string(),
+            signer_fingerprint: ZERO_DIGEST,
+        }
+    }
+
     #[test]
     fn feed_state_ring_and_selection_invariants() {
         let mut feed = FeedState::default();
@@ -910,6 +979,7 @@ mod tests {
             feed.push_pending(dummy_event(seq, AuditLevel::Info));
         }
         assert_eq!(feed.len(), MAX_DISPLAY_ENTRIES);
+        assert_eq!(feed.get(0).map(|e| e.event.seq), Some(6));
         assert_eq!(feed.selected_index(), Some(MAX_DISPLAY_ENTRIES - 1));
         assert!(feed.is_following());
 
@@ -939,11 +1009,7 @@ mod tests {
 
     #[test]
     fn footer_banner_expires_and_clears_stale_alert() {
-        let mut state = AppState::new(
-            "Exoware Simulator (RocksDB)".to_string(),
-            "http://127.0.0.1:8080".to_string(),
-            ZERO_DIGEST,
-        );
+        let mut state = AppState::new(test_metadata());
 
         // Timed action banner displays immediately, then expires back to routine status_note.
         state.set_action_note("Manual verify #1: ok");
@@ -956,7 +1022,7 @@ mod tests {
             "Streaming tracing events into QMDB + Exoware..."
         );
 
-        // A failing automatic verification sets an alert, and a later passing verification clears it.
+        // A failing automatic verification sets an alert.
         let root = blake3::Digest([0x11; 32]);
         let failed = VerificationReport::for_test(
             VerificationOutcome::EntryErased {

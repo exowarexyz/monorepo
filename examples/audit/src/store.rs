@@ -33,7 +33,7 @@ use commonware_storage::{
         Config as KeylessConfig, Db as KeylessDb, Operation as KeylessOperation,
     },
 };
-use commonware_utils::{NZUsize, NZU16, NZU32, NZU64};
+use commonware_utils::{channel::mpsc, NZUsize, NZU16, NZU32, NZU64};
 use exoware_qmdb::{
     adapter::{
         upload::{
@@ -1070,12 +1070,17 @@ where
         self.checkpoints.public_key()
     }
 
-    /// BLAKE3 fingerprint of the ML-DSA-65 trust-anchor public key.
-    pub fn public_key_fingerprint(&self) -> AuditDigest {
-        self.checkpoints.public_key_fingerprint()
+    /// Immutable display metadata for the initialized store and trust anchor.
+    pub fn metadata(&self) -> StoreMetadata {
+        StoreMetadata {
+            mode_label: self.backend.mode_label().to_string(),
+            endpoint_url: self.backend.url().to_string(),
+            signer_fingerprint: self.checkpoints.public_key_fingerprint(),
+        }
     }
 
     /// Active Exoware backend metadata.
+    #[cfg(test)]
     pub const fn backend(&self) -> &StoreBackend {
         &self.backend
     }
@@ -1087,6 +1092,7 @@ where
 
     /// Commit a batch of structured audit events to local QMDB, upload the authenticated
     /// range atomically to Exoware, and pin a signed ML-DSA-65 checkpoint.
+    #[commonware_macros::boxed]
     pub async fn commit_batch(
         &mut self,
         events: Vec<AuditEvent>,
@@ -1417,6 +1423,261 @@ where
             observed_event,
             steps,
         })
+    }
+}
+
+/// Immutable metadata describing the connected store and ML-DSA-65 trust anchor.
+#[derive(Clone, Debug)]
+pub struct StoreMetadata {
+    /// Human-readable backend mode label.
+    pub mode_label: String,
+    /// Active Exoware Store URL.
+    pub endpoint_url: String,
+    /// BLAKE3 fingerprint of the ML-DSA-65 trust-anchor public key.
+    pub signer_fingerprint: AuditDigest,
+}
+
+/// Tamper scenarios that can be injected against Exoware or the checkpoint verifier.
+#[derive(Clone, Copy, Debug)]
+pub enum TamperAction {
+    /// Overwrite the stored Exoware operation row at the given location with a forged event.
+    MutatePayload(u64),
+    /// Prune and compact the stored Exoware operation row at the given location.
+    EraseEntry(u64),
+    /// Substitute a checkpoint signed by an untrusted ML-DSA-65 key.
+    ForgeRoot,
+}
+
+/// Commands processed sequentially by [StoreActor].
+pub enum StoreCommand {
+    /// Commit a batch of events to QMDB and Exoware, then verify `verify_location` (or tip).
+    CommitBatch {
+        /// Buffered tracing events to commit.
+        events: Vec<AuditEvent>,
+        /// Optional location to verify immediately after the batch commits.
+        verify_location: Option<u64>,
+    },
+    /// Run a fresh cryptographic proof verification for `location`.
+    Verify {
+        /// QMDB operation location to audit.
+        location: u64,
+        /// True when explicitly triggered by the user via `[v]`.
+        manual: bool,
+    },
+    /// Flush pending events, clear prior tampers, inject `action`, and verify.
+    InjectTamper {
+        /// Pending tracing events to flush before tampering.
+        pending_events: Vec<AuditEvent>,
+        /// Tamper scenario to apply.
+        action: TamperAction,
+        /// Location to verify after injecting the tamper.
+        verify_location: Option<u64>,
+        /// Human-readable banner describing the tamper action.
+        note: String,
+    },
+    /// Restore honest Exoware rows, clear active tamper state, and re-verify.
+    Restore {
+        /// Location to re-verify after restoration.
+        verify_location: Option<u64>,
+    },
+}
+
+/// Asynchronous updates emitted by [StoreActor] to the UI event loop.
+pub enum StoreUpdate {
+    /// A batch was committed to QMDB, uploaded to Exoware, and signed.
+    Committed(CommitReceipt),
+    /// A cryptographic verification check finished.
+    Verified {
+        /// End-to-end verification outcome.
+        report: Box<VerificationReport>,
+        /// True when triggered manually via `[v]`.
+        manual: bool,
+    },
+    /// The store's active tamper state changed.
+    TamperChanged(TamperKind),
+    /// Non-fatal user-facing action or error banner.
+    ActionNote(String),
+    /// Fatal storage or upload error terminating the audit session.
+    Fatal(AuditError),
+}
+
+/// Background actor owning [AuditStore] so QMDB and Exoware I/O never block the TUI loop.
+pub struct StoreActor<E>
+where
+    E: Storage + Metrics + Spawner + Clock + rand::CryptoRng + Send + Sync + 'static,
+{
+    store: AuditStore<E>,
+    cmd_rx: mpsc::Receiver<StoreCommand>,
+    update_tx: mpsc::Sender<StoreUpdate>,
+}
+
+impl<E> StoreActor<E>
+where
+    E: Storage + Metrics + Spawner + Clock + rand::CryptoRng + Send + Sync + 'static,
+{
+    /// Spawn a supervised [StoreActor] on `context` and return its command/update channels.
+    pub fn spawn(
+        context: &E,
+        store: AuditStore<E>,
+    ) -> (mpsc::Sender<StoreCommand>, mpsc::Receiver<StoreUpdate>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (update_tx, update_rx) = mpsc::channel(64);
+        let actor = Self {
+            store,
+            cmd_rx,
+            update_tx,
+        };
+        context.child("store").spawn(|_| actor.run());
+        (cmd_tx, update_rx)
+    }
+
+    /// Process commands in FIFO order until the UI drops its command channel or a fatal error occurs.
+    async fn run(mut self) {
+        while let Some(cmd) = self.cmd_rx.recv().await {
+            if let Err(err) = self.handle_command(cmd).await {
+                let _ = self.update_tx.send(StoreUpdate::Fatal(err)).await;
+                break;
+            }
+        }
+    }
+
+    /// Dispatch a single [StoreCommand], propagating fatal commit errors and reporting
+    /// non-fatal tamper or verification errors as UI notes.
+    async fn handle_command(&mut self, cmd: StoreCommand) -> Result<(), AuditError> {
+        match cmd {
+            StoreCommand::CommitBatch {
+                events,
+                verify_location,
+            } => {
+                if events.is_empty() {
+                    return Ok(());
+                }
+                let receipt = self.store.commit_batch(events).await?;
+                let default_loc = receipt.committed_events.last().map(|(loc, _)| *loc);
+                let _ = self.update_tx.send(StoreUpdate::Committed(receipt)).await;
+                if let Some(loc) = verify_location.or(default_loc) {
+                    self.emit_verification(loc, false).await;
+                }
+            }
+            StoreCommand::Verify { location, manual } => {
+                self.emit_verification(location, manual).await;
+            }
+            StoreCommand::InjectTamper {
+                pending_events,
+                action,
+                verify_location,
+                note,
+            } => {
+                self.handle_tamper(pending_events, action, verify_location, note)
+                    .await?;
+            }
+            StoreCommand::Restore { verify_location } => {
+                match self.store.restore_honest_store().await {
+                    Ok(()) => {
+                        let _ = self
+                            .update_tx
+                            .send(StoreUpdate::TamperChanged(
+                                self.store.tamper_state().clone(),
+                            ))
+                            .await;
+                        let _ = self
+                            .update_tx
+                            .send(StoreUpdate::ActionNote(
+                                "Restored honest Exoware store rows; proofs verified".to_string(),
+                            ))
+                            .await;
+                        if let Some(loc) = verify_location {
+                            self.emit_verification(loc, false).await;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .update_tx
+                            .send(StoreUpdate::ActionNote(format!("Restore failed: {err}")))
+                            .await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush any pending events, clear prior tamper state, apply `action`, and verify.
+    async fn handle_tamper(
+        &mut self,
+        pending_events: Vec<AuditEvent>,
+        action: TamperAction,
+        verify_location: Option<u64>,
+        note: String,
+    ) -> Result<(), AuditError> {
+        if !pending_events.is_empty() {
+            let receipt = self.store.commit_batch(pending_events).await?;
+            let _ = self.update_tx.send(StoreUpdate::Committed(receipt)).await;
+        }
+        if let Err(err) = self.store.restore_honest_store().await {
+            let _ = self
+                .update_tx
+                .send(StoreUpdate::ActionNote(format!("Reset failed: {err}")))
+                .await;
+            return Ok(());
+        }
+        let _ = self
+            .update_tx
+            .send(StoreUpdate::TamperChanged(
+                self.store.tamper_state().clone(),
+            ))
+            .await;
+
+        let outcome = match action {
+            TamperAction::MutatePayload(loc) => self.store.inject_payload_tamper(loc).await,
+            TamperAction::EraseEntry(loc) => self.store.inject_erase_tamper(loc).await,
+            TamperAction::ForgeRoot => self.store.inject_forged_root(),
+        };
+        let _ = self
+            .update_tx
+            .send(StoreUpdate::TamperChanged(
+                self.store.tamper_state().clone(),
+            ))
+            .await;
+
+        match outcome {
+            Ok(()) => {
+                let _ = self.update_tx.send(StoreUpdate::ActionNote(note)).await;
+                if let Some(loc) = verify_location {
+                    self.emit_verification(loc, false).await;
+                }
+            }
+            Err(err) => {
+                let _ = self
+                    .update_tx
+                    .send(StoreUpdate::ActionNote(format!("{note} failed: {err}")))
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify `location` against Exoware and forward either the report or an error note.
+    async fn emit_verification(&mut self, location: u64, manual: bool) {
+        match self.store.verify_entry(location).await {
+            Ok(report) => {
+                let _ = self
+                    .update_tx
+                    .send(StoreUpdate::Verified {
+                        report: Box::new(report),
+                        manual,
+                    })
+                    .await;
+            }
+            Err(err) => {
+                let _ = self
+                    .update_tx
+                    .send(StoreUpdate::ActionNote(format!(
+                        "Verification error: {err}"
+                    )))
+                    .await;
+            }
+        }
     }
 }
 
