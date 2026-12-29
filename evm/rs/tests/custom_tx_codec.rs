@@ -195,6 +195,25 @@ fn prepared_block_with_codec_accepts_custom_0x7a_tx_and_rejects_type_mismatch() 
         PreparedBlock::with_codec(&bad_input, &StateDiff::default(), &rules, &DemoPqAaCodec)
             .is_err()
     );
+
+    // Non-canonical tx_hash returned by a buggy custom codec MUST be rejected!
+    struct BadHashCodec;
+    impl ChainCodec for BadHashCodec {
+        fn decode_tx_meta<R: ExecutionRules>(
+            &self,
+            raw: &[u8],
+            header: &Header,
+            rules: &R,
+        ) -> Result<DecodedTxMeta, Malformed> {
+            let mut meta = DemoPqAaCodec.decode_tx_meta(raw, header, rules)?;
+            meta.tx_hash = B256::repeat_byte(0xff);
+            Ok(meta)
+        }
+    }
+    assert!(
+        PreparedBlock::with_codec(&input, &StateDiff::default(), &rules, &BadHashCodec).is_err(),
+        "codec returning tx_hash != keccak256(raw) must be rejected"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -272,7 +291,14 @@ async fn rpc_serves_0x7a_receipt_transaction_block_and_logs_end_to_end() {
 
     // Spin up standalone stateless RpcServer over the Exoware simulator Store!
     let reader = Reader::from_store(space, chain);
-    let server = RpcBuilder::new(reader, rules, ReadOnlyExtensions, RpcConfig::default()).build();
+    // Verify public block reads preserve the exact stored 0x7a receipt type byte!
+    let decoded_b1 = reader.block_by_number(1).await.unwrap().expect("block 1");
+    assert_eq!(decoded_b1.receipt_types, vec![TX_AA_NATIVE_TYPE]);
+    assert_eq!(decoded_b1.receipt_tx_type(0), Some(TX_AA_NATIVE_TYPE));
+
+    let mut rpc_cfg = RpcConfig::default();
+    rpc_cfg.namespaces.insert("debug".to_string());
+    let server = RpcBuilder::new(reader, rules, ReadOnlyExtensions, rpc_cfg).build();
 
     let call = async |method: &str, params: Value| -> Value {
         let req = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
@@ -315,4 +341,12 @@ async fn rpc_serves_0x7a_receipt_transaction_block_and_logs_end_to_end() {
     .await;
     assert_eq!(logs.as_array().unwrap().len(), 1);
     assert_eq!(logs[0]["transactionHash"], json!(format!("{tx_hash:#x}")));
+
+    // 5. debug_getRawReceipts preserves exact 0x7a type byte prefix!
+    let raw_receipts = call("debug_getRawReceipts", json!(["0x1"])).await;
+    let raw0 = raw_receipts[0].as_str().expect("hex receipt");
+    assert!(
+        raw0.starts_with("0x7a"),
+        "raw EIP-2718 receipt must start with 0x7a, got {raw0}"
+    );
 }

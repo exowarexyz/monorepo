@@ -206,6 +206,9 @@ pub struct BlockRecord {
     /// Typed receipt for each transaction (parallel to `transactions`);
     /// `cumulative_gas_used` is block-cumulative.
     pub receipts: Vec<ReceiptEnvelope>,
+    /// Exact stored EIP-2718 transaction type byte for each receipt (parallel to `receipts`),
+    /// preserving custom types outside `alloy_consensus::TxType` (such as `0x7a`).
+    pub receipt_types: Vec<u8>,
     /// Post-Shanghai EIP-4895 validator withdrawals included in this block (empty when none or
     /// pre-Shanghai).
     pub withdrawals: Vec<Withdrawal>,
@@ -220,14 +223,24 @@ impl BlockRecord {
         receipts: Vec<ReceiptEnvelope>,
     ) -> Self {
         let hash = header.hash_slow();
+        let receipt_types = receipts.iter().map(|r| r.tx_type() as u8).collect();
         Self {
             header,
             hash,
             transactions,
             senders,
             receipts,
+            receipt_types,
             withdrawals: Vec::new(),
         }
+    }
+
+    /// Returns the exact stored EIP-2718 transaction type byte for receipt `index`.
+    pub fn receipt_tx_type(&self, index: usize) -> Option<u8> {
+        self.receipt_types
+            .get(index)
+            .copied()
+            .or_else(|| self.receipts.get(index).map(|r| r.tx_type() as u8))
     }
 
     /// Attaches post-Shanghai EIP-4895 `withdrawals` to this block record.

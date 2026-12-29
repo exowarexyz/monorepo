@@ -1,7 +1,7 @@
 //! `debug_*` (raw encodings and Geth tracers) and `trace_*` (Parity traces) RPC handlers.
 
 use crate::{
-    blocks::{BlockRef, MinedReceipt},
+    blocks::BlockRef,
     execution::{
         call,
         sim::{CallTx, Runner},
@@ -20,7 +20,7 @@ use crate::{
     },
     types::BlockRecord,
 };
-use alloy_eips::{eip2718::Encodable2718 as _, BlockId, BlockNumberOrTag};
+use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{Bytes, B256};
 use alloy_rpc_types_eth::TransactionRequest;
 use alloy_rpc_types_trace::{
@@ -133,10 +133,9 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
         "debug_getRawReceipts" => {
             let read = async |snapshot: Snapshot, at| snapshot.receipts(at).await;
             of_block(node, req, one::<BlockId>(params)?, read, |receipts| {
-                let raw = |mined: MinedReceipt| mined.receipt.into_envelope().encoded_2718();
                 Ok(receipts
                     .into_iter()
-                    .map(|mined| Bytes::from(raw(mined)))
+                    .map(|mined| Bytes::from(mined.receipt.encoded_2718()))
                     .collect::<Vec<_>>())
             })
             .await

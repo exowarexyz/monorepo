@@ -557,11 +557,28 @@ impl Receipt {
         })
     }
 
+    /// Canonical EIP-2718 receipt encoding preserving the exact `tx_type` byte (including custom
+    /// EIP-2718 types such as `0x7a`).
+    pub(crate) fn encoded_2718(&self) -> Vec<u8> {
+        let logs_bloom = if self.zero_bloom {
+            Bloom::ZERO
+        } else {
+            logs_bloom(&self.inner.logs)
+        };
+        let with_bloom = alloy_consensus::ReceiptWithBloom::new(self.inner.clone(), logs_bloom);
+        let mut out = Vec::new();
+        if self.tx_type != 0 {
+            out.push(self.tx_type);
+        }
+        alloy_rlp::Encodable::encode(&with_bloom, &mut out);
+        out
+    }
+
     /// The consensus receipt, with its bloom.
     ///
     /// Custom EIP-2718 transaction types outside `alloy_consensus::TxType` (`0x00..=0x04`) wrap
     /// their consensus envelope as EIP-1559 while callers preserve the exact `tx_type: u8` byte
-    /// when rendering JSON-RPC responses.
+    /// via [`Self::tx_type`], [`Self::encoded_2718`], or `BlockRecord::receipt_types`.
     pub(crate) fn into_envelope(self) -> ReceiptEnvelope {
         let logs_bloom = if self.zero_bloom {
             Bloom::ZERO

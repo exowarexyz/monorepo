@@ -321,6 +321,14 @@ impl PreparedBlock {
             let meta = codec
                 .decode_tx_meta(raw, header, rules)
                 .map_err(|Malformed(err)| invalid(err))?;
+            let actual_hash = keccak256(raw);
+            if meta.tx_hash != actual_hash {
+                return Err(invalid(format!(
+                    "decoded tx_hash {} does not match keccak256(raw) {actual_hash}",
+                    meta.tx_hash
+                ))
+                .into());
+            }
             if !hashes.insert(meta.tx_hash) {
                 return Err(invalid("is in the block twice".into()).into());
             }

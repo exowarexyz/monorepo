@@ -388,12 +388,14 @@ pub fn execute_block_directly<R: ExecutionRules>(
     }
     db.cache.merge(overlay.clone());
 
+    let receipt_types = receipts.iter().map(|r| r.tx_type() as u8).collect();
     let block = BlockRecord {
         header,
         hash: block_hash,
         transactions: raw_txs,
         senders,
         receipts,
+        receipt_types,
         withdrawals: Vec::new(),
     };
     let diff = StateDiff {
