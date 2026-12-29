@@ -146,6 +146,7 @@ impl FeedState {
     }
 
     /// Jump to the newest event and re-enable live tail-follow.
+    #[allow(clippy::missing_const_for_fn)]
     pub fn jump_to_latest(&mut self) {
         if !self.entries.is_empty() {
             self.selected = self.entries.len() - 1;
@@ -154,6 +155,7 @@ impl FeedState {
     }
 
     /// Total retained feed rows.
+    #[allow(clippy::missing_const_for_fn)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -652,6 +654,7 @@ where
 
     /// Run the interactive TUI loop until the user presses `q` or `Ctrl-C`, or a fatal
     /// storage/upload error occurs.
+    #[commonware_macros::boxed]
     pub async fn run(
         mut self,
         context: E,

@@ -1,5 +1,7 @@
 //! Tamper-evident structured Rust tracing audit log backed by Commonware QMDB and Exoware.
 
+#![recursion_limit = "256"]
+
 use clap::Parser;
 use commonware_runtime::{tokio as cw_tokio, Runner as _, Supervisor as _};
 use tempfile::tempdir;
