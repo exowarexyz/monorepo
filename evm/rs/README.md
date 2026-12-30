@@ -427,6 +427,61 @@ implement `RpcExtensions` and pass it to `RpcServer::with_extensions(...)`:
 - `supports_proof` / `get_proof` (`eth_getProof` — advertised only when implemented; returns `-32601` by default)
 - `sync_status`, `peer_count`, `coinbase`
 
+### Submit through validator relays
+
+Wallets keep calling `eth_sendRawTransaction`. Set `--submission-source`
+or `EVM_RPC_SUBMISSION_SOURCE` to a trusted publisher's full route URL,
+such as `http://127.0.0.1:9080/v1/validators`. Use HTTPS outside loopback.
+Omit the option to keep the replica read-only. An embedded server can pass
+`Submission::new(chain, source)?` or its own `RpcExtensions` to
+`RpcServer::with_extensions`.
+
+```text
+Simplex publisher -- active roster and leader --> RPC
+                                                  |
+wallet ------------ signed bytes --------------> RPC -- HTTPS --> leader's relay
+       <----------- transaction hash ------------+-- retry ----> next relay
+```
+
+The publisher returns the active roster in election order. A missing relay
+keeps its slot. The leader index is zero-based. A skipped term can change
+the leader without advancing the height of the last roster update.
+
+```json
+{
+  "chain_id": 13370,
+  "genesis": "0x0000000000000000000000000000000000000000000000000000000000000001",
+  "height": 42,
+  "epoch": 7,
+  "view": 17,
+  "leader": 1,
+  "validators": [null, ["tx.example.org", 443], ["tx2.example.org", 8443]]
+}
+```
+
+RPC polls every 100 ms. The chain ID and genesis hash must match the
+Store. A failed fetch, a regression or two seconds without a fresh
+observation disables submission until a valid update arrives. Each relay
+needs a public IPv4 address, IPv6 address or DNS name and a matching TLS
+certificate. RPC checks DNS answers at connection time and follows no
+redirects.
+
+RPC posts the signed bytes to `/v1/transactions` on the first usable relay
+starting at the leader. A quick HTTP 503 allows one retry at that leader
+after 100 ms. After a failed attempt or 100 ms without a reply, RPC checks
+the latest roster and can try one other relay. Each request has a two-second
+timeout. A relay forwards only to its own validator.
+
+HTTP 200 must carry the exact 32-byte transaction hash. This acknowledges
+admission. Check the receipt for inclusion. If delivery is uncertain, RPC
+returns `-32603` with the transaction hash in `error.data`. Check the hash
+or resend the same signed bytes.
+
+`eth_sendRawTransactionSync` uses the same submission hook and waits for
+the published receipt. A chain with native `0x7a` transactions still needs
+an indexer and execution rules that understand that type. Enabling
+submission leaves the standard Ethereum writer and simulation rules unchanged.
+
 ### Overriding built-in methods and adding custom methods (optional)
 
 `RpcServer::new` and `RpcServer::with_extensions` work out of the box with zero
@@ -575,8 +630,9 @@ async fn commit_finalized_block<X: RpcExtensions>(
 
 ### Standalone `evm-rpc` binary
 
-Run a read-only RPC replica directly against any Exoware Store (exposes `eth,net,web3`
-by default; add `--namespaces eth,net,web3,debug,trace` to enable tracing):
+The standalone server starts read-only with `eth,net,web3`. Add
+`--namespaces eth,net,web3,debug,trace` to enable tracing or
+[configure validator relays](#submit-through-validator-relays) for submission.
 
 ```sh
 cargo run -p exoware-evm --bin evm-rpc -- \

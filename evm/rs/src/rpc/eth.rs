@@ -281,6 +281,7 @@ async fn get_proof<R: ExecutionRules, X: RpcExtensions>(
         Ok(proof) => req.result(&proof),
         Err(ExtensionError::Unsupported) => Err(RpcError::method_not_found("eth_getProof")),
         Err(ExtensionError::Rejected(msg)) => Err(RpcError::server(msg)),
+        Err(ExtensionError::Uncertain(_)) => Err(RpcError::internal("unexpected proof response")),
         Err(ExtensionError::Unavailable(detail)) => {
             Err(RpcError::server("proof service unavailable").with_detail(detail))
         }
@@ -739,6 +740,9 @@ async fn submit<R: ExecutionRules, X: RpcExtensions>(
         .await
         .map_err(|err| match err {
             ExtensionError::Unsupported => RpcError::method_not_found("eth_sendRawTransaction"),
+            ExtensionError::Uncertain(hash) => {
+                with_tx_hash(RpcError::internal("validator admission is unknown"), hash)
+            }
             ExtensionError::Rejected(msg) => RpcError::server(msg),
             ExtensionError::Unavailable(detail) => {
                 RpcError::server("transaction submission service unavailable").with_detail(detail)

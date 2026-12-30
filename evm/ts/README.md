@@ -25,7 +25,8 @@ console.log(BigInt(data!)); // 42n
 ```
 
 A standard viem client also works for Ethereum methods. The local example
-and the standalone `evm-rpc` binary are read-only.
+is read-only. Operators can [enable submission in `evm-rpc`](../rs/README.md#submit-through-validator-relays)
+without changing the wallet or its RPC URL.
 
 ## Sign a transaction
 

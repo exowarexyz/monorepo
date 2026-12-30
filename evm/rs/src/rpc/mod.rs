@@ -18,6 +18,7 @@ pub(crate) mod metrics;
 mod params;
 mod server;
 mod socket;
+mod submission;
 mod subscriptions;
 
 use crate::{
@@ -65,6 +66,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub use submission::Submission;
 use tokio::{
     sync::{broadcast, OnceCell},
     task::AbortHandle,
@@ -102,6 +104,9 @@ pub enum ExtensionError {
     /// Upstream backend temporarily unavailable (detail is logged, generic message returned).
     #[error("{0}")]
     Unavailable(String),
+    /// A signed transaction may have reached a validator before the reply was lost.
+    #[error("transaction {0} admission is unknown")]
+    Uncertain(B256),
 }
 
 /// Optional hooks allowing an application to plug transaction submission, pending state, txpool,

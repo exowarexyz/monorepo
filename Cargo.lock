@@ -4078,6 +4078,7 @@ dependencies = [
  "bytes",
  "clap",
  "commonware-codec",
+ "commonware-utils",
  "evm2",
  "evm2-inspectors",
  "exoware-sdk",

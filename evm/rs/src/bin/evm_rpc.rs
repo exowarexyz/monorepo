@@ -10,9 +10,9 @@ use axum::{
 };
 use clap::Parser;
 use exoware_evm::{
-    parse_spec_id, ChainIdentity, ChainMatch, ForkSchedule, Reader, RpcConfig, RpcServer,
-    StandardEvmRules, StoreConfig, DEFAULT_CODE_CACHE_BYTES, DEFAULT_LOG_MEMORY_BYTES,
-    DEFAULT_READ_CONCURRENCY, PUBLIC_NAMESPACES,
+    parse_spec_id, ChainIdentity, ChainMatch, ForkSchedule, Reader, RpcConfig, RpcExtensions,
+    RpcServer, StandardEvmRules, StoreConfig, Submission, DEFAULT_CODE_CACHE_BYTES,
+    DEFAULT_LOG_MEMORY_BYTES, DEFAULT_READ_CONCURRENCY, PUBLIC_NAMESPACES,
 };
 use prometheus_client::{encoding::text, registry::Registry};
 use std::{
@@ -37,6 +37,10 @@ struct Cli {
     /// Exoware Store base URL (http:// or https://).
     #[arg(long, env = "EVM_RPC_STORE_URL")]
     store_url: String,
+
+    /// Trusted live validator feed (HTTPS or loopback HTTP). Omit for read-only RPC.
+    #[arg(long, env = "EVM_RPC_SUBMISSION_SOURCE")]
+    submission_source: Option<url::Url>,
 
     /// Key namespace prefix in the Store (must match the writer's prefix).
     #[arg(long, alias = "prefix", env = "EVM_RPC_PREFIX")]
@@ -257,9 +261,27 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config.max_simulations_per_client = calls.get();
     }
 
-    let server = RpcServer::new(reader, rules, config);
     let addr = SocketAddr::from((cli.host, cli.port));
-    if let Some(addr) = cli.metrics_addr {
+    if let Some(source) = cli.submission_source {
+        let submit = Submission::new(chain, source)?;
+        let server = RpcServer::with_extensions(reader, rules, submit, config);
+        serve(server, addr, cli.metrics_addr).await
+    } else {
+        serve(
+            RpcServer::new(reader, rules, config),
+            addr,
+            cli.metrics_addr,
+        )
+        .await
+    }
+}
+
+async fn serve<X: RpcExtensions>(
+    server: RpcServer<StandardEvmRules, X>,
+    addr: SocketAddr,
+    metrics_addr: Option<SocketAddr>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(addr) = metrics_addr {
         let listener = TcpListener::bind(addr).await?;
         tracing::info!(local = %listener.local_addr()?, "evm-rpc metrics listening");
         let mut registry = Registry::with_prefix("evm_rpc");

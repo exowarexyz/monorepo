@@ -31,6 +31,7 @@ axum = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 commonware-codec = { workspace = true }
+commonware-utils = { workspace = true, features = ["std"] }
 evm2 = { version = "1.0.0", default-features = false, features = [
     "std", "map-foldhash", "asm-keccak", "secp256k1", "bn", "blst",
     "portable", "p256-aws-lc-rs", "parse", "block", "async", "serde",
@@ -46,6 +47,7 @@ memchr = "2"
 parking_lot = { workspace = true }
 prometheus-client = { workspace = true }
 rand = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = "1"
 thiserror = { workspace = true }
@@ -65,6 +67,5 @@ exoware-simulator = { path = "../../examples/simulator" }
 http = { workspace = true }
 http-body = "1"
 http-body-util = { workspace = true }
-reqwest = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tokio-tungstenite = "0.29"
