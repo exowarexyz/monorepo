@@ -6,7 +6,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::Encode;
 use commonware_consensus::Block;
-use commonware_cryptography::{certificate, Digest};
+use commonware_cryptography::{certificate::Verifier, Digest};
 use exoware_sdk::{
     keys::Key, ClientError, PrefixedStoreClient, StoreWriteBatch, StoreWriteBatchUpload,
 };
@@ -116,7 +116,7 @@ impl SimplexWriter {
     ) -> Result<PreparedUpload, SimplexError>
     where
         B: Block<Digest = D>,
-        S: certificate::Scheme,
+        S: Verifier,
         D: Digest,
     {
         if notarized.notarization.proposal.payload != notarized.header.digest() {
@@ -139,7 +139,7 @@ impl SimplexWriter {
     ) -> Result<PreparedUpload, SimplexError>
     where
         B: Block<Digest = D>,
-        S: certificate::Scheme,
+        S: Verifier,
         D: Digest,
     {
         if finalized.finalization.proposal.payload != finalized.header.digest() {
@@ -187,7 +187,7 @@ impl SimplexWriter {
     ) -> Result<UploadReceipt, SimplexError>
     where
         B: Block<Digest = D>,
-        S: certificate::Scheme,
+        S: Verifier,
         D: Digest,
     {
         let prepared = self.prepare_notarized(notarized)?;
@@ -200,7 +200,7 @@ impl SimplexWriter {
     ) -> Result<UploadReceipt, SimplexError>
     where
         B: Block<Digest = D>,
-        S: certificate::Scheme,
+        S: Verifier,
         D: Digest,
     {
         let prepared = self.prepare_finalized(finalized)?;

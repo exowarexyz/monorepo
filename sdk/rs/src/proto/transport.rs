@@ -956,6 +956,7 @@ fn trim_cookie_bytes(value: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use connectrpc::rustls::{crypto::aws_lc_rs, RootCertStore};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Clone, Debug, Default)]
@@ -1135,9 +1136,12 @@ mod tests {
         let plaintext = PreferZstdHttpClient::plaintext();
         assert!(plaintext.tls.is_none());
 
-        let tls_config = ClientConfig::builder()
-            .with_root_certificates(connectrpc::rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let tls_config =
+            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth();
         let tls = PreferZstdHttpClient::with_tls(Arc::new(tls_config));
         assert!(tls.tls.is_some());
     }

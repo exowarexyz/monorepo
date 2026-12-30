@@ -27,7 +27,7 @@ hyper = { workspace = true }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 h2 = "0.4"
 tower = { workspace = true }
-zstd = { version = "0.13", features = ["experimental"] }
+zstd = { version = "0.13.6", features = ["experimental"] }
 regex = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "net", "rt", "macros"] }
