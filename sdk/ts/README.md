@@ -111,8 +111,38 @@ To require a higher minimum for one reader, use
 `withMinSequenceNumber(sequence)`. The derived reader shares observations
 with its parent but leaves the parent's configured floor unchanged.
 
-Log subscriptions take a `StreamFilter`. It also carries the subscribe cursor
-`sinceSequenceNumber`.
+## Subscriptions
+
+`subscribe` takes a `StreamFilter` and streams each matching batch in sequence
+order. Set `sinceSequenceNumber` to replay retained batches from that sequence
+first. Without it, the subscription starts after the latest batch.
+
+```ts
+const selectors = [{ prefix: encode('orders/'), payloadRegex: '(?s-u).*' }];
+for await (const batch of store.subscribe({ selectors })) {
+    console.log(batch.sequenceNumber, batch.entries.length);
+}
+```
+
+A subscription resumes on its own when the stream ends, the connection drops, or
+the server is restarting. It reopens with the same filters from the next
+sequence, so no batch is skipped or delivered twice. Errors that a retry cannot
+fix are thrown instead. These include rejected credentials, invalid filters, and
+an `OUT_OF_RANGE` error with reason `BATCH_EVICTED` when the requested batches
+are no longer retained. A subscription without `sinceSequenceNumber` that fails
+before its first response also throws, because it has no position to resume
+from.
+
+`StoreClientOptions.subscriptionRetry` configures this. An outage lasts from a
+disconnect until the next response, and `outageBudgetMs` (60 seconds by
+default, `Infinity` for no limit) bounds each outage. After that the last
+error is thrown. Reconnects back off from `initialBackoffMs` up to
+`maxBackoffMs` until a new batch arrives. An idle subscription has no time
+limit once the server's opening checkpoint frame arrives (servers must be
+upgraded to `v2026.12.0` or later so they send that checkpoint; against an
+older server, disable or unlimit `subscriptionRetry`). Set `enabled` to
+`false` to make a single attempt that ends with its stream. Abort the call
+option `signal` or stop iterating to cancel the subscription.
 
 ## Request options
 
@@ -123,8 +153,8 @@ services other than Put, set `StoreClientOptions.useBinaryFormat` to `false`.
 When creating a custom ingest client with `createTransport`, leave
 `useBinaryFormat` enabled.
 
-`StoreClientOptions.retry` controls retries, and setting `maxAttempts` to `1`
-disables them. Under the [admission retry contract](../../proto/README.md#admission-retries),
+`StoreClientOptions.retry` controls retries of other RPCs, and setting `maxAttempts`
+to `1` disables them. Under the [admission retry contract](../../proto/README.md#admission-retries),
 Put retries are limited to server rejections that confirm the batch was never
 admitted. Generic errors, timeouts, and lost responses are not automatically
 retried. Store and session reads and writes take Connect call options as their
@@ -137,8 +167,8 @@ server's `RetryInfo` asks, up to `maxBackoffMs`. Range, GetMany, RangeMany,
 Reduce, and ReduceMany also retry such an error when it arrives before their
 first frame. To do this they
 wait for that frame before returning, so Connect's `onHeader` callback runs only
-then. Errors after the first frame, and errors inside a Subscribe stream, go to
-the caller, so a retry never repeats results the caller has seen. Network
+then. Errors after the first frame go to the caller, so a retry never repeats
+results the caller has seen (subscriptions use `subscriptionRetry` above). Network
 failures are not retried. Each retry sends the server only the time left on the
 call's timeout.
 

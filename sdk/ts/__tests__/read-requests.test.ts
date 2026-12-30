@@ -326,23 +326,75 @@ test('stream retries preserve original ReduceMany params and Subscribe valueFilt
         }
         return streamed([batch]);
     });
+    const caller = new AbortController();
     try {
-        await finish(store().subscribe({ selectors: [{ prefix: Uint8Array.from(KEY) }], valueFilters: [filter] }));
+        const client = new StoreClient('http://read-requests.test', {
+            token: '',
+            subscriptionRetry: { initialBackoffMs: 0, maxBackoffMs: 0 },
+        });
+        const iter = client.unprefixed().subscribe(
+            { selectors: [{ prefix: Uint8Array.from(KEY) }], valueFilters: [filter], sinceSequenceNumber: 1n },
+            { signal: caller.signal },
+        )[Symbol.asyncIterator]();
+        const first = await iter.next();
+        expect(first.done).toBe(false);
+        caller.abort();
+        await iter.return?.();
         expect(subFetch.bodies).toHaveLength(2);
         expect(subFetch.bodies[1]).toEqual(subFetch.bodies[0]);
         const decoded = fromBinary(SubscribeRequestSchema, subFetch.bodies[1].subarray(5));
         expect(decoded.valueFilters[0].kind).toEqual({ case: 'exact', value: Uint8Array.from([1, 2, 3]) });
     } finally {
+        caller.abort();
         subFetch.restore();
     }
 });
 
-test('a failed streaming fetch is canceled before the replacement subscription stays open', async () => {
-    const signals: Array<AbortSignal | undefined> = [];
+test('a failed streaming fetch is canceled before the replacement stream stays open', async () => {
+    // Query stream via generic retry interceptor.
+    const querySignals: Array<AbortSignal | undefined> = [];
+    const querySpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        querySignals.push(init?.signal ?? undefined);
+        if (querySignals.length === 1) {
+            return new Response(new ReadableStream<Uint8Array>({}), { status: 503 });
+        }
+        return new Response(
+            new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(encodeEnvelope(0, rangeFrame));
+                    init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason));
+                },
+            }),
+            { headers: { 'content-type': 'application/connect+proto' } },
+        );
+    });
+    const queryCaller = new AbortController();
+    try {
+        const client = new StoreClient('http://read-requests.test', {
+            token: '',
+            retry: { maxAttempts: 2, initialBackoffMs: 0, maxBackoffMs: 0 },
+        });
+        const iter = client.query.range({}, {
+            signal: queryCaller.signal,
+        })[Symbol.asyncIterator]();
+        const first = await iter.next();
+        expect(first.done).toBe(false);
+        expect(querySignals).toHaveLength(2);
+        expect(querySignals[0]?.aborted).toBe(true);
+        expect(querySignals[1]?.aborted).toBe(false);
+        queryCaller.abort();
+        await iter.return?.();
+    } finally {
+        queryCaller.abort();
+        querySpy.mockRestore();
+    }
+
+    // Subscription via resumeSubscription.
+    const subSignals: Array<AbortSignal | undefined> = [];
     const batch = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 7n, entries: [entry] }));
-    const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
-        signals.push(init?.signal ?? undefined);
-        if (signals.length === 1) {
+    const subSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        subSignals.push(init?.signal ?? undefined);
+        if (subSignals.length === 1) {
             return new Response(new ReadableStream<Uint8Array>({}), { status: 503 });
         }
         return new Response(
@@ -355,22 +407,26 @@ test('a failed streaming fetch is canceled before the replacement subscription s
             { headers: { 'content-type': 'application/connect+proto' } },
         );
     });
-    const caller = new AbortController();
+    const subCaller = new AbortController();
     try {
-        const iter = store().subscribe(
-            { selectors: [{ prefix: Uint8Array.from(KEY) }] },
-            { signal: caller.signal },
+        const client = new StoreClient('http://read-requests.test', {
+            token: '',
+            subscriptionRetry: { initialBackoffMs: 0, maxBackoffMs: 0 },
+        });
+        const iter = client.unprefixed().subscribe(
+            { selectors: [{ prefix: Uint8Array.from(KEY) }], sinceSequenceNumber: 1n },
+            { signal: subCaller.signal },
         )[Symbol.asyncIterator]();
         const first = await iter.next();
         expect(first.done).toBe(false);
-        expect(signals).toHaveLength(2);
-        expect(signals[0]?.aborted).toBe(true);
-        expect(signals[1]?.aborted).toBe(false);
-        caller.abort();
+        expect(subSignals).toHaveLength(2);
+        expect(subSignals[0]?.aborted).toBe(true);
+        expect(subSignals[1]?.aborted).toBe(false);
+        subCaller.abort();
         await iter.return?.();
     } finally {
-        caller.abort();
-        spy.mockRestore();
+        subCaller.abort();
+        subSpy.mockRestore();
     }
 });
 

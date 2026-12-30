@@ -13,6 +13,7 @@ import { CookieJar, fetchWithCookieJar } from './cookies.js';
 import { environmentApiKey, resolveCredential, type Credential } from './credential.js';
 import { PrefixedStoreClient, type StoreKeyPrefix } from './store.js';
 import { normalizePutLimits, type PutLimits } from './limits.js';
+import { normalizeSubscriptionRetry, type SubscriptionRetryConfig } from './subscription.js';
 import { Service as IngestService } from './gen/ts/log/v1/ingest_pb.js';
 import { Service as PruneService } from './gen/ts/store/v1/prune_pb.js';
 import { Service as QueryService } from './gen/ts/store/v1/query_pb.js';
@@ -45,6 +46,7 @@ function methodKey(method: DescMethod): string {
 // Methods are keyed by name, because a custom client passes its own generated descriptors to
 // `createTransport`.
 const PUT_KEY = methodKey(IngestService.method.put);
+const SUBSCRIBE_KEY = methodKey(StreamService.method.subscribe);
 
 // Every response to these reads has at least one frame, so an empty stream is an error.
 const FRAME_REQUIRED = new Set([
@@ -218,6 +220,8 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
     const maxAttempts = Math.max(config.maxAttempts, 1);
     return (next) => async (req) => {
         const key = methodKey(req.method);
+        // Subscriptions resume with their own cursor and outage budget.
+        if (key === SUBSCRIBE_KEY) return next(req);
         const isPut = key === PUT_KEY;
         const prefetch = PREFETCHED_STREAMS.has(key);
         // Connect's own timer also aborts `req.signal` at this deadline. Reading the header lets each
@@ -318,6 +322,8 @@ export type StoreClientOptions = {
     token?: string;
     /** Retry attempt and backoff limits for retryable RPC failures. */
     retry?: RetryConfig;
+    /** How Store subscriptions resume after a disconnect. Unset fields keep their defaults. */
+    subscriptionRetry?: Partial<SubscriptionRetryConfig>;
     /** Defaults to true (binary protobuf). Set false to use Connect JSON for services other than Put. */
     useBinaryFormat?: boolean;
     /** Default limits on Put entry counts, encoded request size, and value size. */
@@ -389,6 +395,7 @@ export class StoreClient {
     public readonly retention: ConnectClient<typeof RetentionService>;
     public readonly stream: ConnectClient<typeof StreamService>;
     public readonly retryConfig: RetryConfig;
+    public readonly subscriptionRetry: Readonly<SubscriptionRetryConfig>;
     public readonly putLimits: Readonly<Required<PutLimits>>;
     /** Whether this client sends a credential, which is what makes a 401 explicable. */
     public readonly credential: Credential;
@@ -397,6 +404,7 @@ export class StoreClient {
         const opts = normalizeStoreClientOptions(tokenOrOptions);
         this.baseUrl = baseUrl.replace(/\/$/, '');
         this.retryConfig = opts.retry ?? DEFAULT_RETRY_CONFIG;
+        this.subscriptionRetry = normalizeSubscriptionRetry(opts.subscriptionRetry);
         this.putLimits = Object.freeze(normalizePutLimits(opts.putLimits));
         const { create, credential } = transportFactory(opts);
         const transport = create(this.baseUrl, opts.useBinaryFormat);
