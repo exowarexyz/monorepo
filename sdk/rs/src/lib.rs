@@ -1187,7 +1187,7 @@ fn decode_frame_key(
     key_prefix: Option<&StoreKeyPrefix>,
     wire: &Bytes,
     key: &[u8],
-) -> Result<Key, ClientError> {
+) -> Result<Key, StoreKeyPrefixError> {
     let key = match key_prefix {
         Some(prefix) => prefix
             .inner
@@ -1197,6 +1197,30 @@ fn decode_frame_key(
     };
     // Every borrowed field of a decoded frame points into `wire`.
     Ok(wire.slice_ref(key))
+}
+
+#[derive(Clone, Debug)]
+enum StreamFailure {
+    Connect(ConnectError),
+    Prefix(StoreKeyPrefixError),
+}
+
+impl StreamFailure {
+    fn to_client_error(&self, credential: Credential) -> ClientError {
+        match self {
+            Self::Connect(err) => client_error_from_connect(err.clone(), credential),
+            Self::Prefix(err) => ClientError::Prefix(err.clone()),
+        }
+    }
+}
+
+/// Lifecycle of a server-streaming query response. Transitioning out of `Open` drops the
+/// underlying transport stream and its HTTP body, and `Failed` replays on every later read so
+/// a failed stream never reads as ended.
+enum StreamState<S, E> {
+    Open(S),
+    Finished,
+    Failed(E),
 }
 
 #[derive(Clone, Debug)]
@@ -1217,15 +1241,13 @@ pub struct GetManyChunk {
 
 /// Iterator-like async range stream.
 pub struct RangeStream {
-    stream:
+    state: StreamState<
         ConnectServerStream<ProtoErasedResponseBody, exoware_proto::query::RangeFrameView<'static>>,
+        StreamFailure,
+    >,
     pending_frame: Option<connectrpc::StreamMessage<exoware_proto::query::RangeFrame>>,
     rows_seen: usize,
     final_count: Option<usize>,
-    finished: bool,
-    /// The error that ended the stream. Every later read returns it, so a failed stream never
-    /// reads as one that ended.
-    failed: Option<ConnectError>,
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
@@ -1244,12 +1266,10 @@ impl RangeStream {
         frame_timeout: Duration,
     ) -> Self {
         Self {
-            stream,
+            state: StreamState::Open(stream),
             pending_frame: None,
             rows_seen: 0,
             final_count: None,
-            finished: false,
-            failed: None,
             observed_sequence,
             key_prefix,
             credential,
@@ -1262,11 +1282,14 @@ impl RangeStream {
     }
 
     async fn prefetch_first_frame(&mut self) -> Result<(), ConnectError> {
-        if self.pending_frame.is_some() || self.finished {
+        if self.pending_frame.is_some() {
             return Ok(());
         }
-        match self.stream.message().await? {
-            Some(frame) => {
+        let StreamState::Open(stream) = &mut self.state else {
+            return Ok(());
+        };
+        match stream.message().await {
+            Ok(Some(frame)) => {
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
                     frame.view().detail.as_option(),
@@ -1274,41 +1297,41 @@ impl RangeStream {
                 self.pending_frame = Some(frame);
                 Ok(())
             }
-            None => {
-                self.finished = true;
-                if let Some(err) = self.stream.error() {
-                    Err(err.clone())
-                } else {
-                    self.final_count = Some(self.rows_seen);
-                    Ok(())
-                }
+            Ok(None) => {
+                self.state = StreamState::Finished;
+                self.final_count = Some(self.rows_seen);
+                Ok(())
+            }
+            Err(err) => {
+                self.state = StreamState::Failed(StreamFailure::Connect(err.clone()));
+                Err(err)
             }
         }
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<RangeChunk>, ClientError> {
         loop {
-            if let Some(err) = &self.failed {
-                return Err(client_error_from_connect(err.clone(), self.credential));
-            }
-            if self.finished {
-                return Ok(None);
+            if let StreamState::Failed(err) = &self.state {
+                return Err(err.to_client_error(self.credential));
             }
 
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let Some(frame) = within_timeout(self.frame_timeout, self.stream.message())
-                    .await
-                    .inspect_err(|err| self.failed = Some(err.clone()))
-                    .map_err(|err| client_error_from_connect(err, self.credential))?
-                else {
-                    self.finished = true;
-                    if let Some(err) = self.stream.error() {
-                        return Err(client_error_from_connect(err.clone(), self.credential));
-                    }
-                    self.final_count = Some(self.rows_seen);
+                let StreamState::Open(stream) = &mut self.state else {
                     return Ok(None);
+                };
+                let frame = match within_timeout(self.frame_timeout, stream.message()).await {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        self.state = StreamState::Finished;
+                        self.final_count = Some(self.rows_seen);
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        self.state = StreamState::Failed(StreamFailure::Connect(err.clone()));
+                        return Err(client_error_from_connect(err, self.credential));
+                    }
                 };
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
@@ -1328,7 +1351,13 @@ impl RangeStream {
             let wire = frame.bytes();
             let mut out = Vec::with_capacity(n);
             for entry in view.results.iter() {
-                let key = decode_frame_key(self.key_prefix.as_ref(), wire, entry.key)?;
+                let key = match decode_frame_key(self.key_prefix.as_ref(), wire, entry.key) {
+                    Ok(key) => key,
+                    Err(err) => {
+                        self.state = StreamState::Failed(StreamFailure::Prefix(err.clone()));
+                        return Err(ClientError::Prefix(err));
+                    }
+                };
                 out.push((key, wire.slice_ref(entry.value)));
             }
             self.rows_seen += n;
@@ -1578,15 +1607,14 @@ async fn scalar_reduce_many_results(
 }
 
 pub struct GetManyStream {
-    stream: ConnectServerStream<
-        ProtoErasedResponseBody,
-        exoware_proto::query::GetManyFrameView<'static>,
+    state: StreamState<
+        ConnectServerStream<
+            ProtoErasedResponseBody,
+            exoware_proto::query::GetManyFrameView<'static>,
+        >,
+        StreamFailure,
     >,
     pending_frame: Option<connectrpc::StreamMessage<exoware_proto::query::GetManyFrame>>,
-    finished: bool,
-    /// The error that ended the stream. Every later read returns it, so a failed stream never
-    /// reads as one that ended.
-    failed: Option<ConnectError>,
     observed_sequence: Option<Arc<ObservedSequence>>,
     key_prefix: Option<StoreKeyPrefix>,
     credential: Credential,
@@ -1605,10 +1633,8 @@ impl GetManyStream {
         frame_timeout: Duration,
     ) -> Self {
         Self {
-            stream,
+            state: StreamState::Open(stream),
             pending_frame: None,
-            finished: false,
-            failed: None,
             observed_sequence,
             key_prefix,
             credential,
@@ -1617,11 +1643,14 @@ impl GetManyStream {
     }
 
     async fn prefetch_first_frame(&mut self) -> Result<(), ConnectError> {
-        if self.pending_frame.is_some() || self.finished {
+        if self.pending_frame.is_some() {
             return Ok(());
         }
-        match self.stream.message().await? {
-            Some(frame) => {
+        let StreamState::Open(stream) = &mut self.state else {
+            return Ok(());
+        };
+        match stream.message().await {
+            Ok(Some(frame)) => {
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
                     frame.view().detail.as_option(),
@@ -1629,38 +1658,38 @@ impl GetManyStream {
                 self.pending_frame = Some(frame);
                 Ok(())
             }
-            None => {
-                self.finished = true;
-                if let Some(err) = self.stream.error() {
-                    Err(err.clone())
-                } else {
-                    Ok(())
-                }
+            Ok(None) => {
+                self.state = StreamState::Finished;
+                Ok(())
+            }
+            Err(err) => {
+                self.state = StreamState::Failed(StreamFailure::Connect(err.clone()));
+                Err(err)
             }
         }
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<GetManyChunk>, ClientError> {
         loop {
-            if let Some(err) = &self.failed {
-                return Err(client_error_from_connect(err.clone(), self.credential));
-            }
-            if self.finished {
-                return Ok(None);
+            if let StreamState::Failed(err) = &self.state {
+                return Err(err.to_client_error(self.credential));
             }
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let Some(frame) = within_timeout(self.frame_timeout, self.stream.message())
-                    .await
-                    .inspect_err(|err| self.failed = Some(err.clone()))
-                    .map_err(|err| client_error_from_connect(err, self.credential))?
-                else {
-                    self.finished = true;
-                    if let Some(err) = self.stream.error() {
-                        return Err(client_error_from_connect(err.clone(), self.credential));
-                    }
+                let StreamState::Open(stream) = &mut self.state else {
                     return Ok(None);
+                };
+                let frame = match within_timeout(self.frame_timeout, stream.message()).await {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        self.state = StreamState::Finished;
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        self.state = StreamState::Failed(StreamFailure::Connect(err.clone()));
+                        return Err(client_error_from_connect(err, self.credential));
+                    }
                 };
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
@@ -1680,7 +1709,13 @@ impl GetManyStream {
             let wire = frame.bytes();
             let mut out = Vec::with_capacity(n);
             for entry in view.results.iter() {
-                let key = decode_frame_key(self.key_prefix.as_ref(), wire, entry.key)?;
+                let key = match decode_frame_key(self.key_prefix.as_ref(), wire, entry.key) {
+                    Ok(key) => key,
+                    Err(err) => {
+                        self.state = StreamState::Failed(StreamFailure::Prefix(err.clone()));
+                        return Err(ClientError::Prefix(err));
+                    }
+                };
                 out.push((key, entry.value.map(|value| wire.slice_ref(value))));
             }
             return Ok(Some(GetManyChunk {
@@ -1728,10 +1763,13 @@ pub struct RangeManyChunk {
 
 /// The results of a `RangeMany` request, read one frame at a time.
 pub struct RangeManyStream {
-    /// The response being read.
-    stream: ConnectServerStream<
-        ProtoErasedResponseBody,
-        exoware_proto::query::RangeManyFrameView<'static>,
+    /// Stream lifecycle. Transitioning out of `Open` drops the transport handle and its HTTP body.
+    state: StreamState<
+        ConnectServerStream<
+            ProtoErasedResponseBody,
+            exoware_proto::query::RangeManyFrameView<'static>,
+        >,
+        (),
     >,
     /// The first frame's results, checked while opening the stream and not yet handed out.
     pending: Option<RangeManyChunk>,
@@ -1739,10 +1777,6 @@ pub struct RangeManyStream {
     sequence_number: Option<u64>,
     /// The lowest sequence number the request accepts, if it named one.
     min_sequence_number: Option<u64>,
-    /// Whether the stream ended or failed.
-    finished: bool,
-    /// Whether `next_chunk` returned an error.
-    failed: bool,
     /// Each requested range and what it has reported, by index.
     ranges: Vec<RangeManyProgress>,
     /// Where a session records each frame's sequence number.
@@ -1769,12 +1803,10 @@ impl RangeManyStream {
         frame_timeout: Duration,
     ) -> Self {
         Self {
-            stream,
+            state: StreamState::Open(stream),
             pending: None,
             sequence_number: None,
             min_sequence_number,
-            finished: false,
-            failed: false,
             ranges: ranges
                 .iter()
                 .map(|spec| RangeManyProgress {
@@ -1793,7 +1825,10 @@ impl RangeManyStream {
 
     /// Reads the next frame, unchecked.
     async fn read_frame(&mut self) -> Result<Option<proto_query::RangeManyFrame>, ConnectError> {
-        let frame = self.stream.message().await?;
+        let StreamState::Open(stream) = &mut self.state else {
+            return Ok(None);
+        };
+        let frame = stream.message().await?;
         Ok(frame.map(|frame| frame.to_owned_message()))
     }
 
@@ -1801,13 +1836,14 @@ impl RangeManyStream {
     /// with no rows is reported once with no rows. An error ends the stream, and every later
     /// call fails too, so a failed stream never reads as one that ended.
     pub async fn next_chunk(&mut self) -> Result<Option<RangeManyChunk>, ClientError> {
-        if self.failed {
-            return Err(ClientError::WireFormat(
-                "range_many stream already failed".to_string(),
-            ));
-        }
-        if self.finished {
-            return Ok(None);
+        match &self.state {
+            StreamState::Failed(()) => {
+                return Err(ClientError::WireFormat(
+                    "range_many stream already failed".to_string(),
+                ));
+            }
+            StreamState::Finished => return Ok(None),
+            StreamState::Open(_) => {}
         }
         if let Some(chunk) = self.pending.take() {
             return Ok(Some(chunk));
@@ -1822,8 +1858,11 @@ impl RangeManyStream {
             },
             Err(err) => Err(client_error_from_connect(err, self.credential)),
         };
-        self.finished = !matches!(chunk, Ok(Some(_)));
-        self.failed = chunk.is_err();
+        match &chunk {
+            Ok(Some(_)) => {}
+            Ok(None) => self.state = StreamState::Finished,
+            Err(_) => self.state = StreamState::Failed(()),
+        }
         chunk
     }
 
@@ -3995,7 +4034,7 @@ mod tests {
         compression::{CompressionProvider, GzipProvider, ZstdProvider},
         error::ErrorDetail,
     };
-    use exoware_proto::query::TraversalMode as ProtoTraversalMode;
+    use exoware_proto::{common::Entry as ProtoEntry, query::TraversalMode as ProtoTraversalMode};
     use http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING};
     use http_body_util::BodyExt;
 
@@ -6092,6 +6131,67 @@ mod tests {
         (client, sender)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn prefixed_query_streams_drop_body_and_stay_failed_on_prefix_mismatch() {
+        let timeout = Duration::from_secs(5);
+        let prefix = StoreKeyPrefix::new("tenant/").unwrap();
+        let key = Key::from(b"k".to_vec());
+        let start = Key::from(b"a".to_vec());
+        let end = Key::from(b"z".to_vec());
+
+        let foreign_range = proto_query::RangeFrame {
+            results: vec![ProtoEntry {
+                key: Bytes::from_static(b"other/k"),
+                value: Bytes::from_static(b"v"),
+                ..Default::default()
+            }],
+            detail: range_frame().detail,
+            ..Default::default()
+        };
+        let (client, body) = client_stalled_after(Some(stream_frame(&foreign_range)), timeout);
+        let client = client.client().prefixed(prefix.clone());
+        let mut stream = client
+            .query()
+            .range_stream(&start, &end, 10, NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next_chunk().await,
+            Err(ClientError::Prefix(StoreKeyPrefixError::PrefixMismatch))
+        ));
+        assert!(body.is_closed());
+        assert!(matches!(
+            stream.next_chunk().await,
+            Err(ClientError::Prefix(StoreKeyPrefixError::PrefixMismatch))
+        ));
+
+        let foreign_get = proto_query::GetManyFrame {
+            results: vec![proto_query::GetManyEntry {
+                key: Bytes::from_static(b"other/k"),
+                value: Some(Bytes::from_static(b"v")),
+                ..Default::default()
+            }],
+            detail: range_frame().detail,
+            ..Default::default()
+        };
+        let (client, body) = client_stalled_after(Some(stream_frame(&foreign_get)), timeout);
+        let client = client.client().prefixed(prefix);
+        let mut stream = client
+            .query()
+            .get_many(&[&key], NonZeroUsize::MIN)
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next_chunk().await,
+            Err(ClientError::Prefix(StoreKeyPrefixError::PrefixMismatch))
+        ));
+        assert!(body.is_closed());
+        assert!(matches!(
+            stream.next_chunk().await,
+            Err(ClientError::Prefix(StoreKeyPrefixError::PrefixMismatch))
+        ));
+    }
+
     // A failed stream read through `next_chunk` keeps failing instead of reading as ended. A
     // reduction stream ends after its error.
     #[tokio::test(start_paused = true)]
@@ -6101,7 +6201,7 @@ mod tests {
         let start = Key::from(b"a".to_vec());
         let end = Key::from(b"z".to_vec());
 
-        let (client, _body) = client_stalled_after(Some(stream_frame(&range_frame())), timeout);
+        let (client, body) = client_stalled_after(Some(stream_frame(&range_frame())), timeout);
         let mut stream = client
             .query()
             .range_stream(&start, &end, 10, NonZeroUsize::MIN)
@@ -6109,13 +6209,14 @@ mod tests {
             .unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_streaming_deadline(stream.next_chunk()).await;
+        assert!(body.is_closed());
         assert_streaming_deadline(stream.next_chunk()).await;
 
         let frame = proto_query::GetManyFrame {
             detail: range_frame().detail,
             ..Default::default()
         };
-        let (client, _body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
+        let (client, body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
         let mut stream = client
             .query()
             .get_many(&[&key], NonZeroUsize::MIN)
@@ -6123,6 +6224,7 @@ mod tests {
             .unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_streaming_deadline(stream.next_chunk()).await;
+        assert!(body.is_closed());
         assert_streaming_deadline(stream.next_chunk()).await;
 
         let (client, _body) = client_stalled_after(Some(stream_frame(&count_frame(None))), timeout);
@@ -6136,7 +6238,7 @@ mod tests {
         assert!(stream.next().await.is_none());
 
         let frame = range_many_frame_at(1);
-        let (client, _body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
+        let (client, body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
         let mut stream = client
             .query()
             .range_many(&many_ranges(1), NonZeroUsize::MIN)
@@ -6144,6 +6246,7 @@ mod tests {
             .unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_streaming_deadline(stream.next_chunk()).await;
+        assert!(body.is_closed());
         assert!(stream.next_chunk().await.is_err());
 
         let frame = count_many_frame(&[0], 1);

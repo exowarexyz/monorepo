@@ -1,8 +1,11 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
-import { type CallOptions } from '@connectrpc/connect';
+import { Code, type CallOptions } from '@connectrpc/connect';
 import { encodeEnvelope } from '@connectrpc/connect/protocol';
 import { runInNewContext } from 'vm';
 import { StoreClient, createTransport, type RetryConfig } from '../src/client';
+import { FilterSchema } from '../src/gen/ts/common/v1/kv_pb';
+import { PutRequestSchema, PutResponseSchema } from '../src/gen/ts/log/v1/ingest_pb';
+import { SubscribeRequestSchema, SubscribeResponseSchema } from '../src/gen/ts/log/v1/stream_pb';
 import {
     GetManyFrameSchema,
     GetManyRequestSchema,
@@ -293,5 +296,366 @@ test('a client-streaming request is rejected without reading its iterable', asyn
         expect(fetch.bodies).toHaveLength(0);
     } finally {
         fetch.restore();
+    }
+});
+
+test('stream retries preserve original ReduceMany params and Subscribe valueFilters after mutation', async () => {
+    const params = create(ReduceParamsSchema, { filter: { contradiction: false } });
+    const reduceFetch = mockFetch((attempt) => {
+        if (attempt === 1) {
+            params.filter!.contradiction = true;
+            return streamed([], 'unavailable');
+        }
+        return streamed([reduceManyFrame]);
+    });
+    try {
+        await finish(store().rangeReduceMany([params], [{ start: Uint8Array.from(KEY), end: Uint8Array.from(KEY), paramsIndex: 0 }]));
+        expect(reduceFetch.bodies).toHaveLength(2);
+        expect(reduceFetch.bodies[1]).toEqual(reduceFetch.bodies[0]);
+        expect(fromBinary(ReduceManyRequestSchema, reduceFetch.bodies[1].subarray(5)).params[0].filter?.contradiction).toBe(false);
+    } finally {
+        reduceFetch.restore();
+    }
+
+    const expected = Uint8Array.from([1, 2, 3]);
+    const filter = create(FilterSchema, { kind: { case: 'exact', value: expected } });
+    const batch = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 7n, entries: [entry] }));
+    const subFetch = mockFetch((attempt) => {
+        if (attempt === 1) {
+            expected.fill(9);
+            return new Response(null, { status: 503 });
+        }
+        return streamed([batch]);
+    });
+    try {
+        await finish(store().subscribe({ selectors: [{ prefix: Uint8Array.from(KEY) }], valueFilters: [filter] }));
+        expect(subFetch.bodies).toHaveLength(2);
+        expect(subFetch.bodies[1]).toEqual(subFetch.bodies[0]);
+        const decoded = fromBinary(SubscribeRequestSchema, subFetch.bodies[1].subarray(5));
+        expect(decoded.valueFilters[0].kind).toEqual({ case: 'exact', value: Uint8Array.from([1, 2, 3]) });
+    } finally {
+        subFetch.restore();
+    }
+});
+
+test('a failed streaming fetch is canceled before the replacement subscription stays open', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const batch = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 7n, entries: [entry] }));
+    const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        signals.push(init?.signal ?? undefined);
+        if (signals.length === 1) {
+            return new Response(new ReadableStream<Uint8Array>({}), { status: 503 });
+        }
+        return new Response(
+            new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(encodeEnvelope(0, batch));
+                    init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason));
+                },
+            }),
+            { headers: { 'content-type': 'application/connect+proto' } },
+        );
+    });
+    const caller = new AbortController();
+    try {
+        const iter = store().subscribe(
+            { selectors: [{ prefix: Uint8Array.from(KEY) }] },
+            { signal: caller.signal },
+        )[Symbol.asyncIterator]();
+        const first = await iter.next();
+        expect(first.done).toBe(false);
+        expect(signals).toHaveLength(2);
+        expect(signals[0]?.aborted).toBe(true);
+        expect(signals[1]?.aborted).toBe(false);
+        await iter.return?.();
+        expect(signals[1]?.aborted).toBe(true);
+        expect(caller.signal.aborted).toBe(false);
+    } finally {
+        caller.abort();
+        spy.mockRestore();
+    }
+});
+
+test('a mid-stream decode error aborts the underlying fetch signal', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        signals.push(init?.signal ?? undefined);
+        return new Response(
+            new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(encodeEnvelope(0, rangeFrame));
+
+                    // Invalid wire tag (field 0) fails protobuf decoding while the body stays open.
+                    controller.enqueue(encodeEnvelope(0, new Uint8Array([0x00])));
+                },
+            }),
+            { headers: { 'content-type': 'application/connect+proto' } },
+        );
+    });
+    try {
+        await expect(store().range(Uint8Array.from(KEY), Uint8Array.from(KEY))).rejects.toThrow();
+        expect(signals).toHaveLength(1);
+        expect(signals[0]?.aborted).toBe(true);
+    } finally {
+        spy.mockRestore();
+    }
+});
+
+test('subscribe delivers nothing when aborted in onHeader on a buffered stream', async () => {
+    const batch = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 7n, entries: [entry] }));
+    const fetch = mockFetch(() => streamed([batch]));
+    const controller = new AbortController();
+    const session = store().createSession();
+    try {
+        const delivered: unknown[] = [];
+        await expect((async () => {
+            for await (const item of session.subscribe(
+                { selectors: [{ prefix: Uint8Array.from(KEY) }] },
+                { signal: controller.signal, onHeader: () => controller.abort() },
+            )) {
+                delivered.push(item);
+            }
+        })()).rejects.toMatchObject({ status: 499 });
+        expect(delivered).toHaveLength(0);
+        expect(session.evaluatedSequence()).toBeUndefined();
+    } finally {
+        fetch.restore();
+    }
+});
+
+test('put retries preserve original value bytes after mutation during admission backoff', async () => {
+    const key = Uint8Array.from(KEY);
+    const value = Uint8Array.from([4, 5, 6]);
+    const admissionBody = '{"code":"resource_exhausted","message":"ingest admission exhausted","details":[{"type":"google.rpc.ErrorInfo","value":"ChpJTkdFU1RfQURNSVNTSU9OX0VYSEFVU1RFRBIKbG9nLmluZ2VzdA"},{"type":"google.rpc.RetryInfo","value":"CgUQgMLXLw"}]}';
+    const fetch = mockFetch((attempt) => {
+        if (attempt === 1) {
+            value.fill(9);
+            return new Response(admissionBody, {
+                status: 429,
+                headers: { 'content-type': 'application/json' },
+            });
+        }
+        return new Response(toBinary(PutResponseSchema, create(PutResponseSchema, { sequenceNumber: 7n })), {
+            headers: { 'content-type': 'application/proto' },
+        });
+    });
+    try {
+        const client = new StoreClient('http://read-requests.test', {
+            token: '',
+            retry: { maxAttempts: 2, initialBackoffMs: 1, maxBackoffMs: 100 },
+        });
+        await expect(client.unprefixed().put(key, value)).resolves.toBe(7n);
+        expect(fetch.bodies).toHaveLength(2);
+        expect(fetch.bodies[1]).toEqual(fetch.bodies[0]);
+        expect(fromBinary(PutRequestSchema, fetch.bodies[1]).kvs[0].value).toEqual(Uint8Array.from([4, 5, 6]));
+    } finally {
+        fetch.restore();
+    }
+});
+
+test('immediate post-call mutations do not affect lazy rangeReduceMany params or subscribe filters', async () => {
+    const params = create(ReduceParamsSchema, { filter: { contradiction: false } });
+    const reduceFetch = mockFetch(() => streamed([reduceManyFrame]));
+    try {
+        const stream = store().rangeReduceMany([params], [{ start: Uint8Array.from(KEY), end: Uint8Array.from(KEY), paramsIndex: 0 }]);
+        params.filter!.contradiction = true;
+        await finish(stream);
+        expect(fromBinary(ReduceManyRequestSchema, reduceFetch.bodies[0].subarray(5)).params[0].filter?.contradiction).toBe(false);
+    } finally {
+        reduceFetch.restore();
+    }
+
+    const prefix = Uint8Array.from(KEY);
+    const expected = Uint8Array.from([1, 2, 3]);
+    const filter = create(FilterSchema, { kind: { case: 'exact', value: expected } });
+    const batch = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 7n, entries: [entry] }));
+    const subFetch = mockFetch(() => streamed([batch]));
+    try {
+        const stream = store().subscribe({ selectors: [{ prefix }], valueFilters: [filter] });
+        prefix.fill(9);
+        expected.fill(9);
+        await finish(stream);
+        const decoded = fromBinary(SubscribeRequestSchema, subFetch.bodies[0].subarray(5));
+        expect(decoded.selectors[0].prefix).toEqual(Uint8Array.from(KEY));
+        expect(decoded.valueFilters[0].kind).toEqual({ case: 'exact', value: Uint8Array.from([1, 2, 3]) });
+    } finally {
+        subFetch.restore();
+    }
+});
+
+test('rangeReduceMany rejects an initially oversized array even if truncated before iteration', async () => {
+    let reads = 0;
+    const ranges = new Array(4097);
+    Object.defineProperty(ranges, 0, {
+        enumerable: true,
+        configurable: true,
+        get() {
+            reads++;
+            return { start: Uint8Array.from(KEY), end: Uint8Array.from(KEY), paramsIndex: 0 };
+        },
+    });
+    const stream = store().rangeReduceMany([create(ReduceParamsSchema)], ranges);
+    ranges.length = 1;
+    await expect(finish(stream)).rejects.toThrow(RangeError);
+    expect(reads).toBe(0);
+});
+
+test('invalid non-Uint8Array streaming key preserves Code.Internal', async () => {
+    const fetch = mockFetch(() => streamed([rangeFrame]));
+    try {
+        await expect(store().range('bad' as unknown as Uint8Array, Uint8Array.from(KEY)))
+            .rejects.toMatchObject({ connectCode: Code.Internal, status: 500 });
+        expect(fetch.bodies).toHaveLength(0);
+    } finally {
+        fetch.restore();
+    }
+});
+
+test('direct client.query.reduceMany snapshots nested bytes across retries', async () => {
+    const expected = Uint8Array.from(KEY);
+    const params = create(ReduceParamsSchema, {
+        filter: {
+            checks: [{
+                constraint: {
+                    constraint: { case: 'fixedSizeBinaryEq', value: expected },
+                },
+            }],
+        },
+    });
+    const fetch = mockFetch((attempt) => {
+        if (attempt === 1) {
+            expected.fill(9);
+            return new Response(null, { status: 503 });
+        }
+        return streamed([reduceManyFrame]);
+    });
+    try {
+        const client = new StoreClient('http://store.test', { retry: { maxAttempts: 2, initialBackoffMs: 1, maxBackoffMs: 10 } });
+        await finish(client.query.reduceMany({
+            params: [params],
+            ranges: [{ start: Uint8Array.from(KEY), end: Uint8Array.from(KEY), paramsIndex: 0 }],
+        }));
+        expect(fetch.bodies).toHaveLength(2);
+        expect(fetch.bodies[1]).toEqual(fetch.bodies[0]);
+    } finally {
+        fetch.restore();
+    }
+});
+
+test('reduce params isolate Node Buffer and cross-realm Uint8Array before first next()', async () => {
+    const nodeBuf = Buffer.from(KEY);
+    const crossRealm = runInNewContext('new Uint8Array([4, 5, 6])') as Uint8Array;
+    const params = create(ReduceParamsSchema, {
+        filter: {
+            checks: [
+                { constraint: { constraint: { case: 'fixedSizeBinaryEq', value: nodeBuf } } },
+                { constraint: { constraint: { case: 'fixedSizeBinaryEq', value: crossRealm } } },
+            ],
+        },
+    });
+    const fetch = mockFetch(() => streamed([reduceManyFrame]));
+    try {
+        const stream = store().rangeReduceMany([params], [{
+            start: Uint8Array.from(KEY),
+            end: Uint8Array.from(KEY),
+            paramsIndex: 0,
+        }]);
+        nodeBuf.fill(9);
+        crossRealm.fill(8);
+        await finish(stream);
+        const decoded = fromBinary(ReduceManyRequestSchema, fetch.bodies[0].subarray(5));
+        expect(decoded.params[0].filter?.checks[0].constraint?.constraint)
+            .toEqual({ case: 'fixedSizeBinaryEq', value: Uint8Array.from(KEY) });
+        expect(decoded.params[0].filter?.checks[1].constraint?.constraint)
+            .toEqual({ case: 'fixedSizeBinaryEq', value: Uint8Array.from([4, 5, 6]) });
+    } finally {
+        fetch.restore();
+    }
+});
+
+test('reduce params preserve prototype getters and isolate getter-backed bytes', async () => {
+    const raw = Buffer.from(KEY);
+    class GetterConstraint {
+        get constraint() {
+            return { case: 'fixedSizeBinaryEq' as const, value: raw };
+        }
+    }
+    class GetterCheck {
+        get constraint() { return new GetterConstraint(); }
+    }
+    class GetterFilter {
+        get checks() { return [new GetterCheck()]; }
+    }
+    class GetterReduceParams {
+        get filter() { return new GetterFilter(); }
+    }
+    const fetch = mockFetch(() => streamed([reduceManyFrame]));
+    try {
+        const stream = store().rangeReduceMany(
+            [new GetterReduceParams() as unknown as Parameters<ReturnType<typeof store>['rangeReduceMany']>[0][number]],
+            [{ start: Uint8Array.from(KEY), end: Uint8Array.from(KEY), paramsIndex: 0 }],
+        );
+        raw.fill(7);
+        await finish(stream);
+        const decoded = fromBinary(ReduceManyRequestSchema, fetch.bodies[0].subarray(5));
+        expect(decoded.params[0].filter?.checks[0].constraint?.constraint)
+            .toEqual({ case: 'fixedSizeBinaryEq', value: Uint8Array.from(KEY) });
+    } finally {
+        fetch.restore();
+    }
+});
+
+test('subscribe preserves selector payloadRegex getters and isolates regex filter mutation', async () => {
+    class GetterSelector {
+        prefix = Uint8Array.from(KEY);
+        get payloadRegex() { return '^ok$'; }
+    }
+    const regexKind = { case: 'regex' as const, value: '^a$' };
+    const subFrame = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 1n, entries: [entry] }));
+    const fetch = mockFetch(() => streamed([subFrame]));
+    try {
+        const stream = store().subscribe({
+            selectors: [new GetterSelector()],
+            valueFilters: [{ kind: regexKind }],
+        });
+        regexKind.value = '^mutated$';
+        await finish(stream);
+        const decoded = fromBinary(SubscribeRequestSchema, fetch.bodies[0].subarray(5));
+        expect(decoded.selectors[0].payloadRegex).toBe('^ok$');
+        expect(decoded.valueFilters[0].kind).toEqual({ case: 'regex', value: '^a$' });
+    } finally {
+        fetch.restore();
+    }
+});
+
+test('getMany aborts the underlying fetch when onChunk throws', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        signals.push(init?.signal ?? undefined);
+        return new Response(
+            new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(encodeEnvelope(0, getManyFrame));
+                },
+            }),
+            { headers: { 'content-type': 'application/connect+proto' } },
+        );
+    });
+    const caller = new AbortController();
+    try {
+        await expect(
+            store().getMany(
+                [Uint8Array.from(KEY)],
+                undefined,
+                () => { throw new Error('stop'); },
+                undefined,
+                { signal: caller.signal },
+            ),
+        ).rejects.toThrow('stop');
+        expect(signals).toHaveLength(1);
+        expect(signals[0]?.aborted).toBe(true);
+        expect(caller.signal.aborted).toBe(false);
+    } finally {
+        spy.mockRestore();
     }
 });

@@ -108,7 +108,6 @@ pub(crate) fn format_access_path_diagnostics(diag: &AccessPathDiagnostics) -> St
 /// rows it reads, if it evaluates one.
 pub(crate) fn build_scan_access_path_diagnostics(
     model: &TableModel,
-    max_logical_key_len: usize,
     index_specs: &[ResolvedIndexSpec],
     predicate: &QueryPredicate,
     access_plan: &ScanAccessPlan,
@@ -132,9 +131,8 @@ pub(crate) fn build_scan_access_path_diagnostics(
     }
 
     // Complete primary-key constraints are read directly. Keys too long for the
-    // namespace are dropped, as in execution.
-    if let Some(mut keys) = predicate.primary_key_points(model)? {
-        keys.retain(|key| key.len() <= max_logical_key_len);
+    // namespace are dropped by `primary_key_points`.
+    if let Some(keys) = predicate.primary_key_points(model)? {
         let exact = complete_ranges && access_plan.predicate_fully_enforced_by_primary_key_points();
         return Ok(AccessPathDiagnostics {
             mode: PRIMARY_KEY_POINTS_MODE.to_string(),
@@ -167,7 +165,7 @@ pub(crate) fn build_scan_access_path_diagnostics(
 
     // Primary-key scans derive their ranges from the predicate. A single range
     // spanning the entire primary-key family is reported as a full scan.
-    let ranges = predicate.primary_key_ranges(model, max_logical_key_len)?;
+    let ranges = predicate.primary_key_ranges(model)?;
     let exact = complete_ranges && access_plan.predicate_fully_enforced_by_primary_key(model);
     Ok(AccessPathDiagnostics {
         mode: "primary_key".to_string(),
