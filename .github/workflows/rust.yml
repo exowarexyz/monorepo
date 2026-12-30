@@ -63,6 +63,8 @@ jobs:
       # binaries one after another.
       - name: Run tests
         run: cargo nextest run --cargo-verbose
+      - name: Test viem against the EVM RPC server
+        run: cd evm/ts && npm ci && npm run test:rpc
       # nextest does not run doc tests.
       - name: Run doc tests
         run: cargo test --doc

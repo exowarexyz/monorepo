@@ -1,0 +1,110 @@
+# @exowarexyz/evm
+
+Query Exoware EVM with viem and sign native Commonware transactions.
+
+```sh
+npm install @exowarexyz/evm viem
+```
+
+## Read the counter
+
+Start the [local RPC example](../rs/README.md#getting-started). Its contract
+returns the counter for calldata `0x02`. The example uses chain ID 31337.
+
+```ts
+import { createPublicClient, http } from "viem";
+import { defineCommonwareChain } from "@exowarexyz/evm";
+
+const chain = defineCommonwareChain({ id: 31337, rpcUrl: "http://127.0.0.1:8545" });
+const client = createPublicClient({ chain, transport: http() });
+const { data } = await client.call({
+  to: "0x1000000000000000000000000000000000000001",
+  data: "0x02",
+});
+console.log(BigInt(data!)); // 42n
+```
+
+A standard viem client also works for Ethereum methods. The local example
+and the standalone `evm-rpc` binary are read-only.
+
+## Sign a transaction
+
+Use a network running the [Commonware account rules](https://github.com/commonwarexyz/monorepo/tree/dca34b244c9da5e18230f2e01d389400c930e112/examples/evm#account-keys).
+It must expose the account manager at `0x0201`, forward signed transactions
+to a validator, and index native `0x7a` transactions and receipts. An
+Ethereum-only writer cannot index those blocks.
+
+Supply a seed from secure storage. A randomly generated key lasts only as
+long as its signer. Fund the account address before sending a transaction.
+The first transaction registers the keys and waits for the receipt.
+
+```ts
+import { createCommonwareClient, defineCommonwareChain } from "@exowarexyz/evm";
+import type { Address } from "viem";
+
+async function pay(rpcUrl: string, chainId: number, seed: Uint8Array, to: Address) {
+  const chain = defineCommonwareChain({ id: chainId, rpcUrl });
+  const wallet = createCommonwareClient({ chain, seed });
+  return wallet.sendTransaction({ to, value: 1n });
+}
+```
+
+The default signer uses ML-DSA-65. To select another signer, pass
+`signer` in place of `seed`.
+
+| Signer | Seed |
+| --- | --- |
+| `createMlDsa44Signer`, `createMlDsa65Signer`, `createMlDsa87Signer` | 32 bytes |
+| `createSlhDsaShake128sSigner` | 48 bytes |
+| `createEd25519Signer` for a registered classical key | 32 bytes |
+
+For FN-DSA, supply a `PqSigner` that signs the Commonware account message.
+Use `pqAccount({ signers, threshold })` for a weighted multisig. A registered
+session key can call a specific contract through
+`wallet.session({ signer, slot, target })`.
+
+To add a post-quantum key to an existing Ethereum address, call
+`migrateToPq({ walletClient, signer })`. The original key stays active by
+default. Passing `freeze: true` permanently disables classical access once
+the new key is active and can authorize the change.
+
+## Submit a WOTS+C payment
+
+Use the [Rust wallet](https://github.com/commonwarexyz/monorepo/blob/dca34b244c9da5e18230f2e01d389400c930e112/examples/evm/rules/src/aa/wots/wallet.rs)
+to reserve a one-time key durably and sign a payment. Retry with the exact
+same signed bytes. The TypeScript codec checks the envelope, lane and nonce.
+The validator verifies the signature against committed account state.
+
+```ts
+import { parseAaTransaction, serializeAaTransaction } from "@exowarexyz/evm";
+import type { Hex, PublicClient } from "viem";
+
+async function submit(client: PublicClient, raw: Hex) {
+  const payment = parseAaTransaction(raw);
+  return client.sendRawTransaction({ serializedTransaction: serializeAaTransaction(payment) });
+}
+```
+
+## Wagmi
+
+Install `@wagmi/core@2` and pass the same wallet and chain to Wagmi. The
+connector signs locally. Only give trusted application code access to it.
+
+```ts
+import { createConfig, http } from "@wagmi/core";
+import type { CommonwareClient } from "@exowarexyz/evm";
+import { commonwareConnector } from "@exowarexyz/evm/wagmi";
+
+function config(client: CommonwareClient) {
+  return createConfig({
+    chains: [client.chain],
+    connectors: [commonwareConnector({ client })],
+    transports: { [client.chain.id]: http() },
+  });
+}
+```
+
+## Status
+
+`@exowarexyz/evm` is **ALPHA** software and is not yet recommended for production use.
+Developers should expect breaking changes and occasional instability.

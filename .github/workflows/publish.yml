@@ -82,6 +82,13 @@ jobs:
         npm run build
         npm publish --access public --ignore-scripts
       continue-on-error: true
+    - name: Publish @exowarexyz/evm
+      run: |
+        cd evm/ts
+        npm ci
+        npm run build
+        npm publish --access public --ignore-scripts
+      continue-on-error: true
     - name: Publish @exowarexyz/qmdb
       run: |
         cd qmdb/ts

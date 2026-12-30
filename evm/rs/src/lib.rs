@@ -1,5 +1,4 @@
-//! EVM history writer, reader, execution engine, and Ethereum JSON-RPC server backed by the
-//! Exoware Store.
+//! Index the EVM and serve Ethereum JSON-RPC.
 //!
 //! ```text
 //! exoware-evm
