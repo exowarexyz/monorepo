@@ -214,8 +214,36 @@ function copyBytes(value: Uint8Array | Buffer): Uint8Array {
     return new Uint8Array(toUint8Array(value));
 }
 
+// Recognizes Uint8Array across realms (unlike instanceof), returning undefined for non-typed values.
+const typedArrayName = Object.getOwnPropertyDescriptor(
+    Object.getPrototypeOf(Uint8Array.prototype),
+    Symbol.toStringTag,
+)!.get!;
+
+// Copies a Uint8Array (including Node Buffer and cross-realm Uint8Array) without coercing
+// invalid types like strings or numbers, which must still fail protobuf serialization.
+function copyKey(key: Uint8Array): Uint8Array {
+    return typedArrayName.call(key) === 'Uint8Array' ? new Uint8Array(key) : key;
+}
+
+function copyReduceManyRanges(ranges: readonly ReduceManyRange[]): readonly ReduceManyRange[] {
+    if (ranges.length === 0 || ranges.length > MAX_REDUCE_MANY_RANGES) {
+        return ranges;
+    }
+    return Array.from(ranges, (range) => (
+        range
+            ? {
+                start: range.start !== undefined ? copyKey(range.start) : undefined,
+                end: range.end !== undefined ? copyKey(range.end) : undefined,
+                paramsIndex: range.paramsIndex,
+            }
+            : range
+    ));
+}
+
+// Always returns a fresh buffer so async serialization and retries cannot observe caller mutations.
 function encodeStoreKey(prefix: StoreKeyPrefix | undefined, key: Uint8Array): Uint8Array {
-    return prefix ? prefix.encodeKey(key) : key;
+    return prefix ? prefix.encodeKey(key) : copyKey(key);
 }
 
 function decodeStoreKey(prefix: StoreKeyPrefix | undefined, key: Uint8Array): Uint8Array {
@@ -231,8 +259,8 @@ function encodeStoreRange(
         return prefix.encodeRange(start, end);
     }
     return {
-        start: start ?? new Uint8Array(),
-        end: end ?? new Uint8Array(),
+        start: copyKey(start ?? new Uint8Array()),
+        end: copyKey(end ?? new Uint8Array()),
     };
 }
 
@@ -731,11 +759,12 @@ async function performRangeMany(
             if (!range) {
                 throw new RangeError(`rangeMany ranges[${index}] is missing`);
             }
-            // `copyBytes` and not `slice`, which on a Node `Buffer` shares the caller's memory.
+            // Read limit and mode explicitly so class getters are preserved, and copy bounds via copyKey.
             const spec: RangeManyRange = {
-                ...range,
-                start: range.start && copyBytes(range.start),
-                end: range.end && copyBytes(range.end),
+                start: range.start !== undefined ? copyKey(range.start) : undefined,
+                end: range.end !== undefined ? copyKey(range.end) : undefined,
+                limit: range.limit,
+                mode: range.mode,
             };
             specs.push(spec);
             if (spec.limit !== undefined) {
@@ -841,17 +870,18 @@ function linkedAbort(caller?: AbortSignal): { signal: AbortSignal; abort: () => 
     };
 }
 
+// Callers pass eagerly copied bounds; minSequenceNumber is read when the first frame is requested.
 async function* performReduce(
     client: StoreClient,
     start: Uint8Array,
     end: Uint8Array,
     params: ReduceParams,
-    minSequenceNumber?: bigint,
+    minSequenceNumber: () => bigint | undefined,
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
 ): AsyncIterable<ReduceResponse> {
-    const effective = normalizeMinSequenceNumber(minSequenceNumber);
+    const effective = normalizeMinSequenceNumber(minSequenceNumber());
     const physicalRange = encodeStoreRange(prefix, start, end);
     const req = create(ReduceRequestSchema, {
         start: physicalRange.start,
@@ -884,7 +914,7 @@ async function* performReduceMany(
     client: StoreClient,
     params: readonly ReduceParams[],
     ranges: readonly ReduceManyRange[],
-    minSequenceNumber?: bigint,
+    minSequenceNumber: () => bigint | undefined,
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
@@ -916,17 +946,11 @@ async function* performReduceMany(
         }
         return { reducers: entry.reducers.length, keys: entry.groupBy.length || undefined };
     });
-    const effective = normalizeMinSequenceNumber(minSequenceNumber);
+    const effective = normalizeMinSequenceNumber(minSequenceNumber());
     const req = create(ReduceManyRequestSchema, {
         params: sent,
         ranges: ranges.map((range) => {
-            // Bounds are copied, so a retry sends the same ranges even if the caller reuses a
-            // buffer. `copyBytes` and not `slice`, which on a Node `Buffer` shares memory.
-            const physicalRange = encodeStoreRange(
-                prefix,
-                range.start && copyBytes(range.start),
-                range.end && copyBytes(range.end),
-            );
+            const physicalRange = encodeStoreRange(prefix, range.start, range.end);
             return { start: physicalRange.start, end: physicalRange.end, paramsIndex: range.paramsIndex };
         }),
         minSequenceNumber: effective,
@@ -1283,18 +1307,18 @@ export class ReadSession {
         );
     }
 
-    async *rangeReduce(
+    rangeReduce(
         start: Uint8Array,
         end: Uint8Array,
         params: ReduceParams,
         options?: CallOptions,
     ): AsyncIterable<ReduceResponse> {
-        yield* performReduce(
+        return performReduce(
             this.client,
-            start,
-            end,
+            copyKey(start),
+            copyKey(end),
             params,
-            this.minSequenceNumber(),
+            () => this.minSequenceNumber(),
             (detail) => this.observe(detail),
             this.keyPrefix,
             options,
@@ -1309,16 +1333,16 @@ export class ReadSession {
      * full or the response ends, so every reduction of a one-frame response has finished by the
      * time that frame arrives. Only a failure while the stream then closes is left without a retry.
      */
-    async *rangeReduceMany(
+    rangeReduceMany(
         params: readonly ReduceParams[],
         ranges: readonly ReduceManyRange[],
         options?: CallOptions,
     ): AsyncIterable<ReduceManyFrame> {
-        yield* performReduceMany(
+        return performReduceMany(
             this.client,
             params,
-            ranges,
-            this.minSequenceNumber(),
+            copyReduceManyRanges(ranges),
+            () => this.minSequenceNumber(),
             (detail) => this.observe(detail),
             this.keyPrefix,
             options,
@@ -1499,10 +1523,10 @@ export class PrefixedStoreClient {
     ): AsyncIterable<ReduceResponse> {
         return performReduce(
             this.client,
-            start,
-            end,
+            copyKey(start),
+            copyKey(end),
             params,
-            minSequenceNumber,
+            () => minSequenceNumber,
             undefined,
             this.keyPrefix,
             options,
@@ -1526,8 +1550,8 @@ export class PrefixedStoreClient {
         return performReduceMany(
             this.client,
             params,
-            ranges,
-            minSequenceNumber,
+            copyReduceManyRanges(ranges),
+            () => minSequenceNumber,
             undefined,
             this.keyPrefix,
             options,
