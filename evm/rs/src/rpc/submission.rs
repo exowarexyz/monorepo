@@ -1,22 +1,18 @@
-//! Submit to the current leader's public relay. All attempts carry the
-//! same signed bytes. At most one other relay receives the transaction.
+//! Each RPC submission goes once to the live Simplex leader's relay.
+//! A new election affects only subsequent submissions.
 //!
 //! ```text
 //! publisher -- roster, view, leader --> RPC
-//!                                       |-- POST --> leader
-//! wallet ---- signed transaction ----> RPC -- retry -> next relay
-//!        <--- matching hash -----------|
+//!                                        |
+//! wallet ---- signed transaction ------->+-- HTTPS --> leader's relay
+//!        <--- matching hash -------------+
 //! ```
 
 use super::{ExtensionError, RpcExtensions};
 use crate::ChainIdentity;
 use alloy_primitives::{keccak256, Bytes, B256};
 use commonware_utils::{Hostname, IpAddrExt};
-use futures::{
-    future::BoxFuture,
-    stream::{self, FuturesUnordered},
-    StreamExt,
-};
+use futures::future::BoxFuture;
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     Client, Response, StatusCode,
@@ -46,7 +42,7 @@ mod tests;
 /// Construct one per RPC server. Dropping the last handle stops discovery.
 #[derive(Clone)]
 pub struct Submission {
-    targets: watch::Receiver<Option<Targets>>,
+    target: watch::Receiver<Option<Target>>,
     client: Client,
     capacity: Arc<Semaphore>,
 }
@@ -82,10 +78,10 @@ impl Submission {
             .dns_resolver(Arc::new(PublicDns))
             .build()
             .map_err(io::Error::other)?;
-        let (send, targets) = watch::channel(None);
+        let (send, target) = watch::channel(None);
         tokio::spawn(follow(publisher, chain, source, send));
         Ok(Self {
-            targets,
+            target,
             client,
             capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         })
@@ -113,18 +109,15 @@ impl RpcExtensions for Submission {
             let permit = Arc::clone(&self.capacity)
                 .try_acquire_owned()
                 .map_err(|_| ExtensionError::Unavailable("submission capacity exhausted".into()))?;
-            let routes = self.targets.clone();
-            let leader = fresh(&routes)
-                .and_then(|t| t.urls.into_iter().next())
-                .ok_or_else(|| ExtensionError::Unavailable("no fresh submission routes".into()))?;
+            let leader = fresh(&self.target)
+                .ok_or_else(|| ExtensionError::Unavailable("no current leader relay".into()))?;
             let client = self.client.clone();
             let hash = keccak256(&raw);
 
-            // Keep the permit until the relay attempts finish, including if
-            // the wallet disconnects or its RPC deadline expires first.
+            // Keep the permit through the single request even if the wallet disconnects.
             tokio::spawn(async move {
                 let _permit = permit;
-                dispatch(client, routes, leader, raw, hash).await
+                forward(client, leader, raw, hash).await
             })
             .await
             .unwrap_or(Err(ExtensionError::Uncertain(hash)))
@@ -143,55 +136,23 @@ struct Roster {
     validators: Vec<Option<(String, u16)>>,
 }
 
-#[derive(Clone)]
-struct Targets {
+struct Target {
     observed: Instant,
-    urls: Vec<Url>,
+    url: Url,
 }
 
-impl Roster {
-    fn targets(&self) -> Option<Targets> {
-        let n = self.validators.len();
-        if !(1..=MAX_ROSTER).contains(&n) || self.leader >= n {
-            return None;
-        }
-
-        // Start at the elected slot before skipping absent or duplicate relays.
-        let mut urls = Vec::with_capacity(2);
-        for i in 0..n {
-            let Some((host, port)) = &self.validators[(self.leader + i) % n] else {
-                continue;
-            };
-            let Some(url) = relay_url(host, *port) else {
-                continue;
-            };
-            if !urls.contains(&url) {
-                urls.push(url);
-                if urls.len() == 2 {
-                    break;
-                }
-            }
-        }
-        Some(Targets {
-            observed: Instant::now(),
-            urls,
-        })
-    }
-}
-
-fn fresh(routes: &watch::Receiver<Option<Targets>>) -> Option<Targets> {
+fn fresh(routes: &watch::Receiver<Option<Target>>) -> Option<Url> {
     routes.has_changed().ok()?;
-    routes
-        .borrow()
-        .clone()
-        .filter(|t| !t.urls.is_empty() && t.observed.elapsed() < TIMEOUT)
+    let current = routes.borrow();
+    let target = current.as_ref()?;
+    (target.observed.elapsed() < TIMEOUT).then(|| target.url.clone())
 }
 
 async fn follow(
     client: Client,
     chain: ChainIdentity,
     source: Url,
-    send: watch::Sender<Option<Targets>>,
+    send: watch::Sender<Option<Target>>,
 ) {
     let mut latest = (0, 0, 0);
     loop {
@@ -207,17 +168,24 @@ async fn follow(
                 || roster.genesis != chain.genesis
                 || position < latest
                 || roster.height < latest.2
+                || roster.validators.len() > MAX_ROSTER
             {
                 return None;
             }
-            let targets = roster.targets()?;
+
+            // A leader without a usable relay still supersedes an older view.
+            let leader = roster.validators.get(roster.leader)?;
             latest = position;
-            Some(targets)
+            let (host, port) = leader.as_ref()?;
+            Some(Target {
+                observed: Instant::now(),
+                url: relay_url(host, *port)?,
+            })
         };
         tokio::select! {
             () = send.closed() => return,
-            routes = fetch => {
-                if send.send(routes).is_err() {
+            target = fetch => {
+                if send.send(target).is_err() {
                     return;
                 }
             }
@@ -237,90 +205,27 @@ async fn bounded(mut response: Response, limit: usize) -> Option<Vec<u8>> {
     Some(body)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Verdict {
-    Accepted,
-    Rejected,
-    Busy,
-    NotReady,
-    Uncertain,
-}
-
-async fn dispatch(
-    client: Client,
-    routes: watch::Receiver<Option<Targets>>,
-    leader: Url,
-    raw: Bytes,
-    hash: B256,
-) -> Result<B256, ExtensionError> {
-    // Keep one copy on the fast path. Give a slow leader one polling
-    // interval before starting a second request in parallel.
-    let mut attempts = FuturesUnordered::new();
-    attempts.push(forward(&client, leader.clone(), raw.clone(), hash));
-    let mut first = time::timeout(POLL, attempts.next()).await.ok().flatten();
-
-    // A finalized block can reach the validator before its admission snapshot.
-    // Let that snapshot catch up once while the same leader owns the term.
-    if first == Some(Verdict::NotReady) {
-        time::sleep(POLL).await;
-        if fresh(&routes).is_some_and(|t| t.urls.first() == Some(&leader)) {
-            attempts.push(forward(&client, leader.clone(), raw.clone(), hash));
-            first = time::timeout(POLL, attempts.next()).await.ok().flatten();
-        }
-    }
-    if first == Some(Verdict::Accepted) {
-        return Ok(hash);
-    }
-
-    // A change of term may have given us a different primary while we waited.
-    if let Some(backup) =
-        fresh(&routes).and_then(|targets| targets.urls.into_iter().find(|url| *url != leader))
-    {
-        attempts.push(forward(&client, backup, raw, hash));
-    }
-
-    // One acknowledgement suffices. An ambiguous response takes precedence
-    // over a refusal because the first validator may have admitted the bytes.
-    let mut outcomes = stream::iter(first).chain(attempts);
-    let mut uncertain = false;
-    let mut busy = false;
-    while let Some(verdict) = outcomes.next().await {
-        match verdict {
-            Verdict::Accepted => return Ok(hash),
-            Verdict::Busy | Verdict::NotReady => busy = true,
-            Verdict::Uncertain => uncertain = true,
-            Verdict::Rejected => {}
-        }
-    }
-    if uncertain {
-        Err(ExtensionError::Uncertain(hash))
-    } else if busy {
-        Err(ExtensionError::Unavailable("relay unavailable".into()))
-    } else {
-        Err(ExtensionError::Rejected(
-            "transaction rejected by validators".into(),
-        ))
-    }
-}
-
-async fn forward(client: &Client, url: Url, raw: Bytes, hash: B256) -> Verdict {
-    let Ok(response) = client
+async fn forward(client: Client, url: Url, raw: Bytes, hash: B256) -> Result<B256, ExtensionError> {
+    let response = client
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
         .body(raw.0)
         .send()
         .await
-    else {
-        return Verdict::Uncertain;
-    };
+        .map_err(|_| ExtensionError::Uncertain(hash))?;
+
+    // Only an acknowledgement for these exact bytes proves admission.
     match response.status() {
         StatusCode::OK if bounded(response, 32).await.as_deref() == Some(hash.as_slice()) => {
-            Verdict::Accepted
+            Ok(hash)
         }
-        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT => Verdict::Rejected,
-        StatusCode::TOO_MANY_REQUESTS => Verdict::Busy,
-        StatusCode::SERVICE_UNAVAILABLE => Verdict::NotReady,
-        _ => Verdict::Uncertain,
+        StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT => Err(ExtensionError::Rejected(
+            "transaction rejected by validator".into(),
+        )),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+            Err(ExtensionError::Unavailable("relay unavailable".into()))
+        }
+        _ => Err(ExtensionError::Uncertain(hash)),
     }
 }
 

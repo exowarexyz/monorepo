@@ -439,8 +439,8 @@ Omit the option to keep the replica read-only. An embedded server can pass
 ```text
 Simplex publisher -- active roster and leader --> RPC
                                                   |
-wallet ------------ signed bytes --------------> RPC -- HTTPS --> leader's relay
-       <----------- transaction hash ------------+-- retry ----> next relay
+wallet ------------ signed transaction ---------->+-- HTTPS --> leader's relay
+       <----------- transaction hash -------------+
 ```
 
 The publisher returns the active roster in election order. A missing relay
@@ -466,11 +466,10 @@ needs a public IPv4 address, IPv6 address or DNS name and a matching TLS
 certificate. RPC checks DNS answers at connection time and follows no
 redirects.
 
-RPC posts the signed bytes to `/v1/transactions` on the first usable relay
-starting at the leader. A quick HTTP 503 allows one retry at that leader
-after 100 ms. After a failed attempt or 100 ms without a reply, RPC checks
-the latest roster and can try one other relay. Each request has a two-second
-timeout. A relay forwards only to its own validator.
+RPC posts the signed bytes once to `/v1/transactions` on the current
+leader's relay. If the leader has no usable relay, submission is unavailable.
+A failure, a two-second timeout or a change of leader never triggers a
+second send. Each new request uses the latest observed leader.
 
 HTTP 200 must carry the exact 32-byte transaction hash. This acknowledges
 admission. Check the receipt for inclusion. If delivery is uncertain, RPC
