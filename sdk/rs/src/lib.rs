@@ -1961,7 +1961,12 @@ impl RangeManyProgress {
                     "range_many returned a key outside range {range}"
                 )));
             }
-            self.last = Some(last.clone());
+
+            // Copy so the kept key does not retain the reply frame buffer. Skip once the range
+            // reaches its limit, since any later row is rejected before `last` is read.
+            if self.rows < limit {
+                self.last = Some(Key::copy_from_slice(last));
+            }
         }
         Ok(rows)
     }
@@ -4148,6 +4153,7 @@ mod tests {
     #[derive(Clone)]
     struct PendingBodyTransport {
         receiver: Arc<std::sync::Mutex<Option<PendingBodyReceiver>>>,
+        encoding: Option<&'static str>,
     }
 
     impl connectrpc::client::ClientTransport for PendingBodyTransport {
@@ -4165,9 +4171,14 @@ mod tests {
             use http_body_util::BodyExt;
 
             let receiver = self.receiver.lock().unwrap().take().unwrap();
+            let encoding = self.encoding;
             Box::pin(async move {
-                Ok(http::Response::builder()
-                    .header("content-type", "application/connect+proto")
+                let mut builder =
+                    http::Response::builder().header("content-type", "application/connect+proto");
+                if let Some(encoding) = encoding {
+                    builder = builder.header("connect-content-encoding", encoding);
+                }
+                Ok(builder
                     .body(http_body_util::StreamBody::new(receiver).boxed_unsync())
                     .unwrap())
             })
@@ -4179,6 +4190,7 @@ mod tests {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
         let transport = PendingBodyTransport {
             receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
+            encoding: None,
         };
         let client = StoreClient::builder()
             .url("http://query.internal")
@@ -5218,6 +5230,48 @@ mod tests {
         );
     }
 
+    /// Releases the reply frame buffer once the caller drops its chunk on an open stream.
+    #[tokio::test]
+    async fn range_many_keeps_no_part_of_a_frame() {
+        let frame = range_many_frame(vec![
+            range_many_result(0, &[b"p/a"]),
+            range_many_result(1, &[b"p/b"]),
+        ]);
+        let compressed = ZstdProvider::default()
+            .compress(&frame.encode_to_bytes())
+            .unwrap();
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        sender
+            .unbounded_send(Ok(http_body::Frame::data(
+                connectrpc::envelope::Envelope::compressed(compressed).encode(),
+            )))
+            .unwrap();
+        let client = StoreClient::builder()
+            .url("http://query.internal")
+            .retry_config(RetryConfig::disabled())
+            .client_transport(PendingBodyTransport {
+                receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
+                encoding: Some("zstd"),
+            })
+            .build()
+            .unwrap()
+            .prefixed(StoreKeyPrefix::new("p/").unwrap());
+
+        let mut stream = client
+            .query()
+            .range_many(&many_ranges(2), NonZeroUsize::new(10).unwrap())
+            .await
+            .unwrap();
+        let mut chunk = stream.next_chunk().await.unwrap().unwrap();
+        let (_, sentinel) = chunk.results[0].1.pop().unwrap();
+        assert!(!sentinel.is_unique());
+        drop(chunk);
+        assert!(sentinel.is_unique());
+
+        drop(stream);
+        drop(sender);
+    }
+
     #[tokio::test]
     async fn range_many_rejects_frames_at_different_sequence_numbers() {
         let frames = vec![range_many_frame_at(7), range_many_frame_at(8)];
@@ -6030,6 +6084,7 @@ mod tests {
             .request_timeout(timeout)
             .client_transport(PendingBodyTransport {
                 receiver: Arc::new(std::sync::Mutex::new(Some(receiver))),
+                encoding: None,
             })
             .build()
             .unwrap()
