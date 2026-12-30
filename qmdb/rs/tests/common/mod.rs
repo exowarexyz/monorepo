@@ -99,7 +99,6 @@ pub fn any_variable_config<C>(
         merkle: merkle_config(prefix),
         log: variable_journal_config(prefix, page_cache, codec_config, items_per_section),
         translator: TwoCap,
-        init_cache: None,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(1),
     }
@@ -117,7 +116,6 @@ pub fn current_variable_config<C>(
         log: variable_journal_config(prefix, page_cache, codec_config, items_per_section),
         grafted_metadata_partition: format!("{prefix}-grafted-metadata"),
         translator: TwoCap,
-        init_cache: None,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(1),
     }

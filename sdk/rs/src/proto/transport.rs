@@ -1135,9 +1135,13 @@ mod tests {
         let plaintext = PreferZstdHttpClient::plaintext();
         assert!(plaintext.tls.is_none());
 
-        let tls_config = ClientConfig::builder()
-            .with_root_certificates(connectrpc::rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let tls_config = ClientConfig::builder_with_provider(Arc::new(
+            connectrpc::rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(connectrpc::rustls::RootCertStore::empty())
+        .with_no_client_auth();
         let tls = PreferZstdHttpClient::with_tls(Arc::new(tls_config));
         assert!(tls.tls.is_some());
     }

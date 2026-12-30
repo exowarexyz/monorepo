@@ -38,7 +38,6 @@ macro_rules! source_config {
             merkle: crate::common::merkle_config($prefix),
             log: journal_config!($encoding, $prefix, $cache, $cfg),
             translator: commonware_storage::translator::TwoCap,
-            init_cache: None,
             init_buffer: commonware_utils::NZUsize!(1 << 21),
             init_concurrency: commonware_utils::NZUsize!(1),
         }
@@ -49,7 +48,6 @@ macro_rules! source_config {
             log: journal_config!($encoding, $prefix, $cache, $cfg),
             grafted_metadata_partition: format!("{}-grafted-metadata", $prefix),
             translator: commonware_storage::translator::TwoCap,
-            init_cache: None,
             init_buffer: commonware_utils::NZUsize!(1 << 21),
             init_concurrency: commonware_utils::NZUsize!(1),
         }

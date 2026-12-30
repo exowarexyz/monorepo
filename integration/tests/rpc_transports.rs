@@ -57,13 +57,18 @@ async fn tls_store_with_protocol(
     Arc<ClientConfig>,
     Arc<AtomicBool>,
 ) {
+    let provider = Arc::new(connectrpc::rustls::crypto::aws_lc_rs::default_provider());
     let cert = CertificateDer::from_pem_slice(LOCALHOST_CERT.as_bytes()).unwrap();
     let key = PrivateKeyDer::from_pem_slice(LOCALHOST_KEY.as_bytes()).unwrap();
-    let server_config = ServerConfig::builder();
+    let server_config = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap();
     let server_config = if require_client_auth {
         let mut roots = RootCertStore::empty();
         roots.add(cert.clone()).unwrap();
-        let verifier = WebPkiClientVerifier::builder(roots.into()).build().unwrap();
+        let verifier = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
+            .build()
+            .unwrap();
         server_config.with_client_cert_verifier(verifier)
     } else {
         server_config.with_no_client_auth()
@@ -110,7 +115,9 @@ async fn tls_store_with_protocol(
 
     let mut roots = RootCertStore::empty();
     roots.add(cert).unwrap();
-    let client_config = ClientConfig::builder()
+    let client_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     (server, url, Arc::new(client_config), negotiated_h2)
@@ -246,7 +253,10 @@ async fn balanced_https_uses_custom_roots_client_identity_and_h2_alpn() {
     let key = PrivateKeyDer::from_pem_slice(LOCALHOST_KEY.as_bytes()).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(cert.clone()).unwrap();
-    let client_config = ClientConfig::builder()
+    let provider = Arc::new(connectrpc::rustls::crypto::aws_lc_rs::default_provider());
+    let client_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_client_auth_cert(vec![cert], key)
         .unwrap();
