@@ -160,13 +160,19 @@ function checkCancellation(signal: AbortSignal, deadline: number | undefined): v
 
 // Reads the first frame before the response is returned, so an error raised as the stream opens can
 // still be retried. A retry then cannot repeat rows or groups the caller has seen.
-async function withFirstFrame(response: StreamResponse, requireFrame: boolean): Promise<StreamResponse> {
+async function withFirstFrame(
+    response: StreamResponse,
+    requireFrame: boolean,
+    signal: AbortSignal,
+): Promise<StreamResponse> {
     const iterator = response.message[Symbol.asyncIterator]();
     const first = await iterator.next();
     if (first.done && requireFrame) throw new ConnectError(`${response.method.name} stream returned no frames`, Code.Internal);
     return {
         ...response,
         message: (async function* () {
+            // The caller may have aborted inside onHeader after the first frame was prefetched.
+            if (signal.aborted) throw ConnectError.from(signal.reason, Code.Canceled);
             if (first.done) return;
             yield first.value;
             yield* { [Symbol.asyncIterator]: () => iterator };
@@ -217,7 +223,9 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
         // Connect's own timer also aborts `req.signal` at this deadline. Reading the header lets each
         // retry send the time left, and covers a caller who sets `connect-timeout-ms` directly.
         const deadline = headerDeadline(req.header);
-        if (req.stream) {
+
+        // Leave client-streaming requests unread so the transport rejects them cleanly.
+        if (req.stream && req.method.methodKind === 'server_streaming') {
             // Each retry must serialize the same input after Connect consumes its request iterator.
             // The fetch transport sends only server-streaming calls, whose input is one message.
             // Connect's `createAsyncIterable` can be read only once, so this iterable is hand-written.
@@ -231,43 +239,25 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                 },
             };
         }
-        // The most recent stream that opened, from any attempt.
-        let opened: StreamResponse | undefined;
-        try {
-            for (let attempt = 1; ; attempt++) {
-                checkCancellation(req.signal, deadline);
-                if (deadline !== undefined) {
-                    // Each attempt tells the server only the time left, so a retry doesn't resend the
-                    // caller's original timeout.
-                    req.header.set('connect-timeout-ms', String(Math.max(Math.ceil(deadline - performance.now()), 1)));
-                }
-                try {
-                    const response = await next(req);
-                    if (!prefetch || !response.stream) return response;
-                    opened = response;
-                    return await withFirstFrame(response, FRAME_REQUIRED.has(key));
-                } catch (err) {
-                    const failure = cancellation(req.signal, deadline) ?? err;
-                    const delay = failure === err && attempt < maxAttempts
-                        ? retryDelay(err, attempt, isPut, config)
-                        : undefined;
-                    if (delay === undefined) throw failure;
-                    await waitForRetry(delay, req.signal, deadline);
-                }
+        for (let attempt = 1; ; attempt++) {
+            checkCancellation(req.signal, deadline);
+            if (deadline !== undefined) {
+                // Each attempt tells the server only the time left, so a retry doesn't resend the
+                // caller's original timeout.
+                req.header.set('connect-timeout-ms', String(Math.max(Math.ceil(deadline - performance.now()), 1)));
             }
-        } catch (failure) {
-            // Connect starts a stream before the caller reads it, so a rejection here may have no
-            // handler yet and crash Node. Once a stream has opened, every later failure, including
-            // an abort or timeout during backoff, is reported when the caller reads it instead.
-            if (opened) {
-                return {
-                    ...opened,
-                    message: (async function* () {
-                        throw failure;
-                    })(),
-                };
+            try {
+                const response = await next(req);
+                if (!prefetch || !response.stream) return response;
+                return await withFirstFrame(response, FRAME_REQUIRED.has(key), req.signal);
+            } catch (err) {
+                const failure = cancellation(req.signal, deadline) ?? err;
+                const delay = failure === err && attempt < maxAttempts
+                    ? retryDelay(err, attempt, isPut, config)
+                    : undefined;
+                if (delay === undefined) throw failure;
+                await waitForRetry(delay, req.signal, deadline);
             }
-            throw failure;
         }
     };
 }
@@ -308,12 +298,23 @@ function transportFactory(opts: StoreClientOptions): {
     interceptors.push(makeRetryInterceptor(retryConfig));
     const fetch = fetchWithCookieJar(new CookieJar());
     return {
-        create: (baseUrl, useBinaryFormat = true) => createConnectTransport({
-            baseUrl: baseUrl.replace(/\/$/, ''),
-            useBinaryFormat,
-            interceptors,
-            fetch,
-        }),
+        create: (baseUrl, useBinaryFormat = true) => {
+            const transport = createConnectTransport({
+                baseUrl: baseUrl.replace(/\/$/, ''),
+                useBinaryFormat,
+                interceptors,
+                fetch,
+            });
+
+            // Connect starts a streamed call before the caller reads it. Marking pre-read
+            // failures as handled avoids an unhandled rejection while still throwing on read.
+            const stream: typeof transport.stream = (...args) => {
+                const response = transport.stream(...args);
+                response.catch(() => {});
+                return response;
+            };
+            return { ...transport, stream };
+        },
         credential,
     };
 }
