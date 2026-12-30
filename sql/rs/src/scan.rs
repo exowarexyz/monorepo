@@ -491,6 +491,9 @@ impl KvScanExec {
             .find_map(|(spec_idx, spec)| {
                 let direction = self.key_order_direction(Some(spec), order)?;
                 let (start, end) = spec.prefix.bounds();
+                if start.len() > self.store.key_prefix().max_logical_key_len() {
+                    return None;
+                }
                 let plan = ScanPlan {
                     access: self.plan.access.clone(),
                     index: Some(IndexPlan {
@@ -3324,6 +3327,54 @@ mod tests {
             "a nullable key column must keep the sort\n{rendered}"
         );
         fixture.check(sql).await;
+    }
+
+    #[tokio::test]
+    async fn full_width_namespace_prefix_ordered_covering_index_returns_empty() {
+        let rows = Arc::new(Rows::default());
+        let app = Router::new()
+            .fallback_service(exoware_server::query_service(QueryState::new(rows.clone())));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .tap_io(set_tcp_nodelay);
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let prefix =
+            StoreKeyPrefix::new(vec![42u8; exoware_sdk::keys::MAX_KEY_LEN]).unwrap();
+        let schema = KvSchema::new(StoreClient::new(&url).prefixed(prefix))
+            .table(
+                "orders",
+                vec![
+                    column("id", DataType::Int64, false),
+                    column("s", DataType::Utf8, false),
+                ],
+                vec!["id".to_string()],
+                vec![index("ix_s", &["s"], &[])],
+            )
+            .unwrap();
+        let context = crate::SqlContext::new(schema.store().clone());
+        context.register_schema(schema).unwrap();
+
+        for sql in [
+            "SELECT s FROM orders",
+            "SELECT s FROM orders ORDER BY s",
+            "SELECT s FROM orders ORDER BY s LIMIT 7",
+        ] {
+            rows.requests.lock().unwrap().clear();
+            let batches = context
+                .datafusion()
+                .sql(sql)
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(count, 0, "{sql}");
+            assert!(rows.requests.lock().unwrap().is_empty(), "{sql}");
+        }
+        server.abort();
     }
 
     #[tokio::test]

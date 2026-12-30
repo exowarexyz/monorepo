@@ -3,6 +3,8 @@ import { type CallOptions } from '@connectrpc/connect';
 import { encodeEnvelope } from '@connectrpc/connect/protocol';
 import { runInNewContext } from 'vm';
 import { StoreClient, createTransport, type RetryConfig } from '../src/client';
+import { FilterSchema } from '../src/gen/ts/common/v1/kv_pb';
+import { SubscribeRequestSchema, SubscribeResponseSchema } from '../src/gen/ts/log/v1/stream_pb';
 import {
     GetManyFrameSchema,
     GetManyRequestSchema,
@@ -293,5 +295,105 @@ test('a client-streaming request is rejected without reading its iterable', asyn
         expect(fetch.bodies).toHaveLength(0);
     } finally {
         fetch.restore();
+    }
+});
+
+test('stream retries preserve original ReduceMany params and Subscribe valueFilters after mutation', async () => {
+    const params = create(ReduceParamsSchema, { filter: { contradiction: false } });
+    const reduceFetch = mockFetch((attempt) => {
+        if (attempt === 1) {
+            params.filter!.contradiction = true;
+            return streamed([], 'unavailable');
+        }
+        return streamed([reduceManyFrame]);
+    });
+    try {
+        await finish(store().rangeReduceMany([params], [{ start: Uint8Array.from(KEY), end: Uint8Array.from(KEY), paramsIndex: 0 }]));
+        expect(reduceFetch.bodies).toHaveLength(2);
+        expect(reduceFetch.bodies[1]).toEqual(reduceFetch.bodies[0]);
+        expect(fromBinary(ReduceManyRequestSchema, reduceFetch.bodies[1].subarray(5)).params[0].filter?.contradiction).toBe(false);
+    } finally {
+        reduceFetch.restore();
+    }
+
+    const expected = Uint8Array.from([1, 2, 3]);
+    const filter = create(FilterSchema, { kind: { case: 'exact', value: expected } });
+    const batch = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 7n, entries: [entry] }));
+    const subFetch = mockFetch((attempt) => {
+        if (attempt === 1) {
+            expected.fill(9);
+            return new Response(null, { status: 503 });
+        }
+        return streamed([batch]);
+    });
+    try {
+        await finish(store().subscribe({ selectors: [{ prefix: Uint8Array.from(KEY) }], valueFilters: [filter] }));
+        expect(subFetch.bodies).toHaveLength(2);
+        expect(subFetch.bodies[1]).toEqual(subFetch.bodies[0]);
+        const decoded = fromBinary(SubscribeRequestSchema, subFetch.bodies[1].subarray(5));
+        expect(decoded.valueFilters[0].kind).toEqual({ case: 'exact', value: Uint8Array.from([1, 2, 3]) });
+    } finally {
+        subFetch.restore();
+    }
+});
+
+test('a failed streaming fetch is canceled before the replacement subscription stays open', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const batch = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 7n, entries: [entry] }));
+    const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        signals.push(init?.signal ?? undefined);
+        if (signals.length === 1) {
+            return new Response(new ReadableStream<Uint8Array>({}), { status: 503 });
+        }
+        return new Response(
+            new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(encodeEnvelope(0, batch));
+                    init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason));
+                },
+            }),
+            { headers: { 'content-type': 'application/connect+proto' } },
+        );
+    });
+    const caller = new AbortController();
+    try {
+        const iter = store().subscribe(
+            { selectors: [{ prefix: Uint8Array.from(KEY) }] },
+            { signal: caller.signal },
+        )[Symbol.asyncIterator]();
+        const first = await iter.next();
+        expect(first.done).toBe(false);
+        expect(signals).toHaveLength(2);
+        expect(signals[0]?.aborted).toBe(true);
+        expect(signals[1]?.aborted).toBe(false);
+        caller.abort();
+        await iter.return?.();
+    } finally {
+        caller.abort();
+        spy.mockRestore();
+    }
+});
+
+test('a mid-stream decode error aborts the underlying fetch signal', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        signals.push(init?.signal ?? undefined);
+        return new Response(
+            new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(encodeEnvelope(0, rangeFrame));
+                    // Invalid wire tag (field 0) fails protobuf decoding while the body stays open.
+                    controller.enqueue(encodeEnvelope(0, new Uint8Array([0x00])));
+                },
+            }),
+            { headers: { 'content-type': 'application/connect+proto' } },
+        );
+    });
+    try {
+        await expect(store().range(Uint8Array.from(KEY), Uint8Array.from(KEY))).rejects.toThrow();
+        expect(signals).toHaveLength(1);
+        expect(signals[0]?.aborted).toBe(true);
+    } finally {
+        spy.mockRestore();
     }
 });

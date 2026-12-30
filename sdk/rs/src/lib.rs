@@ -1217,8 +1217,9 @@ pub struct GetManyChunk {
 
 /// Iterator-like async range stream.
 pub struct RangeStream {
-    stream:
+    stream: Option<
         ConnectServerStream<ProtoErasedResponseBody, exoware_proto::query::RangeFrameView<'static>>,
+    >,
     pending_frame: Option<connectrpc::StreamMessage<exoware_proto::query::RangeFrame>>,
     rows_seen: usize,
     final_count: Option<usize>,
@@ -1244,7 +1245,7 @@ impl RangeStream {
         frame_timeout: Duration,
     ) -> Self {
         Self {
-            stream,
+            stream: Some(stream),
             pending_frame: None,
             rows_seen: 0,
             final_count: None,
@@ -1265,8 +1266,13 @@ impl RangeStream {
         if self.pending_frame.is_some() || self.finished {
             return Ok(());
         }
-        match self.stream.message().await? {
-            Some(frame) => {
+        let Some(stream) = self.stream.as_mut() else {
+            self.finished = true;
+            self.final_count = Some(self.rows_seen);
+            return Ok(());
+        };
+        match stream.message().await {
+            Ok(Some(frame)) => {
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
                     frame.view().detail.as_option(),
@@ -1274,14 +1280,19 @@ impl RangeStream {
                 self.pending_frame = Some(frame);
                 Ok(())
             }
-            None => {
+            Ok(None) => {
                 self.finished = true;
-                if let Some(err) = self.stream.error() {
-                    Err(err.clone())
+                let err = self.stream.take().and_then(|s| s.error().cloned());
+                if let Some(err) = err {
+                    Err(err)
                 } else {
                     self.final_count = Some(self.rows_seen);
                     Ok(())
                 }
+            }
+            Err(err) => {
+                self.stream = None;
+                Err(err)
             }
         }
     }
@@ -1298,17 +1309,27 @@ impl RangeStream {
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let Some(frame) = within_timeout(self.frame_timeout, self.stream.message())
-                    .await
-                    .inspect_err(|err| self.failed = Some(err.clone()))
-                    .map_err(|err| client_error_from_connect(err, self.credential))?
-                else {
+                let Some(stream) = self.stream.as_mut() else {
                     self.finished = true;
-                    if let Some(err) = self.stream.error() {
-                        return Err(client_error_from_connect(err.clone(), self.credential));
-                    }
                     self.final_count = Some(self.rows_seen);
                     return Ok(None);
+                };
+                let frame = match within_timeout(self.frame_timeout, stream.message()).await {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        self.finished = true;
+                        let err = self.stream.take().and_then(|s| s.error().cloned());
+                        if let Some(err) = err {
+                            return Err(client_error_from_connect(err, self.credential));
+                        }
+                        self.final_count = Some(self.rows_seen);
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        self.stream = None;
+                        self.failed = Some(err.clone());
+                        return Err(client_error_from_connect(err, self.credential));
+                    }
                 };
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
@@ -1578,9 +1599,11 @@ async fn scalar_reduce_many_results(
 }
 
 pub struct GetManyStream {
-    stream: ConnectServerStream<
-        ProtoErasedResponseBody,
-        exoware_proto::query::GetManyFrameView<'static>,
+    stream: Option<
+        ConnectServerStream<
+            ProtoErasedResponseBody,
+            exoware_proto::query::GetManyFrameView<'static>,
+        >,
     >,
     pending_frame: Option<connectrpc::StreamMessage<exoware_proto::query::GetManyFrame>>,
     finished: bool,
@@ -1605,7 +1628,7 @@ impl GetManyStream {
         frame_timeout: Duration,
     ) -> Self {
         Self {
-            stream,
+            stream: Some(stream),
             pending_frame: None,
             finished: false,
             failed: None,
@@ -1620,8 +1643,12 @@ impl GetManyStream {
         if self.pending_frame.is_some() || self.finished {
             return Ok(());
         }
-        match self.stream.message().await? {
-            Some(frame) => {
+        let Some(stream) = self.stream.as_mut() else {
+            self.finished = true;
+            return Ok(());
+        };
+        match stream.message().await {
+            Ok(Some(frame)) => {
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
                     frame.view().detail.as_option(),
@@ -1629,13 +1656,18 @@ impl GetManyStream {
                 self.pending_frame = Some(frame);
                 Ok(())
             }
-            None => {
+            Ok(None) => {
                 self.finished = true;
-                if let Some(err) = self.stream.error() {
-                    Err(err.clone())
+                let err = self.stream.take().and_then(|s| s.error().cloned());
+                if let Some(err) = err {
+                    Err(err)
                 } else {
                     Ok(())
                 }
+            }
+            Err(err) => {
+                self.stream = None;
+                Err(err)
             }
         }
     }
@@ -1651,16 +1683,25 @@ impl GetManyStream {
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let Some(frame) = within_timeout(self.frame_timeout, self.stream.message())
-                    .await
-                    .inspect_err(|err| self.failed = Some(err.clone()))
-                    .map_err(|err| client_error_from_connect(err, self.credential))?
-                else {
+                let Some(stream) = self.stream.as_mut() else {
                     self.finished = true;
-                    if let Some(err) = self.stream.error() {
-                        return Err(client_error_from_connect(err.clone(), self.credential));
-                    }
                     return Ok(None);
+                };
+                let frame = match within_timeout(self.frame_timeout, stream.message()).await {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        self.finished = true;
+                        let err = self.stream.take().and_then(|s| s.error().cloned());
+                        if let Some(err) = err {
+                            return Err(client_error_from_connect(err, self.credential));
+                        }
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        self.stream = None;
+                        self.failed = Some(err.clone());
+                        return Err(client_error_from_connect(err, self.credential));
+                    }
                 };
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
@@ -1728,10 +1769,12 @@ pub struct RangeManyChunk {
 
 /// The results of a `RangeMany` request, read one frame at a time.
 pub struct RangeManyStream {
-    /// The response being read.
-    stream: ConnectServerStream<
-        ProtoErasedResponseBody,
-        exoware_proto::query::RangeManyFrameView<'static>,
+    /// The response being read, dropped once the stream ends or fails.
+    stream: Option<
+        ConnectServerStream<
+            ProtoErasedResponseBody,
+            exoware_proto::query::RangeManyFrameView<'static>,
+        >,
     >,
     /// The first frame's results, checked while opening the stream and not yet handed out.
     pending: Option<RangeManyChunk>,
@@ -1769,7 +1812,7 @@ impl RangeManyStream {
         frame_timeout: Duration,
     ) -> Self {
         Self {
-            stream,
+            stream: Some(stream),
             pending: None,
             sequence_number: None,
             min_sequence_number,
@@ -1793,7 +1836,10 @@ impl RangeManyStream {
 
     /// Reads the next frame, unchecked.
     async fn read_frame(&mut self) -> Result<Option<proto_query::RangeManyFrame>, ConnectError> {
-        let frame = self.stream.message().await?;
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(None);
+        };
+        let frame = stream.message().await?;
         Ok(frame.map(|frame| frame.to_owned_message()))
     }
 
@@ -1824,6 +1870,9 @@ impl RangeManyStream {
         };
         self.finished = !matches!(chunk, Ok(Some(_)));
         self.failed = chunk.is_err();
+        if self.finished {
+            self.stream = None;
+        }
         chunk
     }
 
@@ -6064,7 +6113,7 @@ mod tests {
         let start = Key::from(b"a".to_vec());
         let end = Key::from(b"z".to_vec());
 
-        let (client, _body) = client_stalled_after(Some(stream_frame(&range_frame())), timeout);
+        let (client, body) = client_stalled_after(Some(stream_frame(&range_frame())), timeout);
         let mut stream = client
             .query()
             .range_stream(&start, &end, 10, NonZeroUsize::MIN)
@@ -6072,13 +6121,14 @@ mod tests {
             .unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_streaming_deadline(stream.next_chunk()).await;
+        assert!(body.is_closed());
         assert_streaming_deadline(stream.next_chunk()).await;
 
         let frame = proto_query::GetManyFrame {
             detail: range_frame().detail,
             ..Default::default()
         };
-        let (client, _body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
+        let (client, body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
         let mut stream = client
             .query()
             .get_many(&[&key], NonZeroUsize::MIN)
@@ -6086,6 +6136,7 @@ mod tests {
             .unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_streaming_deadline(stream.next_chunk()).await;
+        assert!(body.is_closed());
         assert_streaming_deadline(stream.next_chunk()).await;
 
         let (client, _body) = client_stalled_after(Some(stream_frame(&count_frame(None))), timeout);
@@ -6099,7 +6150,7 @@ mod tests {
         assert!(stream.next().await.is_none());
 
         let frame = range_many_frame_at(1);
-        let (client, _body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
+        let (client, body) = client_stalled_after(Some(stream_frame(&frame)), timeout);
         let mut stream = client
             .query()
             .range_many(&many_ranges(1), NonZeroUsize::MIN)
@@ -6107,6 +6158,7 @@ mod tests {
             .unwrap();
         assert!(stream.next_chunk().await.unwrap().is_some());
         assert_streaming_deadline(stream.next_chunk()).await;
+        assert!(body.is_closed());
         assert!(stream.next_chunk().await.is_err());
 
         let frame = count_many_frame(&[0], 1);
