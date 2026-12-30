@@ -122,7 +122,7 @@ pub(crate) fn primary_key_range_constraint(
             if lower > upper {
                 PrimaryKeyRangeConstraint::Terminal(Vec::new())
             } else if min.is_some() && min == max {
-                primary_key_point(CellValue::Int64(lower), kind.key_width())
+                primary_key_point(CellValue::Int64(lower), kind.min_encoded_key_width())
             } else {
                 PrimaryKeyRangeConstraint::Terminal(vec![PrimaryKeyTerminalRange {
                     lower: CellValue::Int64(lower),
@@ -147,7 +147,7 @@ pub(crate) fn primary_key_range_constraint(
             if lower > upper {
                 PrimaryKeyRangeConstraint::Terminal(Vec::new())
             } else if min.is_some() && min == max {
-                primary_key_point(CellValue::UInt64(lower), kind.key_width())
+                primary_key_point(CellValue::UInt64(lower), kind.min_encoded_key_width())
             } else {
                 PrimaryKeyRangeConstraint::Terminal(vec![PrimaryKeyTerminalRange {
                     lower: CellValue::UInt64(lower),
@@ -848,19 +848,18 @@ impl QueryPredicate {
     /// Chooses the secondary index whose key ranges best narrow the scan, or `None` when no
     /// index has a range to read.
     ///
-    /// `max_logical_key_len` is the longest key the Store namespace holds. A range whose lower
-    /// bound is longer is not read, and no matching row is lost with it. A matching row lies in
-    /// the range of the listed values it holds. A text field of that range's lower bound is the
-    /// row's own value or the empty string, and every other field has one width, so the bound
-    /// is no longer than the row's key, which the namespace holds. A range that is not read can
-    /// still contain keys: those of rows that fail the predicate, and those of matching rows,
-    /// which a range that is read also contains. An index left without ranges is not chosen.
+    /// A range whose lower bound exceeds `model.max_logical_key_len()` is not read, and no
+    /// matching row is lost with it. A matching row lies in the range of the listed values it
+    /// holds. A text field of that range's lower bound is the row's own value or the empty
+    /// string, and every other field has one width, so the bound is no longer than the row's key,
+    /// which the namespace holds. A range that is not read can still contain keys: those of rows
+    /// that fail the predicate, and those of matching rows, which a range that is read also
+    /// contains. An index left without ranges is not chosen.
     pub(crate) fn choose_index_plan(
         &self,
         model: &TableModel,
         specs: &[ResolvedIndexSpec],
         access_plan: &ScanAccessPlan,
-        max_logical_key_len: usize,
     ) -> Option<IndexPlan> {
         // Skip index selection when no rows can match or primary-key point reads suffice.
         if self.contradiction || self.has_primary_key_points(model) {
@@ -872,7 +871,7 @@ impl QueryPredicate {
         let mut best: Option<IndexPlan> = None;
         for (spec_idx, spec) in specs.iter().enumerate() {
             let Some((mut ranges, constrained_prefix_len, constrained_column_count)) =
-                self.index_key_ranges(model, spec, max_logical_key_len)
+                self.index_key_ranges(model, spec)
             else {
                 continue;
             };
@@ -920,12 +919,11 @@ impl QueryPredicate {
     /// Builds the key ranges this predicate reads from one index, with the constrained prefix
     /// length and the count of constrained columns that rank the index. Returns `None` when the
     /// predicate constrains no usable column of the index, its bounds cannot be encoded, or
-    /// the lower bound of every range is longer than `max_logical_key_len`.
+    /// the lower bound of every range is longer than `model.max_logical_key_len()`.
     pub(crate) fn index_key_ranges(
         &self,
         model: &TableModel,
         spec: &ResolvedIndexSpec,
-        max_logical_key_len: usize,
     ) -> Option<(Vec<KeyRange>, usize, usize)> {
         let (mut ranges, constrained_prefix_len, constrained_column_count) = match spec.layout {
             IndexLayout::Lexicographic => {
@@ -954,7 +952,7 @@ impl QueryPredicate {
                 )
             }
         };
-        ranges.retain(|range| range.start.len() <= max_logical_key_len);
+        ranges.retain(|range| range.start.len() <= model.max_logical_key_len());
         (!ranges.is_empty()).then_some((ranges, constrained_prefix_len, constrained_column_count))
     }
 
@@ -1281,7 +1279,7 @@ impl QueryPredicate {
                 // byte tops every escaped string encoding.
                 ColumnKind::Utf8 => key.push(if upper { 0xFF } else { STRING_KEY_TERMINATOR }),
                 _ => {
-                    let w = pk_kind.key_width();
+                    let w = pk_kind.min_encoded_key_width();
                     key.resize(key.len() + w, if upper { 0xFF } else { 0x00 });
                 }
             }
@@ -1519,7 +1517,7 @@ impl QueryPredicate {
                     let Ok(bytes) = encode_cell_into_ordered_key_bytes(value, kind) else {
                         continue;
                     };
-                    if prefix.len() + bytes.len() <= model.primary_key_prefix.max_payload_len() {
+                    if prefix.len() + bytes.len() <= model.max_payload_len() {
                         let mut key = prefix.clone();
                         key.extend_from_slice(&bytes);
                         next.push(key);
@@ -1542,19 +1540,11 @@ impl QueryPredicate {
         Ok(Some(keys))
     }
 
-    pub(crate) fn primary_key_ranges(
-        &self,
-        model: &TableModel,
-        max_logical_key_len: usize,
-    ) -> DataFusionResult<Vec<KeyRange>> {
+    pub(crate) fn primary_key_ranges(&self, model: &TableModel) -> DataFusionResult<Vec<KeyRange>> {
         if self.contradiction {
             return Ok(Vec::new());
         }
-        let Some(max_payload_len) =
-            max_logical_key_len.checked_sub(model.primary_key_prefix.as_bytes().len())
-        else {
-            return Ok(Vec::new());
-        };
+        let max_payload_len = model.max_payload_len();
 
         let mut prefix_values: Vec<CellValue> = Vec::new();
         let mut prefix_encoded_width = 0usize;
@@ -2211,7 +2201,7 @@ mod tests {
                 let predicate = QueryPredicate::from_filters(&filters, &model);
                 assert_eq!(predicate.contradiction, value != Some(true));
                 if predicate.contradiction {
-                    assert!(predicate.primary_key_ranges(&model, 64).unwrap().is_empty());
+                    assert!(predicate.primary_key_ranges(&model).unwrap().is_empty());
                 } else {
                     assert!(matches!(
                         predicate.constraints.get(&0),

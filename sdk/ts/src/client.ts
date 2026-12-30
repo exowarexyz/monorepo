@@ -1,4 +1,4 @@
-import type { DescMethod } from '@bufbuild/protobuf';
+import { fromBinary, toBinary, type DescMethod } from '@bufbuild/protobuf';
 import type { Duration } from '@bufbuild/protobuf/wkt';
 import {
     createClient,
@@ -226,15 +226,23 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
 
         // Leave client-streaming requests unread so the transport rejects them cleanly.
         if (req.stream && req.method.methodKind === 'server_streaming') {
-            // Each retry must serialize the same input after Connect consumes its request iterator.
-            // The fetch transport sends only server-streaming calls, whose input is one message.
-            // Connect's `createAsyncIterable` can be read only once, so this iterable is hand-written.
+            // Snapshot the input once so retries resend identical bytes even if the caller mutates
+            // nested messages or byte buffers after the first attempt.
             const input = await req.message[Symbol.asyncIterator]().next();
+            let snapshot: typeof input.value | undefined;
+            if (!input.done) {
+                try {
+                    snapshot = fromBinary(req.method.input, toBinary(req.method.input, input.value));
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    throw new ConnectError(`serialize binary: ${message}`, Code.Internal);
+                }
+            }
             req = {
                 ...req,
                 message: {
                     async *[Symbol.asyncIterator]() {
-                        if (!input.done) yield input.value;
+                        if (snapshot !== undefined) yield snapshot;
                     },
                 },
             };
@@ -246,11 +254,27 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
                 // caller's original timeout.
                 req.header.set('connect-timeout-ms', String(Math.max(Math.ceil(deadline - performance.now()), 1)));
             }
+
+            // Cancel each failed attempt's fetch independently so an unfinished error body does
+            // not hold a connection open across the retry or replacement stream.
+            const attemptController = new AbortController();
+            const abortAttempt = () => attemptController.abort(req.signal.reason);
+            req.signal.addEventListener('abort', abortAttempt, { once: true });
+            const detachAbort = () => req.signal.removeEventListener('abort', abortAttempt);
+            const attemptReq = { ...req, signal: attemptController.signal };
             try {
-                const response = await next(req);
-                if (!prefetch || !response.stream) return response;
+                const response = await next(attemptReq);
+                if (!response.stream) {
+                    detachAbort();
+                    return response;
+                }
+                if (!prefetch) {
+                    return response;
+                }
                 return await withFirstFrame(response, FRAME_REQUIRED.has(key), req.signal);
             } catch (err) {
+                detachAbort();
+                attemptController.abort();
                 const failure = cancellation(req.signal, deadline) ?? err;
                 const delay = failure === err && attempt < maxAttempts
                     ? retryDelay(err, attempt, isPut, config)

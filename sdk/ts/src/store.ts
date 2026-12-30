@@ -1,4 +1,10 @@
-import { create, type MessageInitShape } from '@bufbuild/protobuf';
+import {
+    create,
+    ScalarType,
+    type DescField,
+    type DescMessage,
+    type MessageInitShape,
+} from '@bufbuild/protobuf';
 import { Code, ConnectError } from '@connectrpc/connect';
 import type { CallOptions } from '@connectrpc/connect';
 import type { StoreClient } from './client.js';
@@ -32,6 +38,7 @@ import {
     RangeManyRequestSchema,
     RangeRequestSchema,
     ReduceManyRequestSchema,
+    ReduceParamsSchema,
     ReduceRequestSchema,
     TraversalMode as RangeMode,
 } from './gen/ts/store/v1/query_pb.js';
@@ -226,19 +233,130 @@ function copyKey(key: Uint8Array): Uint8Array {
     return typedArrayName.call(key) === 'Uint8Array' ? new Uint8Array(key) : key;
 }
 
-function copyReduceManyRanges(ranges: readonly ReduceManyRange[]): readonly ReduceManyRange[] {
-    if (ranges.length === 0 || ranges.length > MAX_REDUCE_MANY_RANGES) {
-        return ranges;
+type CopiedReduceManyInput =
+    | { readonly invalidRangeCount: number }
+    | {
+        readonly params: readonly ReduceParams[];
+        readonly ranges: readonly ReduceManyRange[];
+    };
+
+function copyProtoFieldValue(field: DescField, value: unknown): unknown {
+    if (value === null || value === undefined) {
+        return value;
     }
-    return Array.from(ranges, (range) => (
-        range
-            ? {
-                start: range.start !== undefined ? copyKey(range.start) : undefined,
-                end: range.end !== undefined ? copyKey(range.end) : undefined,
-                paramsIndex: range.paramsIndex,
+    if (field.message !== undefined && typeof value === 'object') {
+        return copyProtoMessage(field.message, value);
+    }
+    if (field.scalar === ScalarType.BYTES) {
+        return copyKey(value as Uint8Array);
+    }
+    return value;
+}
+
+// Deep-copies a protobuf message or init shape by schema members so prototype getters are read,
+// Node Buffers do not share backing memory, and cross-realm Uint8Arrays become local Uint8Arrays.
+function copyProtoMessage<T>(desc: DescMessage, value: T): T {
+    if (value === null || typeof value !== 'object') {
+        return value;
+    }
+    const input = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const member of desc.members) {
+        if (member.kind === 'oneof') {
+            const oneof = input[member.localName] as { case?: string; value?: unknown } | undefined;
+            if (oneof === null || oneof === undefined || typeof oneof !== 'object') {
+                continue;
             }
-            : range
-    ));
+            const fieldName = oneof.case;
+            const field = fieldName !== undefined
+                ? member.fields.find((candidate) => candidate.localName === fieldName)
+                : undefined;
+            out[member.localName] = field
+                ? { case: fieldName, value: copyProtoFieldValue(field, oneof.value) }
+                : { case: fieldName, value: oneof.value };
+        } else {
+            const entry = input[member.localName];
+            if (entry === undefined) {
+                continue;
+            }
+            if (member.fieldKind === 'list') {
+                out[member.localName] = Array.isArray(entry)
+                    ? entry.map((item) => copyProtoFieldValue(member, item))
+                    : entry;
+            } else if (member.fieldKind === 'map') {
+                if (entry !== null && typeof entry === 'object') {
+                    const mapCopy: Record<string, unknown> = {};
+                    for (const [k, v] of Object.entries(entry)) {
+                        mapCopy[k] = copyProtoFieldValue(member, v);
+                    }
+                    out[member.localName] = mapCopy;
+                } else {
+                    out[member.localName] = entry;
+                }
+            } else {
+                out[member.localName] = copyProtoFieldValue(member, entry);
+            }
+        }
+    }
+    return out as T;
+}
+
+function copyReduceParams(params: ReduceParams): ReduceParams {
+    return params
+        ? create(
+            ReduceParamsSchema,
+            copyProtoMessage(ReduceParamsSchema, params) as MessageInitShape<typeof ReduceParamsSchema>,
+        )
+        : params;
+}
+
+function copyReduceManyInput(
+    params: readonly ReduceParams[],
+    ranges: readonly ReduceManyRange[],
+): CopiedReduceManyInput {
+    if (ranges.length === 0 || ranges.length > MAX_REDUCE_MANY_RANGES) {
+        return { invalidRangeCount: ranges.length };
+    }
+    return {
+        params: Array.from(params, copyReduceParams),
+        ranges: Array.from(ranges, (range) => (
+            range
+                ? {
+                    start: range.start !== undefined ? copyKey(range.start) : undefined,
+                    end: range.end !== undefined ? copyKey(range.end) : undefined,
+                    paramsIndex: range.paramsIndex,
+                }
+                : range
+        )),
+    };
+}
+
+function copyStreamFilter(filter: StreamFilter): StreamFilter {
+    return {
+        selectors: filter.selectors.map((selector) => ({
+            ...(selector.prefix !== undefined ? { prefix: copyKey(selector.prefix) } : {}),
+            ...(selector.payloadRegex !== undefined ? { payloadRegex: selector.payloadRegex } : {}),
+        })),
+        ...(filter.valueFilters !== undefined
+            ? {
+                valueFilters: filter.valueFilters.map((vf) => {
+                    const kind = vf.kind;
+                    if (kind?.case === 'exact' || kind?.case === 'prefix') {
+                        return { kind: { case: kind.case, value: copyKey(kind.value) } };
+                    }
+                    if (kind?.case === 'regex') {
+                        return { kind: { case: 'regex', value: kind.value } };
+                    }
+                    return {
+                        kind: kind !== undefined ? { case: kind.case, value: kind.value } : undefined,
+                    };
+                }),
+            }
+            : {}),
+        ...(filter.sinceSequenceNumber !== undefined
+            ? { sinceSequenceNumber: filter.sinceSequenceNumber }
+            : {}),
+    };
 }
 
 // Always returns a fresh buffer so async serialization and retries cannot observe caller mutations.
@@ -336,7 +454,10 @@ async function performPut(
 ): Promise<bigint> {
     validatePut(entries, client.putLimits);
     const req = create(PutRequestSchema, {
-        kvs: entries.map((entry) => create(EntrySchema, entry)),
+        kvs: entries.map((entry) => create(EntrySchema, {
+            key: copyKey(entry.key),
+            value: copyBytes(entry.value),
+        })),
     });
     try {
         const res = await client.ingest.put(req, options);
@@ -644,8 +765,12 @@ async function performGetMany(
         ...(effective !== undefined ? { minSequenceNumber: effective } : {}),
     });
     const results: GetManyResultItem[] = [];
+    const call = onChunk ? linkedAbort(options?.signal) : undefined;
     try {
-        const stream = client.query.getMany(req, options);
+        const stream = client.query.getMany(
+            req,
+            call ? { ...options, signal: call.signal } : options,
+        );
         for await (const frame of stream) {
             if (frame.detail) {
                 detailObserver?.(frame.detail);
@@ -664,7 +789,9 @@ async function performGetMany(
         }
         return results;
     } catch (e) {
-        mapConnectToHttpError(e, client.credential);
+        throw mapConnectToHttpError(e, client.credential);
+    } finally {
+        call?.abort();
     }
 }
 
@@ -913,18 +1040,18 @@ async function* performReduce(
  */
 async function* performReduceMany(
     client: StoreClient,
-    params: readonly ReduceParams[],
-    ranges: readonly ReduceManyRange[],
+    input: CopiedReduceManyInput,
     minSequenceNumber: () => bigint | undefined,
     detailObserver?: DetailObserver,
     prefix?: StoreKeyPrefix,
     options?: CallOptions,
 ): AsyncIterable<ReduceManyFrame> {
-    if (ranges.length === 0 || ranges.length > MAX_REDUCE_MANY_RANGES) {
+    if ('invalidRangeCount' in input) {
         throw new RangeError(
-            `rangeReduceMany needs between 1 and ${MAX_REDUCE_MANY_RANGES} ranges, got ${ranges.length}`,
+            `rangeReduceMany needs between 1 and ${MAX_REDUCE_MANY_RANGES} ranges, got ${input.invalidRangeCount}`,
         );
     }
+    const { params, ranges } = input;
     // `Array.from` visits a slot the caller never set, which `map` would skip. A skipped range
     // would be sent with empty bounds and no key prefix.
     const sent = Array.from(params, (entry, index) => {
@@ -1076,9 +1203,15 @@ async function* performSubscribe(
             ? { sinceSequenceNumber: prefixed.sinceSequenceNumber }
             : {}),
     });
+
+    // Ends the RPC when the consumer stops iterating or the caller's signal aborts.
+    const call = linkedAbort(options?.signal);
     try {
-        const stream = client.stream.subscribe(req, options);
+        const stream = client.stream.subscribe(req, { ...options, signal: call.signal });
         for await (const frame of stream) {
+            if (call.signal.aborted) {
+                throw ConnectError.from(call.signal.reason, Code.Canceled);
+            }
             const batch = toStoreBatch(frame, prefix);
             if (batch.entries.length === 0) {
                 continue;
@@ -1087,6 +1220,8 @@ async function* performSubscribe(
         }
     } catch (e) {
         mapConnectToHttpError(e, client.credential);
+    } finally {
+        call.abort();
     }
 }
 
@@ -1318,7 +1453,7 @@ export class ReadSession {
             this.client,
             copyKey(start),
             copyKey(end),
-            params,
+            copyReduceParams(params),
             () => this.minSequenceNumber(),
             (detail) => this.observe(detail),
             this.keyPrefix,
@@ -1341,8 +1476,7 @@ export class ReadSession {
     ): AsyncIterable<ReduceManyFrame> {
         return performReduceMany(
             this.client,
-            params,
-            copyReduceManyRanges(ranges),
+            copyReduceManyInput(params, ranges),
             () => this.minSequenceNumber(),
             (detail) => this.observe(detail),
             this.keyPrefix,
@@ -1360,19 +1494,22 @@ export class ReadSession {
     }
 
     /** Subscribe to log batches, recording each batch's sequence before delivery. */
-    async *subscribe(
+    subscribe(
         filter: StreamFilter,
         options?: CallOptions,
     ): AsyncIterable<StoreBatch> {
-        for await (const batch of performSubscribe(
-            this.client,
-            filter,
-            this.keyPrefix,
-            options,
-        )) {
-            this.observeSequence(batch.sequenceNumber);
-            yield batch;
-        }
+        const snapshot = copyStreamFilter(filter);
+        return (async function* (session: ReadSession) {
+            for await (const batch of performSubscribe(
+                session.client,
+                snapshot,
+                session.keyPrefix,
+                options,
+            )) {
+                session.observeSequence(batch.sequenceNumber);
+                yield batch;
+            }
+        })(this);
     }
 }
 
@@ -1526,7 +1663,7 @@ export class PrefixedStoreClient {
             this.client,
             copyKey(start),
             copyKey(end),
-            params,
+            copyReduceParams(params),
             () => minSequenceNumber,
             undefined,
             this.keyPrefix,
@@ -1550,8 +1687,7 @@ export class PrefixedStoreClient {
     ): AsyncIterable<ReduceManyFrame> {
         return performReduceMany(
             this.client,
-            params,
-            copyReduceManyRanges(ranges),
+            copyReduceManyInput(params, ranges),
             () => minSequenceNumber,
             undefined,
             this.keyPrefix,
@@ -1563,10 +1699,10 @@ export class PrefixedStoreClient {
         return performGetBatch(this.client, sequenceNumber, this.keyPrefix, options);
     }
 
-    async *subscribe(
+    subscribe(
         filter: StreamFilter,
         options?: CallOptions,
     ): AsyncIterable<StoreBatch> {
-        yield* performSubscribe(this.client, filter, this.keyPrefix, options);
+        return performSubscribe(this.client, copyStreamFilter(filter), this.keyPrefix, options);
     }
 }

@@ -188,7 +188,7 @@ pub(crate) fn encode_cell_into_ordered_key_bytes(
     cell: &CellValue,
     kind: ColumnKind,
 ) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(kind.key_width());
+    let mut out = Vec::with_capacity(kind.min_encoded_key_width());
     append_ordered_key_bytes(cell, kind, &mut out)?;
     Ok(out)
 }
@@ -655,7 +655,7 @@ pub(crate) fn zorder_bool_mask(kinds: impl Iterator<Item = ColumnKind> + Clone) 
             if kind == ColumnKind::Boolean {
                 vec![0xfe]
             } else {
-                vec![0; kind.key_width()]
+                vec![0; kind.min_encoded_key_width()]
             }
         })
         .collect::<Vec<_>>();
@@ -713,7 +713,7 @@ pub(crate) fn decode_secondary_index_key_with_masks(
                 &spec
                     .key_columns
                     .iter()
-                    .map(|&idx| u8::try_from(model.column(idx).kind.key_width()).ok())
+                    .map(|&idx| u8::try_from(model.column(idx).kind.min_encoded_key_width()).ok())
                     .collect::<Option<Vec<_>>>()?,
             )?;
             for (&idx, field) in spec.key_columns.iter().zip(&fields) {

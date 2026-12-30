@@ -240,8 +240,9 @@ pub trait Retention: Send + Sync + 'static {
         policy: RetentionPolicy,
     ) -> impl Future<Output = Result<Option<u64>, String>> + Send;
 
-    /// Remove the persisted retention rule so later commits retain every batch. Clearing a rule
-    /// does not bring evicted batches back.
+    /// Remove the persisted retention rule. Clearing a rule does not bring evicted batches back
+    /// and leaves any already-established floor above the frontier in force until the frontier
+    /// passes it.
     fn clear_retention(&self) -> impl Future<Output = Result<Option<u64>, String>> + Send;
 }
 

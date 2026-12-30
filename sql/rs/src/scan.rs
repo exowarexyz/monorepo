@@ -254,12 +254,9 @@ impl KvScanExec {
         // Residual-filter columns determine whether an index covers the scan.
         let filter_access = ScanFilter::access_plan(&self.model, filters);
         let access = self.access_with_filter(&filter_access.1);
-        let index_plan = self.predicate.choose_index_plan(
-            &self.model,
-            &self.index_specs,
-            &access,
-            self.store.key_prefix().max_logical_key_len(),
-        );
+        let index_plan = self
+            .predicate
+            .choose_index_plan(&self.model, &self.index_specs, &access);
         let complete_ranges = filters
             .iter()
             .all(|filter| QueryPredicate::supports_filter(filter, &self.model));
@@ -458,7 +455,7 @@ impl KvScanExec {
                 return position;
             };
             match primary_key_range_constraint_for_prefix(
-                self.model.primary_key_prefix.max_payload_len(),
+                self.model.max_payload_len(),
                 prefix_encoded_width,
                 kind,
                 constraint,
@@ -535,7 +532,6 @@ impl KvScanExec {
     pub(crate) fn plan_diagnostics(&self) -> DataFusionResult<AccessPathDiagnostics> {
         build_scan_access_path_diagnostics(
             &self.model,
-            self.store.key_prefix().max_logical_key_len(),
             &self.index_specs,
             &self.predicate,
             &self.plan.access,
@@ -984,7 +980,6 @@ pub(crate) async fn stream_kv_scan(
     // Complete primary-key constraints permit direct reads. Keep their sorted
     // order aligned with the requested traversal direction.
     if let Some(mut keys) = ctx.predicate.primary_key_points(ctx.model)? {
-        keys.retain(|key| key.len() <= ctx.key_prefix.max_logical_key_len());
         if direction == RangeMode::Reverse {
             keys.reverse();
         }
@@ -1025,9 +1020,7 @@ pub(crate) async fn stream_kv_scan(
     }
 
     // Primary-key ranges handle scans without point keys or a selected secondary index.
-    let ranges = ctx
-        .predicate
-        .primary_key_ranges(ctx.model, ctx.key_prefix.max_logical_key_len())?;
+    let ranges = ctx.predicate.primary_key_ranges(ctx.model)?;
     stream_range_scan(
         tx,
         ctx,
@@ -1699,7 +1692,9 @@ async fn range_stream_with_direction(
 #[cfg(test)]
 mod tests {
     use super::{KvScanExec, MIN_FETCH_BATCH_ROWS};
-    use crate::{filter::ScanAccessPlan, types::KvTable, IndexSpec, KvSchema, TableColumnConfig};
+    use crate::{
+        filter::ScanAccessPlan, types::KvTable, IndexSpec, KvSchema, SqlContext, TableColumnConfig,
+    };
     use axum::{
         serve::{Listener, ListenerExt},
         Router,
@@ -1717,7 +1712,9 @@ mod tests {
             record_batch::RecordBatch,
             util::pretty::pretty_format_batches,
         },
-        common::{stats::Precision, Result as DataFusionResult, ScalarValue, Statistics},
+        common::{
+            stats::Precision, DataFusionError, Result as DataFusionResult, ScalarValue, Statistics,
+        },
         datasource::MemTable,
         logical_expr::{col, in_list, lit},
         physical_expr::{expressions::Column, PhysicalSortExpr},
@@ -1730,6 +1727,7 @@ mod tests {
         prelude::SessionContext as DataFusionSessionContext,
     };
     use exoware_sdk::{
+        keys::MAX_KEY_LEN,
         kv_codec::{StoredRow, StoredValue},
         transport::set_tcp_nodelay,
         RangeMode, StoreClient, StoreKeyPrefix,
@@ -3327,6 +3325,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn table_registration_checks_minimum_key_fit_against_namespace_capacity() {
+        let client = StoreClient::new("http://127.0.0.1:1");
+        let declare = |prefix_len: usize,
+                       cols: Vec<TableColumnConfig>,
+                       pk: &[&str],
+                       indexes: Vec<IndexSpec>| {
+            let prefix = StoreKeyPrefix::new(vec![42u8; prefix_len]).unwrap();
+            KvSchema::new(client.clone().prefixed(prefix)).table(
+                "orders",
+                cols,
+                pk.iter().map(|c| (*c).to_string()).collect(),
+                indexes,
+            )
+        };
+
+        // 254-byte namespace leaves 0 logical bytes: cannot hold the 1-byte family prefix.
+        assert!(matches!(
+            declare(
+                MAX_KEY_LEN,
+                vec![column("id", DataType::Int64, false)],
+                &["id"],
+                vec![],
+            ),
+            Err(DataFusionError::Plan(_))
+        ));
+
+        // Int64 PK requires 1 + 8 = 9 logical bytes: 245-byte prefix fits, 246-byte fails.
+        assert!(declare(
+            MAX_KEY_LEN - 9,
+            vec![column("id", DataType::Int64, false)],
+            &["id"],
+            vec![],
+        )
+        .is_ok());
+        assert!(matches!(
+            declare(
+                MAX_KEY_LEN - 8,
+                vec![column("id", DataType::Int64, false)],
+                &["id"],
+                vec![],
+            ),
+            Err(DataFusionError::Plan(_))
+        ));
+
+        // Utf8 requires 1 byte (terminator), FixedSizeBinary(0) requires 0 bytes.
+        assert!(declare(
+            MAX_KEY_LEN - 2,
+            vec![column("k", DataType::Utf8, false)],
+            &["k"],
+            vec![],
+        )
+        .is_ok());
+        assert!(declare(
+            MAX_KEY_LEN - 9,
+            vec![
+                column("id", DataType::Int64, false),
+                column("tag", DataType::FixedSizeBinary(0), false),
+            ],
+            &["id"],
+            vec![index("ix_tag", &["tag"], &[])],
+        )
+        .is_ok());
+
+        // Index on Utf8 adds 1 minimum byte (1 + 1 + 8 = 10 > 9): base fits, index fails.
+        assert!(matches!(
+            declare(
+                MAX_KEY_LEN - 9,
+                vec![
+                    column("id", DataType::Int64, false),
+                    column("s", DataType::Utf8, false),
+                ],
+                &["id"],
+                vec![index("ix_s", &["s"], &[])],
+            ),
+            Err(DataFusionError::Plan(_))
+        ));
+        assert!(declare(
+            MAX_KEY_LEN - 10,
+            vec![
+                column("id", DataType::Int64, false),
+                column("s", DataType::Utf8, false),
+            ],
+            &["id"],
+            vec![index("ix_s", &["s"], &[])],
+        )
+        .is_ok());
+
+        // Oversized PK point literal yields Inexact(0) statistics under the namespace capacity.
+        let prefix = StoreKeyPrefix::new(vec![42u8; MAX_KEY_LEN - 5]).unwrap();
+        let schema = KvSchema::new(client.prefixed(prefix))
+            .table(
+                "items",
+                vec![column("k", DataType::Utf8, false)],
+                vec!["k".to_string()],
+                vec![],
+            )
+            .unwrap();
+        let context = SqlContext::new(schema.store().clone());
+        context.register_schema(schema).unwrap();
+        let plan = context
+            .datafusion()
+            .sql("SELECT k FROM items WHERE k = 'too-long-for-namespace'")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(plan.as_ref(), &StatisticsArgs::new())
+                .unwrap()
+                .num_rows,
+            Precision::Inexact(0)
+        );
+    }
+
+    #[tokio::test]
     async fn partial_primary_key_ranges_respect_namespace_capacity() {
         let near_limit = "n".repeat(233);
         let fixture = Fixture::new(
@@ -3599,12 +3714,7 @@ mod tests {
             );
             let fresh = scan
                 .predicate
-                .choose_index_plan(
-                    &scan.model,
-                    &scan.index_specs,
-                    &access,
-                    fixture.prefix.max_logical_key_len(),
-                );
+                .choose_index_plan(&scan.model, &scan.index_specs, &access);
             assert_eq!(
                 scan.plan
                     .index

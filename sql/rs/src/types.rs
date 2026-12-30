@@ -3,6 +3,8 @@ use datafusion::{
     arrow::datatypes::{i256, DataType, Field, Schema, SchemaRef, TimeUnit},
     common::{DataFusionError, Result as DataFusionResult},
 };
+#[cfg(test)]
+use exoware_sdk::keys::MAX_KEY_LEN;
 use exoware_sdk::{
     keys::{Key, Prefix},
     PrefixedStoreClient,
@@ -39,7 +41,6 @@ pub(crate) const MAX_INDEX_SPECS: usize = 15;
 /// Longest table name in characters, the most that `SubscribeRequest.table` carries.
 pub(crate) const MAX_TABLE_NAME_LEN: usize = 255;
 
-pub(crate) const STRING_KEY_INLINE_LIMIT: usize = 15;
 pub(crate) const STRING_KEY_TERMINATOR: u8 = 0x00;
 pub(crate) const STRING_KEY_ESCAPE_PREFIX: u8 = 0x01;
 pub(crate) const STRING_KEY_ESCAPE_FF: u8 = 0x02;
@@ -213,9 +214,13 @@ impl ColumnKind {
         }
     }
 
-    pub(crate) fn key_width(self) -> usize {
-        self.fixed_key_width()
-            .unwrap_or(STRING_KEY_INLINE_LIMIT + 1)
+    /// Shortest encoded key width in bytes: the exact width for fixed-width kinds, or 1 byte for
+    /// a variable-width `Utf8` terminator.
+    pub(crate) const fn min_encoded_key_width(self) -> usize {
+        match self.fixed_key_width() {
+            Some(width) => width,
+            None => 1,
+        }
     }
 
     pub(crate) const fn indexable(self) -> bool {
@@ -392,7 +397,9 @@ impl KvTableConfig {
                     ));
                 }
             }
-            total_pk_width += kind.key_width();
+            total_pk_width = total_pk_width
+                .checked_add(kind.min_encoded_key_width())
+                .ok_or_else(|| "composite primary key width overflow".to_string())?;
         }
         if total_pk_width > primary_key_prefix(table_prefix)?.max_payload_len() {
             return Err(format!(
@@ -482,12 +489,24 @@ pub(crate) struct TableModel {
     pub(crate) pk_column_mask: Vec<bool>,
     /// Storage kinds in the same order as `primary_key_indices`.
     pub(crate) primary_key_kinds: Vec<ColumnKind>,
-    /// Sum of reserved primary-key component widths in bytes, excluding the family byte.
-    /// Variable-length string encodings can differ from this reservation.
+    /// Sum of minimum encoded primary-key widths in bytes, excluding the family byte.
+    /// Exact when every primary-key column is fixed-width.
     pub(crate) primary_key_width: usize,
+    /// Longest logical key (including the family byte) the table's Store namespace holds.
+    max_logical_key_len: usize,
 }
 
 impl TableModel {
+    /// Longest logical key (including the 1-byte family prefix) the table's namespace holds.
+    pub(crate) const fn max_logical_key_len(&self) -> usize {
+        self.max_logical_key_len
+    }
+
+    /// Longest key payload (excluding the 1-byte family prefix) the table's namespace holds.
+    pub(crate) const fn max_payload_len(&self) -> usize {
+        self.max_logical_key_len - self.primary_key_prefix.len()
+    }
+
     /// Returns the entity key kind when the primary key is `(entity, UInt64 version)` over
     /// two distinct columns, the layout that version scans and retention rely on.
     pub(crate) fn versioned_entity_kind(&self, table_name: &str) -> DataFusionResult<ColumnKind> {
@@ -504,7 +523,24 @@ impl TableModel {
         Ok(*entity)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_config(config: &KvTableConfig) -> Result<Self, String> {
+        Self::from_config_with_max_key_len(config, MAX_KEY_LEN)
+    }
+
+    pub(crate) fn from_config_with_max_key_len(
+        config: &KvTableConfig,
+        max_logical_key_len: usize,
+    ) -> Result<Self, String> {
+        let primary_key_prefix = primary_key_prefix(config.table_prefix)?;
+        let max_payload_len = max_logical_key_len
+            .checked_sub(primary_key_prefix.len())
+            .ok_or_else(|| {
+                format!(
+                    "namespace leaves {max_logical_key_len} logical key bytes,                      need at least {} for table key prefix",
+                    primary_key_prefix.len()
+                )
+            })?;
         let schema = config.to_schema();
         let mut columns = Vec::with_capacity(config.columns.len());
         let mut columns_by_name = HashMap::with_capacity(config.columns.len());
@@ -531,12 +567,19 @@ impl TableModel {
             primary_key_indices.push(idx);
             pk_column_mask[idx] = true;
             primary_key_kinds.push(kind);
-            primary_key_width += kind.key_width();
+            primary_key_width = primary_key_width
+                .checked_add(kind.min_encoded_key_width())
+                .ok_or_else(|| "composite primary key width overflow".to_string())?;
+        }
+        if primary_key_width > max_payload_len {
+            return Err(format!(
+                "composite primary key requires at least {primary_key_width} payload bytes,                  exceeding namespace capacity ({max_payload_len} bytes)"
+            ));
         }
 
         Ok(Self {
             table_prefix: config.table_prefix,
-            primary_key_prefix: primary_key_prefix(config.table_prefix)?,
+            primary_key_prefix,
             schema,
             columns,
             columns_by_name,
@@ -544,6 +587,7 @@ impl TableModel {
             pk_column_mask,
             primary_key_kinds,
             primary_key_width,
+            max_logical_key_len,
         })
     }
 
@@ -619,7 +663,9 @@ impl TableModel {
                     ));
                 }
                 key_columns.push(col_idx);
-                key_columns_width += self.columns[col_idx].kind.key_width();
+                key_columns_width = key_columns_width
+                    .checked_add(self.columns[col_idx].kind.min_encoded_key_width())
+                    .ok_or_else(|| format!("index '{}' key layout width overflow", spec.name))?;
                 if !self.is_pk_column(col_idx) {
                     value_column_mask[col_idx] = true;
                 }
@@ -644,10 +690,14 @@ impl TableModel {
                 }
             }
             let prefix = secondary_index_prefix(self.table_prefix, id)?;
-            if key_columns_width + self.primary_key_width > prefix.max_payload_len() {
+            let min_index_payload = key_columns_width
+                .checked_add(self.primary_key_width)
+                .ok_or_else(|| format!("index '{}' key layout width overflow", spec.name))?;
+            if min_index_payload > self.max_payload_len() {
                 return Err(format!(
-                    "index '{}' key layout too wide for key payload",
-                    spec.name
+                    "index '{}' key layout requires at least {min_index_payload} payload bytes,                      exceeding namespace capacity ({} bytes)",
+                    spec.name,
+                    self.max_payload_len()
                 ));
             }
 
@@ -784,7 +834,10 @@ pub(crate) struct KvTable {
 
 impl KvTable {
     pub(crate) fn new(store: PrefixedStoreClient, config: KvTableConfig) -> Result<Self, String> {
-        let model = Arc::new(TableModel::from_config(&config)?);
+        let model = Arc::new(TableModel::from_config_with_max_key_len(
+            &config,
+            store.key_prefix().max_logical_key_len(),
+        )?);
         let index_specs = Arc::new(model.resolve_index_specs(&config.index_specs)?);
         Ok(Self {
             store,
