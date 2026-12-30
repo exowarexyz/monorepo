@@ -131,29 +131,21 @@ describe.each(methods)('%s', (method) => {
 });
 
 describe('subscribe', () => {
-    const batch = { sequenceNumber: 7n, entries: [rows[0]] };
-    const frame = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, batch));
-
+    // Subscriptions use SubscriptionRetryConfig rather than generic RetryConfig, so a live
+    // subscription without a cursor does not retry HTTP 503 or stream errors before its first frame.
     async function subscribe() {
         const batches: StoreBatch[] = [];
         for await (const received of storeClient(2).subscribe({ selectors: [] })) batches.push(received);
         return batches;
     }
 
-    test('retries an HTTP error status with the same request', async () => {
-        const { fetch, bodies } = mockFetch(
-            () => new Response(null, { status: 503 }),
-            () => streamResponse([frame]),
-        );
-        await expect(subscribe()).resolves.toEqual([batch]);
-        expect(fetch).toHaveBeenCalledTimes(2);
-        expect(bodies[0]).toBeInstanceOf(Uint8Array);
-        expect(bodies[1]).toEqual(bodies[0]);
+    test('does not retry an HTTP error status through generic retry', async () => {
+        const { fetch } = mockFetch(() => new Response(null, { status: 503 }));
+        await expect(subscribe()).rejects.toBeInstanceOf(HttpError);
+        expect(fetch).toHaveBeenCalledTimes(1);
     });
 
-    // Subscribe does not wait for its first frame, which may not arrive for a long time, so an
-    // error inside the HTTP 200 body reaches the caller.
-    test('does not retry an error in the stream body', async () => {
+    test('does not retry an error in the stream body without a cursor', async () => {
         const { fetch } = mockFetch(() => streamResponse([], 'unavailable'));
         await expect(subscribe()).rejects.toBeInstanceOf(HttpError);
         expect(fetch).toHaveBeenCalledTimes(1);

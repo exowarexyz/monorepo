@@ -132,12 +132,33 @@ with HTTP/2 without an upgrade, or HTTP/2 negotiated through ALPN for HTTPS.
 
 Every request has a timeout, which defaults to 30 seconds and is set with
 `request_timeout`. It bounds a unary call, the opening of a query stream
-through its first frame, each later wait for the next frame of a query stream,
-and the opening of a subscription through its response headers. It never ends a
-stream that keeps delivering. An open subscription has no timeout, because one
-with nothing to deliver is healthy. `balanced_http2_transport`
+through its first frame, and each later wait for the next frame of a query
+stream. It never ends a stream that keeps delivering. Log subscriptions are
+bounded by `subscription_retry` instead, and `balanced_http2_transport`
 detects a dead connection under an open subscription with HTTP/2 keepalive
 pings. The default transport does not.
+
+## Subscriptions
+
+A log subscription reconnects on its own after a server restart, a reset
+connection, or a transient error. It resubscribes with the same filters from
+the sequence after the last frame it received, so the caller sees one stream
+with no gap and no duplicate. Authentication and permission failures, invalid
+filters, and `BATCH_EVICTED` are returned instead of retried.
+
+`SubscriptionRetryConfig` sets the policy through the builder's
+`subscription_retry`. By default each outage may last 60 seconds, including
+backoff and stalled reconnects. A received frame ends the outage, and an idle
+healthy stream is never cut. Backoff keeps growing until a new batch arrives.
+Use `with_outage_budget` for a different bound,
+`unlimited()` to keep trying, or `disabled()` to end the subscription when its
+stream ends. This policy is separate from `RetryConfig` and `request_timeout`.
+
+A subscription opened without a positive `since_sequence_number` has no cursor
+until its first frame arrives. If it fails before then, the error is returned,
+because subscribing again without a cursor could skip batches. Upgrade servers
+to `v2026.12.0` or later before clients so the opening checkpoint frame is sent;
+against an older server, use `unlimited()` or `disabled()`.
 
 ## Status
 
