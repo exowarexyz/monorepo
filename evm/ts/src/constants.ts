@@ -249,13 +249,6 @@ export const accountManagerAbi = [
   },
   {
     type: 'function',
-    name: 'freezeClassical',
-    stateMutability: 'nonpayable',
-    inputs: [],
-    outputs: [],
-  },
-  {
-    type: 'function',
     name: 'topUpAllowance',
     stateMutability: 'nonpayable',
     inputs: [
@@ -288,22 +281,13 @@ export const accountManagerAbi = [
   },
   {
     type: 'function',
-    name: 'isFrozen',
-    stateMutability: 'view',
-    inputs: [{ name: 'account', type: 'address' }],
-    outputs: [{ name: 'frozen', type: 'bool' }],
-  },
-  {
-    type: 'function',
     name: 'accountConfig',
     stateMutability: 'view',
     inputs: [{ name: 'account', type: 'address' }],
     outputs: [
       { name: 'aaEnabled', type: 'bool' },
-      { name: 'frozen', type: 'bool' },
       { name: 'threshold', type: 'uint16' },
       { name: 'fullKeyCount', type: 'uint16' },
-      { name: 'pqWeight', type: 'uint16' },
     ],
   },
   {

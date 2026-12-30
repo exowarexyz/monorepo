@@ -37,7 +37,7 @@ import {
 
 /** One bound signer + its slot index on `IAccountManager (0x0201)`. */
 export interface BoundPqSigner {
-  /** Key slot ID (`1..=65535`). */
+  /** Registered owner slot. Bootstrap and session slots start at one. */
   slot: number;
   /** Signer producing signatures for this slot. */
   signer: PqSigner;
@@ -81,7 +81,7 @@ export type PqLocalAccount = LocalAccount<'commonware-pq'> & {
 
 /** Options for creating a counterfactual or registered Commonware PQ viem account. */
 export interface PqAccountOptions {
-  /** Explicit account address (required for migrated/registered accounts without `bootstrapSpec`). */
+  /** Existing account address after adding or rotating a signer. */
   address?: Address;
   /** Single signer (convenience shorthand for `signers: [{ slot: slot ?? 1, signer }]`). */
   signer?: PqSigner;
@@ -139,10 +139,11 @@ export function pqAccount(options: PqAccountOptions = {}): PqLocalAccount {
     boundSigners = [{ slot: options.slot ?? 1, signer: primarySigner, weight: 1 }];
   }
 
+  const firstSlot = options.address && role === TxAuthRole.FullAccess ? 0 : 1;
   boundSigners.sort((a, b) => a.slot - b.slot);
   for (let i = 0; i < boundSigners.length; i++) {
     const cur = boundSigners[i]!;
-    if (!Number.isInteger(cur.slot) || cur.slot < 1 || cur.slot > 0xffff) {
+    if (!Number.isInteger(cur.slot) || cur.slot < firstSlot || cur.slot > 0xffff) {
       throw new Error(`Invalid key slot: ${cur.slot}`);
     }
     if (i > 0 && boundSigners[i - 1]!.slot === cur.slot) {

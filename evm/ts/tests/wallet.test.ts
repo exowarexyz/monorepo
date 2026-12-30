@@ -17,6 +17,8 @@ import {
   numberToHex,
   parseAbi,
   parseEther,
+  recoverAddress,
+  slice,
   type Address,
   type Hex,
 } from 'viem';
@@ -39,7 +41,9 @@ import {
   createCommonwareClient,
   createMlDsa65Signer,
   decodeBootstrapSpec,
-  migrateToPq,
+  encodeAddFullAccessKey,
+  encodeRotateKey,
+  KeyType,
   parseAaTransaction,
   pqAccount,
   slotNonce2d,
@@ -70,7 +74,6 @@ interface MockKeySlot {
 interface MockAccountState {
   nonce: bigint;
   aaEnabled: boolean;
-  frozen: boolean;
   threshold: number;
   nextSlot: number;
   keys: Map<number, MockKeySlot>;
@@ -92,10 +95,20 @@ function createMockCommonwareRpc() {
       st = {
         nonce: 0n,
         aaEnabled: false,
-        frozen: false,
-        threshold: 0,
+        threshold: 1,
         nextSlot: 1,
-        keys: new Map(),
+        keys: new Map([[0, {
+          active: true,
+          role: TxAuthRole.FullAccess,
+          keyType: KeyType.Secp256k1,
+          weight: 1,
+          keyId: computeKeyId(KeyType.Secp256k1, addr),
+          publicKey: addr,
+          target: '0x0000000000000000000000000000000000000000',
+          selectors: [],
+          allowance: 0n,
+          activatedAtBlock: 0n,
+        }]]),
         nonces2d: new Map(),
       };
       accounts.set(key, st);
@@ -107,7 +120,15 @@ function createMockCommonwareRpc() {
     blockNumber += 1n;
   }
 
-  function handle0x201Mutation(caller: Address, data: Hex, isPqAuthed: boolean): void {
+  function ethereumOwner(address: Address): boolean {
+    const st = getOrInit(address);
+    const id = computeKeyId(KeyType.Secp256k1, address);
+    return [...st.keys.values()].some((k) =>
+      k.active && k.role === TxAuthRole.FullAccess && k.weight >= st.threshold && k.keyId === id
+    );
+  }
+
+  function handle0x201Mutation(caller: Address, data: Hex): void {
     const st = getOrInit(caller);
     const decoded = decodeFunctionData({ abi: accountManagerAbi, data });
     if (decoded.functionName === 'addFullAccessKey') {
@@ -125,9 +146,6 @@ function createMockCommonwareRpc() {
       }
       const slot = st.nextSlot++;
       st.aaEnabled = true;
-      if (st.threshold === 0) {
-        st.threshold = 1;
-      }
       st.keys.set(slot, {
         active: true,
         role: TxAuthRole.FullAccess,
@@ -154,6 +172,7 @@ function createMockCommonwareRpc() {
         throw new Error('Invalid PoP signature in addFunctionCallKey');
       }
       const slot = st.nextSlot++;
+      st.aaEnabled = true;
       st.keys.set(slot, {
         active: true,
         role: TxAuthRole.FunctionCall,
@@ -166,11 +185,33 @@ function createMockCommonwareRpc() {
         allowance,
         activatedAtBlock: blockNumber + 1n,
       });
-    } else if (decoded.functionName === 'freezeClassical') {
-      if (!isPqAuthed) {
-        throw new Error('freezeClassical must be authorized by PQ key(s)');
+    } else if (decoded.functionName === 'rotateKey') {
+      const [slot, keyType, publicKey, proof] = decoded.args;
+      const current = st.keys.get(slot);
+      if (!current?.active) throw new Error('Inactive slot');
+      const keyId = computeKeyId(keyType, publicKey);
+      const digest = computePopDigest({
+        chainId: DEFAULT_CHAIN_ID,
+        account: caller,
+        keyId,
+        role: current.role as 0 | 1,
+        weight: current.weight,
+      });
+      if (!verifyCommonwareSignature(keyType as KeyTypeValue, publicKey, digest, proof)) {
+        throw new Error('Invalid proof of possession');
       }
-      st.frozen = true;
+      st.aaEnabled = true;
+      st.keys.set(slot, {
+        ...current,
+        keyId,
+        keyType: keyType as KeyTypeValue,
+        publicKey,
+        activatedAtBlock: blockNumber + 1n,
+      });
+    } else if (decoded.functionName === 'revokeKey') {
+      const key = st.keys.get(decoded.args[0]);
+      if (!key?.active) throw new Error('Inactive slot');
+      key.active = false;
     }
   }
 
@@ -179,17 +220,15 @@ function createMockCommonwareRpc() {
     if (decoded.functionName === 'accountConfig') {
       const st = getOrInit(decoded.args[0]);
       let fullKeyCount = 0;
-      let pqWeight = 0;
       for (const k of st.keys.values()) {
         if (k.active && k.role === TxAuthRole.FullAccess) {
           fullKeyCount += 1;
-          pqWeight += k.weight;
         }
       }
       return encodeFunctionResult({
         abi: accountManagerAbi,
         functionName: 'accountConfig',
-        result: [st.aaEnabled, st.frozen, st.threshold, fullKeyCount, pqWeight],
+        result: [st.aaEnabled, st.threshold, fullKeyCount],
       });
     }
     if (decoded.functionName === 'getKey') {
@@ -214,14 +253,6 @@ function createMockCommonwareRpc() {
         abi: accountManagerAbi,
         functionName: 'getKey',
         result: [k.active, k.role, k.keyType, k.weight, k.keyId, k.target, k.allowance],
-      });
-    }
-    if (decoded.functionName === 'isFrozen') {
-      const st = getOrInit(decoded.args[0]);
-      return encodeFunctionResult({
-        abi: accountManagerAbi,
-        functionName: 'isFrozen',
-        result: st.frozen,
       });
     }
     if (decoded.functionName === 'isValidSignature') {
@@ -338,6 +369,12 @@ function createMockCommonwareRpc() {
         if (call.to && getAddress(call.to) === ACCOUNT_MANAGER_ADDRESS && call.data) {
           return handle0x201Call(call.data);
         }
+        if (call.to && BigInt(call.to) === 1n && call.data) {
+          const hash = slice(call.data, 0, 32);
+          const signature = `0x${call.data.slice(130)}${call.data.slice(128, 130)}` as Hex;
+          const address = await recoverAddress({ hash, signature });
+          return ethereumOwner(address) ? encodeAbiParameters([{ type: 'address' }], [address]) : '0x';
+        }
         // Return `true` for ERC-20 transfer simulation
         return encodeAbiParameters([{ type: 'bool' }], [true]);
       }
@@ -348,14 +385,6 @@ function createMockCommonwareRpc() {
         // The node estimates EVM execution separately from native authorization.
         if (tx.type === TX_AA_NATIVE_TYPE_HEX) {
           throw new Error('InvalidParams: unsupported transaction_type 0x7a');
-        }
-        if (
-          typeof tx.to === 'string' &&
-          getAddress(tx.to as Address) === ACCOUNT_MANAGER_ADDRESS &&
-          typeof tx.data === 'string' &&
-          tx.data.toLowerCase() === '0x80425f4d'
-        ) {
-          throw new Error('Execution reverted: freezeClassical requires PQ TxAuthContext');
         }
         return numberToHex(55_000n);
       }
@@ -396,7 +425,7 @@ function createMockCommonwareRpc() {
               throw new Error('BootstrapPq insufficient threshold');
             }
             st.aaEnabled = true;
-            st.frozen = true;
+            st.keys.clear();
             st.threshold = spec.threshold;
             st.nextSlot = spec.keys.length + 1;
             spec.keys.forEach((k, idx) => {
@@ -460,7 +489,7 @@ function createMockCommonwareRpc() {
           }
 
           if (tx.to && getAddress(tx.to) === ACCOUNT_MANAGER_ADDRESS) {
-            handle0x201Mutation(tx.sender, tx.data, true);
+            handle0x201Mutation(tx.sender, tx.data);
           }
 
           receipts.set(hash, {
@@ -489,10 +518,11 @@ function createMockCommonwareRpc() {
         // Simulates an injected JSON-RPC browser wallet signing & sending a standard 0x02 tx
         const tx = params[0] as { from: Address; to: Address; data: Hex };
         advanceBlock();
+        if (!ethereumOwner(tx.from)) throw new Error('Sender lacks full access');
         const st = getOrInit(tx.from);
         st.nonce += 1n;
         if (getAddress(tx.to) === ACCOUNT_MANAGER_ADDRESS) {
-          handle0x201Mutation(tx.from, tx.data, false);
+          handle0x201Mutation(tx.from, tx.data);
         }
         const hash = keccak256(tx.data);
         const minedBlock = blockNumber;
@@ -512,8 +542,6 @@ function createMockCommonwareRpc() {
           effectiveGasPrice: numberToHex(2_000_000_000n),
           type: '0x2',
         });
-        // Advance one more block asynchronously so block N+1 key activation becomes live
-        setTimeout(() => advanceBlock(), 15);
         return hash;
       }
 
@@ -562,6 +590,7 @@ describe('Commonware accounts in viem', () => {
     assert.equal(receipt1.status, 'success');
     assert.equal(rpc.submittedAaTxs[0]!.authMode, AaAuthMode.BootstrapPq);
     assert.equal(rpc.submittedAaTxs[0]!.nonce, 0n);
+    assert.deepEqual([...rpc.getOrInit(account.address).keys.keys()], [1]);
 
     // The wallet adds the cost of the native envelope after estimation.
     assert.equal(
@@ -733,6 +762,11 @@ describe('Commonware accounts in viem', () => {
     // 2D-aware transactionReplacement.getKey separates concurrent nonce-0 lanes
     const getKey = commonware.transactionReplacement?.getKey;
     assert.notEqual(getKey, undefined);
+    const lane = { nonce: 0, nonceKey: 1, signers: [{ keySlot: 0 }] };
+    assert.notEqual(
+      getKey!({ ...lane, authMode: AaAuthMode.WotsC } as never),
+      getKey!({ ...lane, authMode: AaAuthMode.Registered } as never),
+    );
     assert.notEqual(
       getKey!({
         from: multiAccount.address,
@@ -749,82 +783,73 @@ describe('Commonware accounts in viem', () => {
     );
   });
 
-  it('keeps classical access unless the owner explicitly freezes it', async () => {
+  it('adds a signer, then removes the original Ethereum owner with a normal key edit', async () => {
     const rpc = createMockCommonwareRpc();
-    const walletClient = createWalletClient({
-      account: '0x0000000000000000000000000000000000001234',
-      chain: commonware,
-      transport: rpc.transport,
-    });
-    const result = await migrateToPq({
-      walletClient,
-      signer: createMlDsa65Signer({ seed: new Uint8Array(32).fill(42) }),
-      pollIntervalMs: 5,
-    });
-    assert.equal(result.frozen, false);
-    assert.equal(result.freezeTxHash, undefined);
-    assert.equal(rpc.submittedAaTxs.length, 0);
-  });
-
-  it('migrates an existing classical EOA via migrateToPq() to PQ-frozen same address (and is resumable)', async () => {
-    const rpc = createMockCommonwareRpc();
-    const classicalEoa = privateKeyToAccount(
+    const original = privateKeyToAccount(
       '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80',
     );
-    // The injected wallet signs the registration at the existing address.
-    const injectedWalletClient = createWalletClient({
-      account: classicalEoa.address,
-      chain: commonware,
+    const address = original.address;
+    const wallet = createWalletClient({ account: address, chain: commonware, transport: rpc.transport });
+    const signer = createMlDsa65Signer({ seed: new Uint8Array(32).fill(42) });
+    const client = createCommonwareClient({
+      account: pqAccount({ address, signer, slot: 1 }),
       transport: rpc.transport,
     });
-    const newPqSigner = createMlDsa65Signer({
-      seed: '0x5555555555555555555555555555555555555555555555555555555555555555',
-    });
 
-    const stages: string[] = [];
-    const result = await migrateToPq({
-      walletClient: injectedWalletClient,
-      signer: newPqSigner,
-      freeze: true,
-      pollIntervalMs: 5,
-      onProgress: (stage) => stages.push(stage),
+    // The original key is visible even before the first edit.
+    assert.equal((await client.getAccountKey(0)).keyType, KeyType.Secp256k1);
+    const message = 'verify this permission';
+    const signature = await original.signMessage({ message });
+    const verify = () => client.verifyMessage({ address, message, signature });
+    assert.equal(await verify(), true);
+    await wallet.sendTransaction({
+      to: ACCOUNT_MANAGER_ADDRESS,
+      data: await encodeAddFullAccessKey({ chainId: commonware.id, account: address, signer }),
     });
+    assert.equal((await client.getAccountConfig()).fullKeyCount, 2);
+    assert.equal(await verify(), true);
 
-    assert.equal(result.account.address, classicalEoa.address);
-    assert.equal(result.slot, 1);
-    assert.equal(result.frozen, true);
-    assert.notEqual(result.registerTxHash, undefined);
-    assert.notEqual(result.freezeTxHash, undefined);
-    assert.deepEqual(stages, [
-      'checking_state',
-      'registering_pq_key',
-      'waiting_activation',
-      'freezing_classical',
-      'complete',
-    ]);
+    // Revocation invalidates the same signed message.
+    await client.revokeKey(0);
+    assert.equal((await client.getAccountKey(0)).active, false);
+    assert.equal((await client.getAccountConfig()).fullKeyCount, 1);
+    assert.equal(await verify(), false);
+    assert.equal(rpc.submittedAaTxs[0]!.authMode, AaAuthMode.Registered);
+  });
 
-    // Send from the same address with the new key.
-    await result.client.writeContract({
-      address: '0x000000000000000000000000000000000000beef',
-      abi: ERC20_ABI,
-      functionName: 'transfer',
-      args: ['0x000000000000000000000000000000000000dEaD', 99n],
+  it('replaces slot zero directly and signs at the same address', async () => {
+    const rpc = createMockCommonwareRpc();
+    const address = '0x0000000000000000000000000000000000001234';
+    const wallet = createWalletClient({ account: address, chain: commonware, transport: rpc.transport });
+    const signer = createMlDsa65Signer({ seed: new Uint8Array(32).fill(39) });
+    const data = await encodeRotateKey({
+      account: address,
+      chainId: commonware.id,
+      slot: 0,
+      newSigner: signer,
     });
-    const postMigrateTx = rpc.submittedAaTxs.at(-1)!;
-    assert.equal(postMigrateTx.sender, classicalEoa.address);
-    assert.equal(postMigrateTx.authMode, AaAuthMode.Registered);
+    await wallet.sendTransaction({ to: ACCOUNT_MANAGER_ADDRESS, data });
 
-    // Retrying needs neither a new registration nor a second freeze.
-    const resumed = await migrateToPq({
-      walletClient: injectedWalletClient,
-      signer: newPqSigner,
-      freeze: true,
-      pollIntervalMs: 5,
-    });
-    assert.equal(resumed.registerTxHash, undefined);
-    assert.equal(resumed.freezeTxHash, undefined);
-    assert.equal(resumed.frozen, true);
-    assert.equal(resumed.slot, 1);
+    // The next send uses the new signer, with no account opening transaction.
+    const account = pqAccount({ address, signer, slot: 0 });
+    const client = createCommonwareClient({ account, transport: rpc.transport });
+    assert.deepEqual(await client.getAccountConfig(), { aaEnabled: true, threshold: 1, fullKeyCount: 1 });
+    assert.equal((await client.getAccountKey(0)).keyType, KeyType.MlDsa65);
+    await client.sendTransaction({ to: address, value: 1n });
+    const [tx] = rpc.submittedAaTxs;
+    assert.equal(tx!.authMode, AaAuthMode.Registered);
+    assert.equal(tx!.sender, address);
+    assert.equal(tx!.nonce, 1n);
+    assert.equal(tx!.signers[0]!.keySlot, 0);
+    assert.equal(tx!.gasLimit, 233_416n);
+
+    // The counted EIP-1271 encoding also supports a single signer in slot zero.
+    const message = 'order';
+    const signature = await client.signMessage({ message });
+    assert.equal(signature.slice(0, 12), '0x0000010000');
+    assert.equal(await client.verifyMessage({ address, message, signature }), true);
+    assert.throws(() => pqAccount({ signer, slot: 0 }), /slot/i);
+    assert.throws(() => client.session({ signer, slot: 0 }), /slot/i);
   });
 
   it('provides a working EIP-1193 provider and Wagmi connector', async () => {
@@ -1014,46 +1039,6 @@ describe('Commonware accounts in viem', () => {
     assert.deepEqual(
       rpcGap.submittedAaTxs.map((t) => t.nonce),
       [0n, 1n],
-    );
-  });
-
-  it('requires the freezing key to meet the threshold on its own', async () => {
-    const s1 = createMlDsa65Signer({ seed: new Uint8Array(32).fill(1) });
-    const s2 = createMlDsa65Signer({ seed: new Uint8Array(32).fill(2) });
-    const rpc2 = createMockCommonwareRpc();
-    const classicalEoa = privateKeyToAccount(
-      '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80',
-    );
-    const st = rpc2.getOrInit(classicalEoa.address);
-    st.aaEnabled = true;
-    st.threshold = 2;
-    st.nextSlot = 2;
-    st.keys.set(1, {
-      active: true,
-      role: TxAuthRole.FullAccess,
-      keyType: s1.keyType,
-      weight: 1,
-      keyId: computeKeyId(s1.keyType, s1.publicKey),
-      publicKey: s1.publicKey,
-      target: '0x0000000000000000000000000000000000000000',
-      selectors: [],
-      allowance: 0n,
-      activatedAtBlock: 1n,
-    });
-    const injected = createWalletClient({
-      account: classicalEoa.address,
-      chain: commonware,
-      transport: rpc2.transport,
-    });
-    await assert.rejects(
-      migrateToPq({
-        walletClient: injected,
-        signer: s2,
-        weight: 1,
-        freeze: true,
-        pollIntervalMs: 5,
-      }),
-      /weight 1 < account threshold 2/i,
     );
   });
 

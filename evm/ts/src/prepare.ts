@@ -19,16 +19,14 @@ import {
   type AaAuthModeValue,
 } from './constants.js';
 import { slotNonce2d } from './codec.js';
-import { FREEZE_CLASSICAL_EXECUTION_GAS, computeAaGasLimit } from './gas.js';
+import { computeAaGasLimit } from './gas.js';
 import type { PqLocalAccount } from './account.js';
 
 /** Decoded result of `IAccountManager (0x0201).accountConfig(address)`. */
 export interface OnChainAccountConfig {
   aaEnabled: boolean;
-  frozen: boolean;
   threshold: number;
   fullKeyCount: number;
-  pqWeight: number;
 }
 
 /** Decoded result of `IAccountManager (0x0201).getKey(address, slot)`. */
@@ -62,11 +60,6 @@ export interface PreparedAaTransactionRequest {
   nonceReserved?: boolean;
 }
 
-const FREEZE_CLASSICAL_SELECTOR = encodeFunctionData({
-  abi: accountManagerAbi,
-  functionName: 'freezeClassical',
-}).toLowerCase();
-
 /** Minimal RPC requester interface satisfied by every viem `Client`. */
 export interface RpcRequester {
   request(args: { method: string; params?: readonly unknown[] }): Promise<unknown>;
@@ -74,7 +67,7 @@ export interface RpcRequester {
 }
 
 // An unused account has an ABI-encoded response. An empty response means the
-// endpoint cannot answer whether a key exists or classical access is frozen.
+// endpoint cannot report the signer set.
 async function callAccountManager(client: RpcRequester, data: Hex): Promise<Hex> {
   const raw = (await client.request({
     method: 'eth_call',
@@ -97,12 +90,12 @@ export async function readAccountConfig(
     args: [account],
   });
   const raw = await callAccountManager(client, data);
-  const [aaEnabled, frozen, threshold, fullKeyCount, pqWeight] = decodeFunctionResult({
+  const [aaEnabled, threshold, fullKeyCount] = decodeFunctionResult({
     abi: accountManagerAbi,
     functionName: 'accountConfig',
     data: raw,
   });
-  return { aaEnabled, frozen, threshold, fullKeyCount, pqWeight };
+  return { aaEnabled, threshold, fullKeyCount };
 }
 
 /** Reads `IAccountManager (0x0201).getKey(account, slot)` via `eth_call`. */
@@ -123,21 +116,6 @@ export async function readAccountKey(
     data: raw,
   });
   return { active, role, keyType, weight, keyId, target, allowance };
-}
-
-/** Reads `IAccountManager (0x0201).isFrozen(account)` via `eth_call`. */
-export async function readIsFrozen(client: RpcRequester, account: Address): Promise<boolean> {
-  const data = encodeFunctionData({
-    abi: accountManagerAbi,
-    functionName: 'isFrozen',
-    args: [account],
-  });
-  const raw = await callAccountManager(client, data);
-  return decodeFunctionResult({
-    abi: accountManagerAbi,
-    functionName: 'isFrozen',
-    data: raw,
-  });
 }
 
 /** Reads the 2D session-key nonce for `(account, nonceKey >= 1)` directly from `0x0201` storage. */
@@ -339,36 +317,24 @@ export async function estimateAaTransactionGas(params: {
   const { client, account, authMode, to, data, value, accessList, executionSafetyMarginBps } =
     params;
 
-  let executionGas: bigint;
-  const isFreezeCall =
-    to !== null &&
-    getAddress(to) === ACCOUNT_MANAGER_ADDRESS &&
-    data.toLowerCase() === FREEZE_CLASSICAL_SELECTOR;
-
-  if (isFreezeCall) {
-    // Unsigned `eth_estimateGas` lacks PQ `TxAuthContext`, so `freezeClassical()` would revert
-    // during standard RPC simulation. Use the deterministic precompile gas budget directly.
-    executionGas = FREEZE_CLASSICAL_EXECUTION_GAS;
-  } else {
-    const rpcCall: Record<string, unknown> = {
-      from: account.address,
-      data,
-    };
-    if (to !== null) {
-      rpcCall.to = to;
-    }
-    if (value > 0n) {
-      rpcCall.value = numberToHex(value);
-    }
-    if (accessList.length > 0) {
-      rpcCall.accessList = accessList;
-    }
-    const hex = (await client.request({
-      method: 'eth_estimateGas',
-      params: [rpcCall],
-    })) as Hex;
-    executionGas = hexToBigInt(hex);
+  const rpcCall: Record<string, unknown> = {
+    from: account.address,
+    data,
+  };
+  if (to !== null) {
+    rpcCall.to = to;
   }
+  if (value > 0n) {
+    rpcCall.value = numberToHex(value);
+  }
+  if (accessList.length > 0) {
+    rpcCall.accessList = accessList;
+  }
+  const hex = (await client.request({
+    method: 'eth_estimateGas',
+    params: [rpcCall],
+  })) as Hex;
+  const executionGas = hexToBigInt(hex);
 
   return computeAaGasLimit({
     executionGas,
@@ -401,7 +367,7 @@ export async function resolveAccountAuthMode(
   }
   if (!account.commonware.bootstrapSpec) {
     throw new Error(
-      `Account ${account.address} is not activated on IAccountManager (0x0201) and has no BootstrapSpec. Use a counterfactual pqAccount() or migrate first via migrateToPq().`,
+      `Account ${account.address} has no registered keys. Register the signer or create a new pqAccount().`,
     );
   }
   const txCountHex = (await client.request({

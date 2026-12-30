@@ -19,6 +19,7 @@ import {
   TxAuthRole,
   computeAaGasLimit,
   computeAaSigningDigest,
+  computeBaseIntrinsicAndFloorGas,
   computeEip1271Digest,
   computeKeyId,
   computePopDigest,
@@ -172,7 +173,7 @@ describe('Rust <-> TypeScript golden vector parity', () => {
     assert.equal(keccak256(bootstrapRaw), golden.transactions.bootstrapPq.txHash);
     assert.deepEqual(parseAaTransaction(bootstrapRaw), bootstrapTx);
 
-    const wgas = computeWitnessDataGas(bootstrapTx.bootstrapSpec, [bootstrapSig]);
+    const wgas = computeWitnessDataGas(bootstrapTx.bootstrapSpec, bootstrapTx.signers);
     assert.equal(wgas.standardGas, BigInt(golden.transactions.bootstrapPq.witnessStandardGas));
     assert.equal(wgas.floorExtraGas, BigInt(golden.transactions.bootstrapPq.witnessFloorExtraGas));
 
@@ -209,7 +210,7 @@ describe('Rust <-> TypeScript golden vector parity', () => {
     assert.equal(keccak256(multisigRaw), golden.transactions.multisigCreate.txHash);
     assert.deepEqual(parseAaTransaction(multisigRaw), multisigTx);
 
-    const mwgas = computeWitnessDataGas('0x', [sig1, sig2]);
+    const mwgas = computeWitnessDataGas('0x', multisigTx.signers);
     assert.equal(mwgas.standardGas, BigInt(golden.transactions.multisigCreate.witnessStandardGas));
     assert.equal(
       mwgas.floorExtraGas,
@@ -270,7 +271,16 @@ describe('Rust <-> TypeScript golden vector parity', () => {
     ]);
     assert.equal(multiEnc, '0x00000200010002aabb00020002ccdd');
 
-    // EIP-7623 floor gas and ML-DSA-65 bootstrap deposit calculation
+    // Slot zero must use the counted encoding to disambiguate the zero prefix.
+    assert.equal(encodeEip1271Witnesses([{ keySlot: 0, signature: '0xaabb' }]), '0x00000100000002aabb');
+
+    // The floor covers zero bytes, the RLP access list and the complete witness list.
+    const accessList = [{ address: golden.bootstrap.singleAddress as Address, storageKeys: [zeroHash] }];
+    assert.equal(
+      computeBaseIntrinsicAndFloorGas('0x00ff', false, accessList).floorGas,
+      21_000n + 64n * (2n + 58n),
+    );
+
     const spec: BootstrapSpec = decodeBootstrapSpec(golden.bootstrap.singleRlp as Hex);
     const bootstrapGas = computeAaGasLimit({
       executionGas: 21_000n,
@@ -290,9 +300,9 @@ describe('Rust <-> TypeScript golden vector parity', () => {
       data: '0x',
       isCreate: false,
       authMode: AaAuthMode.Registered,
-      signers: [{ keyType: KeyType.MlDsa65 }],
+      signers: [{ slot: 0, keyType: KeyType.MlDsa65 }],
     });
-    assert.ok(regGas >= 21_000n + 3_309n * 40n);
+    assert.equal(regGas, 21_000n + 3_319n * 64n);
   });
 });
 
@@ -343,6 +353,9 @@ it("preserves the Rust wallet's WOTS+C opening and next payment byte for byte", 
     assert.ok(estimate <= tx.gasLimit);
     assert.equal(estimate > 300_000n, index === 0);
 
+    const slotZero = { ...tx, signers: [{ keySlot: 0, signature: tx.signers[0]!.signature }] };
+    if (index === 0) assert.throws(() => serializeAaTransaction(slotZero), /opening/);
+    else assert.deepEqual(parseAaTransaction(serializeAaTransaction(slotZero)), slotZero);
     assert.throws(() => serializeAaTransaction({ ...tx, nonceKey: 7 }), /WOTS/);
     assert.throws(() => serializeAaTransaction({ ...tx, nonce: tx.nonce + 1n }), /WOTS/);
     assert.throws(() => serializeAaTransaction({ ...tx, to: null }), /WOTS/);

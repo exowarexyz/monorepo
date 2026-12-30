@@ -21,6 +21,7 @@ import {
   MAX_AA_SIGNERS,
   MAX_BOOTSTRAP_KEYS,
   TX_AA_NATIVE_TYPE,
+  isPostQuantumKeyType,
   maxSignatureLengthForKeyType,
   type AaAuthModeValue,
 } from './constants.js';
@@ -134,6 +135,9 @@ export function encodeBootstrapSpec(spec: BootstrapSpec): Hex {
   }
   if (spec.threshold < 1 || spec.threshold > 0xffff) {
     throw new Error(`BootstrapSpec threshold out of range: ${spec.threshold}`);
+  }
+  if (spec.keys.some((key) => !isPostQuantumKeyType(key.keyType))) {
+    throw new Error('BootstrapPq requires post-quantum keys');
   }
   const rlp: RlpRecursive[] = [
     hash32Bytes(spec.salt),
@@ -254,7 +258,6 @@ function validateWotsPayment(tx: TxAaNative): void {
   // lane (1) | generation (4) | step (4) | successor (16) | signature (240)
   if (
     tx.signers.length !== 1 ||
-    signer.keySlot === 0 ||
     tx.to === null ||
     tx.nonceKey < 1 ||
     tx.nonceKey > 8 ||
@@ -333,8 +336,8 @@ export function validateAaTransactionStateless(tx: TxAaNative): void {
     if (tx.nonceKey !== 0 || tx.signers.length !== 1 || tx.signers[0]!.keySlot !== 0) {
       throw new Error('ImplicitSecp256k1 requires one signature in slot zero');
     }
-  } else if (tx.signers[0]!.keySlot === 0) {
-    throw new Error('Slot zero is reserved for ImplicitSecp256k1');
+  } else if (tx.authMode === AaAuthMode.BootstrapPq && tx.signers[0]!.keySlot === 0) {
+    throw new Error('BootstrapPq slots start at one');
   }
   if (tx.authMode === AaAuthMode.Registered && tx.nonceKey !== 0) {
     if (tx.signers.length !== 1 || tx.signers[0]!.keySlot !== tx.nonceKey) {
@@ -356,6 +359,16 @@ export function validateAaTransactionStateless(tx: TxAaNative): void {
   }
 }
 
+/** The signed transaction and the data floor count the same framed witnesses. */
+export function witnessList(
+  witnesses: readonly { keySlot: number; signature: Hex | Uint8Array }[],
+): [Uint8Array, Uint8Array][] {
+  return witnesses.map(({ keySlot, signature }) => [
+    rlpUint(keySlot),
+    typeof signature === 'string' ? hexToBytes(signature) : signature,
+  ]);
+}
+
 /** Encodes a `TxAaNative` as an EIP-2718 typed transaction (`0x7a || rlp(fields)`). */
 export function serializeAaTransaction(tx: TxAaNative): Hex {
   validateAaTransactionStateless(tx);
@@ -364,11 +377,6 @@ export function serializeAaTransaction(tx: TxAaNative): Hex {
     addressBytes(entry.address),
     entry.storageKeys.map((k) => hash32Bytes(k)),
   ]);
-  const rlpSigners: RlpRecursive[] = tx.signers.map((w) => [
-    rlpUint(w.keySlot),
-    hexToBytes(w.signature),
-  ]);
-
   const payload: RlpRecursive[] = [
     rlpUint(tx.chainId),
     addressBytes(tx.sender),
@@ -384,7 +392,7 @@ export function serializeAaTransaction(tx: TxAaNative): Hex {
     rlpAccessList,
     rlpUint(tx.accessMode),
     hexToBytes(tx.bootstrapSpec),
-    rlpSigners,
+    witnessList(tx.signers),
   ];
 
   const rlpBytes = toRlp(payload, 'bytes');
@@ -514,16 +522,18 @@ export function parseAaTransaction(raw: Hex): TxAaNative {
  * Encodes one or more `FullAccess` signatures into the exact byte format expected by
  * `IAccountManager (0x0201).isValidSignature(account, hash, signature)`.
  *
- * - Single signer: `slot (u16 BE) || raw_sig`
- * - Multiple signers: `0x00, 0x00, count (u8), [slot (u16 BE), sig_len (u16 BE), raw_sig]...`
+ * ```text
+ * single nonzero slot    slot | signature
+ * slot zero or multiple  0x0000 | count | (slot | length | signature) ...
+ * ```
  */
 export function encodeEip1271Witnesses(witnesses: readonly AaSignerWitness[]): Hex {
   if (witnesses.length === 0 || witnesses.length > MAX_AA_SIGNERS) {
     throw new Error(`Invalid EIP-1271 witness count: ${witnesses.length}`);
   }
-  if (witnesses.length === 1) {
+  if (witnesses.length === 1 && witnesses[0]!.keySlot !== 0) {
     const w = witnesses[0]!;
-    if (w.keySlot === 0 || w.keySlot > 0xffff) {
+    if (!Number.isInteger(w.keySlot) || w.keySlot < 0 || w.keySlot > 0xffff) {
       throw new Error(`Invalid EIP-1271 key slot: ${w.keySlot}`);
     }
     const sigBytes = hexToBytes(w.signature);
@@ -533,7 +543,7 @@ export function encodeEip1271Witnesses(witnesses: readonly AaSignerWitness[]): H
   const parts: Uint8Array[] = [new Uint8Array([0x00, 0x00, sorted.length])];
   for (let i = 0; i < sorted.length; i++) {
     const w = sorted[i]!;
-    if (w.keySlot === 0 || w.keySlot > 0xffff) {
+    if (!Number.isInteger(w.keySlot) || w.keySlot < 0 || w.keySlot > 0xffff) {
       throw new Error(`Invalid EIP-1271 key slot: ${w.keySlot}`);
     }
     if (i > 0 && sorted[i - 1]!.keySlot === w.keySlot) {

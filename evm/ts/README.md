@@ -29,7 +29,7 @@ and the standalone `evm-rpc` binary are read-only.
 
 ## Sign a transaction
 
-Use a network running the [Commonware account rules](https://github.com/commonwarexyz/monorepo/tree/dca34b244c9da5e18230f2e01d389400c930e112/examples/evm#account-keys).
+Use a network running the Commonware account rules for editable signers.
 It must expose the account manager at `0x0201`, forward signed transactions
 to a validator, and index native `0x7a` transactions and receipts. An
 Ethereum-only writer cannot index those blocks.
@@ -63,10 +63,45 @@ Use `pqAccount({ signers, threshold })` for a weighted multisig. A registered
 session key can call a specific contract through
 `wallet.session({ signer, slot, target })`.
 
-To add a post-quantum key to an existing Ethereum address, call
-`migrateToPq({ walletClient, signer })`. The original key stays active by
-default. Passing `freeze: true` permanently disables classical access once
-the new key is active and can authorize the change.
+## Edit an existing Ethereum account
+
+The original Ethereum key is the owner in slot 0. To keep it, pass
+`await encodeAddFullAccessKey({ chainId, account: address, signer })` as calldata
+to `0x0201`. The first added key gets slot 1. An authorized owner can
+later call `client.revokeKey(0)`.
+
+To replace the original key in one transaction, sign the edit with your
+existing Ethereum wallet. This example assumes `wallet` and `reader` use
+the same chain and `signer` is the replacement key.
+
+```ts
+import {
+  ACCOUNT_MANAGER_ADDRESS, createCommonwareClient, encodeRotateKey, pqAccount,
+} from "@exowarexyz/evm";
+
+const address = wallet.account.address;
+const chain = wallet.chain;
+const data = await encodeRotateKey({
+  account: address, chainId: chain.id, slot: 0, newSigner: signer,
+});
+const hash = await wallet.sendTransaction({ to: ACCOUNT_MANAGER_ADDRESS, data });
+const receipt = await reader.waitForTransactionReceipt({ hash });
+if (receipt.status !== "success") throw new Error("Key rotation reverted");
+
+const client = createCommonwareClient({
+  chain,
+  account: pqAccount({ address, chainId: chain.id, signer, slot: 0 }),
+});
+```
+
+A fresh `pqAccount({ signer })` needs no Ethereum key. Its address commits
+to its initial PQ keys and their threshold. Slots start at 1, so the
+account has no slot 0. Owners can edit the signer set after activation.
+
+For a signed `0x7a` envelope, pass `tx.bootstrapSpec` and `tx.signers`
+to `computeWitnessDataGas`. The slot numbers affect the encoded length.
+The chain charges a 64-gas floor per byte of calldata, nonempty access
+lists, opening keys and encoded witnesses.
 
 ## Submit a WOTS+C payment
 

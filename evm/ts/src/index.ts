@@ -72,7 +72,6 @@ export {
 } from './codec.js';
 
 export {
-  FREEZE_CLASSICAL_EXECUTION_GAS,
   computeAaGasLimit,
   computeBaseIntrinsicAndFloorGas,
   computeMaxWitnessDataGas,
@@ -98,7 +97,6 @@ export {
   read2dNonce,
   readAccountConfig,
   readAccountKey,
-  readIsFrozen,
   resolveAccountAuthMode,
   type OnChainAccountConfig,
   type OnChainKeyInfo,
@@ -115,15 +113,10 @@ export {
 
 export {
   createCommonwareClient,
+  encodeAddFullAccessKey,
+  encodeRotateKey,
   type CommonwareAaActions,
   type CommonwareClient,
   type CreateCommonwareClientOptions,
   type CreateSessionClientOptions,
 } from './client.js';
-
-export {
-  migrateToPq,
-  type MigrateStage,
-  type MigrateToPqOptions,
-  type MigrateToPqResult,
-} from './migrate.js';

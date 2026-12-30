@@ -26,7 +26,7 @@ const DOMAIN_AA_POP_BYTES = stringToBytes(DOMAIN_AA_POP);
 const DOMAIN_AA_SIG_BYTES = stringToBytes(DOMAIN_AA_SIG);
 const AA_CRYPTO_NAMESPACE_BYTES = stringToBytes(AA_CRYPTO_NAMESPACE);
 
-/** Async cryptographic signer interface usable with `pqAccount()`, multisig, and `migrateToPq()`. */
+/** Signer for transaction witnesses and proofs of possession. */
 export interface PqSigner {
   /** WOTS+C signing requires a wallet that durably reserves each one-time key. */
   readonly keyType: Exclude<KeyTypeValue, typeof KeyType.WotsC>;

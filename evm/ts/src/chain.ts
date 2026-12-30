@@ -3,7 +3,10 @@ import {
   defineTransaction,
   encodeFunctionData,
   decodeFunctionResult,
-  recoverAddress,
+  concatHex,
+  numberToHex,
+  padHex,
+  parseSignature,
   serializeTransaction,
   type Address,
   type Chain,
@@ -20,7 +23,7 @@ import {
 } from './constants.js';
 import { serializeAaTransaction, type TxAaNative } from './codec.js';
 import { isPqLocalAccount } from './account.js';
-import { prepareAaTransactionRequest, readAccountConfig, type RpcRequester } from './prepare.js';
+import { prepareAaTransactionRequest, type RpcRequester } from './prepare.js';
 
 /** Options for customizing a Commonware EVM chain definition. */
 export interface DefineCommonwareChainOptions {
@@ -38,10 +41,7 @@ export interface DefineCommonwareChainOptions {
   testnet?: boolean;
 }
 
-/**
- * Verifies an EIP-1271 / PQ signature against `IAccountManager (0x0201).isValidSignature()`,
- * falling back to standard secp256k1 `recoverAddress` for non-frozen classical EOAs.
- */
+/** Verify against the live signer set, including for ordinary Ethereum messages. */
 export async function verifyCommonwareHash(
   client: Client,
   parameters: {
@@ -65,34 +65,28 @@ export async function verifyCommonwareHash(
       method: 'eth_call',
       params: [{ to: ACCOUNT_MANAGER_ADDRESS, data }, 'latest'],
     })) as Hex;
-    if (raw && raw !== '0x') {
-      const magic = decodeFunctionResult({
-        abi: accountManagerAbi,
-        functionName: 'isValidSignature',
-        data: raw,
-      });
-      if (magic.toLowerCase() === EIP1271_MAGIC) {
-        return true;
-      }
-    }
-  } catch {
-    // Only a successful account lookup below can authorize a classical signature.
-  }
+    if (!raw || raw === '0x') return false;
+    const magic = decodeFunctionResult({
+      abi: accountManagerAbi,
+      functionName: 'isValidSignature',
+      data: raw,
+    });
+    if (magic.toLowerCase() === EIP1271_MAGIC) return true;
+    if (signature.length !== 132) return false;
 
-  // If the account is not frozen and threshold <= 1, allow standard 65-byte ECDSA fallback.
-  try {
-    const cfg = await readAccountConfig(client as unknown as RpcRequester, address);
-    if (cfg.frozen || cfg.threshold > 1) {
-      return false;
-    }
-    if (signature.length === 132) {
-      const recovered = await recoverAddress({ hash, signature });
-      return recovered.toLowerCase() === address.toLowerCase();
-    }
+    // Local recovery alone would keep accepting a removed Ethereum key.
+    // The chain's ECRECOVER also checks its current role, weight and validity.
+    const { r, s, yParity } = parseSignature(signature);
+    if (yParity === undefined) return false;
+    const input = concatHex([hash, numberToHex(27 + yParity, { size: 32 }), r, s]);
+    const recovered = (await (client as unknown as RpcRequester).request({
+      method: 'eth_call',
+      params: [{ to: '0x0000000000000000000000000000000000000001', data: input }, 'latest'],
+    })) as Hex;
+    return recovered.toLowerCase() === padHex(address, { size: 32 }).toLowerCase();
   } catch {
     return false;
   }
-  return false;
 }
 
 /** Add native transaction preparation, serialization and signature verification to a viem chain. */
@@ -165,8 +159,10 @@ export function defineCommonwareChain(options: DefineCommonwareChainOptions = {}
         // Each WOTS+C key slot owns a separate set of payment lanes.
         const tx = transaction as typeof transaction &
           Partial<Pick<TxAaNative, 'authMode' | 'nonceKey' | 'signers'>>;
-        const slot = Number(tx.authMode) === AaAuthMode.WotsC ? tx.signers?.[0]?.keySlot : 0;
-        return `${Number(slot ?? 0)}:${Number(tx.nonceKey ?? 0)}:${transaction.nonce}`;
+        const lane = `${Number(tx.nonceKey ?? 0)}:${transaction.nonce}`;
+        return Number(tx.authMode) === AaAuthMode.WotsC
+          ? `wots:${Number(tx.signers?.[0]?.keySlot)}:${lane}`
+          : lane;
       },
     },
     verifyHash: verifyCommonwareHash,

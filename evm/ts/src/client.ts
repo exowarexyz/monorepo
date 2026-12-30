@@ -30,7 +30,6 @@ import {
   prepareAaTransactionRequest,
   readAccountConfig,
   readAccountKey,
-  readIsFrozen,
   type OnChainAccountConfig,
   type OnChainKeyInfo,
   type RpcRequester,
@@ -74,21 +73,66 @@ export interface CreateSessionClientOptions {
   selectors?: readonly Hex[];
 }
 
+interface AddOwner {
+  signer: PqSigner;
+  weight?: number;
+  validAfter?: number;
+  validUntil?: number;
+}
+
+interface RotateKey {
+  slot: number;
+  newSigner: PqSigner;
+  role?: 0 | 1;
+  weight?: number;
+}
+
+interface KeyOwner {
+  chainId: number;
+  account: Address;
+}
+
+async function proveKey(
+  { chainId, account }: KeyOwner,
+  signer: PqSigner,
+  role: 0 | 1,
+  weight: number,
+): Promise<Hex> {
+  const keyId = computeKeyId(signer.keyType, signer.publicKey);
+  return signer.sign(computePopDigest({ chainId, account, keyId, role, weight }));
+}
+
+/** Calldata for an existing wallet to add a full-access signer at `0x0201`. */
+export async function encodeAddFullAccessKey(params: KeyOwner & AddOwner): Promise<Hex> {
+  const { signer, weight = 1, validAfter = 0, validUntil = 0 } = params;
+  const proof = await proveKey(params, signer, TxAuthRole.FullAccess, weight);
+  return encodeFunctionData({
+    abi: accountManagerAbi,
+    functionName: 'addFullAccessKey',
+    args: [signer.keyType, signer.publicKey, weight, validAfter, validUntil, proof],
+  });
+}
+
+/** Calldata for rotating a slot. The default role and weight match an untouched EOA. */
+export async function encodeRotateKey(params: KeyOwner & RotateKey): Promise<Hex> {
+  const { slot, newSigner, role = TxAuthRole.FullAccess } = params;
+  const weight = params.weight ?? (role === TxAuthRole.FullAccess ? 1 : 0);
+  const proof = await proveKey(params, newSigner, role, weight);
+  return encodeFunctionData({
+    abi: accountManagerAbi,
+    functionName: 'rotateKey',
+    args: [slot, newSigner.keyType, newSigner.publicKey, proof],
+  });
+}
+
 /** Convenience Native AA management actions attached to every Commonware client. */
 export interface CommonwareAaActions {
   /** Returns live `IAccountManager (0x0201).accountConfig(account)`. */
   getAccountConfig(account?: Address): Promise<OnChainAccountConfig>;
   /** Returns live `IAccountManager (0x0201).getKey(account, slot)`. */
   getAccountKey(slot: number, account?: Address): Promise<OnChainKeyInfo>;
-  /** Returns whether `account` has frozen classical secp256k1 origination. */
-  isAccountFrozen(account?: Address): Promise<boolean>;
   /** Registers a new `FullAccess` key (computes PoP signature automatically). */
-  addFullAccessKey(params: {
-    signer: PqSigner;
-    weight?: number;
-    validAfter?: number;
-    validUntil?: number;
-  }): Promise<Hex>;
+  addFullAccessKey(params: AddOwner): Promise<Hex>;
   /** Registers a scoped 2D-nonce `FunctionCall` session key (computes PoP automatically). */
   addFunctionCallKey(params: {
     signer: PqSigner;
@@ -99,18 +143,11 @@ export interface CommonwareAaActions {
     validUntil?: number;
   }): Promise<Hex>;
   /** Rotates an existing key slot to a new signer (computes PoP automatically). */
-  rotateKey(params: {
-    slot: number;
-    newSigner: PqSigner;
-    role?: 0 | 1;
-    weight?: number;
-  }): Promise<Hex>;
+  rotateKey(params: RotateKey): Promise<Hex>;
   /** Revokes an existing key slot. */
   revokeKey(slot: number): Promise<Hex>;
   /** Updates the account's `FullAccess` multisig weight threshold. */
   setThreshold(newThreshold: number): Promise<Hex>;
-  /** Permanently freezes classical secp256k1 origination, EIP-7702, and `ECRECOVER`. */
-  freezeClassical(): Promise<Hex>;
   /** Increases a `FunctionCall` session key's storage-only gas allowance. */
   topUpAllowance(slot: number, amount: bigint): Promise<Hex>;
   /** Reduces a `FunctionCall` session key's storage-only gas allowance. */
@@ -338,38 +375,8 @@ export function createCommonwareClient(
       return readAccountKey(client as unknown as RpcRequester, target ?? account.address, slot);
     },
 
-    async isAccountFrozen(target?: Address) {
-      return readIsFrozen(client as unknown as RpcRequester, target ?? account.address);
-    },
-
-    async addFullAccessKey(params: {
-      signer: PqSigner;
-      weight?: number;
-      validAfter?: number;
-      validUntil?: number;
-    }) {
-      const weight = params.weight ?? 1;
-      const keyId = computeKeyId(params.signer.keyType, params.signer.publicKey);
-      const pop = computePopDigest({
-        chainId: chain.id,
-        account: account.address,
-        keyId,
-        role: TxAuthRole.FullAccess,
-        weight,
-      });
-      const popSig = await params.signer.sign(pop);
-      const data = encodeFunctionData({
-        abi: accountManagerAbi,
-        functionName: 'addFullAccessKey',
-        args: [
-          params.signer.keyType,
-          params.signer.publicKey,
-          weight,
-          params.validAfter ?? 0,
-          params.validUntil ?? 0,
-          popSig,
-        ],
-      });
+    async addFullAccessKey(params: AddOwner) {
+      const data = await encodeAddFullAccessKey({ ...params, chainId: chain.id, account: account.address });
       return sendAaTransaction({ to: ACCOUNT_MANAGER_ADDRESS, data, value: 0n });
     },
 
@@ -381,15 +388,12 @@ export function createCommonwareClient(
       validAfter?: number;
       validUntil?: number;
     }) {
-      const keyId = computeKeyId(params.signer.keyType, params.signer.publicKey);
-      const pop = computePopDigest({
-        chainId: chain.id,
-        account: account.address,
-        keyId,
-        role: TxAuthRole.FunctionCall,
-        weight: 0,
-      });
-      const popSig = await params.signer.sign(pop);
+      const popSig = await proveKey(
+        { chainId: chain.id, account: account.address },
+        params.signer,
+        TxAuthRole.FunctionCall,
+        0,
+      );
       const data = encodeFunctionData({
         abi: accountManagerAbi,
         functionName: 'addFunctionCallKey',
@@ -407,7 +411,7 @@ export function createCommonwareClient(
       return sendAaTransaction({ to: ACCOUNT_MANAGER_ADDRESS, data, value: 0n });
     },
 
-    async rotateKey(params: { slot: number; newSigner: PqSigner; role?: 0 | 1; weight?: number }) {
+    async rotateKey(params: RotateKey) {
       const existing = await readAccountKey(
         client as unknown as RpcRequester,
         account.address,
@@ -415,19 +419,12 @@ export function createCommonwareClient(
       );
       const role = params.role ?? (existing.role as 0 | 1);
       const weight = params.weight ?? (role === TxAuthRole.FullAccess ? existing.weight || 1 : 0);
-      const keyId = computeKeyId(params.newSigner.keyType, params.newSigner.publicKey);
-      const pop = computePopDigest({
+      const data = await encodeRotateKey({
+        ...params,
         chainId: chain.id,
         account: account.address,
-        keyId,
         role,
         weight,
-      });
-      const popSig = await params.newSigner.sign(pop);
-      const data = encodeFunctionData({
-        abi: accountManagerAbi,
-        functionName: 'rotateKey',
-        args: [params.slot, params.newSigner.keyType, params.newSigner.publicKey, popSig],
       });
       return sendAaTransaction({ to: ACCOUNT_MANAGER_ADDRESS, data, value: 0n });
     },
@@ -446,14 +443,6 @@ export function createCommonwareClient(
         abi: accountManagerAbi,
         functionName: 'setThreshold',
         args: [newThreshold],
-      });
-      return sendAaTransaction({ to: ACCOUNT_MANAGER_ADDRESS, data, value: 0n });
-    },
-
-    async freezeClassical() {
-      const data = encodeFunctionData({
-        abi: accountManagerAbi,
-        functionName: 'freezeClassical',
       });
       return sendAaTransaction({ to: ACCOUNT_MANAGER_ADDRESS, data, value: 0n });
     },
