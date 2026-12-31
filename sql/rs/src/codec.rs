@@ -50,6 +50,7 @@ pub(crate) fn secondary_index_prefix(
     Ok(Prefix::from_byte(family_byte(table_prefix, index_id.get())))
 }
 
+#[cfg(test)]
 pub(crate) fn primary_key_prefix_range(table_prefix: u8) -> KeyRange {
     let prefix =
         primary_key_prefix(table_prefix).expect("table prefix should fit primary key prefix");
@@ -112,41 +113,178 @@ pub(crate) const fn decode_i256_ordered(mut bytes: [u8; 32]) -> i256 {
     i256::from_be_bytes(bytes)
 }
 
-pub(crate) fn encode_string_variable(value: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(value.len() + 1);
-    append_string_variable(value, &mut out)?;
-    Ok(out)
-}
-
-fn append_string_variable(value: &str, out: &mut Vec<u8>) -> Result<(), String> {
-    let start = out.len();
-    out.reserve(value.len() + 1);
-    for byte in value.as_bytes() {
-        match *byte {
-            STRING_KEY_TERMINATOR => {
-                out.push(STRING_KEY_ESCAPE_PREFIX);
-                out.push(STRING_KEY_TERMINATOR);
-            }
-            STRING_KEY_ESCAPE_PREFIX => {
-                out.push(STRING_KEY_ESCAPE_PREFIX);
-                out.push(STRING_KEY_ESCAPE_PREFIX);
-            }
-            0xFF => {
-                out.push(STRING_KEY_ESCAPE_PREFIX);
-                out.push(STRING_KEY_ESCAPE_FF);
-            }
-            other => out.push(other),
+/// Returns `Ok(len)` with the exact escaped byte length (including its terminator) when it fits
+/// within `max_len`. Returns `Err(needed)` when it does not: `value.len() + 1` in O(1) when the
+/// raw length alone overflows, or the exact escaped length when escapes push it over `max_len`.
+fn encoded_string_len_checked(value: &str, max_len: usize) -> Result<usize, usize> {
+    if value.len() >= max_len {
+        return Err(value.len().saturating_add(1));
+    }
+    let mut len = value.len() + 1;
+    for byte in value.bytes() {
+        if matches!(byte, STRING_KEY_TERMINATOR | STRING_KEY_ESCAPE_PREFIX) {
+            len += 1;
         }
     }
-    out.push(STRING_KEY_TERMINATOR);
-    if out.len() - start > exoware_sdk::keys::MAX_KEY_LEN {
-        return Err(format!(
-            "indexed string value '{}' exceeds max encoded key length {}",
-            value,
-            exoware_sdk::keys::MAX_KEY_LEN
-        ));
+    if len <= max_len {
+        Ok(len)
+    } else {
+        Err(len)
     }
-    Ok(())
+}
+
+/// Exact encoded byte length of `value` (including its terminator), or `None` if it
+/// exceeds `max_len`. Rejects strings with `value.len() >= max_len` in O(1) without
+/// allocating.
+pub(crate) fn encoded_string_len(value: &str, max_len: usize) -> Option<usize> {
+    encoded_string_len_checked(value, max_len).ok()
+}
+
+/// Bounded payload builder for one logical key within a table's namespace capacity.
+/// Enforces `buf.len() <= max_len` on every append before allocating.
+#[derive(Clone)]
+pub(crate) struct PayloadBuf {
+    buf: Vec<u8>,
+    max_len: usize,
+}
+
+impl PayloadBuf {
+    pub(crate) fn new(max_len: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_len,
+        }
+    }
+
+    pub(crate) fn with_capacity(max_len: usize, capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity.min(max_len)),
+            max_len,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.max_len - self.buf.len()
+    }
+
+    /// Formats an overflow error in logical key bytes (including the family prefix) to match
+    /// `KeyError::KeyTooLong`.
+    fn overflow_err(&self, added: usize) -> String {
+        let key_len = FAMILY_PREFIX_LEN
+            .saturating_add(self.buf.len())
+            .saturating_add(added);
+        let max_key_len = FAMILY_PREFIX_LEN.saturating_add(self.max_len);
+        format!("key length {key_len} exceeds max {max_key_len}")
+    }
+
+    pub(crate) fn push(&mut self, byte: u8) -> Result<(), String> {
+        self.extend_from_slice(&[byte])
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > self.remaining() {
+            return Err(self.overflow_err(bytes.len()));
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn push_repeat(&mut self, byte: u8, count: usize) -> Result<(), String> {
+        if count > self.remaining() {
+            return Err(self.overflow_err(count));
+        }
+        self.buf.resize(self.buf.len() + count, byte);
+        Ok(())
+    }
+
+    /// Extends the payload with `byte` up to `max_len`. Never truncates because every append
+    /// preserves `buf.len() <= max_len`.
+    pub(crate) fn pad_to_max(&mut self, byte: u8) {
+        self.buf.resize(self.max_len, byte);
+    }
+
+    pub(crate) fn push_string(&mut self, value: &str) -> Result<(), String> {
+        let encoded_len = encoded_string_len_checked(value, self.remaining())
+            .map_err(|needed| self.overflow_err(needed))?;
+        self.buf.reserve(encoded_len);
+        for byte in value.bytes() {
+            match byte {
+                STRING_KEY_TERMINATOR => {
+                    self.buf.push(STRING_KEY_ESCAPE_PREFIX);
+                    self.buf.push(STRING_KEY_TERMINATOR);
+                }
+                STRING_KEY_ESCAPE_PREFIX => {
+                    self.buf.push(STRING_KEY_ESCAPE_PREFIX);
+                    self.buf.push(STRING_KEY_ESCAPE_PREFIX);
+                }
+                other => self.buf.push(other),
+            }
+        }
+        self.buf.push(STRING_KEY_TERMINATOR);
+        Ok(())
+    }
+
+    pub(crate) fn push_cell(&mut self, cell: &CellValue, kind: ColumnKind) -> Result<(), String> {
+        match (kind, cell) {
+            (ColumnKind::Utf8, CellValue::Utf8(v)) => self.push_string(v),
+            (ColumnKind::Int64, CellValue::Int64(v)) => {
+                self.extend_from_slice(&encode_i64_ordered(*v))
+            }
+            (ColumnKind::UInt64, CellValue::UInt64(v)) => self.extend_from_slice(&v.to_be_bytes()),
+            (ColumnKind::Float64, CellValue::Float64(v)) => {
+                self.extend_from_slice(&encode_f64_ordered(*v))
+            }
+            (ColumnKind::Boolean, CellValue::Boolean(v)) => self.push(u8::from(*v)),
+            (ColumnKind::Date32, CellValue::Date32(v)) => {
+                self.extend_from_slice(&encode_i32_ordered(*v))
+            }
+            (ColumnKind::Date64, CellValue::Date64(v)) => {
+                self.extend_from_slice(&encode_i64_ordered(*v))
+            }
+            (ColumnKind::Timestamp, CellValue::Timestamp(v)) => {
+                self.extend_from_slice(&encode_i64_ordered(*v))
+            }
+            (ColumnKind::Decimal128, CellValue::Decimal128(v)) => {
+                self.extend_from_slice(&encode_i128_ordered(*v))
+            }
+            (ColumnKind::Decimal256, CellValue::Decimal256(v)) => {
+                self.extend_from_slice(&encode_i256_ordered(*v))
+            }
+            (ColumnKind::FixedSizeBinary(n), CellValue::FixedSizeBinary(v)) => {
+                if v.len() != n {
+                    return Err(format!(
+                        "FixedSizeBinary({n}) key column requires exactly {n} bytes, got {}",
+                        v.len()
+                    ));
+                }
+                self.extend_from_slice(v)
+            }
+            _ => Err(format!(
+                "type mismatch while encoding key value (expected {kind:?}, got {cell:?})"
+            )),
+        }
+    }
+
+    /// Prepends the 1-byte family `prefix` and finishes the logical key.
+    pub(crate) fn encode(self, prefix: &Prefix) -> Result<Key, String> {
+        debug_assert_eq!(prefix.len(), FAMILY_PREFIX_LEN);
+        debug_assert!(self.buf.len() <= self.max_len);
+        prefix.encode(&self.buf).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+pub(crate) fn encode_string_variable(value: &str, max_len: usize) -> Result<Vec<u8>, String> {
+    let mut out = PayloadBuf::new(max_len);
+    out.push_string(value)?;
+    Ok(out.into_vec())
 }
 
 pub(crate) fn decode_variable_text(bytes: &[u8]) -> Option<String> {
@@ -187,57 +325,11 @@ fn decode_key_text(bytes: &[u8], selected: bool) -> Option<(Option<String>, usiz
 pub(crate) fn encode_cell_into_ordered_key_bytes(
     cell: &CellValue,
     kind: ColumnKind,
+    max_len: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(kind.min_encoded_key_width());
-    append_ordered_key_bytes(cell, kind, &mut out)?;
-    Ok(out)
-}
-
-/// Append the ordered key encoding of `cell` to `out`.
-pub(crate) fn append_ordered_key_bytes(
-    cell: &CellValue,
-    kind: ColumnKind,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    match (kind, cell) {
-        (ColumnKind::Utf8, CellValue::Utf8(v)) => return append_string_variable(v, out),
-        (ColumnKind::Int64, CellValue::Int64(v)) => out.extend_from_slice(&encode_i64_ordered(*v)),
-        (ColumnKind::UInt64, CellValue::UInt64(v)) => out.extend_from_slice(&v.to_be_bytes()),
-        (ColumnKind::Float64, CellValue::Float64(v)) => {
-            out.extend_from_slice(&encode_f64_ordered(*v))
-        }
-        (ColumnKind::Boolean, CellValue::Boolean(v)) => out.push(u8::from(*v)),
-        (ColumnKind::Date32, CellValue::Date32(v)) => {
-            out.extend_from_slice(&encode_i32_ordered(*v))
-        }
-        (ColumnKind::Date64, CellValue::Date64(v)) => {
-            out.extend_from_slice(&encode_i64_ordered(*v))
-        }
-        (ColumnKind::Timestamp, CellValue::Timestamp(v)) => {
-            out.extend_from_slice(&encode_i64_ordered(*v))
-        }
-        (ColumnKind::Decimal128, CellValue::Decimal128(v)) => {
-            out.extend_from_slice(&encode_i128_ordered(*v))
-        }
-        (ColumnKind::Decimal256, CellValue::Decimal256(v)) => {
-            out.extend_from_slice(&encode_i256_ordered(*v))
-        }
-        (ColumnKind::FixedSizeBinary(n), CellValue::FixedSizeBinary(v)) => {
-            if v.len() != n {
-                return Err(format!(
-                    "FixedSizeBinary({n}) key column requires exactly {n} bytes, got {}",
-                    v.len()
-                ));
-            }
-            out.extend_from_slice(v);
-        }
-        _ => {
-            return Err(format!(
-                "type mismatch while encoding key value (expected {kind:?}, got {cell:?})"
-            ))
-        }
-    }
-    Ok(())
+    let mut out = PayloadBuf::with_capacity(max_len, kind.min_encoded_key_width());
+    out.push_cell(cell, kind)?;
+    Ok(out.into_vec())
 }
 
 pub(crate) fn decode_cell_from_ordered_key_bytes(
@@ -320,13 +412,14 @@ pub(crate) fn encode_primary_key(
     if table_prefix != model.table_prefix {
         return Err("table prefix does not match model".to_string());
     }
-    let prefix = &model.primary_key_prefix;
-    let mut payload = Vec::with_capacity(model.primary_key_width);
-    for (val, kind) in pk_values.iter().zip(model.primary_key_kinds.iter()) {
-        append_ordered_key_bytes(val, *kind, &mut payload)?;
+    let mut payload = PayloadBuf::with_capacity(model.max_payload_len(), model.primary_key_width);
+    for (val, &kind) in pk_values.iter().zip(&model.primary_key_kinds) {
+        payload
+            .push_cell(val, kind)
+            .map_err(|e| format!("failed to encode primary key: {e}"))?;
     }
-    prefix
-        .encode(&payload)
+    payload
+        .encode(&model.primary_key_prefix)
         .map_err(|e| format!("failed to encode primary key: {e}"))
 }
 
@@ -348,21 +441,20 @@ pub(crate) fn encode_primary_key_bound(
     if table_prefix != model.table_prefix {
         return Err("table prefix does not match model".to_string());
     }
-    let prefix = &model.primary_key_prefix;
-    let mut payload = Vec::new();
-    for (val, kind) in pk_values.iter().zip(model.primary_key_kinds.iter()) {
-        payload.extend_from_slice(&encode_cell_into_ordered_key_bytes(val, *kind)?);
+    let mut payload = PayloadBuf::new(model.max_payload_len());
+    for (val, &kind) in pk_values.iter().zip(&model.primary_key_kinds) {
+        payload
+            .push_cell(val, kind)
+            .map_err(|e| format!("failed to encode primary key bound: {e}"))?;
     }
     if upper_tail {
-        // Upper bound: pad the encoded fields with 0xFF out to the family's
-        // payload capacity so the bound is `prefix ++ fields ++ 0xFF-to-MAX`.
-        payload.resize(prefix.max_payload_len().max(payload.len()), 0xFF);
+        // Pad upper bounds with 0xFF to namespace capacity so every suffix falls within the bound.
+        payload.pad_to_max(0xFF);
     }
-    // Lower bound: exactly the encoded prefix. Padding to the fixed
-    // primary-key width would sort the bound above variable-width stored keys
-    // that encode shorter (e.g. a Utf8 pk below the reserved slot width).
-    prefix
-        .encode(&payload)
+
+    // Leave lower bounds unpadded so every matching key with trailing fields sorts at or above it.
+    payload
+        .encode(&model.primary_key_prefix)
         .map_err(|e| format!("failed to encode primary key bound: {e}"))
 }
 
@@ -401,7 +493,7 @@ fn decode_primary_key_payload(
     model: &TableModel,
     mask: Option<&[bool]>,
 ) -> Option<Vec<CellValue>> {
-    if payload.len() > model.primary_key_prefix.max_payload_len() {
+    if payload.len() > model.max_payload_len() {
         return None;
     }
     if mask.is_some_and(|mask| !mask.is_empty() && mask.len() != model.primary_key_kinds.len()) {
@@ -437,12 +529,17 @@ pub(crate) fn encode_secondary_index_key_with_pk(
     let index_field_error = |col: &ResolvedColumn, e: String| {
         format!("index '{}' column '{}': {e}", spec.name, col.name)
     };
-    let mut payload = Vec::with_capacity(spec.key_columns_width + pk_payload.len());
+    let index_key_error = |e: String| format!("failed to encode index '{}' key: {e}", spec.name);
+    let mut payload = PayloadBuf::with_capacity(
+        model.max_payload_len(),
+        spec.key_columns_width + pk_payload.len(),
+    );
     match spec.layout {
         IndexLayout::Lexicographic => {
             for &col_idx in &spec.key_columns {
                 let col = model.column(col_idx);
-                append_ordered_key_bytes(row.value_at(col_idx), col.kind, &mut payload)
+                payload
+                    .push_cell(row.value_at(col_idx), col.kind)
                     .map_err(|e| index_field_error(col, e))?;
             }
         }
@@ -452,17 +549,23 @@ pub(crate) fn encode_secondary_index_key_with_pk(
                 .iter()
                 .map(|&col_idx| {
                     let col = model.column(col_idx);
-                    encode_cell_into_ordered_key_bytes(row.value_at(col_idx), col.kind)
-                        .map_err(|e| index_field_error(col, e))
+                    encode_cell_into_ordered_key_bytes(
+                        row.value_at(col_idx),
+                        col.kind,
+                        model.max_payload_len(),
+                    )
+                    .map_err(|e| index_field_error(col, e))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            payload.extend_from_slice(&interleave_ordered_key_fields(&fields));
+            payload
+                .extend_from_slice(&interleave_ordered_key_fields(&fields))
+                .map_err(index_key_error)?;
         }
     }
-    payload.extend_from_slice(pk_payload);
-    spec.prefix
-        .encode(&payload)
-        .map_err(|e| format!("failed to encode index '{}' key: {e}", spec.name))
+    payload
+        .extend_from_slice(pk_payload)
+        .map_err(index_key_error)?;
+    payload.encode(&spec.prefix).map_err(index_key_error)
 }
 
 /// Encode a secondary index key for `row`, encoding its primary key first.
@@ -519,18 +622,27 @@ fn finish_secondary_index_key<'a>(
     encoded_index_fields: Vec<Vec<u8>>,
     pk_values: impl Iterator<Item = &'a CellValue>,
 ) -> Result<Key, String> {
-    let mut payload = match spec.layout {
-        IndexLayout::Lexicographic => encoded_index_fields.concat(),
-        IndexLayout::ZOrder => interleave_ordered_key_fields(&encoded_index_fields),
-    };
-    payload.reserve(model.primary_key_width);
-    for (value, &pk_kind) in pk_values.zip(&model.primary_key_kinds) {
-        let encoded = encode_cell_into_ordered_key_bytes(value, pk_kind)?;
-        payload.extend_from_slice(&encoded);
+    let index_key_error = |e: String| format!("failed to encode index '{}' key: {e}", spec.name);
+    let mut payload = PayloadBuf::with_capacity(
+        model.max_payload_len(),
+        spec.key_columns_width + model.primary_key_width,
+    );
+    match spec.layout {
+        IndexLayout::Lexicographic => {
+            for field in &encoded_index_fields {
+                payload.extend_from_slice(field).map_err(index_key_error)?;
+            }
+        }
+        IndexLayout::ZOrder => {
+            payload
+                .extend_from_slice(&interleave_ordered_key_fields(&encoded_index_fields))
+                .map_err(index_key_error)?;
+        }
     }
-    spec.prefix
-        .encode(&payload)
-        .map_err(|e| format!("failed to encode index '{}' key: {e}", spec.name))
+    for (value, &pk_kind) in pk_values.zip(&model.primary_key_kinds) {
+        payload.push_cell(value, pk_kind).map_err(index_key_error)?;
+    }
+    payload.encode(&spec.prefix).map_err(index_key_error)
 }
 
 pub(crate) fn encode_index_column_from_parts(
@@ -548,7 +660,7 @@ pub(crate) fn encode_index_column_from_parts(
                 spec.name, col.name
             ))
         })?;
-        return encode_cell_into_ordered_key_bytes(value, col.kind)
+        return encode_cell_into_ordered_key_bytes(value, col.kind, model.max_payload_len())
             .map_err(DataFusionError::Execution);
     }
 
@@ -568,7 +680,8 @@ pub(crate) fn encode_index_column_from_parts(
             spec.name, col.name
         ))
     })?;
-    encode_cell_into_ordered_key_bytes(&value, col.kind).map_err(DataFusionError::Execution)
+    encode_cell_into_ordered_key_bytes(&value, col.kind, model.max_payload_len())
+        .map_err(DataFusionError::Execution)
 }
 
 pub(crate) fn cell_value_from_archived_non_pk(
@@ -693,7 +806,7 @@ pub(crate) fn decode_secondary_index_key_with_masks(
         return None;
     }
     let payload = spec.prefix.strip_slice(key)?;
-    if payload.len() > spec.prefix.max_payload_len() {
+    if payload.len() > model.max_payload_len() {
         return None;
     }
     let mut decoded = DecodedIndexEntry::default();
@@ -908,5 +1021,30 @@ mod tests {
                 assert!(decode_secondary_index_primary_key(0, spec, &model, &key).is_none());
             }
         }
+    }
+
+    #[test]
+    fn encoded_string_len_and_encode_enforce_max_len() {
+        assert_eq!(encoded_string_len("", 0), None);
+        assert_eq!(encoded_string_len("", 1), Some(1));
+        assert_eq!(encode_string_variable("", 1).unwrap(), vec![0x00]);
+
+        assert_eq!(encoded_string_len("a", 1), None);
+        assert_eq!(encoded_string_len("a", 2), Some(2));
+        assert_eq!(encode_string_variable("a", 2).unwrap(), vec![b'a', 0x00]);
+
+        // Escaped bytes expand from 1 byte to 2 plus the 1-byte terminator.
+        for escaped in ["\0", "\u{1}"] {
+            assert_eq!(encoded_string_len(escaped, 2), None);
+            assert_eq!(encoded_string_len(escaped, 3), Some(3));
+            assert_eq!(encode_string_variable(escaped, 3).unwrap().len(), 3);
+            assert!(encode_string_variable(escaped, 2).is_err());
+        }
+
+        let sentinel = "secret-oversized-payload".repeat(20);
+        let err = encode_string_variable(&sentinel, 16).unwrap_err();
+        assert!(err.contains("key length"), "{err}");
+        assert!(err.contains("exceeds max 17"), "{err}");
+        assert!(!err.contains("secret-oversized-payload"), "{err}");
     }
 }

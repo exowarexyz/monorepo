@@ -487,12 +487,11 @@ impl KvScanExec {
             .filter(|(_, spec)| self.plan.access.index_covers_required_non_pk(spec))
             .find_map(|(spec_idx, spec)| {
                 let direction = self.key_order_direction(Some(spec), order)?;
-                let (start, end) = spec.prefix.bounds();
                 let plan = ScanPlan {
                     access: self.plan.access.clone(),
                     index: Some(IndexPlan {
                         spec_idx,
-                        ranges: vec![KeyRange { start, end }],
+                        ranges: vec![self.model.family_range(&spec.prefix)],
                         constrained_prefix_len: 0,
                         constrained_column_count: 0,
                     }),
@@ -3504,10 +3503,9 @@ mod tests {
         }
     }
 
-    /// An index range whose lower bound is longer than any key of the namespace is not read. A
-    /// listed value too long for an index key of the namespace, but within the Store's key
-    /// limit, has no range, and the other values keep theirs. A listed value past the Store's
-    /// key limit leaves the index unused.
+    /// An index range whose lower bound is longer than any key of the namespace is not read.
+    /// Any listed value too long for an index key of the namespace (whether within or beyond
+    /// the Store's 254-byte limit) has no range, and the other values keep theirs.
     #[tokio::test]
     async fn index_ranges_respect_namespace_capacity() {
         // An index key holds the family byte, the name with its terminator, and the 8-byte id.
@@ -3540,7 +3538,7 @@ mod tests {
             (format!("name = '{longest}'"), true),
             (format!("name = '{too_long}'"), false),
             (format!("name IN ('{too_long}', '{longer}')"), false),
-            (format!("name IN ('a', '{past_store}')"), false),
+            (format!("name IN ('a', '{past_store}')"), true),
         ] {
             let sql = format!("SELECT id FROM orders WHERE {predicate} ORDER BY id");
             fixture.check(&sql).await;
