@@ -1528,7 +1528,9 @@ fn rest_of_range(
             range.start = next;
         }
         RangeMode::Reverse => {
-            let Some(previous) = exoware_sdk::keys::previous_key(last_key) else {
+            let previous = ctx.key_prefix.previous_key(last_key);
+            let Some(previous) = previous.map_err(|e| DataFusionError::External(Box::new(e)))?
+            else {
                 return Ok(None);
             };
             range.end = previous;

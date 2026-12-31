@@ -655,7 +655,10 @@ pub(crate) fn zorder_bool_mask(kinds: impl Iterator<Item = ColumnKind> + Clone) 
             if kind == ColumnKind::Boolean {
                 vec![0xfe]
             } else {
-                vec![0; kind.min_encoded_key_width()]
+                let width = kind
+                    .fixed_key_width()
+                    .expect("z-order index key columns must be fixed-width");
+                vec![0; width]
             }
         })
         .collect::<Vec<_>>();
@@ -713,7 +716,13 @@ pub(crate) fn decode_secondary_index_key_with_masks(
                 &spec
                     .key_columns
                     .iter()
-                    .map(|&idx| u8::try_from(model.column(idx).kind.min_encoded_key_width()).ok())
+                    .map(|&idx| {
+                        model
+                            .column(idx)
+                            .kind
+                            .fixed_key_width()
+                            .and_then(|w| u8::try_from(w).ok())
+                    })
                     .collect::<Option<Vec<_>>>()?,
             )?;
             for (&idx, field) in spec.key_columns.iter().zip(&fields) {

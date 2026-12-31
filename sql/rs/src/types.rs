@@ -537,7 +537,7 @@ impl TableModel {
             .checked_sub(primary_key_prefix.len())
             .ok_or_else(|| {
                 format!(
-                    "namespace leaves {max_logical_key_len} logical key bytes,                      need at least {} for table key prefix",
+                    "namespace leaves {max_logical_key_len} logical key bytes, need at least {} for table key prefix",
                     primary_key_prefix.len()
                 )
             })?;
@@ -573,7 +573,7 @@ impl TableModel {
         }
         if primary_key_width > max_payload_len {
             return Err(format!(
-                "composite primary key requires at least {primary_key_width} payload bytes,                  exceeding namespace capacity ({max_payload_len} bytes)"
+                "composite primary key requires at least {primary_key_width} payload bytes, exceeding namespace capacity ({max_payload_len} bytes)"
             ));
         }
 
@@ -695,7 +695,7 @@ impl TableModel {
                 .ok_or_else(|| format!("index '{}' key layout width overflow", spec.name))?;
             if min_index_payload > self.max_payload_len() {
                 return Err(format!(
-                    "index '{}' key layout requires at least {min_index_payload} payload bytes,                      exceeding namespace capacity ({} bytes)",
+                    "index '{}' key layout requires at least {min_index_payload} payload bytes, exceeding namespace capacity ({} bytes)",
                     spec.name,
                     self.max_payload_len()
                 ));

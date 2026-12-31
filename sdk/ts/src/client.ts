@@ -1,4 +1,4 @@
-import { fromBinary, toBinary, type DescMethod } from '@bufbuild/protobuf';
+import type { DescMethod } from '@bufbuild/protobuf';
 import type { Duration } from '@bufbuild/protobuf/wkt';
 import {
     createClient,
@@ -11,7 +11,7 @@ import {
 import { createConnectTransport } from '@connectrpc/connect-web';
 import { CookieJar, fetchWithCookieJar } from './cookies.js';
 import { environmentApiKey, resolveCredential, type Credential } from './credential.js';
-import { PrefixedStoreClient, type StoreKeyPrefix } from './store.js';
+import { copyProtoMessage, PrefixedStoreClient, type StoreKeyPrefix } from './store.js';
 import { normalizePutLimits, type PutLimits } from './limits.js';
 import { Service as IngestService } from './gen/ts/log/v1/ingest_pb.js';
 import { Service as PruneService } from './gen/ts/store/v1/prune_pb.js';
@@ -229,15 +229,9 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
             // Snapshot the input once so retries resend identical bytes even if the caller mutates
             // nested messages or byte buffers after the first attempt.
             const input = await req.message[Symbol.asyncIterator]().next();
-            let snapshot: typeof input.value | undefined;
-            if (!input.done) {
-                try {
-                    snapshot = fromBinary(req.method.input, toBinary(req.method.input, input.value));
-                } catch (err) {
-                    const message = err instanceof Error ? err.message : String(err);
-                    throw new ConnectError(`serialize binary: ${message}`, Code.Internal);
-                }
-            }
+            const snapshot = input.done
+                ? undefined
+                : copyProtoMessage(req.method.input, input.value);
             req = {
                 ...req,
                 message: {
