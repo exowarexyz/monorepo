@@ -2222,17 +2222,11 @@ pub(crate) fn compile_reduce_expr(
 
 pub(crate) fn base_row_field_ref(col_idx: usize, model: &TableModel) -> Option<KvFieldRef> {
     if let Some(pk_pos) = model.pk_position(col_idx) {
-        if model.primary_key_kinds[..=pk_pos]
+        model.primary_key_kinds[pk_pos].fixed_key_width()?;
+        let pk_offset = model.primary_key_kinds[..pk_pos]
             .iter()
-            .any(|kind| kind.fixed_key_width().is_none())
-        {
-            return None;
-        }
-        let byte_offset = PRIMARY_KEY_BYTE_OFFSET
-            + model.primary_key_kinds[..pk_pos]
-                .iter()
-                .map(|kind| kind.min_encoded_key_width())
-                .sum::<usize>();
+            .try_fold(0usize, |acc, kind| acc.checked_add(kind.fixed_key_width()?))?;
+        let byte_offset = PRIMARY_KEY_BYTE_OFFSET.checked_add(pk_offset)?;
         Some(KvFieldRef::Key {
             byte_offset: u16::try_from(byte_offset).ok()?,
             kind: kv_field_kind(model.column(col_idx).kind)?,
@@ -2251,25 +2245,20 @@ pub(crate) fn pk_field_ref_for_secondary_index(
     model: &TableModel,
     spec: &ResolvedIndexSpec,
 ) -> Option<KvFieldRef> {
-    if spec
-        .key_columns
+    let index_width = spec.key_columns.iter().try_fold(0usize, |acc, idx| {
+        acc.checked_add(model.column(*idx).kind.fixed_key_width()?)
+    })?;
+    let target_kind = *model.primary_key_kinds.get(pk_pos)?;
+    target_kind.fixed_key_width()?;
+    let pk_offset = model.primary_key_kinds[..pk_pos]
         .iter()
-        .any(|idx| model.column(*idx).kind.fixed_key_width().is_none())
-        || model.primary_key_kinds[..=pk_pos]
-            .iter()
-            .any(|kind| kind.fixed_key_width().is_none())
-    {
-        return None;
-    }
+        .try_fold(0usize, |acc, kind| acc.checked_add(kind.fixed_key_width()?))?;
     let byte_offset = INDEX_KEY_BYTE_OFFSET
-        + spec.key_columns_width
-        + model.primary_key_kinds[..pk_pos]
-            .iter()
-            .map(|kind| kind.min_encoded_key_width())
-            .sum::<usize>();
+        .checked_add(index_width)?
+        .checked_add(pk_offset)?;
     Some(KvFieldRef::Key {
         byte_offset: u16::try_from(byte_offset).ok()?,
-        kind: kv_field_kind(*model.primary_key_kinds.get(pk_pos)?)?,
+        kind: kv_field_kind(target_kind)?,
     })
 }
 
@@ -2285,10 +2274,12 @@ pub(crate) fn index_row_field_ref(
     {
         return match spec.layout {
             IndexLayout::Lexicographic => {
-                if spec.key_columns[..=pos]
-                    .iter()
-                    .any(|idx| model.column(*idx).kind.fixed_key_width().is_none())
-                {
+                let key_offset = model.column(col_idx).kind.fixed_key_width().and_then(|_| {
+                    spec.key_columns[..pos].iter().try_fold(0usize, |acc, idx| {
+                        acc.checked_add(model.column(*idx).kind.fixed_key_width()?)
+                    })
+                });
+                let Some(key_offset) = key_offset else {
                     if !spec.value_column_mask[col_idx] {
                         return None;
                     }
@@ -2297,12 +2288,8 @@ pub(crate) fn index_row_field_ref(
                         kind: kv_field_kind(model.column(col_idx).kind)?,
                         nullable: model.column(col_idx).nullable,
                     });
-                }
-                let byte_offset = INDEX_KEY_BYTE_OFFSET
-                    + spec.key_columns[..pos]
-                        .iter()
-                        .map(|idx| model.column(*idx).kind.min_encoded_key_width())
-                        .sum::<usize>();
+                };
+                let byte_offset = INDEX_KEY_BYTE_OFFSET.checked_add(key_offset)?;
                 Some(KvFieldRef::Key {
                     byte_offset: u16::try_from(byte_offset).ok()?,
                     kind: kv_field_kind(model.column(col_idx).kind)?,
@@ -2314,7 +2301,13 @@ pub(crate) fn index_row_field_ref(
                 field_widths: spec
                     .key_columns
                     .iter()
-                    .map(|idx| u8::try_from(model.column(*idx).kind.min_encoded_key_width()).ok())
+                    .map(|idx| {
+                        model
+                            .column(*idx)
+                            .kind
+                            .fixed_key_width()
+                            .and_then(|w| u8::try_from(w).ok())
+                    })
                     .collect::<Option<Vec<_>>>()?,
                 kind: kv_field_kind(model.column(col_idx).kind)?,
             }),

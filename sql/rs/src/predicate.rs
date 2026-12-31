@@ -122,7 +122,7 @@ pub(crate) fn primary_key_range_constraint(
             if lower > upper {
                 PrimaryKeyRangeConstraint::Terminal(Vec::new())
             } else if min.is_some() && min == max {
-                primary_key_point(CellValue::Int64(lower), kind.min_encoded_key_width())
+                primary_key_point(CellValue::Int64(lower), std::mem::size_of::<i64>())
             } else {
                 PrimaryKeyRangeConstraint::Terminal(vec![PrimaryKeyTerminalRange {
                     lower: CellValue::Int64(lower),
@@ -147,7 +147,7 @@ pub(crate) fn primary_key_range_constraint(
             if lower > upper {
                 PrimaryKeyRangeConstraint::Terminal(Vec::new())
             } else if min.is_some() && min == max {
-                primary_key_point(CellValue::UInt64(lower), kind.min_encoded_key_width())
+                primary_key_point(CellValue::UInt64(lower), std::mem::size_of::<u64>())
             } else {
                 PrimaryKeyRangeConstraint::Terminal(vec![PrimaryKeyTerminalRange {
                     lower: CellValue::UInt64(lower),
@@ -1279,7 +1279,9 @@ impl QueryPredicate {
                 // byte tops every escaped string encoding.
                 ColumnKind::Utf8 => key.push(if upper { 0xFF } else { STRING_KEY_TERMINATOR }),
                 _ => {
-                    let w = pk_kind.min_encoded_key_width();
+                    let w = pk_kind
+                        .fixed_key_width()
+                        .expect("non-Utf8 primary key kinds are fixed-width");
                     key.resize(key.len() + w, if upper { 0xFF } else { 0x00 });
                 }
             }

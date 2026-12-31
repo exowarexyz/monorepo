@@ -209,31 +209,32 @@ impl ScanAccessPlan {
         if spec.layout == IndexLayout::ZOrder {
             return IndexPredicatePlan::Shared(self.compile_shared_index_predicate(model, spec));
         }
-        if spec
-            .key_columns
-            .iter()
-            .any(|col_idx| model.column(*col_idx).kind == ColumnKind::Utf8)
-            || model.primary_key_kinds.contains(&ColumnKind::Utf8)
-        {
-            return IndexPredicatePlan::Encoded(EncodedIndexPredicatePlan {
-                prefix: spec.prefix.clone(),
-                checks: Vec::new(),
-                impossible: false,
-            });
-        }
         let mut index_column_offsets: HashMap<usize, usize> = HashMap::new();
         let mut payload_offset = 0usize;
-        for col_idx in &spec.key_columns {
-            let kind = model.column(*col_idx).kind;
-            index_column_offsets.insert(*col_idx, payload_offset);
-            payload_offset += kind.min_encoded_key_width();
+        for &col_idx in &spec.key_columns {
+            let Some(width) = model.column(col_idx).kind.fixed_key_width() else {
+                return IndexPredicatePlan::Encoded(EncodedIndexPredicatePlan {
+                    prefix: spec.prefix.clone(),
+                    checks: Vec::new(),
+                    impossible: false,
+                });
+            };
+            index_column_offsets.insert(col_idx, payload_offset);
+            payload_offset += width;
         }
 
         let mut pk_offsets = Vec::with_capacity(model.primary_key_kinds.len());
-        let mut pk_payload_offset = spec.key_columns_width;
-        for kind in &model.primary_key_kinds {
+        let mut pk_payload_offset = payload_offset;
+        for &kind in &model.primary_key_kinds {
+            let Some(width) = kind.fixed_key_width() else {
+                return IndexPredicatePlan::Encoded(EncodedIndexPredicatePlan {
+                    prefix: spec.prefix.clone(),
+                    checks: Vec::new(),
+                    impossible: false,
+                });
+            };
             pk_offsets.push(pk_payload_offset);
-            pk_payload_offset += kind.min_encoded_key_width();
+            pk_payload_offset += width;
         }
 
         let mut plan = EncodedIndexPredicatePlan {
@@ -261,9 +262,12 @@ impl ScanAccessPlan {
             };
             match compile_encoded_constraint(kind, constraint) {
                 EncodedConstraintCompile::Encoded(compiled) => {
+                    let Some(width) = kind.fixed_key_width() else {
+                        continue;
+                    };
                     plan.checks.push(EncodedIndexPredicateCheck {
                         payload_offset,
-                        width: kind.min_encoded_key_width(),
+                        width,
                         constraint: compiled,
                     });
                 }
