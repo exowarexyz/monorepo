@@ -206,10 +206,21 @@ export class StoreKeyPrefix {
                 `combined key prefix length ${prefix.length} exceeds ${MAX_KEY_LEN}`,
             );
         }
-        return create(SelectorSchema, {
+        const out = create(SelectorSchema, {
             prefix,
             payloadRegex: selector.payloadRegex ?? '',
         });
+
+        // Preserve any unknown wire fields carried on the caller's selector.
+        const unknown = (selector as { $unknown?: ReadonlyArray<{ no: number; wireType: number; data: Uint8Array }> }).$unknown;
+        if (Array.isArray(unknown) && unknown.length > 0) {
+            out.$unknown = unknown.map((field) => ({
+                no: field.no,
+                wireType: field.wireType,
+                data: copyKey(field.data),
+            }));
+        }
+        return out;
     }
 }
 
@@ -253,10 +264,13 @@ function copyProtoFieldValue(field: DescField, value: unknown): unknown {
     return value;
 }
 
-// Deep-copies a protobuf message or init shape by schema members so prototype getters are read,
-// Node Buffers do not share backing memory, cross-realm Uint8Arrays become local Uint8Arrays,
-// strings are never re-decoded through TextDecoder (preserving leading U+FEFF), and $unknown
-// fields are retained.
+/**
+ * Deep-copies an Exoware proto3 message or init shape by schema members.
+ *
+ * Reads prototype getters, isolates Node Buffers and cross-realm `Uint8Array`s, preserves strings
+ * without re-decoding through `TextDecoder` (retaining leading U+FEFF), and copies `$unknown`
+ * wire fields.
+ */
 export function copyProtoMessage<T>(desc: DescMessage, value: T): T {
     if (value === null || typeof value !== 'object') {
         return value;
@@ -316,6 +330,9 @@ function copyReduceParams(params: ReduceParams): ReduceParams {
     return params ? copyProtoMessage(ReduceParamsSchema, params) : params;
 }
 
+// Captures `rangeReduceMany` inputs at call time. Invalid range counts are recorded as a sentinel
+// so mutating `ranges` before iterating the lazy stream cannot change validity and oversized arrays
+// are not copied.
 function copyReduceManyInput(
     params: readonly ReduceParams[],
     ranges: readonly ReduceManyRange[],
@@ -339,29 +356,36 @@ function copyReduceManyInput(
 
 function copyStreamFilter(filter: StreamFilter): StreamFilter {
     return {
-        selectors: filter.selectors.map((selector) => ({
-            ...(selector.prefix !== undefined ? { prefix: copyKey(selector.prefix) } : {}),
-            ...(selector.payloadRegex !== undefined ? { payloadRegex: selector.payloadRegex } : {}),
-        })),
+        selectors: filter.selectors.map((selector) => copyProtoMessage(SelectorSchema, selector)),
         ...(filter.valueFilters !== undefined
             ? {
-                valueFilters: filter.valueFilters.map((vf) => {
-                    const kind = vf.kind;
-                    if (kind?.case === 'exact' || kind?.case === 'prefix') {
-                        return { kind: { case: kind.case, value: copyKey(kind.value) } };
-                    }
-                    if (kind?.case === 'regex') {
-                        return { kind: { case: 'regex', value: kind.value } };
-                    }
-                    return {
-                        kind: kind !== undefined ? { case: kind.case, value: kind.value } : undefined,
-                    };
-                }),
+                valueFilters: filter.valueFilters.map((vf) => copyProtoMessage(FilterSchema, vf)),
             }
             : {}),
         ...(filter.sinceSequenceNumber !== undefined
             ? { sinceSequenceNumber: filter.sinceSequenceNumber }
             : {}),
+    };
+}
+
+// Overrides only `signal` on `CallOptions` while reading getters and binding prototype methods
+// on class-instance options objects.
+function withCallSignal(options: CallOptions | undefined, signal: AbortSignal): CallOptions {
+    if (!options) {
+        return { signal };
+    }
+    const timeoutMs = options.timeoutMs;
+    const headers = options.headers;
+    const onHeader = options.onHeader;
+    const onTrailer = options.onTrailer;
+    const contextValues = options.contextValues;
+    return {
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(headers !== undefined ? { headers } : {}),
+        ...(onHeader !== undefined ? { onHeader: (h) => onHeader.call(options, h) } : {}),
+        ...(onTrailer !== undefined ? { onTrailer: (t) => onTrailer.call(options, t) } : {}),
+        ...(contextValues !== undefined ? { contextValues } : {}),
+        signal,
     };
 }
 
@@ -775,7 +799,7 @@ async function performGetMany(
     try {
         const stream = client.query.getMany(
             req,
-            call ? { ...options, signal: call.signal } : options,
+            call ? withCallSignal(options, call.signal) : options,
         );
         for await (const frame of stream) {
             if (frame.detail) {
@@ -893,7 +917,7 @@ async function performRangeMany(
                 throw new RangeError(`rangeMany ranges[${index}] is missing`);
             }
 
-            // Read limit and mode explicitly to preserve class getters, and copy bounds via copyKey.
+            // Read limit and mode explicitly to preserve class getters and copy bounds.
             const spec: RangeManyRange = {
                 start: range.start !== undefined ? copyKey(range.start) : undefined,
                 end: range.end !== undefined ? copyKey(range.end) : undefined,
@@ -918,7 +942,7 @@ async function performRangeMany(
     // Ends the RPC when a frame is rejected, so the server stops reading for it.
     const call = linkedAbort(options?.signal);
     try {
-        for await (const frame of client.query.rangeMany(req, { ...options, signal: call.signal })) {
+        for await (const frame of client.query.rangeMany(req, withCallSignal(options, call.signal))) {
             const detail = frame.detail;
             if (detail === undefined) {
                 throw new ExowareError('rangeMany frame carries no sequence number');
@@ -1027,7 +1051,7 @@ async function* performReduce(
     // Ends the RPC when the consumer stops iterating or the caller's signal aborts.
     const call = linkedAbort(options?.signal);
     try {
-        for await (const frame of client.query.reduce(req, { ...options, signal: call.signal })) {
+        for await (const frame of client.query.reduce(req, withCallSignal(options, call.signal))) {
             if (frame.detail) {
                 detailObserver?.(frame.detail);
             }
@@ -1099,7 +1123,7 @@ async function* performReduceMany(
     // The sequence number of the first frame. Every later frame must carry the same one.
     let sequence: bigint | undefined;
     try {
-        for await (const frame of client.query.reduceMany(req, { ...options, signal: call.signal })) {
+        for await (const frame of client.query.reduceMany(req, withCallSignal(options, call.signal))) {
             const detail = frame.detail;
             if (detail === undefined) {
                 throw new ExowareError('rangeReduceMany frame carries no sequence number');
@@ -1213,7 +1237,7 @@ async function* performSubscribe(
     // Ends the RPC when the consumer stops iterating or the caller's signal aborts.
     const call = linkedAbort(options?.signal);
     try {
-        const stream = client.stream.subscribe(req, { ...options, signal: call.signal });
+        const stream = client.stream.subscribe(req, withCallSignal(options, call.signal));
         for await (const frame of stream) {
             if (call.signal.aborted) {
                 throw ConnectError.from(call.signal.reason, Code.Canceled);

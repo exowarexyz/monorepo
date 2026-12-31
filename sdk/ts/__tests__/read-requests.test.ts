@@ -3,7 +3,7 @@ import { Code, type CallOptions } from '@connectrpc/connect';
 import { encodeEnvelope } from '@connectrpc/connect/protocol';
 import { runInNewContext } from 'vm';
 import { StoreClient, createTransport, type RetryConfig } from '../src/client';
-import { FilterSchema } from '../src/gen/ts/common/v1/kv_pb';
+import { FilterSchema, SelectorSchema } from '../src/gen/ts/common/v1/kv_pb';
 import { PutRequestSchema, PutResponseSchema } from '../src/gen/ts/log/v1/ingest_pb';
 import { SubscribeRequestSchema, SubscribeResponseSchema } from '../src/gen/ts/log/v1/stream_pb';
 import {
@@ -22,7 +22,7 @@ import {
     ReduceResponseSchema,
     Service as QueryService,
 } from '../src/gen/ts/store/v1/query_pb';
-import { PrefixedStoreClient, RangeMode, type RangeManyRange, type ReadSession } from '../src/store';
+import { PrefixedStoreClient, RangeMode, StoreKeyPrefix, type RangeManyRange, type ReadSession } from '../src/store';
 
 const KEY = [1, 2, 3];
 const detail = { sequenceNumber: 7n };
@@ -696,3 +696,66 @@ test('getMany aborts the underlying fetch when onChunk throws', async () => {
         spy.mockRestore();
     }
 });
+
+test('subscribe and getMany preserve class-instance CallOptions getters and methods', async () => {
+    const seenAuth: Array<string | null> = [];
+    const seenTimeout: Array<string | null> = [];
+    const subFrame = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 1n, entries: [entry] }));
+    let responseFrame = subFrame;
+    const spy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+        const headers = new Headers(init?.headers);
+        seenAuth.push(headers.get('authorization'));
+        seenTimeout.push(headers.get('connect-timeout-ms'));
+        return streamed([responseFrame]);
+    });
+    class CustomOptions implements CallOptions {
+        headerCalls = 0;
+        get headers() { return { Authorization: 'Bearer scoped' }; }
+        get timeoutMs() { return 1500; }
+        onHeader(_headers: Headers) { this.headerCalls += 1; }
+    }
+    try {
+        const subOpts = new CustomOptions();
+        await finish(store().subscribe({ selectors: [{ prefix: Uint8Array.from(KEY) }] }, subOpts));
+        expect(subOpts.headerCalls).toBe(1);
+
+        responseFrame = getManyFrame;
+        const getOpts = new CustomOptions();
+        await store().getMany([Uint8Array.from(KEY)], undefined, () => {}, undefined, getOpts);
+        expect(getOpts.headerCalls).toBe(1);
+
+        expect(seenAuth).toEqual(['Bearer scoped', 'Bearer scoped']);
+        expect(seenTimeout.every((v) => v !== null && Number(v) > 0 && Number(v) <= 1500)).toBe(true);
+    } finally {
+        spy.mockRestore();
+    }
+});
+
+test('subscribe preserves unknown fields on decoded selectors and value filters', async () => {
+    const selUnknown = Buffer.from([2, 0x11, 0x22]);
+    const vfUnknown = Buffer.from([2, 0x33, 0x44]);
+    const selector = create(SelectorSchema, { prefix: Uint8Array.from(KEY) });
+    selector.$unknown = [{ no: 91, wireType: 2, data: selUnknown }];
+    const vf = create(FilterSchema, { kind: { case: 'regex', value: '^a$' } });
+    vf.$unknown = [{ no: 92, wireType: 2, data: vfUnknown }];
+    const subFrame = toBinary(SubscribeResponseSchema, create(SubscribeResponseSchema, { sequenceNumber: 1n, entries: [entry] }));
+    const fetch = mockFetch(() => streamed([subFrame]));
+    try {
+        const unprefixed = store().subscribe({ selectors: [selector], valueFilters: [vf] });
+        const prefixed = new StoreClient('http://store.test', { retry: { maxAttempts: 1, initialBackoffMs: 1, maxBackoffMs: 1 } })
+            .prefixed(new StoreKeyPrefix(Uint8Array.from([9])))
+            .subscribe({ selectors: [selector], valueFilters: [vf] });
+        selUnknown.fill(0);
+        vfUnknown.fill(0);
+        await finish(unprefixed);
+        await finish(prefixed);
+        for (const body of fetch.bodies) {
+            const decoded = fromBinary(SubscribeRequestSchema, body.subarray(5));
+            expect(decoded.selectors[0].$unknown).toEqual([{ no: 91, wireType: 2, data: Uint8Array.from([2, 0x11, 0x22]) }]);
+            expect(decoded.valueFilters[0].$unknown).toEqual([{ no: 92, wireType: 2, data: Uint8Array.from([2, 0x33, 0x44]) }]);
+        }
+    } finally {
+        fetch.restore();
+    }
+});
+

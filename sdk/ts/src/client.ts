@@ -62,6 +62,14 @@ const PREFETCHED_STREAMS = new Set([
     ...FRAME_REQUIRED,
 ]);
 
+// Server-streaming Store methods whose input messages are snapshotted before the first attempt so
+// retries resend identical bytes. Scoped to Exoware's Store proto3 schemas so third-party services
+// passed to `createTransport` pass through untouched.
+const SNAPSHOTTED_STREAMS = new Set([
+    ...PREFETCHED_STREAMS,
+    methodKey(StreamService.method.subscribe),
+]);
+
 function cappedBackoff(attempt: number, config: RetryConfig): number {
     const exponent = Math.min(Math.max(attempt - 1, 0), 20);
     return Math.min(config.initialBackoffMs * (1 << exponent), config.maxBackoffMs);
@@ -231,7 +239,9 @@ function makeRetryInterceptor(config: RetryConfig): Interceptor {
             const input = await req.message[Symbol.asyncIterator]().next();
             const snapshot = input.done
                 ? undefined
-                : copyProtoMessage(req.method.input, input.value);
+                : SNAPSHOTTED_STREAMS.has(key)
+                    ? copyProtoMessage(req.method.input, input.value)
+                    : input.value;
             req = {
                 ...req,
                 message: {
