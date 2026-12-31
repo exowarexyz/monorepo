@@ -205,10 +205,21 @@ fn primary_key_value_encoded_width(
 ) -> Option<usize> {
     match (kind, value) {
         (ColumnKind::Utf8, CellValue::Utf8(v)) => encoded_string_len(v, max_len),
-        (ColumnKind::FixedSizeBinary(n), CellValue::FixedSizeBinary(v)) if v.len() == n => {
-            (n <= max_len).then_some(n)
+        (ColumnKind::FixedSizeBinary(n), CellValue::FixedSizeBinary(v)) => {
+            (v.len() == n && n <= max_len).then_some(n)
         }
-        _ => kind.fixed_key_width().filter(|&width| width <= max_len),
+        (ColumnKind::Int64, CellValue::Int64(_))
+        | (ColumnKind::UInt64, CellValue::UInt64(_))
+        | (ColumnKind::Float64, CellValue::Float64(_))
+        | (ColumnKind::Boolean, CellValue::Boolean(_))
+        | (ColumnKind::Date32, CellValue::Date32(_))
+        | (ColumnKind::Date64, CellValue::Date64(_))
+        | (ColumnKind::Timestamp, CellValue::Timestamp(_))
+        | (ColumnKind::Decimal128, CellValue::Decimal128(_))
+        | (ColumnKind::Decimal256, CellValue::Decimal256(_)) => {
+            kind.fixed_key_width().filter(|&width| width <= max_len)
+        }
+        _ => None,
     }
 }
 
