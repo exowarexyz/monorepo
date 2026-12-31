@@ -605,6 +605,43 @@ test('reduce params preserve prototype getters and isolate getter-backed bytes',
     }
 });
 
+test('server-streaming requests preserve leading U+FEFF and unknown fields', async () => {
+    const bomString = '\uFEFFx';
+    const rawUnknown = Buffer.from([2, 0xaa, 0xbb]);
+    const params = create(ReduceParamsSchema, {
+        filter: {
+            checks: [{
+                constraint: {
+                    constraint: { case: 'stringEq', value: bomString },
+                },
+            }],
+        },
+    });
+    params.$unknown = [{ no: 99, wireType: 2, data: rawUnknown }];
+    const fetch = mockFetch(() => streamed([reduceManyFrame]));
+    try {
+        const stream = store().rangeReduceMany([params], [{
+            start: Uint8Array.from(KEY),
+            end: Uint8Array.from(KEY),
+            paramsIndex: 0,
+        }]);
+        rawUnknown.fill(9);
+        await finish(stream);
+        const wireBytes = fetch.bodies[0].subarray(5);
+
+        // Check UTF-8 bytes directly because Protobuf-ES fromBinary strips leading U+FEFF.
+        expect(Buffer.from(wireBytes).includes(Buffer.from(bomString, 'utf8'))).toBe(true);
+        const decoded = fromBinary(ReduceManyRequestSchema, wireBytes);
+        expect(decoded.params[0].$unknown).toEqual([{
+            no: 99,
+            wireType: 2,
+            data: Uint8Array.from([2, 0xaa, 0xbb]),
+        }]);
+    } finally {
+        fetch.restore();
+    }
+});
+
 test('subscribe preserves selector payloadRegex getters and isolates regex filter mutation', async () => {
     class GetterSelector {
         prefix = Uint8Array.from(KEY);

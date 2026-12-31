@@ -323,6 +323,13 @@ impl StoreKeyPrefix {
         Ok(crate::keys::next_key(&physical).and_then(|next| self.decode_key(&next).ok()))
     }
 
+    /// Return the greatest valid logical key strictly less than `key`, or
+    /// `None` when no earlier key remains under this prefix.
+    pub fn previous_key(&self, key: &Key) -> Result<Option<Key>, StoreKeyPrefixError> {
+        let physical = self.encode_key(key)?;
+        Ok(crate::keys::previous_key(&physical).and_then(|prev| self.decode_key(&prev).ok()))
+    }
+
     /// Encode an inclusive logical range into the physical Store keyspace.
     ///
     /// Empty `end` means unbounded in the logical keyspace and is narrowed to
@@ -1223,6 +1230,77 @@ enum StreamState<S, E> {
     Failed(E),
 }
 
+impl<RespView> StreamState<ConnectServerStream<ProtoErasedResponseBody, RespView>, StreamFailure> {
+    /// Returns the sticky error when the stream has already failed.
+    fn check_failed(&self, credential: Credential) -> Result<(), ClientError> {
+        if let Self::Failed(err) = self {
+            return Err(err.to_client_error(credential));
+        }
+        Ok(())
+    }
+
+    /// Transitions to `Failed` with a prefix mismatch error, dropping any open transport stream.
+    fn fail_prefix(&mut self, err: StoreKeyPrefixError) -> ClientError {
+        *self = Self::Failed(StreamFailure::Prefix(err.clone()));
+        ClientError::Prefix(err)
+    }
+
+    /// Reads the next frame without a timeout and returns the raw transport error.
+    ///
+    /// Transitions to `Finished` on EOF and `Failed` on error. Non-`Open` states return `Ok(None)`.
+    async fn next_message<M>(
+        &mut self,
+    ) -> Result<Option<connectrpc::StreamMessage<M>>, ConnectError>
+    where
+        RespView: buffa::MessageView<'static, Owned = M> + Send,
+        M: buffa::view::HasMessageView<View<'static> = RespView> + serde::de::DeserializeOwned,
+    {
+        let Self::Open(stream) = self else {
+            return Ok(None);
+        };
+        match stream.message().await {
+            Ok(Some(frame)) => Ok(Some(frame)),
+            Ok(None) => {
+                *self = Self::Finished;
+                Ok(None)
+            }
+            Err(err) => {
+                *self = Self::Failed(StreamFailure::Connect(err.clone()));
+                Err(err)
+            }
+        }
+    }
+
+    /// Reads the next frame within `timeout`, replaying any sticky failure before polling.
+    ///
+    /// Transitions to `Finished` on EOF and `Failed` on transport or timeout error.
+    async fn next_message_within<M>(
+        &mut self,
+        timeout: Duration,
+        credential: Credential,
+    ) -> Result<Option<connectrpc::StreamMessage<M>>, ClientError>
+    where
+        RespView: buffa::MessageView<'static, Owned = M> + Send,
+        M: buffa::view::HasMessageView<View<'static> = RespView> + serde::de::DeserializeOwned,
+    {
+        self.check_failed(credential)?;
+        let Self::Open(stream) = self else {
+            return Ok(None);
+        };
+        match within_timeout(timeout, stream.message()).await {
+            Ok(Some(frame)) => Ok(Some(frame)),
+            Ok(None) => {
+                *self = Self::Finished;
+                Ok(None)
+            }
+            Err(err) => {
+                *self = Self::Failed(StreamFailure::Connect(err.clone()));
+                Err(client_error_from_connect(err, credential))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RangeChunk {
     /// Rows returned in this stream frame.
@@ -1285,53 +1363,35 @@ impl RangeStream {
         if self.pending_frame.is_some() {
             return Ok(());
         }
-        let StreamState::Open(stream) = &mut self.state else {
-            return Ok(());
-        };
-        match stream.message().await {
-            Ok(Some(frame)) => {
+        match self.state.next_message().await? {
+            Some(frame) => {
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
                     frame.view().detail.as_option(),
                 );
                 self.pending_frame = Some(frame);
-                Ok(())
             }
-            Ok(None) => {
-                self.state = StreamState::Finished;
+            None if matches!(self.state, StreamState::Finished) => {
                 self.final_count = Some(self.rows_seen);
-                Ok(())
             }
-            Err(err) => {
-                self.state = StreamState::Failed(StreamFailure::Connect(err.clone()));
-                Err(err)
-            }
+            None => {}
         }
+        Ok(())
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<RangeChunk>, ClientError> {
         loop {
-            if let StreamState::Failed(err) = &self.state {
-                return Err(err.to_client_error(self.credential));
-            }
-
+            self.state.check_failed(self.credential)?;
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let StreamState::Open(stream) = &mut self.state else {
+                let Some(frame) = self
+                    .state
+                    .next_message_within(self.frame_timeout, self.credential)
+                    .await?
+                else {
+                    self.final_count = Some(self.rows_seen);
                     return Ok(None);
-                };
-                let frame = match within_timeout(self.frame_timeout, stream.message()).await {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => {
-                        self.state = StreamState::Finished;
-                        self.final_count = Some(self.rows_seen);
-                        return Ok(None);
-                    }
-                    Err(err) => {
-                        self.state = StreamState::Failed(StreamFailure::Connect(err.clone()));
-                        return Err(client_error_from_connect(err, self.credential));
-                    }
                 };
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
@@ -1351,13 +1411,8 @@ impl RangeStream {
             let wire = frame.bytes();
             let mut out = Vec::with_capacity(n);
             for entry in view.results.iter() {
-                let key = match decode_frame_key(self.key_prefix.as_ref(), wire, entry.key) {
-                    Ok(key) => key,
-                    Err(err) => {
-                        self.state = StreamState::Failed(StreamFailure::Prefix(err.clone()));
-                        return Err(ClientError::Prefix(err));
-                    }
-                };
+                let key = decode_frame_key(self.key_prefix.as_ref(), wire, entry.key)
+                    .map_err(|err| self.state.fail_prefix(err))?;
                 out.push((key, wire.slice_ref(entry.value)));
             }
             self.rows_seen += n;
@@ -1646,50 +1701,28 @@ impl GetManyStream {
         if self.pending_frame.is_some() {
             return Ok(());
         }
-        let StreamState::Open(stream) = &mut self.state else {
-            return Ok(());
-        };
-        match stream.message().await {
-            Ok(Some(frame)) => {
-                observe_frame_detail(
-                    self.observed_sequence.as_deref(),
-                    frame.view().detail.as_option(),
-                );
-                self.pending_frame = Some(frame);
-                Ok(())
-            }
-            Ok(None) => {
-                self.state = StreamState::Finished;
-                Ok(())
-            }
-            Err(err) => {
-                self.state = StreamState::Failed(StreamFailure::Connect(err.clone()));
-                Err(err)
-            }
+        if let Some(frame) = self.state.next_message().await? {
+            observe_frame_detail(
+                self.observed_sequence.as_deref(),
+                frame.view().detail.as_option(),
+            );
+            self.pending_frame = Some(frame);
         }
+        Ok(())
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<GetManyChunk>, ClientError> {
         loop {
-            if let StreamState::Failed(err) = &self.state {
-                return Err(err.to_client_error(self.credential));
-            }
+            self.state.check_failed(self.credential)?;
             let frame = if let Some(frame) = self.pending_frame.take() {
                 frame
             } else {
-                let StreamState::Open(stream) = &mut self.state else {
+                let Some(frame) = self
+                    .state
+                    .next_message_within(self.frame_timeout, self.credential)
+                    .await?
+                else {
                     return Ok(None);
-                };
-                let frame = match within_timeout(self.frame_timeout, stream.message()).await {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => {
-                        self.state = StreamState::Finished;
-                        return Ok(None);
-                    }
-                    Err(err) => {
-                        self.state = StreamState::Failed(StreamFailure::Connect(err.clone()));
-                        return Err(client_error_from_connect(err, self.credential));
-                    }
                 };
                 observe_frame_detail(
                     self.observed_sequence.as_deref(),
@@ -1709,13 +1742,8 @@ impl GetManyStream {
             let wire = frame.bytes();
             let mut out = Vec::with_capacity(n);
             for entry in view.results.iter() {
-                let key = match decode_frame_key(self.key_prefix.as_ref(), wire, entry.key) {
-                    Ok(key) => key,
-                    Err(err) => {
-                        self.state = StreamState::Failed(StreamFailure::Prefix(err.clone()));
-                        return Err(ClientError::Prefix(err));
-                    }
-                };
+                let key = decode_frame_key(self.key_prefix.as_ref(), wire, entry.key)
+                    .map_err(|err| self.state.fail_prefix(err))?;
                 out.push((key, entry.value.map(|value| wire.slice_ref(value))));
             }
             return Ok(Some(GetManyChunk {
@@ -7464,6 +7492,39 @@ mod tests {
         }
         let prefix = StoreKeyPrefix::new(vec![0; MAX_KEY_LEN]).unwrap();
         assert_eq!(prefix.next_key(&Bytes::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn store_key_prefix_previous_key_respects_namespace_capacity() {
+        for prefix in [
+            StoreKeyPrefix::identity(),
+            StoreKeyPrefix::new(Bytes::from_static(b"tenant/")).unwrap(),
+        ] {
+            let capacity = prefix.max_logical_key_len();
+            assert_eq!(prefix.previous_key(&Bytes::new()).unwrap(), None);
+            assert_eq!(
+                prefix.previous_key(&Bytes::from_static(b"row\0")).unwrap(),
+                Some(Bytes::from_static(b"row")),
+            );
+            let prev = prefix
+                .previous_key(&Bytes::from_static(b"row"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(prev.len(), capacity);
+            assert_eq!(&prev[..3], b"rov");
+            assert!(prev[3..].iter().all(|&b| b == 0xFF));
+            assert!(prefix.encode_key(&prev).is_ok());
+
+            let full = Bytes::from(vec![0x10; capacity]);
+            let prev_full = prefix.previous_key(&full).unwrap().unwrap();
+            assert_eq!(prev_full.len(), capacity);
+            assert_eq!(prev_full[capacity - 1], 0x0F);
+            assert!(prefix
+                .previous_key(&Bytes::from(vec![0; capacity + 1]))
+                .is_err());
+        }
+        let prefix = StoreKeyPrefix::new(vec![0; MAX_KEY_LEN]).unwrap();
+        assert_eq!(prefix.previous_key(&Bytes::new()).unwrap(), None);
     }
 
     #[test]

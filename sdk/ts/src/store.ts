@@ -254,8 +254,10 @@ function copyProtoFieldValue(field: DescField, value: unknown): unknown {
 }
 
 // Deep-copies a protobuf message or init shape by schema members so prototype getters are read,
-// Node Buffers do not share backing memory, and cross-realm Uint8Arrays become local Uint8Arrays.
-function copyProtoMessage<T>(desc: DescMessage, value: T): T {
+// Node Buffers do not share backing memory, cross-realm Uint8Arrays become local Uint8Arrays,
+// strings are never re-decoded through TextDecoder (preserving leading U+FEFF), and $unknown
+// fields are retained.
+export function copyProtoMessage<T>(desc: DescMessage, value: T): T {
     if (value === null || typeof value !== 'object') {
         return value;
     }
@@ -298,16 +300,20 @@ function copyProtoMessage<T>(desc: DescMessage, value: T): T {
             }
         }
     }
-    return out as T;
+    const copied = create(desc, out as MessageInitShape<typeof desc>) as Record<string, unknown>;
+    const unknown = input.$unknown;
+    if (Array.isArray(unknown) && unknown.length > 0) {
+        copied.$unknown = unknown.map((field: { no: number; wireType: number; data: Uint8Array }) => ({
+            no: field.no,
+            wireType: field.wireType,
+            data: copyKey(field.data),
+        }));
+    }
+    return copied as T;
 }
 
 function copyReduceParams(params: ReduceParams): ReduceParams {
-    return params
-        ? create(
-            ReduceParamsSchema,
-            copyProtoMessage(ReduceParamsSchema, params) as MessageInitShape<typeof ReduceParamsSchema>,
-        )
-        : params;
+    return params ? copyProtoMessage(ReduceParamsSchema, params) : params;
 }
 
 function copyReduceManyInput(
