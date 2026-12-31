@@ -1360,7 +1360,7 @@ mod tests {
         );
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &predicate);
         let plan = predicate
-            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
+            .choose_index_plan(&model, &specs, &access_plan)
             .expect("exists");
         assert_eq!(plan.spec_idx, 0);
         assert_eq!(plan.constrained_prefix_len, 2);
@@ -1405,7 +1405,7 @@ mod tests {
 
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &predicate);
         let plan = predicate
-            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
+            .choose_index_plan(&model, &specs, &access_plan)
             .expect("exists");
         assert_eq!(specs[plan.spec_idx].name, "status_covering");
     }
@@ -1433,7 +1433,7 @@ mod tests {
 
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &predicate);
         let plan = predicate
-            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
+            .choose_index_plan(&model, &specs, &access_plan)
             .expect("exists");
         assert_eq!(specs[plan.spec_idx].name, "xy_z");
         assert_eq!(specs[plan.spec_idx].layout, IndexLayout::ZOrder);
@@ -1475,7 +1475,7 @@ mod tests {
                 };
                 let access = ScanAccessPlan::new(&model, &Some(vec![]), &predicate);
                 let plan = predicate
-                    .choose_index_plan(&model, &specs, &access, exoware_sdk::keys::MAX_KEY_LEN)
+                    .choose_index_plan(&model, &specs, &access)
                     .unwrap();
                 if y_count == 64 {
                     // 64 distinct values per column expand to exactly the 4096-range budget.
@@ -1487,12 +1487,7 @@ mod tests {
                     assert_eq!(ranges.unwrap_err(), "index range budget exceeded");
                     assert_eq!(plan.spec_idx, 1);
                     assert!(predicate
-                        .choose_index_plan(
-                            &model,
-                            &specs[..1],
-                            &access,
-                            exoware_sdk::keys::MAX_KEY_LEN
-                        )
+                        .choose_index_plan(&model, &specs[..1], &access)
                         .is_none());
                 }
             }
@@ -2112,7 +2107,7 @@ mod tests {
             .insert(active_idx, PredicateConstraint::BoolEq(true));
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &pred);
         let plan = pred
-            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
+            .choose_index_plan(&model, &specs, &access_plan)
             .expect("should find index");
         assert_eq!(plan.spec_idx, 0);
         assert_eq!(plan.constrained_prefix_len, 1);
@@ -3355,9 +3350,7 @@ mod tests {
             let mut pred = QueryPredicate::default();
             pred.constraints
                 .insert(name_idx, PredicateConstraint::StringEq(name.to_string()));
-            let ranges = pred
-                .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-                .unwrap();
+            let ranges = pred.primary_key_ranges(&model).unwrap();
             assert_eq!(
                 ranges.len(),
                 1,
@@ -3381,9 +3374,7 @@ mod tests {
         let mut pred = QueryPredicate::default();
         pred.constraints
             .insert(name_idx, PredicateConstraint::StringEq("al".to_string()));
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         let alice = CellValue::Utf8("alice".to_string());
         let alice_key = encode_primary_key(0, &[&alice], &model).expect("stored key encodes");
         assert!(
@@ -3413,9 +3404,7 @@ mod tests {
         let mut pred = QueryPredicate::default();
         pred.constraints
             .insert(name_idx, PredicateConstraint::StringEq("al".to_string()));
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         assert_eq!(ranges.len(), 1);
 
         for id in [i64::MIN, 0, 42, i64::MAX] {
@@ -4245,7 +4234,7 @@ mod tests {
         );
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &pred);
         let plan = pred
-            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
+            .choose_index_plan(&model, &specs, &access_plan)
             .expect("should find index");
         assert_eq!(plan.ranges.len(), 2);
     }
@@ -4258,9 +4247,7 @@ mod tests {
             model.primary_key_indices[0],
             PredicateConstraint::IntIn(vec![200, 100, 300]),
         );
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         assert_eq!(ranges.len(), 3);
         let expected_starts = [100, 200, 300]
             .into_iter()
@@ -4296,9 +4283,7 @@ mod tests {
             negated: false,
         });
         let pred = QueryPredicate::from_filters(&[filter], &model);
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         assert_eq!(
             ranges.len(),
             2,
@@ -4331,9 +4316,7 @@ mod tests {
             negated: false,
         });
         let pred = QueryPredicate::from_filters(&[filter], &model);
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         assert_eq!(
             ranges.len(),
             2,
@@ -4371,9 +4354,7 @@ mod tests {
             negated: false,
         });
         let pred = QueryPredicate::from_filters(&[filter], &model);
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         assert_eq!(
             ranges.len(),
             2,
@@ -4409,9 +4390,7 @@ mod tests {
         pred.constraints.insert(0, PredicateConstraint::StringEq(a));
         pred.constraints.insert(1, PredicateConstraint::StringEq(b));
 
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         assert!(
             ranges.is_empty(),
             "overflowing composite UTF-8 PK equality can never match"
@@ -5465,9 +5444,7 @@ mod tests {
             },
         );
 
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         assert_eq!(ranges.len(), 1, "should produce exactly one range");
 
         let range = &ranges[0];
@@ -5545,9 +5522,7 @@ mod tests {
         pred.constraints
             .insert(0, PredicateConstraint::FixedSizeBinaryEq(vec![0xDD; 16]));
 
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         assert_eq!(ranges.len(), 1);
 
         let range = &ranges[0];
@@ -5832,9 +5807,7 @@ mod tests {
         );
 
         // Verify range generation produces 2 ranges (one per entity)
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         assert_eq!(ranges.len(), 2, "should produce one range per entity");
     }
 
@@ -5919,9 +5892,7 @@ mod tests {
             },
         );
 
-        let ranges = pred
-            .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-            .unwrap();
+        let ranges = pred.primary_key_ranges(&model).unwrap();
         assert!(ranges.is_empty());
     }
 
@@ -6201,7 +6172,7 @@ mod tests {
         let pred = QueryPredicate::from_filters(&[filter], &model);
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &pred);
         let plan = pred
-            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
+            .choose_index_plan(&model, &specs, &access_plan)
             .expect("fixed-size-binary equality should choose an index");
 
         assert_eq!(plan.constrained_prefix_len, 1);
@@ -6236,7 +6207,7 @@ mod tests {
         let pred = QueryPredicate::from_filters(&[filter], &model);
         let access_plan = ScanAccessPlan::new(&model, &Some(vec![]), &pred);
         let plan = pred
-            .choose_index_plan(&model, &specs, &access_plan, exoware_sdk::keys::MAX_KEY_LEN)
+            .choose_index_plan(&model, &specs, &access_plan)
             .expect("decimal256 range should choose an index");
 
         assert_eq!(plan.constrained_prefix_len, 1);

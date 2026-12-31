@@ -1539,13 +1539,9 @@ pub(crate) fn choose_aggregate_access_path(
 ) -> DataFusionResult<ChosenAggregateAccessPath> {
     // A reduction over an index must find every required value there because
     // it cannot fetch missing values from base rows.
-    let max_logical_key_len = table.store.key_prefix().max_logical_key_len();
-    if let Some(index_plan) = predicate.choose_index_plan(
-        &table.model,
-        &table.index_specs,
-        access_plan,
-        max_logical_key_len,
-    ) {
+    if let Some(index_plan) =
+        predicate.choose_index_plan(&table.model, &table.index_specs, access_plan)
+    {
         if !index_plan.ranges.is_empty()
             && access_plan.index_covers_required_non_pk(&table.index_specs[index_plan.spec_idx])
         {
@@ -1562,7 +1558,7 @@ pub(crate) fn choose_aggregate_access_path(
     // Reading the primary-key family supplies all required values when no
     // covering index is selected.
     Ok((
-        predicate.primary_key_ranges(&table.model, max_logical_key_len)?,
+        predicate.primary_key_ranges(&table.model)?,
         AggregateAccessPath::PrimaryKey,
         None,
     ))
@@ -2235,7 +2231,7 @@ pub(crate) fn base_row_field_ref(col_idx: usize, model: &TableModel) -> Option<K
         let byte_offset = PRIMARY_KEY_BYTE_OFFSET
             + model.primary_key_kinds[..pk_pos]
                 .iter()
-                .map(|kind| kind.key_width())
+                .map(|kind| kind.min_encoded_key_width())
                 .sum::<usize>();
         Some(KvFieldRef::Key {
             byte_offset: u16::try_from(byte_offset).ok()?,
@@ -2269,7 +2265,7 @@ pub(crate) fn pk_field_ref_for_secondary_index(
         + spec.key_columns_width
         + model.primary_key_kinds[..pk_pos]
             .iter()
-            .map(|kind| kind.key_width())
+            .map(|kind| kind.min_encoded_key_width())
             .sum::<usize>();
     Some(KvFieldRef::Key {
         byte_offset: u16::try_from(byte_offset).ok()?,
@@ -2305,7 +2301,7 @@ pub(crate) fn index_row_field_ref(
                 let byte_offset = INDEX_KEY_BYTE_OFFSET
                     + spec.key_columns[..pos]
                         .iter()
-                        .map(|idx| model.column(*idx).kind.key_width())
+                        .map(|idx| model.column(*idx).kind.min_encoded_key_width())
                         .sum::<usize>();
                 Some(KvFieldRef::Key {
                     byte_offset: u16::try_from(byte_offset).ok()?,
@@ -2318,7 +2314,7 @@ pub(crate) fn index_row_field_ref(
                 field_widths: spec
                     .key_columns
                     .iter()
-                    .map(|idx| u8::try_from(model.column(*idx).kind.key_width()).ok())
+                    .map(|idx| u8::try_from(model.column(*idx).kind.min_encoded_key_width()).ok())
                     .collect::<Option<Vec<_>>>()?,
                 kind: kv_field_kind(model.column(col_idx).kind)?,
             }),

@@ -263,6 +263,13 @@ impl KvSchema {
                 "index backfill start_cursor is outside table key range".to_string(),
             ));
         }
+        if cursor.len() > model.max_logical_key_len() {
+            return Err(DataFusionError::Plan(format!(
+                "index backfill start_cursor length ({}) exceeds namespace key capacity ({})",
+                cursor.len(),
+                model.max_logical_key_len()
+            )));
+        }
 
         let new_specs = &current_specs[previous_specs.len()..];
         send_backfill_event(
@@ -499,7 +506,10 @@ mod tests {
         common::{DataFusionError, Result as DataFusionResult},
         dataframe::DataFrameWriteOptions,
     };
-    use exoware_sdk::PrefixedStoreClient;
+    use exoware_sdk::{
+        keys::{Key, MAX_KEY_LEN},
+        PrefixedStoreClient, StoreClient, StoreKeyPrefix,
+    };
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -927,6 +937,44 @@ mod tests {
         assert!(declare("é".repeat(255)).is_ok());
         for name in [String::new(), "é".repeat(256)] {
             assert!(matches!(declare(name), Err(DataFusionError::Plan(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn backfill_rejects_start_cursor_exceeding_namespace_capacity() {
+        let prefix = StoreKeyPrefix::new(vec![42u8; MAX_KEY_LEN - 9]).unwrap();
+        let store = StoreClient::new("http://127.0.0.1:1").prefixed(prefix);
+        let idx = IndexSpec::new("ix_tag", vec!["tag".into()]).unwrap();
+        let schema = KvSchema::new(store)
+            .table(
+                "items",
+                vec![
+                    TableColumnConfig::new("id", DataType::Int64, false),
+                    TableColumnConfig::new("tag", DataType::FixedSizeBinary(0), false),
+                ],
+                vec!["id".to_string()],
+                vec![idx.clone()],
+            )
+            .unwrap();
+
+        // 10-byte cursor under table 0 fits within 254 bytes but exceeds the 9-byte namespace cap.
+        let oversized = Key::from(vec![0u8; 10]);
+        for previous in [Vec::new(), vec![idx]] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let err = schema
+                .backfill_added_indexes_with_options_and_progress(
+                    "items",
+                    &previous,
+                    IndexBackfillOptions {
+                        start_cursor: Some(oversized.clone()),
+                        ..IndexBackfillOptions::default()
+                    },
+                    &tx,
+                )
+                .await
+                .expect_err("oversized cursor must fail upfront");
+            assert!(matches!(err, DataFusionError::Plan(_)), "{err}");
+            assert!(rx.try_recv().is_err(), "no Started event before validation");
         }
     }
 }

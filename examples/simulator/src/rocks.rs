@@ -1007,9 +1007,10 @@ struct Run {
 //
 // A removal does not advance the store's sequence, and a snapshot does not shield the version
 // of a row that a compaction removes. What a query sees depends on when its read starts,
-// because RocksDB fixes the files a read uses at that moment. A point read or a multi-key read
-// sees all the removals of a finished compaction or none of them. A range cursor keeps the
-// files it opened on for all its pages.
+// because RocksDB fixes the files a read uses at that moment. A point read sees all the
+// removals of a finished compaction or none of them. A streamed GetMany lookup issues one
+// multi_get per chunk, so a compaction that finishes between chunks can remove later keys.
+// A range cursor keeps the files it opened on for all its pages.
 //
 // A query that captured its snapshot before a compaction finished and starts its read afterward
 // misses a row when the version that compaction removed is the one its snapshot showed. A query

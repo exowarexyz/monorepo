@@ -866,8 +866,9 @@ test('subscribe observes emitted batches before yielding and ignores omitted fra
 });
 
 test('subscribe forwards cancellation options and cleans up when the consumer stops', async () => {
-    const options = { signal: new AbortController().signal };
-    let seenOptions: unknown;
+    const controller = new AbortController();
+    const options = { signal: controller.signal, headers: { 'x-trace': 'abc' } };
+    let seenOptions: { signal?: AbortSignal; headers?: HeadersInit } | undefined;
     let cleanedUp = false;
     const client = mockClient({}, {
         subscribe: (_request, callOptions) => {
@@ -893,9 +894,13 @@ test('subscribe forwards cancellation options and cleans up when the consumer st
     expect((await stream.next()).value?.sequenceNumber).toBe(6n);
     expect(session.evaluatedSequence()).toBe(6n);
     expect(session.minSequenceNumber()).toBe(4n);
-    expect(seenOptions).toBe(options);
+    expect(seenOptions?.headers).toBe(options.headers);
+    expect(seenOptions?.signal).toBeDefined();
+    expect(seenOptions?.signal?.aborted).toBe(false);
     await stream.return?.();
     expect(cleanedUp).toBe(true);
+    expect(seenOptions?.signal?.aborted).toBe(true);
+    expect(controller.signal.aborted).toBe(false);
 });
 
 test('subscribe preserves prior observations when the stream ends with an error', async () => {
