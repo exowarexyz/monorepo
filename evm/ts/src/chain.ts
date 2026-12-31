@@ -15,7 +15,6 @@ import {
 } from 'viem';
 import {
   ACCOUNT_MANAGER_ADDRESS,
-  AaAuthMode,
   DEFAULT_CHAIN_ID,
   EIP1271_MAGIC,
   TX_AA_NATIVE_TYPE_HEX,
@@ -37,6 +36,8 @@ export interface DefineCommonwareChainOptions {
   wsUrl?: string;
   /** Native currency metadata (default: `ETH`, 18 decimals). */
   nativeCurrency?: { name: string; symbol: string; decimals: number };
+  /** Gas per new state byte at genesis. The EVM example uses 1,530. */
+  stateGasPerByte?: number;
   /** Mark as testnet (default: `true`). */
   testnet?: boolean;
 }
@@ -117,6 +118,7 @@ export function defineCommonwareChain(options: DefineCommonwareChainOptions = {}
       },
     },
     testnet: options.testnet ?? true,
+    custom: { stateGasPerByte: options.stateGasPerByte ?? 1_530 },
     prepareTransactionRequest: [
       async (args, { client }) => {
         const candidateAccount = args.account ?? client.account;
@@ -156,13 +158,9 @@ export function defineCommonwareChain(options: DefineCommonwareChainOptions = {}
     },
     transactionReplacement: {
       getKey(transaction) {
-        // Each WOTS+C key slot owns a separate set of payment lanes.
-        const tx = transaction as typeof transaction &
-          Partial<Pick<TxAaNative, 'authMode' | 'nonceKey' | 'signers'>>;
-        const lane = `${Number(tx.nonceKey ?? 0)}:${transaction.nonce}`;
-        return Number(tx.authMode) === AaAuthMode.WotsC
-          ? `wots:${Number(tx.signers?.[0]?.keySlot)}:${lane}`
-          : lane;
+        // Full-access keys share the account nonce. Session keys use their slot.
+        const tx = transaction as typeof transaction & { nonceKey?: number };
+        return `${Number(tx.nonceKey ?? 0)}:${transaction.nonce}`;
       },
     },
     verifyHash: verifyCommonwareHash,

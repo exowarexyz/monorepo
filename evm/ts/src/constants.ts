@@ -91,7 +91,6 @@ export const AaAuthMode = {
   Registered: 0x00,
   ImplicitSecp256k1: 0x01,
   BootstrapPq: 0x02,
-  WotsC: 0x03,
 } as const;
 
 export type AaAuthModeValue = (typeof AaAuthMode)[keyof typeof AaAuthMode];
@@ -168,7 +167,7 @@ export function maxSignatureLengthForKeyType(keyType: number): number {
     case KeyType.MlDsa87:
       return 4_627;
     case KeyType.WotsC:
-      return 265;
+      return 264;
     case KeyType.SlhDsaShake128s:
       return 7_856;
     default:
@@ -178,19 +177,6 @@ export function maxSignatureLengthForKeyType(keyType: number): number {
 
 /** Typed ABI for the native `IAccountManager (0x0201)` precompile. */
 export const accountManagerAbi = [
-  {
-    type: 'function',
-    name: 'resetWots',
-    stateMutability: 'nonpayable',
-    inputs: [
-      { name: 'account', type: 'address' },
-      { name: 'slot', type: 'uint16' },
-      { name: 'initialKey', type: 'bytes' },
-      { name: 'nextKeys', type: 'bytes' },
-      { name: 'signature', type: 'bytes' },
-    ],
-    outputs: [],
-  },
   {
     type: 'function',
     name: 'addFullAccessKey',

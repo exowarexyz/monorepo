@@ -43,6 +43,10 @@ export interface EstimateAaGasParams {
   bootstrapSpecRlp?: Hex;
   /** Keys whose storage costs the first payment must cover. */
   bootstrapSpec?: BootstrapSpec;
+  /** Gas per new state byte at genesis. Zero selects Osaka pricing. */
+  stateGasPerByte?: number;
+  /** The first call from a session allocates its nonce word. */
+  firstSessionCall?: boolean;
   /** Safety margin over the EVM execution portion in basis points (default: `1500` = +15%). */
   executionSafetyMarginBps?: bigint;
 }
@@ -120,6 +124,8 @@ export function computeAaGasLimit(params: EstimateAaGasParams): bigint {
     signers,
     bootstrapSpecRlp = '0x',
     bootstrapSpec,
+    stateGasPerByte = 0,
+    firstSessionCall = false,
     executionSafetyMarginBps = 1_500n,
   } = params;
 
@@ -136,36 +142,41 @@ export function computeAaGasLimit(params: EstimateAaGasParams): bigint {
 
   const witnessMax = computeMaxWitnessDataGas(bootstrapSpecRlp, signers);
 
+  if (!Number.isInteger(stateGasPerByte) || stateGasPerByte < 0 || stateGasPerByte > 0xffff) {
+    throw new Error('Invalid chain price for new state');
+  }
+  let stateBytes = firstSessionCall ? 64n : 0n;
   let aaExtraGas = 0n;
   for (const s of signers) {
     aaExtraGas += verifyGasForKeyType(s.keyType);
-    if (authMode === AaAuthMode.Registered || authMode === AaAuthMode.WotsC) {
-      // A WOTS+C payment reads two cold slots and advances one lane.
+    if (authMode === AaAuthMode.Registered) {
+      // A WOTS+C payment reads the label and spending key, then advances the key.
       aaExtraGas += s.keyType === KeyType.WotsC ? 9_200n : KEY_BLOB_LOAD_GAS;
     }
   }
 
-  if (
-    authMode === AaAuthMode.BootstrapPq ||
-    (authMode === AaAuthMode.WotsC && bootstrapSpecRlp !== '0x')
-  ) {
+  if (authMode === AaAuthMode.BootstrapPq) {
     if (!bootstrapSpec) {
       throw new Error('BootstrapPq gas estimation requires bootstrapSpec');
     }
+    // One account word. Budget each key as a new registration, including
+    // three slot words, a blob marker and the public key blob itself.
+    stateBytes += 64n;
     for (const k of bootstrapSpec.keys) {
-      // The opening installs a header and eight independent payment lanes.
       if (k.keyType === KeyType.WotsC) {
-        aaExtraGas += 9n * 20_000n;
+        aaExtraGas += 2n * 20_000n;
+        stateBytes += 2n * 64n;
       }
       // Key blob = 3B prefix (0xefaa01) + 1B keyType + pubkey bytes.
       const blobLen = BigInt(4 + hexToBytes(k.pubkey).length);
+      stateBytes += 4n * 64n + blobLen;
       aaExtraGas += blobLen * KEY_BLOB_DEPOSIT_GAS_PER_BYTE + BOOTSTRAP_STORAGE_GAS_PER_KEY;
     }
     aaExtraGas += BOOTSTRAP_ACCOUNT_META_GAS;
   }
 
   const totalIntrinsic = baseIntrinsic + witnessMax.standardGas + aaExtraGas;
-  const totalWithExecution = totalIntrinsic + paddedExec;
+  const totalWithExecution = totalIntrinsic + paddedExec + stateBytes * BigInt(stateGasPerByte);
   const totalFloor = baseFloor + witnessMax.floorExtraGas;
 
   const finalGas = totalWithExecution > totalFloor ? totalWithExecution : totalFloor;

@@ -63,7 +63,7 @@ export interface PreparedAaTransactionRequest {
 /** Minimal RPC requester interface satisfied by every viem `Client`. */
 export interface RpcRequester {
   request(args: { method: string; params?: readonly unknown[] }): Promise<unknown>;
-  chain?: { id: number };
+  chain?: { id: number; custom?: Record<string, unknown> };
 }
 
 // An unused account has an ABI-encoded response. An empty response means the
@@ -308,6 +308,7 @@ export async function estimateAaTransactionGas(params: {
   client: RpcRequester;
   account: PqLocalAccount;
   authMode: AaAuthModeValue;
+  sessionNonce?: bigint;
   to: Address | null;
   data: Hex;
   value: bigint;
@@ -343,6 +344,8 @@ export async function estimateAaTransactionGas(params: {
     accessList,
     authMode,
     signers: account.commonware.signers,
+    stateGasPerByte: client.chain?.custom?.stateGasPerByte as number | undefined,
+    firstSessionCall: account.commonware.nonceKey !== 0 && (params.sessionNonce ?? 0n) === 0n,
     bootstrapSpecRlp:
       authMode === AaAuthMode.BootstrapPq ? account.commonware.bootstrapSpecRlp : '0x',
     bootstrapSpec:
@@ -403,8 +406,11 @@ export async function prepareAaTransactionRequest(params: {
   const { client, account, request, coordinator, reserveNonce = false } = params;
   const req = request as Record<string, unknown>;
 
-  if (req.authMode === AaAuthMode.WotsC) {
-    throw new Error('Use the WOTS+C wallet to sign payments and submit the signed bytes');
+  if (
+    req.authMode !== undefined &&
+    !Object.values(AaAuthMode).some((mode) => mode === req.authMode)
+  ) {
+    throw new Error(`Unsupported authMode: ${req.authMode}`);
   }
   if (req.blobs !== undefined || req.blobVersionedHashes !== undefined) {
     throw new Error('EIP-4844 blob transactions are not supported on Commonware 0x7a accounts');
@@ -468,12 +474,20 @@ export async function prepareAaTransactionRequest(params: {
 
   const { maxFeePerGas, maxPriorityFeePerGas } = await resolveFees(client as RpcRequester, req);
 
+  // Read a session nonce once for both the storage charge and the reservation.
+  const sessionNonce =
+    nonceKey === 0
+      ? undefined
+      : req.nonce === undefined
+        ? await read2dNonce(client as RpcRequester, account.address, nonceKey)
+        : BigInt(req.nonce as number | bigint);
   const gas =
     (req.gas as bigint | undefined) ??
     (await estimateAaTransactionGas({
       client: client as RpcRequester,
       account,
       authMode,
+      sessionNonce,
       to,
       data,
       value,
@@ -499,7 +513,7 @@ export async function prepareAaTransactionRequest(params: {
               params: [account.address, 'pending'],
             })) as Hex,
           )
-        : await read2dNonce(client as RpcRequester, account.address, nonceKey);
+        : sessionNonce!;
     if (reserveNonce && coordinator) {
       nonceBig = coordinator.reserveNonce(chainId, account.address, nonceKey, chainNonce);
       nonceReserved = true;

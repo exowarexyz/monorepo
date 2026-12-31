@@ -41,6 +41,7 @@ import {
   createCommonwareClient,
   createMlDsa65Signer,
   decodeBootstrapSpec,
+  defineCommonwareChain,
   encodeAddFullAccessKey,
   encodeRotateKey,
   KeyType,
@@ -759,14 +760,15 @@ describe('Commonware accounts in viem', () => {
       /pinned to/i,
     );
 
-    // 2D-aware transactionReplacement.getKey separates concurrent nonce-0 lanes
+    // A different owner can spend the same nonce. Sessions remain independent.
     const getKey = commonware.transactionReplacement?.getKey;
     assert.notEqual(getKey, undefined);
-    const lane = { nonce: 0, nonceKey: 1, signers: [{ keySlot: 0 }] };
-    assert.notEqual(
-      getKey!({ ...lane, authMode: AaAuthMode.WotsC } as never),
-      getKey!({ ...lane, authMode: AaAuthMode.Registered } as never),
+    const full = { nonce: 0, nonceKey: 0, authMode: AaAuthMode.Registered };
+    assert.equal(
+      getKey!({ ...full, signers: [{ keySlot: 1 }] } as never),
+      getKey!({ ...full, signers: [{ keySlot: 2 }] } as never),
     );
+    assert.notEqual(getKey!(full as never), getKey!({ ...full, nonceKey: 1 } as never));
     assert.notEqual(
       getKey!({
         from: multiAccount.address,
@@ -940,6 +942,26 @@ describe('Commonware accounts in viem', () => {
     );
     await disconnect(config);
     assert.equal(await connector.isAuthorized(), false);
+  });
+
+  it('prices native account creation at the chain setting before signing', async () => {
+    const rpc = createMockCommonwareRpc();
+    const account = pqAccount({ seed: new Uint8Array(32).fill(9) });
+    const estimate = async (stateGasPerByte: number) => {
+      const client = createCommonwareClient({
+        account,
+        chain: defineCommonwareChain({ stateGasPerByte }),
+        transport: rpc.transport,
+      });
+      const request = await client.prepareTransactionRequest({ to: account.address });
+      return request.gas;
+    };
+
+    // One metadata word, three key words, the blob marker and the ML-DSA-65 blob.
+    const bytes = 5n * 64n + 4n + 1_952n;
+    assert.equal((await estimate(1_530)) - (await estimate(0)), bytes * 1_530n);
+    await assert.rejects(estimate(65_536), /Invalid chain price/);
+    assert.equal(rpc.submittedAaTxs.length, 0);
   });
 
   it('retries a failed estimate without reserving a nonce', async () => {

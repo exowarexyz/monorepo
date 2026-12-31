@@ -139,6 +139,11 @@ export function encodeBootstrapSpec(spec: BootstrapSpec): Hex {
   if (spec.keys.some((key) => !isPostQuantumKeyType(key.keyType))) {
     throw new Error('BootstrapPq requires post-quantum keys');
   }
+  for (const key of spec.keys) {
+    if (key.keyType === KeyType.WotsC && hexToBytes(key.pubkey).length !== 32) {
+      throw new Error('Invalid WOTS+C opening length');
+    }
+  }
   const rlp: RlpRecursive[] = [
     hash32Bytes(spec.salt),
     rlpUint(spec.threshold),
@@ -251,43 +256,6 @@ export function computeAaSigningDigest(
   return keccak256(concatBytes(parts));
 }
 
-/** A WOTS+C payment carries the wallet's lane and nonce inside the witness. */
-function validateWotsPayment(tx: TxAaNative): void {
-  const signer = tx.signers[0]!;
-  const proof = hexToBytes(signer.signature);
-  // lane (1) | generation (4) | step (4) | successor (16) | signature (240)
-  if (
-    tx.signers.length !== 1 ||
-    tx.to === null ||
-    tx.nonceKey < 1 ||
-    tx.nonceKey > 8 ||
-    proof.length !== maxSignatureLengthForKeyType(KeyType.WotsC) ||
-    proof[0] !== tx.nonceKey - 1 ||
-    bytesToBigInt(proof.subarray(1, 9)) !== tx.nonce ||
-    (tx.nonce & 0xffffffffn) === 0xffffffffn
-  ) {
-    throw new Error('Invalid WOTS+C payment');
-  }
-
-  // Only the first payment on a native lane carries the original opening.
-  if (tx.bootstrapSpec === '0x') return;
-  const spec = decodeBootstrapSpec(tx.bootstrapSpec);
-  const key = spec.keys[0]!;
-  if (
-    tx.nonce !== 0n ||
-    signer.keySlot !== 1 ||
-    BigInt(spec.salt) !== 0n ||
-    spec.threshold !== 1 ||
-    spec.keys.length !== 1 ||
-    key.weight !== 1 ||
-    key.keyType !== KeyType.WotsC ||
-    hexToBytes(key.pubkey).length !== 160 ||
-    computePqAddress(spec) !== getAddress(tx.sender)
-  ) {
-    throw new Error('Invalid WOTS+C opening');
-  }
-}
-
 /** Check the envelope before signing or forwarding it. The validator authenticates witnesses. */
 export function validateAaTransactionStateless(tx: TxAaNative): void {
   if (!Object.values(AaAuthMode).includes(tx.authMode)) {
@@ -319,15 +287,28 @@ export function validateAaTransactionStateless(tx: TxAaNative): void {
       throw new Error('signers must be strictly sorted ascending by keySlot');
     }
   }
-  if (tx.authMode === AaAuthMode.WotsC) {
-    return validateWotsPayment(tx);
-  }
   if (tx.authMode === AaAuthMode.BootstrapPq) {
     if (tx.nonceKey !== 0 || tx.nonce !== 0n) {
       throw new Error('BootstrapPq requires nonceKey == 0 and nonce == 0');
     }
-    if (computePqAddress(decodeBootstrapSpec(tx.bootstrapSpec)) !== getAddress(tx.sender)) {
+    const spec = decodeBootstrapSpec(tx.bootstrapSpec);
+    if (computePqAddress(spec) !== getAddress(tx.sender)) {
       throw new Error('BootstrapSpec does not match sender');
+    }
+
+    // Only an opening identifies the signing scheme without querying the validator.
+    for (const { keySlot, signature } of tx.signers) {
+      const key = spec.keys[keySlot - 1];
+      if (!key) throw new Error('Unknown BootstrapPq signer slot');
+      if (key.keyType !== KeyType.WotsC) continue;
+      // cursor (8) | successor (16) | signature (240)
+      const witness = hexToBytes(signature);
+      if (
+        witness.length !== maxSignatureLengthForKeyType(KeyType.WotsC) ||
+        bytesToBigInt(witness.subarray(0, 8)) !== 0n
+      ) {
+        throw new Error('Invalid WOTS+C opening witness');
+      }
     }
   } else if (tx.bootstrapSpec !== '0x') {
     throw new Error('bootstrapSpec must be empty unless authMode == BootstrapPq');
@@ -336,8 +317,6 @@ export function validateAaTransactionStateless(tx: TxAaNative): void {
     if (tx.nonceKey !== 0 || tx.signers.length !== 1 || tx.signers[0]!.keySlot !== 0) {
       throw new Error('ImplicitSecp256k1 requires one signature in slot zero');
     }
-  } else if (tx.authMode === AaAuthMode.BootstrapPq && tx.signers[0]!.keySlot === 0) {
-    throw new Error('BootstrapPq slots start at one');
   }
   if (tx.authMode === AaAuthMode.Registered && tx.nonceKey !== 0) {
     if (tx.signers.length !== 1 || tx.signers[0]!.keySlot !== tx.nonceKey) {
@@ -433,8 +412,7 @@ export function parseAaTransaction(raw: Hex): TxAaNative {
   if (
     authModeNum !== AaAuthMode.Registered &&
     authModeNum !== AaAuthMode.ImplicitSecp256k1 &&
-    authModeNum !== AaAuthMode.BootstrapPq &&
-    authModeNum !== AaAuthMode.WotsC
+    authModeNum !== AaAuthMode.BootstrapPq
   ) {
     throw new Error(`Unsupported authMode: ${authModeNum}`);
   }

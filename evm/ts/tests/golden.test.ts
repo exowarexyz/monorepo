@@ -334,35 +334,53 @@ it('matches the Rust SLH-DSA-SHAKE-128s signer', async () => {
 it("preserves the Rust wallet's WOTS+C opening and next payment byte for byte", () => {
   for (const [index, vector] of payments.entries()) {
     const tx = parseAaTransaction(vector.raw as Hex);
-    assert.equal(tx.authMode, AaAuthMode.WotsC);
-    assert.equal(tx.nonceKey, 8);
+    const opening = index === 0;
+    assert.equal(tx.authMode, opening ? AaAuthMode.BootstrapPq : AaAuthMode.Registered);
+    assert.equal(tx.nonceKey, 0);
     assert.equal(tx.nonce, BigInt(index));
+    assert.equal(tx.signers[0]!.keySlot, 1);
+    assert.equal(size(tx.signers[0]!.signature), 264);
     assert.equal(computeAaSigningDigest(tx), vector.digest);
     assert.equal(serializeAaTransaction(tx), vector.raw);
     assert.equal(keccak256(vector.raw as Hex), vector.hash);
 
-    const estimate = computeAaGasLimit({
+    // The opening allocates seven words and a 36-byte key blob.
+    const params = {
       executionGas: 21_000n,
       data: tx.data,
       isCreate: false,
       authMode: tx.authMode,
-      signers: [{ keyType: KeyType.WotsC }],
+      signers: [{ keyType: KeyType.WotsC, slot: 1 }],
       bootstrapSpecRlp: tx.bootstrapSpec,
-      bootstrapSpec: index === 0 ? decodeBootstrapSpec(tx.bootstrapSpec) : undefined,
-    });
-    assert.ok(estimate <= tx.gasLimit);
-    assert.equal(estimate > 300_000n, index === 0);
-
-    const slotZero = { ...tx, signers: [{ keySlot: 0, signature: tx.signers[0]!.signature }] };
-    if (index === 0) assert.throws(() => serializeAaTransaction(slotZero), /opening/);
-    else assert.deepEqual(parseAaTransaction(serializeAaTransaction(slotZero)), slotZero);
-    assert.throws(() => serializeAaTransaction({ ...tx, nonceKey: 7 }), /WOTS/);
-    assert.throws(() => serializeAaTransaction({ ...tx, nonce: tx.nonce + 1n }), /WOTS/);
-    assert.throws(() => serializeAaTransaction({ ...tx, to: null }), /WOTS/);
-    const signature = slice(tx.signers[0]!.signature, 0, -1);
+      bootstrapSpec: opening ? decodeBootstrapSpec(tx.bootstrapSpec) : undefined,
+    };
+    const base = computeAaGasLimit(params);
+    const priced = computeAaGasLimit({ ...params, stateGasPerByte: 1_530 });
+    assert.equal(priced - base, opening ? (7n * 64n + 36n) * 1_530n : 0n);
+    assert.ok(priced <= tx.gasLimit);
     assert.throws(
-      () => serializeAaTransaction({ ...tx, signers: [{ keySlot: 1, signature }] }),
-      /WOTS/,
+      () => serializeAaTransaction({ ...tx, authMode: 3 } as unknown as TxAaNative),
+      /Unsupported authMode/,
     );
+    if (opening) {
+      assert.equal(size(params.bootstrapSpec!.keys[0]!.pubkey), 32);
+      const truncated = slice(tx.signers[0]!.signature, 0, -1);
+      assert.throws(
+        () => serializeAaTransaction({ ...tx, signers: [{ keySlot: 1, signature: truncated }] }),
+        /WOTS/,
+      );
+      assert.throws(
+        () =>
+          serializeAaTransaction({
+            ...tx,
+            signers: parseAaTransaction(payments[1]!.raw as Hex).signers,
+          }),
+        /WOTS/,
+      );
+    } else {
+      // Another owner can advance the nonce without consuming this signing key.
+      const later = { ...tx, nonce: 5n };
+      assert.deepEqual(parseAaTransaction(serializeAaTransaction(later)), later);
+    }
   }
 });

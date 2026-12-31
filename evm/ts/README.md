@@ -106,10 +106,18 @@ lists, opening keys and encoded witnesses.
 
 ## Submit a WOTS+C payment
 
-Use the [Rust wallet](https://github.com/commonwarexyz/monorepo/blob/dca34b244c9da5e18230f2e01d389400c930e112/examples/evm/rules/src/aa/wots/wallet.rs)
+Use the [Rust wallet](https://github.com/commonwarexyz/monorepo/blob/2150c5a4aa315d71cd55491b5ea1e01d3a8c3310/evm/rules/src/aa/wots/wallet.rs)
 to reserve a one-time key durably and sign a payment. Retry with the exact
-same signed bytes. The TypeScript codec checks the envelope, lane and nonce.
-The validator verifies the signature against committed account state.
+same signed bytes. The first payment opens a native account with
+`BootstrapPq`. Later payments use `Registered`. Full-access keys share
+the account nonce. Each WOTS+C key has its own signing position, so these
+two numbers can differ. The validator checks the witness against the live
+spending key. Register another owner before losing access to this one.
+
+Set `stateGasPerByte` in `defineCommonwareChain` to the price fixed at
+genesis. The default is 1,530 for the Commonware example. Use zero for
+Osaka pricing. Offline `computeAaGasLimit` accepts the same option and
+defaults to zero.
 
 ```ts
 import { parseAaTransaction, serializeAaTransaction } from "@exowarexyz/evm";
