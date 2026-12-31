@@ -260,7 +260,7 @@ impl ScanAccessPlan {
                     (offset, col.kind, constraint)
                 }
             };
-            match compile_encoded_constraint(kind, constraint) {
+            match compile_encoded_constraint(kind, constraint, model.max_payload_len()) {
                 EncodedConstraintCompile::Encoded(compiled) => {
                     let Some(width) = kind.fixed_key_width() else {
                         continue;
@@ -473,7 +473,7 @@ impl ScanAccessPlan {
             enforced[col_idx] = fixed
                 && !strict
                 && matches!(
-                    compile_encoded_constraint(kind, constraint),
+                    compile_encoded_constraint(kind, constraint, model.max_payload_len()),
                     EncodedConstraintCompile::Encoded(_)
                 );
             fixed = enforced[col_idx] && QueryPredicate::constraint_is_point(kind, constraint);
@@ -559,12 +559,13 @@ pub(crate) fn matches_encoded_constraint(
 pub(crate) fn compile_encoded_constraint(
     kind: ColumnKind,
     constraint: &PredicateConstraint,
+    max_payload_len: usize,
 ) -> EncodedConstraintCompile {
     match (kind, constraint) {
         (_, PredicateConstraint::IsNotNull) => EncodedConstraintCompile::Unsupported,
         (_, PredicateConstraint::IsNull) => EncodedConstraintCompile::Impossible,
         (ColumnKind::Utf8, PredicateConstraint::StringEq(value)) => {
-            match encode_string_variable(value) {
+            match encode_string_variable(value, max_payload_len) {
                 Ok(bytes) => EncodedConstraintCompile::Encoded(EncodedIndexConstraint::Eq(bytes)),
                 Err(_) => EncodedConstraintCompile::Impossible,
             }
@@ -572,7 +573,7 @@ pub(crate) fn compile_encoded_constraint(
         (ColumnKind::Utf8, PredicateConstraint::StringIn(values)) => {
             let mut encoded = Vec::with_capacity(values.len());
             for value in values {
-                let Ok(bytes) = encode_string_variable(value) else {
+                let Ok(bytes) = encode_string_variable(value, max_payload_len) else {
                     continue;
                 };
                 encoded.push(bytes);
@@ -1290,7 +1291,6 @@ mod tests {
                 21,
             ),
         ] {
-            let max_logical_key_len = model.max_logical_key_len();
             let rows = product(
                 model
                     .columns
@@ -1334,15 +1334,13 @@ mod tests {
                         let row = KvRow {
                             values: values.clone(),
                         };
-                        let key =
-                            encode_secondary_index_key(model.table_prefix, spec, &model, &row)
-                                .unwrap();
-
                         // Writers reject an entry whose key the namespace cannot hold.
-                        if key.len() > max_logical_key_len {
+                        let Ok(key) =
+                            encode_secondary_index_key(model.table_prefix, spec, &model, &row)
+                        else {
                             unstorable += 1;
                             continue;
-                        }
+                        };
                         let admitted = ranges
                             .iter()
                             .any(|range| range.start <= key && key <= range.end);

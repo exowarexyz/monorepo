@@ -43,7 +43,6 @@ pub(crate) const MAX_TABLE_NAME_LEN: usize = 255;
 
 pub(crate) const STRING_KEY_TERMINATOR: u8 = 0x00;
 pub(crate) const STRING_KEY_ESCAPE_PREFIX: u8 = 0x01;
-pub(crate) const STRING_KEY_ESCAPE_FF: u8 = 0x02;
 pub(crate) const PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(1_000).unwrap();
 pub(crate) const BATCH_FLUSH_ROWS: usize = 2_048;
 pub(crate) const INDEX_BACKFILL_FLUSH_ENTRIES: usize = 4_096;
@@ -381,7 +380,6 @@ impl KvTableConfig {
             col_kinds.insert(col.name.clone(), kind);
         }
 
-        let mut total_pk_width = 0usize;
         for pk_col in &primary_key_columns {
             let kind = col_kinds
                 .get(pk_col)
@@ -397,14 +395,6 @@ impl KvTableConfig {
                     ));
                 }
             }
-            total_pk_width = total_pk_width
-                .checked_add(kind.min_encoded_key_width())
-                .ok_or_else(|| "composite primary key width overflow".to_string())?;
-        }
-        if total_pk_width > primary_key_prefix(table_prefix)?.max_payload_len() {
-            return Err(format!(
-                "composite primary key is too wide ({total_pk_width} bytes) for key payload"
-            ));
         }
 
         Ok(Self {
@@ -507,6 +497,24 @@ impl TableModel {
         self.max_logical_key_len - self.primary_key_prefix.len()
     }
 
+    /// Full inclusive logical key range of a key family (table or index), padded to this
+    /// table's namespace capacity.
+    pub(crate) fn family_range(&self, prefix: &Prefix) -> KeyRange {
+        let mut end = Vec::with_capacity(self.max_logical_key_len);
+        end.extend_from_slice(prefix.as_bytes());
+        end.resize(self.max_logical_key_len, 0xFF);
+        KeyRange {
+            start: prefix.as_bytes().clone(),
+            end: Key::from(end),
+        }
+    }
+
+    /// Full inclusive logical key range of the primary-key family, padded to this table's
+    /// namespace capacity.
+    pub(crate) fn primary_key_range(&self) -> KeyRange {
+        self.family_range(&self.primary_key_prefix)
+    }
+
     /// Returns the entity key kind when the primary key is `(entity, UInt64 version)` over
     /// two distinct columns, the layout that version scans and retention rely on.
     pub(crate) fn versioned_entity_kind(&self, table_name: &str) -> DataFusionResult<ColumnKind> {
@@ -528,6 +536,8 @@ impl TableModel {
         Self::from_config_with_max_key_len(config, MAX_KEY_LEN)
     }
 
+    /// Builds a table model for a namespace of `max_logical_key_len` logical bytes, rejecting
+    /// primary keys whose minimum encoded width exceeds the resulting payload capacity.
     pub(crate) fn from_config_with_max_key_len(
         config: &KvTableConfig,
         max_logical_key_len: usize,

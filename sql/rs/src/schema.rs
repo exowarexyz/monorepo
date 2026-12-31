@@ -249,7 +249,7 @@ impl KvSchema {
             }
         }
 
-        let full_range = primary_key_prefix_range(model.table_prefix);
+        let full_range = model.primary_key_range();
         let cursor = options
             .start_cursor
             .unwrap_or_else(|| full_range.start.clone());

@@ -3007,7 +3007,7 @@ mod tests {
         // Index row for exactly (s = 'a', id = 5), as encode_secondary_index_key
         // lays it out: escaped string + terminator, then ordered pk bytes.
         let mut payload = Vec::new();
-        payload.extend_from_slice(&encode_string_variable("a").unwrap());
+        payload.extend_from_slice(&encode_string_variable("a", model.max_payload_len()).unwrap());
         payload.extend_from_slice(&encode_i64_ordered(5));
         let row_key = specs[0].prefix.encode(&payload).unwrap();
 
@@ -3049,7 +3049,8 @@ mod tests {
             .expect("upper bound");
 
         let mut payload = Vec::new();
-        payload.extend_from_slice(&encode_string_variable(&needle).unwrap());
+        payload
+            .extend_from_slice(&encode_string_variable(&needle, model.max_payload_len()).unwrap());
         payload.extend_from_slice(&encode_i64_ordered(7));
         let row_key = specs[0].prefix.encode(&payload).unwrap();
 
@@ -3092,7 +3093,7 @@ mod tests {
 
         let mut payload = Vec::new();
         payload.extend_from_slice(&encode_i64_ordered(5));
-        payload.extend_from_slice(&encode_string_variable("").unwrap());
+        payload.extend_from_slice(&encode_string_variable("", model.max_payload_len()).unwrap());
         let row_key = specs[0].prefix.encode(&payload).unwrap();
 
         assert!(start <= end);
@@ -4214,6 +4215,7 @@ mod tests {
         match primary_key_range_constraint(
             ColumnKind::Utf8,
             &PredicateConstraint::StringEq(too_large),
+            exoware_sdk::keys::MAX_KEY_LEN,
         ) {
             PrimaryKeyRangeConstraint::Terminal(spans) => assert!(
                 spans.is_empty(),
@@ -4378,8 +4380,12 @@ mod tests {
         let capacity = model.primary_key_prefix.max_payload_len();
         let a = "a".repeat(capacity - 10);
         let b = "b".repeat(10);
-        let a_width = encode_string_variable(&a).expect("a should encode").len();
-        let b_width = encode_string_variable(&b).expect("b should encode").len();
+        let a_width = encode_string_variable(&a, capacity)
+            .expect("a should encode")
+            .len();
+        let b_width = encode_string_variable(&b, capacity)
+            .expect("b should encode")
+            .len();
         assert!(a_width <= capacity, "first component should fit alone");
         assert!(
             a_width + b_width > capacity,
@@ -6042,7 +6048,8 @@ mod tests {
         let spec = &specs[0];
         let max_payload = spec.prefix.max_payload_len();
         let max_tag = "t".to_string();
-        let max_id = "i".repeat(max_payload - encode_string_variable(&max_tag).unwrap().len() - 1);
+        let max_id = "i"
+            .repeat(max_payload - encode_string_variable(&max_tag, max_payload).unwrap().len() - 1);
         let overflow_id = format!("{max_id}x");
 
         let key = encode_secondary_index_key(
@@ -6100,7 +6107,8 @@ mod tests {
         let spec = &specs[0];
         let max_payload = spec.prefix.max_payload_len();
         let max_tag = "t".to_string();
-        let max_id = "i".repeat(max_payload - encode_string_variable(&max_tag).unwrap().len() - 1);
+        let max_id = "i"
+            .repeat(max_payload - encode_string_variable(&max_tag, max_payload).unwrap().len() - 1);
         let overflow_id = format!("{max_id}x");
         let max_row = KvRow {
             values: vec![CellValue::Utf8(max_id.clone()), CellValue::Utf8(max_tag)],

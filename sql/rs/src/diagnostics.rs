@@ -1,6 +1,4 @@
-use crate::{
-    aggregate::AggregateAccessPath, codec::*, filter::*, predicate::*, scan::ScanFilter, types::*,
-};
+use crate::{aggregate::AggregateAccessPath, filter::*, predicate::*, scan::ScanFilter, types::*};
 use datafusion::common::Result as DataFusionResult;
 
 /// Explain output describing the ranges and predicate coverage of one access path.
@@ -215,7 +213,6 @@ fn secondary_index_mode(spec: &ResolvedIndexSpec) -> String {
 }
 
 pub(crate) fn is_primary_key_full_scan_like(model: &TableModel, ranges: &[KeyRange]) -> bool {
-    ranges.len() == 1
-        && ranges[0].start == primary_key_prefix_range(model.table_prefix).start
-        && ranges[0].end == primary_key_prefix_range(model.table_prefix).end
+    let full = model.primary_key_range();
+    ranges.len() == 1 && ranges[0].start == full.start && ranges[0].end == full.end
 }
