@@ -35,6 +35,9 @@ export interface SimplexCertificateVerifier<TNotarization = unknown, TFinalizati
 export type SimplexScheme =
   | 'ed25519'
   | 'secp256r1'
+  | 'ml-dsa-44'
+  | 'ml-dsa-65'
+  | 'ml-dsa-87'
   | 'bls12381-multisig-min-pk'
   | 'bls12381-multisig-min-sig'
   | 'bls12381-threshold-standard-min-pk'
@@ -48,7 +51,12 @@ export type SimplexPayloadKind =
   | 'transcript-summary'
   | 'coding-commitment';
 
-export type SimplexIdentity = 'ed25519' | 'secp256r1';
+export type SimplexIdentity =
+  | 'ed25519'
+  | 'secp256r1'
+  | 'ml-dsa-44'
+  | 'ml-dsa-65'
+  | 'ml-dsa-87';
 
 /**
  * Signature-verified certificate fields. `header` holds the bytes stored after

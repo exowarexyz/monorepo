@@ -3430,6 +3430,7 @@ dependencies = [
  "commonware-coding",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-ml-dsa",
  "commonware-math",
  "commonware-parallel",
  "commonware-utils",
