@@ -17,7 +17,7 @@ buffa = { workspace = true }
 commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-storage = { workspace = true }
-connectrpc = { version = "0.9.0", default-features = false }
+connectrpc = { version = "0.9.1", default-features = false }
 http-body = "1"
 js-sys = "0.3"
 serde = { workspace = true, features = ["derive"] }

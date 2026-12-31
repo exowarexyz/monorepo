@@ -6,6 +6,7 @@ use commonware_consensus::simplex::marshal::resolver::handler::{
 use commonware_cryptography::{Digest, PublicKey};
 use commonware_resolver::opaque;
 use commonware_runtime::{Clock, Metrics, Spawner};
+use commonware_utils::NZDuration;
 use std::{marker::PhantomData, num::NonZeroUsize, time::Duration};
 
 const RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -64,7 +65,7 @@ where
         },
         handler,
         mailbox_size,
-        RETRY_DELAY,
+        NZDuration!(RETRY_DELAY),
     );
     (receiver, resolver)
 }

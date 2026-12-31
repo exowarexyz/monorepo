@@ -4,13 +4,14 @@ use commonware_codec::{Buf, Decode, Encode, EncodeSize, Error, Read, ReadExt, Wr
 use commonware_consensus::{
     simplex::{
         marshal::{core::Actor, standard::Standard, Config as MarshalConfig, Start, Update},
+        scheme::ed25519 as simplex_ed25519,
         types::{Finalization, Finalize, Notarization, Notarize, Proposal},
     },
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
     Block as ConsensusBlock, CertifiableBlock, Heightable, Reporter,
 };
 use commonware_cryptography::{
-    certificate::{mocks::Fixture, ConstantProvider},
+    certificate::{mocks::Fixture, ConstantProvider, UnboundedCodec},
     ed25519, sha256, Digest as _, Digested, Digestible, Hasher, Sha256, Signer,
 };
 use commonware_parallel::Sequential;
@@ -23,7 +24,7 @@ use commonware_utils::{
     non_empty,
     sync::Mutex,
     vec::NonEmptyVec,
-    Acknowledgement as _, NZUsize, TestRng, NZU16, NZU64,
+    Acknowledgement as _, NZUsize, TestRng, NZU16, NZU32, NZU64, NZU8,
 };
 use exoware_sdk::{
     PrefixedStoreClient, ReadSession, RetryConfig, StoreClient, StoreWriteBatch,
@@ -36,7 +37,7 @@ use std::{sync::Arc, time::Duration};
 
 const NAMESPACE: &[u8] = b"_EXOWARE_SIMPLEX_TEST";
 
-type Scheme = commonware_consensus::simplex::scheme::ed25519::Scheme;
+type Scheme = simplex_ed25519::Scheme<PublicKey>;
 type Sha256Digest = sha256::Digest;
 type PublicKey = ed25519::PublicKey;
 type Context = commonware_consensus::simplex::types::Context<Sha256Digest, PublicKey>;
@@ -472,23 +473,24 @@ async fn marshal_resolver_sinks_finalized_chain_from_simplex_api() {
             cw_tokio::Runner::default().start(|context| async move {
                 let partition_prefix = "simplex-marshal-resolver-sink";
                 let page_cache = CacheRef::new(NZU16!(64), NZUsize!(8));
-                let config: MarshalConfig<_, _, _, TestBlock, Digested<TestBlock>> = MarshalConfig {
-                    provider: ConstantProvider::new(schemes[0].clone()),
-                    epocher: FixedEpocher::new(NZU64!(100)),
-                    start: Start::Genesis(Digested::compute(genesis, &Sequential).await),
-                    partition_prefix: partition_prefix.to_string(),
-                    mailbox_size: NZUsize!(100),
-                    view_retention: ViewDelta::new(10),
-                    prunable_items_per_section: NZU64!(10),
-                    page_cache,
-                    replay_buffer: NZUsize!(1024),
-                    key_write_buffer: NZUsize!(1024),
-                    value_write_buffer: NZUsize!(1024),
-                    block_codec_config: 1024,
-                    max_repair: NZUsize!(10),
-                    max_pending_acks: NZUsize!(1),
-                    strategy: Sequential,
-                };
+                let config: MarshalConfig<_, _, _, TestBlock, Digested<TestBlock>> =
+                    MarshalConfig {
+                        provider: ConstantProvider::new(schemes[0].clone()),
+                        epocher: FixedEpocher::new(NZU64!(100)),
+                        start: Start::Genesis(Digested::compute(genesis, &Sequential).await),
+                        partition_prefix: partition_prefix.to_string(),
+                        mailbox_size: NZUsize!(100),
+                        view_retention: ViewDelta::new(10),
+                        prunable_items_per_section: NZU64!(10),
+                        page_cache,
+                        replay_buffer: NZUsize!(1024),
+                        key_write_buffer: NZUsize!(1024),
+                        value_write_buffer: NZUsize!(1024),
+                        block_codec_config: 1024,
+                        max_repair: NZUsize!(10),
+                        max_pending_acks: NZUsize!(1),
+                        strategy: Sequential,
+                    };
 
                 let finalizations_by_height: immutable::Archive<
                     _,
@@ -504,8 +506,8 @@ async fn marshal_resolver_sinks_finalized_chain_from_simplex_api() {
                             "{partition_prefix}-finalizations-by-height-freezer-table"
                         ),
                         freezer_table_initial_size: 64,
-                        freezer_table_resize_frequency: 10,
-                        freezer_table_resize_chunk_size: 10,
+                        freezer_table_resize_frequency: NZU8!(10),
+                        freezer_table_resize_chunk_size: NZU32!(10),
                         freezer_key_partition: format!(
                             "{partition_prefix}-finalizations-by-height-freezer-key"
                         ),
@@ -519,7 +521,8 @@ async fn marshal_resolver_sinks_finalized_chain_from_simplex_api() {
                             "{partition_prefix}-finalizations-by-height-ordinal"
                         ),
                         items_per_section: NZU64!(10),
-                        codec_config: <Scheme as commonware_cryptography::certificate::Verifier>::certificate_codec_config_unbounded(),
+                        codec_config:
+                            <Scheme as UnboundedCodec>::certificate_codec_config_unbounded(),
                         replay_buffer: config.replay_buffer,
                         freezer_key_write_buffer: config.key_write_buffer,
                         freezer_value_write_buffer: config.value_write_buffer,
@@ -531,35 +534,39 @@ async fn marshal_resolver_sinks_finalized_chain_from_simplex_api() {
 
                 let finalized_blocks: immutable::Archive<_, Sha256Digest, Arc<TestBlock>> =
                     immutable::Archive::init(
-                    context.child("finalized_blocks"),
-                    immutable::Config {
-                        metadata_partition: format!("{partition_prefix}-finalized-blocks-metadata"),
-                        freezer_table_partition: format!(
-                            "{partition_prefix}-finalized-blocks-freezer-table"
-                        ),
-                        freezer_table_initial_size: 64,
-                        freezer_table_resize_frequency: 10,
-                        freezer_table_resize_chunk_size: 10,
-                        freezer_key_partition: format!(
-                            "{partition_prefix}-finalized-blocks-freezer-key"
-                        ),
-                        freezer_key_page_cache: config.page_cache.clone(),
-                        freezer_value_partition: format!(
-                            "{partition_prefix}-finalized-blocks-freezer-value"
-                        ),
-                        freezer_value_target_size: 1024,
-                        freezer_value_compression: None,
-                        ordinal_partition: format!("{partition_prefix}-finalized-blocks-ordinal"),
-                        items_per_section: NZU64!(10),
-                        codec_config: config.block_codec_config,
-                        replay_buffer: config.replay_buffer,
-                        freezer_key_write_buffer: config.key_write_buffer,
-                        freezer_value_write_buffer: config.value_write_buffer,
-                        ordinal_write_buffer: config.key_write_buffer,
-                    },
-                )
-                .await
-                .expect("init finalized blocks archive");
+                        context.child("finalized_blocks"),
+                        immutable::Config {
+                            metadata_partition: format!(
+                                "{partition_prefix}-finalized-blocks-metadata"
+                            ),
+                            freezer_table_partition: format!(
+                                "{partition_prefix}-finalized-blocks-freezer-table"
+                            ),
+                            freezer_table_initial_size: 64,
+                            freezer_table_resize_frequency: NZU8!(10),
+                            freezer_table_resize_chunk_size: NZU32!(10),
+                            freezer_key_partition: format!(
+                                "{partition_prefix}-finalized-blocks-freezer-key"
+                            ),
+                            freezer_key_page_cache: config.page_cache.clone(),
+                            freezer_value_partition: format!(
+                                "{partition_prefix}-finalized-blocks-freezer-value"
+                            ),
+                            freezer_value_target_size: 1024,
+                            freezer_value_compression: None,
+                            ordinal_partition: format!(
+                                "{partition_prefix}-finalized-blocks-ordinal"
+                            ),
+                            items_per_section: NZU64!(10),
+                            codec_config: config.block_codec_config,
+                            replay_buffer: config.replay_buffer,
+                            freezer_key_write_buffer: config.key_write_buffer,
+                            freezer_value_write_buffer: config.value_write_buffer,
+                            ordinal_write_buffer: config.key_write_buffer,
+                        },
+                    )
+                    .await
+                    .expect("init finalized blocks archive");
 
                 let (actor, mailbox, _) = Actor::<_, Standard<TestBlock>, _, _, _, _, _>::init(
                     context.child("actor"),
