@@ -78,8 +78,8 @@ from trusted application configuration for the expected network and epoch.
 A certificate's reported epoch does not establish trust in its validator keys,
 and the signing namespace is separate from the Store prefix. For
 `verificationMaterial`, supply Commonware-encoded public key data: a
-participant set for Ed25519, an identity-to-signing-key map for Secp256r1 or BLS
-multisig, or a threshold public identity for threshold schemes.
+participant set for Ed25519, an identity-to-signing-key map for Secp256r1, ML-DSA
+or BLS multisig, or a threshold public identity for threshold schemes.
 
 For an application-specific certificate format, implement
 `SimplexCertificateVerifier` with signature, epoch, view, height and header
