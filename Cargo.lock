@@ -3252,7 +3252,7 @@ dependencies = [
 
 [[package]]
 name = "exoware-integration"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "axum",
  "bytes",
@@ -3276,7 +3276,7 @@ dependencies = [
 
 [[package]]
 name = "exoware-qmdb"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "axum",
  "buffa",
@@ -3315,7 +3315,7 @@ dependencies = [
 
 [[package]]
 name = "exoware-qmdb-wasm"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "buffa",
  "commonware-codec",
@@ -3332,7 +3332,7 @@ dependencies = [
 
 [[package]]
 name = "exoware-sdk"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "exoware-server"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "axum",
  "buffa",
@@ -3398,7 +3398,7 @@ dependencies = [
 
 [[package]]
 name = "exoware-simplex"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "bytes",
  "clap",
@@ -3424,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "exoware-simplex-wasm"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "commonware-codec",
  "commonware-coding",
@@ -3442,7 +3442,7 @@ dependencies = [
 
 [[package]]
 name = "exoware-simulator"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "axum",
  "buffa",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "exoware-sql"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3499,7 +3499,7 @@ dependencies = [
 
 [[package]]
 name = "exoware-validation"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "anyhow",
  "axum",

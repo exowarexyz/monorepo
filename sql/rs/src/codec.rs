@@ -149,7 +149,7 @@ pub(crate) struct PayloadBuf {
 }
 
 impl PayloadBuf {
-    pub(crate) fn new(max_len: usize) -> Self {
+    pub(crate) const fn new(max_len: usize) -> Self {
         Self {
             buf: Vec::new(),
             max_len,
@@ -163,11 +163,11 @@ impl PayloadBuf {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.buf.len()
     }
 
-    pub(crate) fn remaining(&self) -> usize {
+    pub(crate) const fn remaining(&self) -> usize {
         self.max_len - self.buf.len()
     }
 
