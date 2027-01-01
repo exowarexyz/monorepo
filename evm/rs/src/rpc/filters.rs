@@ -4,6 +4,7 @@
 use crate::rpc::{
     error::{RpcError, RpcResult},
     limits::{ClientKey, Shares},
+    metrics::Limit,
 };
 use alloy_primitives::{B256, U256};
 use alloy_rpc_types_eth::Filter;
@@ -23,7 +24,64 @@ use tokio::sync::{
 pub(crate) enum Kind {
     Blocks { next: u64 },
     Logs { filter: Box<Filter>, next: u64 },
-    Pending { hashes: broadcast::Receiver<B256> },
+    Pending { hashes: Arc<Mutex<PendingHashes>> },
+}
+
+impl Kind {
+    pub(crate) fn pending(hashes: broadcast::Receiver<B256>) -> Self {
+        let hashes = PendingHashes {
+            channel: hashes,
+            taken: Vec::new(),
+            missed: 0,
+        };
+        Self::Pending {
+            hashes: Arc::new(Mutex::new(hashes)),
+        }
+    }
+}
+
+/// Hashes that a filter for pending transactions has not reported yet.
+#[derive(Debug)]
+pub(crate) struct PendingHashes {
+    channel: broadcast::Receiver<B256>,
+    /// Out of the channel, but in no reply yet.
+    taken: Vec<B256>,
+    /// How many the channel dropped after those in `taken`.
+    missed: u64,
+}
+
+impl PendingHashes {
+    /// The next hashes, at most `max` and [`MAX_PENDING`]. They stay the next ones until
+    /// [`Self::reported`]. If the channel dropped some before them, returns how many instead, until
+    /// [`Self::told`].
+    pub(crate) fn next(&mut self, max: usize) -> Result<&[B256], u64> {
+        let max = max.min(MAX_PENDING);
+        while self.taken.len() < max && self.missed == 0 {
+            match self.channel.try_recv() {
+                Ok(hash) => self.taken.push(hash),
+                Err(TryRecvError::Lagged(missed)) => self.missed = missed,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        if self.taken.is_empty() && self.missed > 0 {
+            return Err(self.missed);
+        }
+        Ok(&self.taken[..self.taken.len().min(max)])
+    }
+
+    /// Forgets the next `count` hashes, which a reply has.
+    pub(crate) fn reported(&mut self, count: usize) {
+        self.taken.drain(..count);
+        if self.taken.is_empty() {
+            // Give the memory back.
+            self.taken = Vec::new();
+        }
+    }
+
+    /// Goes on after the gap, which a reply has.
+    pub(crate) const fn told(&mut self) {
+        self.missed = 0;
+    }
 }
 
 #[derive(Debug)]
@@ -38,10 +96,12 @@ struct Installed {
 pub(crate) enum Poll {
     Blocks { next: u64 },
     Logs { filter: Box<Filter>, next: u64 },
-    Pending(Vec<B256>),
+    Pending(Arc<Mutex<PendingHashes>>),
 }
 
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
+/// Most hashes of pending transactions that one poll reports.
+const MAX_PENDING: usize = 10_000;
 
 #[derive(Debug)]
 struct Table {
@@ -122,10 +182,14 @@ impl Filters {
         let mut table = self.table.lock();
         self.sweep(&mut table);
         if table.filters.len() >= self.max {
-            return Err(RpcError::limit("too many installed filters"));
+            return Err(RpcError::refused(
+                Limit::Filters,
+                "too many installed filters",
+            ));
         }
         if owner.is_some_and(|owner| !table.per_owner.take(owner, 1, self.max_per_owner)) {
-            return Err(RpcError::limit(
+            return Err(RpcError::refused(
+                Limit::Filters,
                 "too many installed filters for this client; uninstall some",
             ));
         }
@@ -162,17 +226,7 @@ impl Filters {
                 filter: filter.clone(),
                 next: *next,
             },
-            Kind::Pending { hashes } => {
-                let mut drained = Vec::new();
-                loop {
-                    match hashes.try_recv() {
-                        Ok(hash) => drained.push(hash),
-                        Err(TryRecvError::Lagged(_)) => {}
-                        Err(TryRecvError::Empty | TryRecvError::Closed) => break,
-                    }
-                }
-                Poll::Pending(drained)
-            }
+            Kind::Pending { hashes } => Poll::Pending(Arc::clone(hashes)),
         })
     }
 
@@ -224,4 +278,27 @@ pub(crate) fn fresh_id() -> RpcResult<U256> {
         .try_fill_bytes(random)
         .map_err(RpcError::internal)?;
     Ok(U256::from_be_bytes(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A filter keeps no memory of what it has reported.
+    #[test]
+    fn pages_of_pending_transactions_are_small() {
+        let (sender, hashes) = broadcast::channel(MAX_PENDING * 4);
+        for _ in 0..MAX_PENDING + 1 {
+            sender.send(B256::ZERO).unwrap();
+        }
+        let Kind::Pending { hashes } = Kind::pending(hashes) else {
+            unreachable!();
+        };
+        let mut hashes = hashes.lock();
+        for page in [MAX_PENDING, 1, 0] {
+            assert_eq!(hashes.next(usize::MAX).unwrap().len(), page);
+            hashes.reported(page);
+            assert_eq!(hashes.taken.capacity(), 0);
+        }
+    }
 }

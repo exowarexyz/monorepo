@@ -1,12 +1,13 @@
 //! Guarded TCP listener enforcing connection caps, idle timeouts, and write-stall deadlines.
 
-use crate::rpc::limits::{ClientKey, Held, PerClient};
-use axum::{
-    extract::connect_info::Connected,
-    serve::{IncomingStream, Listener},
+use crate::rpc::{
+    limits::{ClientKey, Held, PerClient},
+    metrics::{Limit, Metrics},
 };
+use axum::Router;
+use hyper_util::{rt::TokioIo, server::conn::auto::Builder, service::TowerToHyperService};
 use std::{
-    future::Future as _,
+    future::Future,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -17,65 +18,85 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
+    sync::watch,
     time::{Instant, Sleep},
 };
+use tower::Service as _;
 
 pub(crate) const WRITE_STALL: Duration = Duration::from_secs(30);
 const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Peer(pub(crate) SocketAddr);
+tokio::task_local! {
+    static STREAM_DEADLINE: watch::Sender<Option<Instant>>;
+}
 
-impl Connected<IncomingStream<'_, Guarded>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, Guarded>) -> Self {
-        Self(*stream.remote_addr())
+/// Hyper stops polling the body when an HTTP/2 stream has no send credit.
+/// The stream task can still expire without closing other streams on the connection.
+#[derive(Clone, Copy)]
+struct StreamExecutor;
+
+impl<F: Future + Send + 'static> hyper::rt::Executor<F> for StreamExecutor {
+    fn execute(&self, stream: F) {
+        let (deadline, mut armed) = watch::channel(None);
+        tokio::spawn(STREAM_DEADLINE.scope(deadline, async move {
+            let expires = async {
+                let _ = armed.changed().await;
+                let Some(expires) = *armed.borrow() else {
+                    return;
+                };
+                tokio::time::sleep_until(expires).await;
+            };
+            tokio::select! {
+                biased;
+                () = expires => {}
+                _ = stream => {}
+            }
+        }));
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Guarded {
+/// Arms the response deadline if this task serves a single HTTP/2 stream.
+pub(super) fn arm_stream(expires: Instant) -> bool {
+    STREAM_DEADLINE
+        .try_with(|tx| tx.send_replace(Some(expires)))
+        .is_ok()
+}
+
+pub(super) async fn serve(
     listener: TcpListener,
+    router: Router,
     slots: Arc<PerClient>,
+    metrics: Arc<Metrics>,
     idle: Duration,
-    stall: Duration,
-}
-
-impl Guarded {
-    pub(crate) const fn new(listener: TcpListener, slots: Arc<PerClient>, idle: Duration) -> Self {
-        Self {
-            listener,
-            slots,
-            idle,
-            stall: WRITE_STALL,
-        }
-    }
-}
-
-impl Listener for Guarded {
-    type Io = Conn;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Conn, SocketAddr) {
-        loop {
-            let (stream, peer) = match self.listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(err) => {
-                    accept_failed(&err).await;
-                    continue;
-                }
-            };
-            let Some(slot) = self.slots.acquire(ClientKey::of(peer.ip())) else {
-                tracing::debug!(%peer, "connection refused: at the connection cap");
+) -> io::Result<()> {
+    let mut make = router.into_make_service_with_connect_info::<SocketAddr>();
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                accept_failed(&err).await;
                 continue;
-            };
-            let _ = stream.set_nodelay(true);
-            return (Conn::new(stream, slot, self.idle, self.stall), peer);
-        }
-    }
+            }
+        };
+        let Some(slot) = slots.acquire(ClientKey::of(peer.ip())) else {
+            metrics.refuse(Limit::Connections);
+            tracing::debug!(%peer, "connection refused: at the connection cap");
+            continue;
+        };
 
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        // Keep the connection slot through a WebSocket upgrade.
+        let _ = stream.set_nodelay(true);
+        let io = TokioIo::new(Conn::new(stream, slot, idle, WRITE_STALL));
+        let Ok(service) = make.call(peer).await;
+        tokio::spawn(async move {
+            let mut builder = Builder::new(StreamExecutor);
+            builder.http2().enable_connect_protocol();
+            let service = TowerToHyperService::new(service);
+            if let Err(err) = builder.serve_connection_with_upgrades(io, service).await {
+                tracing::trace!(%peer, %err, "connection ended");
+            }
+        });
     }
 }
 
@@ -98,6 +119,7 @@ pub(crate) struct Conn {
     _slot: Held,
     idle: Duration,
     stall: Duration,
+    /// When the peer last sent bytes, or took some.
     heard: Instant,
     received_any: bool,
     idle_timer: Pin<Box<Sleep>>,
@@ -145,6 +167,8 @@ impl Conn {
         result: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         if result.is_ready() {
+            // A peer that takes a long reply sends nothing meanwhile.
+            self.heard = Instant::now();
             self.stall_timer = None;
             return result;
         }
@@ -217,5 +241,43 @@ impl AsyncWrite for Conn {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        time::advance,
+    };
+
+    /// The idle time starts again with each byte that the peer sends or takes.
+    #[tokio::test]
+    async fn a_connection_with_a_reply_under_way_is_not_idle() {
+        const IDLE: Duration = Duration::from_secs(120);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let slots = PerClient::new(1, 1);
+        let slot = slots.acquire(ClientKey::of(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let mut conn = Conn::new(stream, slot.unwrap(), IDLE, WRITE_STALL);
+        peer.write_all(b"?").await.unwrap();
+        assert_eq!(conn.read_u8().await.unwrap(), b'?');
+
+        tokio::time::pause();
+        let short = Duration::from_secs(1);
+        for _ in 0..3 {
+            advance(IDLE - 2 * short).await;
+            assert!(futures::poll!(Box::pin(conn.read_u8())).is_pending());
+            conn.write_all(b"!").await.unwrap();
+            advance(short).await;
+            assert!(futures::poll!(Box::pin(conn.read_u8())).is_pending());
+        }
+        advance(IDLE).await;
+        let idle = futures::poll!(Box::pin(conn.read_u8()));
+        assert!(matches!(idle, Poll::Ready(Err(_))));
     }
 }

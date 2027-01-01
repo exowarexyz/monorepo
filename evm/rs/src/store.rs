@@ -1,34 +1,24 @@
-//! Exoware Store connection wrapper for bounded, session-consistent EVM reads.
+//! Exoware Store connection wrapper for bounded EVM reads that name the oldest state they accept.
 
 use crate::{
-    logs::{BytePermit, BytePool, LiveBytesGuard},
+    blocks::Rows,
+    metrics::{Latency, Timer},
+    reader::ReadError,
     schema::Key,
 };
-use bytes::{BufMut as _, Bytes, BytesMut};
+use bytes::Bytes;
 use exoware_sdk::{
-    limits::MAX_RANGE_MANY_RANGES,
-    transport::{BoxFuture, ClientBody, ClientTransport, Request, Response},
-    ClientBuildError, ClientError, ConnectError as SdkConnectError, GetManyChunk, GetManyStream,
-    PreferZstdHttpClient, PrefixedStoreClient, RangeManyChunk, RangeManyRange, RangeManyStream,
-    ReadSession, StoreClient, StoreKeyPrefix,
+    ClientBuildError, ClientError, ConnectError as SdkConnectError, ErrorCode, PrefixedStoreClient,
+    RangeManyRange, ReadSession, RetryConfig, StoreClient, StoreKeyPrefix,
 };
-use http::{
-    header::{HeaderName, HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE},
-    HeaderMap, StatusCode,
-};
-use http_body::{Body, Frame, SizeHint};
-use parking_lot::Mutex;
-use rustls_platform_verifier::ConfigVerifierExt as _;
 use std::{
     collections::HashMap,
-    fmt,
+    future::Future,
     num::NonZeroUsize,
-    pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
@@ -40,587 +30,86 @@ use tokio::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default end-to-end deadline for one Store read, from permit acquisition through EOF.
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// Default rows per frame for streamed reads.
+/// Most rows per frame of a read that is collected.
 const FRAME_ROWS: usize = 4_096;
+/// Rows per frame of a read that is handled as it arrives. Such a read holds one frame at a time.
+///
+/// The Store shares these rows among the ranges that it reads at once, so fewer would mean more
+/// reads in a row for a long range. A full row of logs is about 4 KiB and one of receipts about
+/// 8 KiB, so a full frame of such rows is about 4 or 8 MiB. Rows with larger entries, and topic
+/// lists, which are not split, can make a larger frame. The Store ends a frame at about 16 MiB, or
+/// after a single row that is larger. No frame is counted, so the number of concurrent reads bounds
+/// what frames take in memory.
+const STREAM_ROWS: NonZeroUsize = NonZeroUsize::new(1_024).unwrap();
 /// Default Store reads allowed in flight concurrently per reader family.
-const DEFAULT_READ_CONCURRENCY: usize = 32;
+pub const DEFAULT_READ_CONCURRENCY: usize = 128;
+/// Most reads that one query has in flight.
+const QUERY_READS: usize = 4;
 
-/// Connect streaming envelope header size: `[flags: u8][payload_len: u32 BE]`.
-const CONNECT_ENVELOPE_HEADER_LEN: usize = 5;
-const CONNECT_FLAG_COMPRESSED: u8 = 0x01;
-const CONNECT_FLAG_END_STREAM: u8 = 0x02;
-const FRAME_OVERREAD_SLACK: usize = 8 * 1024;
-const CONNECT_ACCEPT_ENCODING: HeaderName = HeaderName::from_static("connect-accept-encoding");
-const IDENTITY_ENCODING: HeaderValue = HeaderValue::from_static("identity");
-const CONNECTION_CLOSE: HeaderValue = HeaderValue::from_static("close");
-const OVERFLOW_END_STREAM_JSON: &[u8] =
-    br#"{"error":{"code":"canceled","message":"log frame exceeds byte pool"}}"#;
-const COMPRESSED_END_STREAM_JSON: &[u8] =
-    br#"{"error":{"code":"canceled","message":"compressed log frame rejected"}}"#;
+/// Waits between asking replicas that have not caught up with the write a read requires.
+///
+/// Such a replica refuses at once and asks for a wait of a second, but it usually catches up in
+/// milliseconds. It refuses before it reads anything, so asking again soon costs it little.
+const LAG_WAITS: [Duration; 6] = [
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(80),
+];
+/// Waits after any other failure that may pass. The same as the SDK's standard ones.
+const FAILURE_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(200)];
+/// Longest wait that a Store may ask for. A read that is asked to wait longer fails.
+const MAX_HINT: Duration = Duration::from_secs(2);
 
-tokio::task_local! {
-    /// Active log-stream byte budget scoped around `GetMany` / `RangeMany` log value stream opens.
-    pub(crate) static ACTIVE_LOG_FRAME_BUDGET: Arc<LogFrameBudget>;
+/// Tries of one read that failed before its first frame.
+///
+/// A read keeps its permit while it waits, so a Store in trouble never gets more reads at once:
+///
+/// ```text
+/// lagging replica     asked at 0, 5, 15, 35, 75, 155, 235 ms     then the read fails
+/// other failure       asked at 0, 100, 300 ms, or later if the Store says so
+/// ```
+#[derive(Debug, Default)]
+struct Retries {
+    lagging: usize,
+    failed: usize,
 }
 
-/// Why [`BoundedBody`] aborted a Connect log stream before buffering the frame payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TransportOverflow {
-    PoolExhausted { frame_bytes: usize },
-    CompressedFrame,
-}
-
-#[derive(Debug)]
-struct RetainedFrame {
-    bytes: usize,
-    _permit: BytePermit,
-    _live: LiveBytesGuard,
-}
-
-fn retained_bytes_of(retained: &[Option<Arc<RetainedFrame>>]) -> usize {
-    let mut total = 0usize;
-    for (idx, slot) in retained.iter().enumerate() {
-        let Some(frame) = slot.as_ref() else { continue };
-        let earlier = retained.get(..idx).unwrap_or(&[]);
-        let duplicate = earlier
-            .iter()
-            .flatten()
-            .any(|prev| Arc::ptr_eq(prev, frame));
-        if !duplicate {
-            total = total.saturating_add(frame.bytes);
-        }
-    }
-    total
-}
-
-fn replace_retained_slots(
-    retained: &mut Vec<Option<Arc<RetainedFrame>>>,
-    updated_ranges: &[usize],
-    token: &Arc<RetainedFrame>,
-    displaced: &mut Vec<Arc<RetainedFrame>>,
-) {
-    for &range_idx in updated_ranges {
-        if retained.len() <= range_idx {
-            retained.resize_with(range_idx.saturating_add(1), || None);
-        }
-        if let Some(slot) = retained.get_mut(range_idx) {
-            if let Some(prev) = slot.replace(Arc::clone(token)) {
-                displaced.push(prev);
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-struct FrameBudgetState {
-    permit: BytePermit,
-    frame_live: LiveBytesGuard,
-    retained: Vec<Option<Arc<RetainedFrame>>>,
-    buffered_bytes: usize,
-    overflow: Option<TransportOverflow>,
-}
-
-/// Per-stream byte budget shared between `logs.rs` and [`BoundedBody`] so Connect frame payloads
-/// are reserved against [`BytePool`] before `connectrpc` buffers them.
-#[derive(Debug)]
-pub(crate) struct LogFrameBudget {
-    pool: Arc<BytePool>,
-    state: Mutex<FrameBudgetState>,
-}
-
-impl LogFrameBudget {
-    pub(crate) fn new(pool: &Arc<BytePool>, initial_permit: BytePermit) -> Arc<Self> {
-        Arc::new(Self {
-            pool: Arc::clone(pool),
-            state: Mutex::new(FrameBudgetState {
-                permit: initial_permit,
-                frame_live: LiveBytesGuard::empty(pool),
-                retained: Vec::new(),
-                buffered_bytes: 0,
-                overflow: None,
-            }),
-        })
-    }
-
-    pub(crate) fn overflow(&self) -> Option<TransportOverflow> {
-        self.state.lock().overflow
-    }
-
-    pub(crate) fn retained_bytes(&self) -> usize {
-        retained_bytes_of(&self.state.lock().retained)
-    }
-
-    fn reserve_frame(
-        &self,
-        frame_wire_bytes: usize,
-        leftover_buffered: usize,
-        is_end_stream: bool,
-    ) -> bool {
-        let mut guard = self.state.lock();
-        guard.buffered_bytes = leftover_buffered;
-        let required = frame_wire_bytes.saturating_add(leftover_buffered);
-        if !guard.permit.resize(required) {
-            self.pool.observe_row_bytes(frame_wire_bytes);
-            return false;
-        }
-        if !is_end_stream && leftover_buffered == 0 {
-            let retained = retained_bytes_of(&guard.retained);
-            let slack = FRAME_OVERREAD_SLACK.min(
-                self.pool
-                    .cap()
-                    .saturating_sub(required.saturating_add(retained)),
-            );
-            let _ = guard.permit.try_grow(slack);
-        }
-        true
-    }
-
-    fn transfer_to_frame_live(&self, from: &mut LiveBytesGuard, amount: usize) {
-        let mut guard = self.state.lock();
-        from.transfer_to(&mut guard.frame_live, amount);
-    }
-
-    fn note_buffered(&self, buffered_bytes: usize) {
-        self.state.lock().buffered_bytes = buffered_bytes;
-    }
-
-    fn record_abort(&self, overflow: TransportOverflow) {
-        let mut guard = self.state.lock();
-        guard.overflow.get_or_insert(overflow);
-        guard.frame_live.clear();
-        guard.buffered_bytes = 0;
-        guard.permit.shrink(0);
-    }
-
-    fn clear_on_body_drop(&self) {
-        let mut guard = self.state.lock();
-        guard.frame_live.clear();
-        guard.buffered_bytes = 0;
-    }
-
-    pub(crate) fn commit_range_many_frame(&self, updated_ranges: &[usize]) {
-        let mut displaced: Vec<Arc<RetainedFrame>> = Vec::new();
-        let unretained: Option<(BytePermit, LiveBytesGuard)>;
-        {
-            let mut guard = self.state.lock();
-            let frame_live = guard.frame_live.take();
-            let frame_bytes = frame_live.bytes();
-            let frame_permit = guard.permit.split(frame_bytes);
-            if !updated_ranges.is_empty() && frame_bytes > 0 {
-                let token = Arc::new(RetainedFrame {
-                    bytes: frame_bytes,
-                    _permit: frame_permit,
-                    _live: frame_live,
-                });
-                replace_retained_slots(&mut guard.retained, updated_ranges, &token, &mut displaced);
-                unretained = None;
-            } else {
-                unretained = Some((frame_permit, frame_live));
-            }
-            let keep = guard.buffered_bytes;
-            guard.permit.shrink(keep);
-        }
-        drop(unretained);
-        drop(displaced);
-    }
-
-    pub(crate) fn prepare_next_frame(&self, next_allowance: usize) {
-        let mut guard = self.state.lock();
-        let keep = next_allowance.max(guard.buffered_bytes);
-        if keep < guard.permit.bytes() {
-            guard.permit.shrink(keep);
-        } else {
-            let _ = guard.permit.resize(keep);
-        }
-    }
-
-    pub(crate) fn release_frame(&self, next_allowance: usize) {
-        let mut guard = self.state.lock();
-        guard.frame_live.clear();
-        let keep = next_allowance.max(guard.buffered_bytes);
-        if keep < guard.permit.bytes() {
-            guard.permit.shrink(keep);
-        } else {
-            let _ = guard.permit.resize(keep);
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct BoundedTransport {
-    inner: PreferZstdHttpClient,
-}
-
-type InnerResponseBody = <PreferZstdHttpClient as ClientTransport>::ResponseBody;
-
-impl BoundedTransport {
-    fn new(config: &StoreConfig) -> Result<Self, ConnectError> {
-        let inner = if uses_https(config) {
-            let tls_config = exoware_sdk::transport::ClientConfig::with_platform_verifier()
-                .map_err(ClientBuildError::TlsConfig)?;
-            PreferZstdHttpClient::with_tls(Arc::new(tls_config))
-        } else {
-            PreferZstdHttpClient::plaintext()
-        };
-        Ok(Self { inner })
-    }
-}
-
-fn uses_https(config: &StoreConfig) -> bool {
-    std::iter::once(config.url.as_str())
-        .chain(config.write_url.as_deref())
-        .any(|url| {
-            url.get(..8)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-        })
-}
-
-fn is_connect_stream_response(status: StatusCode, headers: &HeaderMap) -> bool {
-    if status != StatusCode::OK {
-        return false;
-    }
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .and_then(|ct| ct.get(..20))
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/connect+"))
-}
-
-impl ClientTransport for BoundedTransport {
-    type ResponseBody = BoundedBody<InnerResponseBody>;
-    type Error = SdkConnectError;
-
-    fn send(
-        &self,
-        mut request: Request<ClientBody>,
-    ) -> BoxFuture<'static, Result<Response<Self::ResponseBody>, Self::Error>> {
-        let budget = ACTIVE_LOG_FRAME_BUDGET.try_with(Arc::clone).ok();
-        if budget.is_some() {
-            request
-                .headers_mut()
-                .insert(CONNECT_ACCEPT_ENCODING, IDENTITY_ENCODING);
-            request
-                .headers_mut()
-                .insert(ACCEPT_ENCODING, IDENTITY_ENCODING);
-            if request.uri().scheme_str() == Some("http") {
-                request.headers_mut().insert(CONNECTION, CONNECTION_CLOSE);
-            }
-        }
-        let fut = self.inner.send(request);
-        Box::pin(async move {
-            let response = fut.await?;
-            let bound = budget
-                .filter(|_| is_connect_stream_response(response.status(), response.headers()));
-            Ok(response.map(|body| match bound {
-                Some(budget) => BoundedBody::bounded(body, budget),
-                None => BoundedBody::passthrough(body),
-            }))
-        })
-    }
-}
-
-enum BoundedBody<B> {
-    Passthrough(Pin<Box<B>>),
-    Bounded(Box<FramedBody<B>>),
-}
-
-impl<B> fmt::Debug for BoundedBody<B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Passthrough(_) => f.write_str("BoundedBody::Passthrough"),
-            Self::Bounded(_) => f.write_str("BoundedBody::Bounded"),
-        }
-    }
-}
-
-impl<B> BoundedBody<B> {
-    fn passthrough(body: B) -> Self {
-        Self::Passthrough(Box::pin(body))
-    }
-
-    fn bounded(body: B, budget: Arc<LogFrameBudget>) -> Self {
-        let buffered_live = LiveBytesGuard::empty(&budget.pool);
-        Self::Bounded(Box::new(FramedBody {
-            inner: Some(Box::pin(body)),
-            budget,
-            buffered: Bytes::new(),
-            buffered_live,
-            phase: FramePhase::ReadingHeader {
-                buf: [0u8; CONNECT_ENVELOPE_HEADER_LEN],
-                filled: 0,
-            },
-        }))
-    }
-}
-
-enum FramePhase {
-    ReadingHeader {
-        buf: [u8; CONNECT_ENVELOPE_HEADER_LEN],
-        filled: usize,
-    },
-    Forwarding {
-        remaining: usize,
-    },
-    SyntheticEnd(Option<Bytes>),
-    Done,
-}
-
-struct FramedBody<B> {
-    inner: Option<Pin<Box<B>>>,
-    budget: Arc<LogFrameBudget>,
-    buffered: Bytes,
-    buffered_live: LiveBytesGuard,
-    phase: FramePhase,
-}
-
-impl<B> Drop for FramedBody<B> {
-    fn drop(&mut self) {
-        self.inner = None;
-        self.buffered = Bytes::new();
-        self.buffered_live.clear();
-        self.budget.clear_on_body_drop();
-    }
-}
-
-enum ChunkFill<E> {
-    Filled,
-    Trailers(Frame<Bytes>),
-    Eof,
-    Error(E),
-    Pending,
-}
-
-impl<B> FramedBody<B>
-where
-    B: Body<Data = Bytes>,
-{
-    fn abort_stream(&mut self, overflow: TransportOverflow, json: &[u8]) {
-        self.inner = None;
-        self.buffered = Bytes::new();
-        self.buffered_live.clear();
-        self.budget.record_abort(overflow);
-        self.phase = FramePhase::SyntheticEnd(Some(connect_end_stream_envelope(json)));
-    }
-
-    fn poll_fill_buffered(&mut self, cx: &mut Context<'_>) -> ChunkFill<B::Error> {
-        let Some(inner) = self.inner.as_mut() else {
-            self.phase = FramePhase::Done;
-            return ChunkFill::Eof;
-        };
-        match inner.as_mut().poll_frame(cx) {
-            Poll::Pending => ChunkFill::Pending,
-            Poll::Ready(None) => {
-                self.inner = None;
-                self.phase = FramePhase::Done;
-                ChunkFill::Eof
-            }
-            Poll::Ready(Some(Err(err))) => {
-                self.inner = None;
-                self.phase = FramePhase::Done;
-                ChunkFill::Error(err)
-            }
-            Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                Ok(data) => {
-                    if !data.is_empty() {
-                        self.buffered_live.add(data.len());
-                        self.buffered = data;
-                        self.budget.note_buffered(self.buffered.len());
-                    }
-                    ChunkFill::Filled
-                }
-                Err(trailers) => ChunkFill::Trailers(trailers),
-            },
-        }
-    }
-
-    fn step_forwarding(&mut self, remaining: usize) -> Option<Frame<Bytes>> {
-        if self.buffered.is_empty() {
+impl Retries {
+    /// How long to wait after `err` before trying again. `None` to give up.
+    fn next(&mut self, err: &ClientError) -> Option<Duration> {
+        let transient = matches!(
+            err.rpc_code()?,
+            ErrorCode::Aborted
+                | ErrorCode::ResourceExhausted
+                | ErrorCode::Unavailable
+                | ErrorCode::Unknown
+                | ErrorCode::Internal
+        );
+        if !transient {
             return None;
         }
-        let take = self.buffered.len().min(remaining);
-        let out = self.buffered.split_to(take);
-        self.budget
-            .transfer_to_frame_live(&mut self.buffered_live, take);
-        self.budget.note_buffered(self.buffered.len());
-        let left = remaining.saturating_sub(take);
-        self.phase = if left == 0 {
-            FramePhase::ReadingHeader {
-                buf: [0u8; CONNECT_ENVELOPE_HEADER_LEN],
-                filled: 0,
-            }
-        } else {
-            FramePhase::Forwarding { remaining: left }
+        let (info, hint) = match err.decoded_rpc_error() {
+            Ok(Some(details)) => (details.error_info, details.retry_info),
+            _ => (None, None),
         };
-        Some(Frame::data(out))
-    }
-
-    fn step_reading_header(&mut self) -> Option<Frame<Bytes>> {
-        let FramePhase::ReadingHeader {
-            mut buf,
-            mut filled,
-        } = self.phase
-        else {
-            return None;
-        };
-        let need = CONNECT_ENVELOPE_HEADER_LEN.saturating_sub(filled);
-        let take = self.buffered.len().min(need);
-        if take == 0 {
-            return None;
+        let lags = info.is_some_and(|info| info.reason == "CONSISTENCY_NOT_READY");
+        if lags && err.rpc_code() == Some(ErrorCode::Aborted) {
+            let wait = LAG_WAITS.get(self.lagging).copied();
+            self.lagging += 1;
+            return wait;
         }
-        let head = self.buffered.split_to(take);
-        if let Some(dst) = buf.get_mut(filled..filled.saturating_add(take)) {
-            dst.copy_from_slice(&head);
-        }
-        self.budget
-            .transfer_to_frame_live(&mut self.buffered_live, take);
-        self.budget.note_buffered(self.buffered.len());
-        filled = filled.saturating_add(take);
-        if filled < CONNECT_ENVELOPE_HEADER_LEN {
-            self.phase = FramePhase::ReadingHeader { buf, filled };
-            return None;
-        }
-        self.accept_header(buf)
-    }
-
-    fn accept_header(&mut self, buf: [u8; CONNECT_ENVELOPE_HEADER_LEN]) -> Option<Frame<Bytes>> {
-        let [flags, b0, b1, b2, b3] = buf;
-        if flags & CONNECT_FLAG_COMPRESSED != 0 {
-            self.abort_stream(
-                TransportOverflow::CompressedFrame,
-                COMPRESSED_END_STREAM_JSON,
-            );
-            return None;
-        }
-        let payload_len =
-            usize::try_from(u32::from_be_bytes([b0, b1, b2, b3])).unwrap_or(usize::MAX);
-        let is_end_stream = flags & CONNECT_FLAG_END_STREAM != 0;
-        let frame_wire_bytes = CONNECT_ENVELOPE_HEADER_LEN.saturating_add(payload_len);
-        let leftover = self.buffered.len().saturating_sub(payload_len);
-        if !self
-            .budget
-            .reserve_frame(frame_wire_bytes, leftover, is_end_stream)
-        {
-            self.abort_stream(
-                TransportOverflow::PoolExhausted {
-                    frame_bytes: frame_wire_bytes,
-                },
-                OVERFLOW_END_STREAM_JSON,
-            );
-            return None;
-        }
-        let avail = self.buffered.len().min(payload_len);
-        let out = if avail == 0 {
-            Bytes::copy_from_slice(&buf)
-        } else {
-            let mut combined =
-                BytesMut::with_capacity(CONNECT_ENVELOPE_HEADER_LEN.saturating_add(avail));
-            combined.put_slice(&buf);
-            combined.put_slice(&self.buffered.split_to(avail));
-            self.budget
-                .transfer_to_frame_live(&mut self.buffered_live, avail);
-            self.budget.note_buffered(self.buffered.len());
-            combined.freeze()
-        };
-        let remaining = payload_len.saturating_sub(avail);
-        self.phase = if remaining == 0 {
-            FramePhase::ReadingHeader {
-                buf: [0u8; CONNECT_ENVELOPE_HEADER_LEN],
-                filled: 0,
-            }
-        } else {
-            FramePhase::Forwarding { remaining }
-        };
-        Some(Frame::data(out))
-    }
-
-    fn step_phase(&mut self) -> PhaseStep {
-        match &mut self.phase {
-            FramePhase::Done => PhaseStep::Done,
-            FramePhase::SyntheticEnd(pending) => {
-                if let Some(bytes) = pending.take() {
-                    PhaseStep::Emit(Frame::data(bytes))
-                } else {
-                    self.phase = FramePhase::Done;
-                    PhaseStep::Done
-                }
-            }
-            FramePhase::Forwarding { remaining } => {
-                let rem = *remaining;
-                self.step_forwarding(rem)
-                    .map_or(PhaseStep::NeedBytes, PhaseStep::Emit)
-            }
-            FramePhase::ReadingHeader { .. } if self.buffered.is_empty() => PhaseStep::NeedBytes,
-            FramePhase::ReadingHeader { .. } => self
-                .step_reading_header()
-                .map_or(PhaseStep::Continue, PhaseStep::Emit),
-        }
-    }
-
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
-        loop {
-            match self.step_phase() {
-                PhaseStep::Done => return Poll::Ready(None),
-                PhaseStep::Emit(frame) => return Poll::Ready(Some(Ok(frame))),
-                PhaseStep::Continue => continue,
-                PhaseStep::NeedBytes => {}
-            }
-            match self.poll_fill_buffered(cx) {
-                ChunkFill::Filled => {}
-                ChunkFill::Trailers(frame) => return Poll::Ready(Some(Ok(frame))),
-                ChunkFill::Eof => return Poll::Ready(None),
-                ChunkFill::Error(err) => return Poll::Ready(Some(Err(err))),
-                ChunkFill::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
-
-enum PhaseStep {
-    Done,
-    Emit(Frame<Bytes>),
-    Continue,
-    NeedBytes,
-}
-
-fn connect_end_stream_envelope(json: &[u8]) -> Bytes {
-    let len = u32::try_from(json.len()).unwrap_or(u32::MAX);
-    let mut out = BytesMut::with_capacity(CONNECT_ENVELOPE_HEADER_LEN.saturating_add(json.len()));
-    out.put_u8(CONNECT_FLAG_END_STREAM);
-    out.put_u32(len);
-    out.put_slice(json);
-    out.freeze()
-}
-
-impl<B> Body for BoundedBody<B>
-where
-    B: Body<Data = Bytes>,
-{
-    type Data = Bytes;
-    type Error = B::Error;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.get_mut() {
-            Self::Passthrough(inner) => inner.as_mut().poll_frame(cx),
-            Self::Bounded(framed) => framed.poll_next(cx),
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        match self {
-            Self::Passthrough(inner) => inner.is_end_stream(),
-            Self::Bounded(framed) => matches!(framed.phase, FramePhase::Done),
-        }
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        match self {
-            Self::Passthrough(inner) => inner.size_hint(),
-            Self::Bounded(_) => SizeHint::default(),
-        }
+        let wait = FAILURE_WAITS.get(self.failed).copied()?;
+        self.failed += 1;
+        let hint = hint.as_ref().and_then(|hint| hint.retry_delay.as_option());
+        let hint = hint.map_or(Duration::ZERO, |hint| {
+            let seconds = u64::try_from(hint.seconds).unwrap_or(0);
+            let nanos = u32::try_from(hint.nanos).unwrap_or(0);
+            Duration::from_secs(seconds).saturating_add(Duration::from_nanos(nanos.into()))
+        });
+        (hint <= MAX_HINT).then(|| wait.max(hint))
     }
 }
 
@@ -629,8 +118,6 @@ where
 pub struct StoreConfig {
     /// Base URL of the Store API (`http://` or `https://`).
     pub url: String,
-    /// Optional separate ingest URL when writes go to a different origin.
-    pub write_url: Option<String>,
     /// Namespace prefix prepended to every key so multiple chains or subsystems can share one Store.
     pub prefix: Option<String>,
 }
@@ -646,13 +133,76 @@ pub enum ConnectError {
     Prefix(#[from] exoware_sdk::StoreKeyPrefixError),
 }
 
+/// Requests of one kind.
+#[derive(Debug, Default)]
+pub(crate) struct Requests {
+    /// From when a request may be made until it is over, with all its tries.
+    pub(crate) latency: Latency,
+    pub(crate) failed: AtomicU64,
+}
+
+/// Requests of a [`Store`] and its clones, by kind.
+#[derive(Debug, Default)]
+pub(crate) struct Stats {
+    get: Requests,
+    get_many: Requests,
+    range_many: Requests,
+}
+
+impl Stats {
+    /// The requests of each kind, with its name.
+    pub(crate) const fn kinds(&self) -> [(&'static str, &Requests); 3] {
+        [
+            ("get", &self.get),
+            ("get_many", &self.get_many),
+            ("range_many", &self.range_many),
+        ]
+    }
+}
+
+/// A read that has its permit. It is over when this is dropped.
+struct Read<'a> {
+    session: ReadSession,
+    requests: &'a Requests,
+    _timer: Timer<'a>,
+    _turn: SemaphorePermit<'a>,
+}
+
+impl Read<'_> {
+    /// Counts the read as failed if it did. One that is given up does not count.
+    fn end(&self, failed: bool) {
+        if failed {
+            self.requests.failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Reads of one key prefix.
+///
+/// Every request names the lowest sequence a replica may answer at. A pinned handle always names
+/// its own, whatever other handles read meanwhile:
+///
+/// ```text
+///                read 1    another handle reads at 9    read 2
+/// pinned at 5      5                                      5
+/// not pinned     floor                                  floor, which may have risen
+/// ```
 #[derive(Clone, Debug)]
 pub(crate) struct Store {
     space: PrefixedStoreClient,
-    session: Arc<Mutex<ReadSession>>,
-    min_sequence: Arc<AtomicU64>,
+    /// Lowest sequence for reads that are not pinned. Shared by clones, and only rises.
+    floor: Arc<AtomicU64>,
+    pin: Option<u64>,
     reads: Arc<Semaphore>,
+    /// See [`Self::share`].
+    share: usize,
     read_timeout: Duration,
+    /// Whether to make failed reads again. Not for a client that does it itself.
+    retries: bool,
+    /// Requests made through this handle, and through its clones that count in the same place. See
+    /// [`Self::count_in`].
+    requests: Arc<AtomicU64>,
+    stats: Arc<Stats>,
 }
 
 fn deadline_exceeded(message: &'static str) -> ClientError {
@@ -660,52 +210,70 @@ fn deadline_exceeded(message: &'static str) -> ClientError {
 }
 
 impl Store {
-    /// Connects to a Store from [`StoreConfig`] using the bounded log-stream transport.
     pub(crate) fn connect(config: &StoreConfig) -> Result<Self, ConnectError> {
-        let transport = BoundedTransport::new(config)?;
-        let mut builder = StoreClient::builder()
+        let client = StoreClient::builder()
             .url(&config.url)
             .request_timeout(REQUEST_TIMEOUT)
-            .client_transport(transport);
-        if let Some(write_url) = &config.write_url {
-            builder = builder.ingest_url(write_url);
-        }
-        let client = builder.build()?;
+            .retry_config(RetryConfig::disabled())
+            .build()?;
         let prefix = match &config.prefix {
             Some(prefix) => StoreKeyPrefix::new(Bytes::copy_from_slice(prefix.as_bytes()))?,
             None => StoreKeyPrefix::identity(),
         };
-        Ok(Self::from_prefixed(client.prefixed(prefix)))
+        Ok(Self {
+            retries: true,
+            ..Self::from_prefixed(client.prefixed(prefix))
+        })
     }
 
-    /// Wraps a caller-supplied [`PrefixedStoreClient`].
+    /// Wraps a caller-supplied [`PrefixedStoreClient`], whose own settings say what is retried.
     pub(crate) fn from_prefixed(space: PrefixedStoreClient) -> Self {
-        let session = Arc::new(Mutex::new(space.create_session()));
         let reads = Arc::new(Semaphore::new(DEFAULT_READ_CONCURRENCY));
         Self {
             space,
-            session,
-            min_sequence: Arc::new(AtomicU64::new(0)),
+            floor: Arc::new(AtomicU64::new(0)),
+            pin: None,
             reads,
+            share: share_of(DEFAULT_READ_CONCURRENCY),
             read_timeout: DEFAULT_READ_TIMEOUT,
+            retries: false,
+            requests: Arc::default(),
+            stats: Arc::default(),
         }
+    }
+
+    /// From now on, every read of this handle requires a replica at `sequence` or later.
+    pub(crate) const fn pin(&mut self, sequence: u64) {
+        self.pin = Some(sequence);
+    }
+
+    /// From now on, counts the requests of this handle in `requests`.
+    pub(crate) fn count_in(&mut self, requests: Arc<AtomicU64>) {
+        self.requests = requests;
+    }
+
+    pub(crate) fn stats(&self) -> &Stats {
+        &self.stats
     }
 
     pub(crate) const fn prefixed(&self) -> &PrefixedStoreClient {
         &self.space
     }
 
-    /// Raises the minimum Store sequence number observed by future reads.
-    pub(crate) fn advance_min_sequence(&self, sequence: u64) {
-        self.min_sequence.fetch_max(sequence, Ordering::AcqRel);
-    }
-
-    pub(crate) fn reset_session(&self) {
-        *self.session.lock() = self.space.create_session();
+    /// Raises the lowest sequence for later reads that are not pinned.
+    pub(crate) fn raise_floor(&self, sequence: u64) {
+        self.floor.fetch_max(sequence, Ordering::AcqRel);
     }
 
     pub(crate) fn limit_reads(&mut self, reads: usize) {
         self.reads = Arc::new(Semaphore::new(reads.clamp(1, Semaphore::MAX_PERMITS)));
+        self.share = share_of(reads);
+    }
+
+    /// Reads that one query may have in flight, at least one. At most an eighth of the allowed ones,
+    /// so that a query with many rows leaves room for the others.
+    pub(crate) const fn share(&self) -> usize {
+        self.share
     }
 
     pub(crate) const fn set_read_timeout(&mut self, timeout: Duration) {
@@ -719,10 +287,16 @@ impl Store {
             .unwrap_or(now)
     }
 
-    async fn reader(
-        &self,
+    pub(crate) fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    /// Waits for a permit to read.
+    async fn read<'a>(
+        &'a self,
+        kind: &'a Requests,
         deadline: Instant,
-    ) -> Result<(SemaphorePermit<'_>, ReadSession), ClientError> {
+    ) -> Result<Read<'a>, ClientError> {
         let turn = tokio::time::timeout_at(deadline, self.reads.acquire())
             .await
             .map_err(|_| deadline_exceeded("store read timed out waiting for a read permit"))?
@@ -731,12 +305,34 @@ impl Store {
                     "store read semaphore closed",
                 )))
             })?;
-        let session = self.session.lock().clone();
-        let session = match self.min_sequence.load(Ordering::Acquire) {
-            0 => session,
-            seq => session.with_min_sequence_number(seq),
-        };
-        Ok((turn, session))
+        let floor = || Some(self.floor.load(Ordering::Acquire)).filter(|floor| *floor > 0);
+        let session = ReadSession::fixed(self.space.clone(), self.pin.or_else(floor));
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        Ok(Read {
+            session,
+            requests: kind,
+            _timer: kind.latency.start(),
+            _turn: turn,
+        })
+    }
+
+    /// Runs `open`, which reads up to the first frame, until it succeeds or there are no more tries.
+    async fn open<T, F>(&self, mut open: impl FnMut() -> F) -> Result<T, ClientError>
+    where
+        F: Future<Output = Result<T, ClientError>>,
+    {
+        let mut retries = Retries::default();
+        loop {
+            let err = match open().await {
+                Err(err) if self.retries => err,
+                done => return done,
+            };
+            let Some(wait) = retries.next(&err) else {
+                return Err(err);
+            };
+            tracing::debug!(%err, ?wait, "a store read failed; will retry");
+            tokio::time::sleep(wait).await;
+        }
     }
 
     pub(crate) async fn get(&self, key: &Key) -> Result<Option<Bytes>, ClientError> {
@@ -748,10 +344,13 @@ impl Store {
         key: &Key,
         deadline: Instant,
     ) -> Result<Option<Bytes>, ClientError> {
-        let (_turn, session) = self.reader(deadline).await?;
-        tokio::time::timeout_at(deadline, session.get(key))
+        let read = self.read(&self.stats.get, deadline).await?;
+        let get = self.open(|| read.session.get(key));
+        let value = tokio::time::timeout_at(deadline, get)
             .await
-            .map_err(|_| deadline_exceeded("store get timed out"))?
+            .unwrap_or_else(|_| Err(deadline_exceeded("store get timed out")));
+        read.end(value.is_err());
+        value
     }
 
     pub(crate) async fn get_many(&self, keys: &[Key]) -> Result<HashMap<Key, Bytes>, ClientError> {
@@ -766,84 +365,99 @@ impl Store {
         if keys.is_empty() {
             return Ok(HashMap::new());
         }
-        let (_turn, session) = self.reader(deadline).await?;
+        let read = self.read(&self.stats.get_many, deadline).await?;
         let refs: Vec<&Key> = keys.iter().collect();
         let frame = non_zero(keys.len().min(FRAME_ROWS));
-        tokio::time::timeout_at(deadline, async {
-            let stream = session.get_many(&refs, frame).await?;
+        let rows = tokio::time::timeout_at(deadline, async {
+            let stream = self.open(|| read.session.get_many(&refs, frame)).await?;
             stream.collect().await
         })
         .await
-        .map_err(|_| deadline_exceeded("store get_many timed out"))?
+        .unwrap_or_else(|_| Err(deadline_exceeded("store get_many timed out")));
+        read.end(rows.is_err());
+        rows
     }
 
-    pub(crate) async fn get_many_stream_until(
+    /// Reads `keys` in one request. Passes the value of each to `take` as it arrives, in any order.
+    /// Stops when `take` fails.
+    pub(crate) async fn stream_keys(
         &self,
         keys: &[Key],
-        frame_rows: usize,
         deadline: Instant,
-    ) -> Result<ManyRows<'_>, ClientError> {
-        let (turn, session) = self.reader(deadline).await?;
+        mut take: impl FnMut(Key, Option<Bytes>) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let read = self.read(&self.stats.get_many, deadline).await?;
         let refs: Vec<&Key> = keys.iter().collect();
-        let frame = non_zero(keys.len().min(frame_rows.clamp(1, FRAME_ROWS)).max(1));
-        let stream = tokio::time::timeout_at(deadline, session.get_many(&refs, frame))
-            .await
-            .map_err(|_| deadline_exceeded("store get_many stream open timed out"))??;
-        Ok(ManyRows {
-            state: ManyStreamState::Open {
-                stream: Box::new(stream),
-                _turn: turn,
-            },
-            deadline,
+        let result = tokio::time::timeout_at(deadline, async {
+            let open = || read.session.get_many(&refs, STREAM_ROWS);
+            let mut stream = self.open(open).await?;
+            while let Some(chunk) = stream.next_chunk().await? {
+                for (key, value) in chunk.entries {
+                    take(key, value)?;
+                }
+            }
+            Ok(())
         })
+        .await
+        .unwrap_or_else(|_| Err(deadline_exceeded("store get_many timed out").into()));
+        read.end(matches!(result, Err(ReadError::Store(_))));
+        result
     }
 
+    /// Reads `ranges` in one request. Also returns the sequence they were read at.
     pub(crate) async fn range_many_until(
         &self,
         ranges: &[RangeManyRange],
         deadline: Instant,
-    ) -> Result<Vec<Vec<(Key, Bytes)>>, ClientError> {
-        if ranges.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut results = Vec::with_capacity(ranges.len());
-        for chunk in ranges.chunks(MAX_RANGE_MANY_RANGES) {
-            let (_turn, session) = self.reader(deadline).await?;
-            let rows = chunk
-                .iter()
-                .map(|range| range.limit.max(1))
-                .fold(0usize, usize::saturating_add);
-            let frame = non_zero(rows.min(FRAME_ROWS));
-            let mut batch = tokio::time::timeout_at(deadline, async {
-                let stream = session.range_many(chunk, frame).await?;
-                stream.collect().await
-            })
-            .await
-            .map_err(|_| deadline_exceeded("store range_many timed out"))??;
-            results.append(&mut batch);
-        }
-        Ok(results)
+    ) -> Result<(u64, Vec<Vec<(Key, Bytes)>>), ClientError> {
+        let read = self.read(&self.stats.range_many, deadline).await?;
+        let rows = ranges
+            .iter()
+            .map(|range| range.limit.max(1))
+            .fold(0usize, usize::saturating_add);
+        let frame = non_zero(rows.min(FRAME_ROWS));
+        let rows = tokio::time::timeout_at(deadline, async {
+            let stream = self.open(|| read.session.range_many(ranges, frame)).await?;
+            stream.collect().await
+        })
+        .await
+        .unwrap_or_else(|_| Err(deadline_exceeded("store range_many timed out")));
+        read.end(rows.is_err());
+        // Every frame carries a sequence, and this session made no other read.
+        let sequence = read.session.evaluated_sequence().unwrap_or_default();
+        Ok((sequence, rows?))
     }
 
-    pub(crate) async fn range_many_stream_framed_until(
+    /// Reads `ranges` in one request. Passes rows to `take` as they arrive, with the index of their
+    /// range. The rows of one range are in order. Stops when `take` fails.
+    ///
+    /// A range is complete only if this returns `Ok`.
+    pub(crate) async fn stream_ranges(
         &self,
         ranges: &[RangeManyRange],
-        frame_rows: usize,
         deadline: Instant,
-    ) -> Result<ManyRangeRows<'_>, ClientError> {
-        let (turn, session) = self.reader(deadline).await?;
-        let frame = non_zero(frame_rows.clamp(1, FRAME_ROWS));
-        let stream = tokio::time::timeout_at(deadline, session.range_many(ranges, frame))
-            .await
-            .map_err(|_| deadline_exceeded("store range_many stream open timed out"))??;
-        Ok(ManyRangeRows {
-            state: ManyRangeStreamState::Open {
-                stream: Box::new(stream),
-                _turn: turn,
-            },
-            deadline,
+        mut take: impl FnMut(usize, Rows) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let read = self.read(&self.stats.range_many, deadline).await?;
+        let result = tokio::time::timeout_at(deadline, async {
+            let open = || read.session.range_many(ranges, STREAM_ROWS);
+            let mut stream = self.open(open).await?;
+            while let Some(chunk) = stream.next_chunk().await? {
+                for (range, rows) in chunk.results {
+                    take(range, rows)?;
+                }
+            }
+            Ok(())
         })
+        .await
+        .unwrap_or_else(|_| Err(deadline_exceeded("store range_many timed out").into()));
+        read.end(matches!(result, Err(ReadError::Store(_))));
+        result
     }
+}
+
+fn share_of(reads: usize) -> usize {
+    (reads / 8).clamp(1, QUERY_READS)
 }
 
 const fn non_zero(value: usize) -> NonZeroUsize {
@@ -853,88 +467,101 @@ const fn non_zero(value: usize) -> NonZeroUsize {
     }
 }
 
-enum ManyStreamState<'a> {
-    Open {
-        stream: Box<GetManyStream>,
-        _turn: SemaphorePermit<'a>,
-    },
-    Done,
-    Closed,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exoware_sdk::{
+        google::rpc::{ErrorInfo, RetryInfo},
+        with_error_info_detail, with_retry_info_detail,
+    };
+    use std::cell::RefCell;
 
-pub(crate) struct ManyRows<'a> {
-    state: ManyStreamState<'a>,
-    deadline: Instant,
-}
-
-impl ManyRows<'_> {
-    pub(crate) async fn next_chunk(&mut self) -> Result<Option<GetManyChunk>, ClientError> {
-        let stream = match &mut self.state {
-            ManyStreamState::Open { stream, .. } => stream,
-            ManyStreamState::Done => return Ok(None),
-            ManyStreamState::Closed => {
-                return Err(ClientError::Rpc(Box::new(SdkConnectError::canceled(
-                    "store get_many stream already closed",
-                ))));
-            }
-        };
-        match tokio::time::timeout_at(self.deadline, stream.next_chunk()).await {
-            Ok(Ok(Some(chunk))) => Ok(Some(chunk)),
-            Ok(Ok(None)) => {
-                self.state = ManyStreamState::Done;
-                Ok(None)
-            }
-            Ok(Err(err)) => {
-                self.state = ManyStreamState::Closed;
-                Err(err)
-            }
-            Err(_) => {
-                self.state = ManyStreamState::Closed;
-                Err(deadline_exceeded("store get_many read timed out"))
-            }
-        }
+    /// `err` with a hint to wait for `millis`.
+    fn hinted(err: SdkConnectError, millis: u64) -> SdkConnectError {
+        let mut hint = RetryInfo::default();
+        let delay = hint.retry_delay.get_or_insert_default();
+        delay.seconds = (millis / 1_000) as i64;
+        delay.nanos = (millis % 1_000) as i32 * 1_000_000;
+        with_retry_info_detail(err, hint)
     }
-}
 
-enum ManyRangeStreamState<'a> {
-    Open {
-        stream: Box<RangeManyStream>,
-        _turn: SemaphorePermit<'a>,
-    },
-    Done,
-    Closed,
-}
-
-pub(crate) struct ManyRangeRows<'a> {
-    state: ManyRangeStreamState<'a>,
-    deadline: Instant,
-}
-
-impl ManyRangeRows<'_> {
-    pub(crate) async fn next_chunk(&mut self) -> Result<Option<RangeManyChunk>, ClientError> {
-        let stream = match &mut self.state {
-            ManyRangeStreamState::Open { stream, .. } => stream,
-            ManyRangeStreamState::Done => return Ok(None),
-            ManyRangeStreamState::Closed => {
-                return Err(ClientError::Rpc(Box::new(SdkConnectError::canceled(
-                    "store range_many stream already closed",
-                ))));
-            }
+    /// The refusal of a replica that lags, as the server sends it.
+    fn lagging() -> SdkConnectError {
+        let info = ErrorInfo {
+            reason: "CONSISTENCY_NOT_READY".to_owned(),
+            domain: "store.query".to_owned(),
+            ..ErrorInfo::default()
         };
-        match tokio::time::timeout_at(self.deadline, stream.next_chunk()).await {
-            Ok(Ok(Some(chunk))) => Ok(Some(chunk)),
-            Ok(Ok(None)) => {
-                self.state = ManyRangeStreamState::Done;
-                Ok(None)
-            }
-            Ok(Err(err)) => {
-                self.state = ManyRangeStreamState::Closed;
-                Err(err)
-            }
-            Err(_) => {
-                self.state = ManyRangeStreamState::Closed;
-                Err(deadline_exceeded("store range_many read timed out"))
-            }
+        with_error_info_detail(hinted(SdkConnectError::aborted("not yet"), 1_000), info)
+    }
+
+    /// Reads until `answers` are used up, which is a success, or the store gives up. Returns when
+    /// each try was made, in milliseconds.
+    async fn tries(retries: bool, answers: Vec<SdkConnectError>) -> (Vec<u128>, bool) {
+        let client = StoreClient::with_retry_config("http://127.0.0.1:1", RetryConfig::disabled());
+        let store = Store {
+            retries,
+            ..Store::from_prefixed(client.unprefixed())
+        };
+        let (start, tries) = (Instant::now(), RefCell::new(Vec::new()));
+        let mut answers = answers.into_iter();
+        let read = store.open(|| {
+            tries.borrow_mut().push(start.elapsed().as_millis());
+            let answer = answers.next().map(|err| ClientError::Rpc(Box::new(err)));
+            async { answer.map_or(Ok(()), Err) }
+        });
+        let done = read.await.is_ok();
+        (tries.into_inner(), done)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lagging_replica_is_asked_again_soon() {
+        let (at, done) = tries(true, vec![lagging(); 2]).await;
+        assert_eq!((at, done), (vec![0, 5, 15], true));
+        let (at, done) = tries(true, vec![lagging(); 100]).await;
+        assert_eq!((at, done), (vec![0, 5, 15, 35, 75, 155, 235], false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_in_trouble_is_not_hammered() {
+        for failure in [
+            SdkConnectError::unavailable("down"),
+            SdkConnectError::resource_exhausted("busy"),
+            SdkConnectError::internal("broken"),
+            // Not the refusal of a lagging replica.
+            SdkConnectError::aborted("conflict"),
+        ] {
+            let (at, done) = tries(true, vec![failure; 100]).await;
+            assert_eq!((at, done), (vec![0, 100, 300], false));
         }
+        let (at, done) = tries(true, vec![SdkConnectError::invalid_argument("no")]).await;
+        assert_eq!((at, done), (vec![0], false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hint_of_the_store_is_respected() {
+        let busy = |millis| hinted(SdkConnectError::resource_exhausted("busy"), millis);
+        let (at, _) = tries(true, vec![busy(1_500); 100]).await;
+        assert_eq!(at, [0, 1_500, 3_000]);
+        // A short hint does not shorten the wait. One that is too long ends the read.
+        let (at, _) = tries(true, vec![busy(1); 100]).await;
+        assert_eq!(at, [0, 100, 300]);
+        let (at, _) = tries(true, vec![busy(2_001); 100]).await;
+        assert_eq!(at, [0]);
+    }
+
+    /// Each kind of failure has its own tries.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_after_a_lag_is_tried_again() {
+        let failure = SdkConnectError::unavailable("down");
+        let (at, done) = tries(true, vec![lagging(), failure, lagging()]).await;
+        assert_eq!((at, done), (vec![0, 5, 105, 115], true));
+    }
+
+    /// The caller's client has tried already.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_with_its_own_retries_is_not_retried() {
+        let (at, done) = tries(false, vec![lagging()]).await;
+        assert_eq!((at, done), (vec![0], false));
     }
 }

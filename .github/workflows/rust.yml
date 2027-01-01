@@ -63,6 +63,12 @@ jobs:
       # binaries one after another.
       - name: Run tests
         run: cargo nextest run --cargo-verbose
+      - name: Test viem against the EVM RPC server
+        # Keep the workspace features so Cargo reuses the test binary built above.
+        run: |
+          npm --prefix evm/ts ci
+          npm --prefix evm/ts run build
+          cargo nextest run --run-ignored only -E 'binary(=viem)'
       # nextest does not run doc tests.
       - name: Run doc tests
         run: cargo test --doc

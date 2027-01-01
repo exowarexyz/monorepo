@@ -1,256 +1,66 @@
 //! `debug_*` (raw encodings and Geth tracers) and `trace_*` (Parity traces) RPC handlers.
 
 use crate::{
+    blocks::{BlockRef, MinedReceipt},
     execution::{
-        sim::{decode_mined_tx, verify_replay_receipt, CallTx, Runner, SimContext, SimMode},
-        ExecutionError, ExecutionRules,
+        call,
+        sim::{CallTx, Runner},
+        tracer::{self, TOO_LARGE},
+        ExecutionRules,
     },
+    reader::Snapshot,
     rpc::{
         convert,
         error::{RpcError, RpcResult},
-        eth::{of_block, simulate_call},
+        eth::{of_block, raw_transaction_by_hash, simulate_call},
+        height,
+        metrics::Limit,
         params::{one, parse},
-        Elements, Inner, Payload, Request, RpcExtensions,
+        Admission, Elements, Inner, Payload, Request, RpcExtensions,
     },
     types::BlockRecord,
 };
-use alloy_consensus::transaction::Recovered;
-use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::{keccak256, Bytes, B256};
-use alloy_rpc_types_eth::{TransactionInfo, TransactionRequest};
+use alloy_eips::{eip2718::Encodable2718 as _, BlockId, BlockNumberOrTag};
+use alloy_primitives::{Bytes, B256};
+use alloy_rpc_types_eth::TransactionRequest;
 use alloy_rpc_types_trace::{
     filter::{TraceFilter, TraceFilterBlockOption, TraceFilterMatcher},
-    geth::{GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace, TraceResult},
+    geth::{GethDebugTracingCallOptions, GethDebugTracingOptions, TraceResult},
     parity::LocalizedTransactionTrace,
 };
-use evm2::ethereum::TxEnvelope;
-use evm2_inspectors::tracing::{
-    DebugInspector, DebugInspectorError, TraceLimitBehavior, TraceLimits, TracingInspector,
-    TracingInspectorConfig, TransactionContext,
-};
 use serde_json::Value;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{future::Future, sync::Arc};
 
-const TOO_LARGE: &str = "trace exceeds the response size limit";
-const RECORD_LIMIT: &str = "trace recorded byte limit exceeded";
 const RESPONSE_EXCEEDS: &str = "response exceeds";
-
-type MinedTx = (B256, Recovered<TxEnvelope>);
 
 fn is_response_overflow(err: &RpcError) -> bool {
     err.message.contains(RESPONSE_EXCEEDS)
 }
 
-fn overflow_label(err: &RpcError) -> String {
-    if is_response_overflow(err) {
-        TOO_LARGE.to_owned()
-    } else {
-        err.message.clone()
-    }
-}
-
-fn decode_at(block: &BlockRecord, index: usize) -> RpcResult<MinedTx> {
-    let raw = block
-        .transactions
-        .get(index)
-        .ok_or_else(|| RpcError::internal("transaction index out of bounds"))?;
-    let sender = *block
-        .senders
-        .get(index)
-        .ok_or_else(|| RpcError::internal("missing transaction sender"))?;
-    let tx = decode_mined_tx(raw, sender).map_err(RpcError::from)?;
-    Ok((keccak256(raw), tx))
-}
-
-fn tx_info(block: &BlockRecord, index: usize, hash: B256) -> TransactionInfo {
-    TransactionInfo {
-        hash: Some(hash),
-        index: u64::try_from(index).ok(),
-        block_hash: Some(block.hash),
-        block_number: Some(block.number()),
-        base_fee: Some(block.header.base_fee_per_gas.unwrap_or_default()),
-        block_timestamp: Some(block.header.timestamp),
-    }
-}
-
-fn limits(bytes: usize) -> TraceLimits {
-    TraceLimits::default()
-        .set_max_recorded_bytes(Some(bytes))
-        .set_behavior(TraceLimitBehavior::Halt)
-}
-
-/// Parses a Geth/Go duration string (e.g. `"5s"`, `"250ms"`, `"1m30s"`) into a [`Duration`].
-fn parse_tracer_timeout(raw: &str) -> RpcResult<Duration> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Err(RpcError::invalid_params("invalid tracer timeout"));
-    }
-    let bytes = s.as_bytes();
-    let mut pos = 0usize;
-    let mut total_ns = 0u128;
-    while pos < bytes.len() {
-        let num_start = pos;
-        while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'.') {
-            pos += 1;
-        }
-        if pos == num_start {
-            return Err(RpcError::invalid_params(format!(
-                "invalid tracer timeout '{raw}'"
-            )));
-        }
-        let val: f64 = s[num_start..pos]
-            .parse()
-            .map_err(|_| RpcError::invalid_params(format!("invalid tracer timeout '{raw}'")))?;
-        if !val.is_finite() || val < 0.0 {
-            return Err(RpcError::invalid_params(format!(
-                "invalid tracer timeout '{raw}'"
-            )));
-        }
-        let unit_start = pos;
-        while pos < bytes.len() && !bytes[pos].is_ascii_digit() && bytes[pos] != b'.' {
-            pos += 1;
-        }
-        let multiplier: f64 = match &s[unit_start..pos] {
-            "ns" => 1.0,
-            "us" | "µs" | "μs" => 1_000.0,
-            "ms" => 1_000_000.0,
-            "s" => 1_000_000_000.0,
-            "m" => 60_000_000_000.0,
-            "h" => 3_600_000_000_000.0,
-            _ => {
-                return Err(RpcError::invalid_params(format!(
-                    "invalid tracer timeout unit in '{raw}'"
-                )));
-            }
-        };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let ns = (val * multiplier) as u128;
-        total_ns = total_ns.saturating_add(ns);
-    }
-    if total_ns == 0 {
-        return Err(RpcError::invalid_params(
-            "tracer timeout must be greater than 0",
-        ));
-    }
-    let secs = u64::try_from(total_ns / 1_000_000_000).unwrap_or(u64::MAX);
-    let nanos = u32::try_from(total_ns % 1_000_000_000).unwrap_or(0);
-    Ok(Duration::new(secs, nanos))
-}
-
 fn with_tracer_timeout(req: &Request, timeout: Option<&str>) -> RpcResult<Request> {
-    let Some(raw) = timeout else {
-        return Ok(req.clone());
-    };
-    let parsed = parse_tracer_timeout(raw)?;
-    let mut clamped = req.clone();
-    if let Some(deadline) = Instant::now().checked_add(parsed) {
-        clamped.deadline = clamped.deadline.min(deadline);
-    }
-    Ok(clamped)
-}
-
-fn tracer(options: GethDebugTracingOptions) -> RpcResult<DebugInspector> {
-    DebugInspector::new(options).map_err(|err| RpcError::invalid_params(err.to_string()))
-}
-
-/// Bounds the default struct logger's JSON/storage growth to `budget` bytes so one trace cannot
-/// allocate unbounded storage-map clones before serialization.
-fn bounded_tracer(
-    mut options: GethDebugTracingOptions,
-    budget: usize,
-) -> RpcResult<DebugInspector> {
-    if options.tracer.is_none() {
-        let cap = u64::try_from(budget).unwrap_or(u64::MAX);
-        options.config.limit = Some(options.config.limit.map_or(cap, |user| user.min(cap)));
-    }
-    Ok(tracer(options)?.with_limits(limits(budget)))
-}
-
-fn no_result(err: &DebugInspectorError) -> String {
-    if let DebugInspectorError::Database(err) = err {
-        tracing::warn!(?err, "a tracer could not read state");
-        return "tracing failed".to_owned();
-    }
-    err.to_string()
+    let mut req = req.clone();
+    req.deadline = tracer::deadline(req.deadline, timeout)?;
+    Ok(req)
 }
 
 fn untraceable(error: String) -> RpcError {
     if error == TOO_LARGE {
-        RpcError::limit(error)
+        RpcError::refused(Limit::ResponseBytes, error)
     } else {
         RpcError::server(error)
     }
 }
 
-fn hit_record_limit(err: &ExecutionError) -> bool {
-    err.to_string().contains(RECORD_LIMIT)
-}
-
-fn run_untraced<R: ExecutionRules>(
-    runner: &mut Runner<R>,
-    block: &BlockRecord,
-    index: usize,
-    tx: &Recovered<TxEnvelope>,
-    err: &ExecutionError,
-) -> RpcResult<String> {
-    runner.apply_verified(block, index, tx)?;
-    if hit_record_limit(err) {
-        return Ok(TOO_LARGE.into());
-    }
-    tracing::warn!(error = %err, "a tracer failed a transaction that runs without it");
-    Ok("tracing failed".into())
-}
-
-fn geth_trace<R: ExecutionRules>(
-    runner: &mut Runner<R>,
-    req: &Request,
-    options: &GethDebugTracingOptions,
-    block: &BlockRecord,
-    index: usize,
-    (hash, tx): &MinedTx,
-) -> RpcResult<Result<GethTrace, String>> {
-    let mut inspector = bounded_tracer(options.clone(), req.remaining())?;
-    let result = match runner.run(tx, Some(&mut inspector)) {
-        Ok(result) => result,
-        Err(err) => return run_untraced(runner, block, index, tx, &err).map(Err),
-    };
-    verify_replay_receipt(
-        block,
-        index,
-        result.result.is_success(),
-        result.result.tx_gas_used(),
-    )?;
-    let context = TransactionContext::default()
-        .with_block_hash(block.hash)
-        .with_tx_index(index)
-        .with_tx_hash(*hash);
-    let env = runner.env;
-    let trace =
-        inspector.get_result::<R::Types>(Some(context), tx, &env, &result, runner.db_mut()?);
-    runner.commit(&result)?;
-    Ok(trace.map_err(|err| no_result(&err)))
-}
-
-fn push_entry(
-    entries: &mut Elements,
-    traced: Result<GethTrace, String>,
-    hash: B256,
-) -> RpcResult<()> {
-    let tx_hash = Some(hash);
-    let entry = match traced {
-        Ok(result) => TraceResult::Success { result, tx_hash },
-        Err(error) => return entries.push(&TraceResult::Error { error, tx_hash }),
-    };
+fn push_entry(entries: &mut Elements, entry: TraceResult) -> RpcResult<()> {
     let Err(err) = entries.push(&entry) else {
         return Ok(());
+    };
+    let TraceResult::Success { tx_hash, .. } = entry else {
+        return Err(err);
     };
     if !is_response_overflow(&err) {
         return Err(err);
     }
-    drop(entry);
     entries
         .push(&TraceResult::Error {
             error: TOO_LARGE.into(),
@@ -305,95 +115,103 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
 ) -> RpcResult<Payload> {
     match method {
         "debug_getRawHeader" => {
-            let raw = |block: &BlockRecord| Bytes::from(alloy_rlp::encode(&block.header));
-            of_block(node, req, one::<BlockId>(params)?, raw).await
+            let read = async |snapshot: Snapshot, at| snapshot.header(at).await;
+            of_block(node, req, one::<BlockId>(params)?, read, |header| {
+                Ok(Bytes::from(alloy_rlp::encode(&header.header)))
+            })
+            .await
         }
         "debug_getRawBlock" => {
-            let Some(block) = node.block_by_id(one(params)?).await? else {
-                return req.result(&Value::Null);
-            };
-            let full = convert::consensus_block(&block)
-                .ok_or_else(|| RpcError::internal("corrupt block record"))?;
-            req.result(&Bytes::from(alloy_rlp::encode(&full)))
+            let read = async |snapshot: Snapshot, at| snapshot.body(at).await;
+            of_block(node, req, one::<BlockId>(params)?, read, |body| {
+                Ok(Bytes::from(alloy_rlp::encode(convert::consensus_block(
+                    body,
+                )?)))
+            })
+            .await
         }
         "debug_getRawReceipts" => {
-            of_block(node, req, one::<BlockId>(params)?, convert::raw_receipts).await
+            let read = async |snapshot: Snapshot, at| snapshot.receipts(at).await;
+            of_block(node, req, one::<BlockId>(params)?, read, |receipts| {
+                let raw = |mined: MinedReceipt| mined.receipt.into_envelope().encoded_2718();
+                Ok(receipts
+                    .into_iter()
+                    .map(|mined| Bytes::from(raw(mined)))
+                    .collect::<Vec<_>>())
+            })
+            .await
         }
-        "debug_getRawTransaction" => {
-            let found = node.reader.transaction_by_hash(one(params)?).await?;
-            req.result(&found.and_then(|(block, index)| block.transactions.get(index).cloned()))
-        }
+        "debug_getRawTransaction" => raw_transaction_by_hash(node, req, one(params)?).await,
         "debug_traceTransaction" => {
             let (hash, options): (B256, Option<GethDebugTracingOptions>) = parse(params, 2)?;
-            let found = node.reader.transaction_by_hash(hash).await?;
-            let (block, index) =
-                found.ok_or_else(|| RpcError::server(format!("transaction {hash} not found")))?;
-            trace_block_geth(
-                node,
-                req,
-                Arc::new(block),
-                options.unwrap_or_default(),
-                Some(index),
-            )
-            .await
+            let not_found = || RpcError::server(format!("transaction {hash} not found"));
+            let snapshot = node.snapshot(req).await?.ok_or_else(not_found)?;
+            let load = async {
+                let (block, index) = snapshot.block_of(hash).await?.ok_or_else(not_found)?;
+                Ok((block, Some(index)))
+            };
+            trace_block_geth(node, req, &snapshot, load, options.unwrap_or_default()).await
         }
         "debug_traceBlockByNumber" => {
             let (tag, options): (BlockNumberOrTag, Option<GethDebugTracingOptions>) =
                 parse(params, 2)?;
-            let head = node.published_head().await?;
-            let Some(number) = node.resolve_tag(tag, head) else {
-                return Err(RpcError::server("block not found"));
+            let snapshot = node.snapshot(req).await?;
+            let snapshot = snapshot.ok_or_else(|| RpcError::server("block not found"))?;
+            let number = height(&snapshot, tag);
+            let load = async {
+                let block = snapshot.block(number.into()).await?;
+                let block =
+                    block.ok_or_else(|| RpcError::server(format!("block #{number} not found")))?;
+                Ok((block, None))
             };
-            let block = node
-                .reader
-                .block_by_number(number)
-                .await?
-                .ok_or_else(|| RpcError::server(format!("block #{number} not found")))?;
-            trace_block_geth(
-                node,
-                req,
-                Arc::new(block),
-                options.unwrap_or_default(),
-                None,
-            )
-            .await
+            trace_block_geth(node, req, &snapshot, load, options.unwrap_or_default()).await
         }
         "debug_traceBlockByHash" => {
             let (hash, options): (B256, Option<GethDebugTracingOptions>) = parse(params, 2)?;
-            let block = node
-                .reader
-                .block_by_hash(hash)
-                .await?
-                .ok_or_else(|| RpcError::server(format!("block {hash} not found")))?;
-            trace_block_geth(
-                node,
-                req,
-                Arc::new(block),
-                options.unwrap_or_default(),
-                None,
-            )
-            .await
+            let not_found = || RpcError::server(format!("block {hash} not found"));
+            let snapshot = node.snapshot(req).await?.ok_or_else(not_found)?;
+            let at = snapshot.find_block(hash).await?.ok_or_else(not_found)?;
+            let load = async { Ok((snapshot.block(at).await?.ok_or_else(not_found)?, None)) };
+            trace_block_geth(node, req, &snapshot, load, options.unwrap_or_default()).await
         }
         "debug_traceCall" => trace_call(node, req, params).await,
         "trace_block" => {
-            let Some(block) = node.block_by_id(one(params)?).await? else {
+            let id = one(params)?;
+            let Some(snapshot) = node.snapshot(req).await? else {
                 return req.result(&Value::Null);
             };
-            trace_block_parity(node, req, block, None, ParitySink::new(req)?)
+            let admission = node.admit(req).await?;
+            let block = match node.locate(&snapshot, id).await? {
+                Some(at) => snapshot.block(at).await?,
+                None => None,
+            };
+            let Some(block) = block else {
+                return req.result(&Value::Null);
+            };
+            let sink = ParitySink::new(req)?;
+            trace_block_parity(node, req, admission, &snapshot, Arc::new(block), None, sink)
                 .await?
                 .out
                 .finish()
         }
         "trace_transaction" => {
-            let Some((block, index)) = node.reader.transaction_by_hash(one(params)?).await? else {
+            let hash = one(params)?;
+            let Some(snapshot) = node.snapshot(req).await? else {
                 return req.result(&Value::Null);
             };
+            let admission = node.admit(req).await?;
+            let Some((block, index)) = snapshot.block_of(hash).await? else {
+                return req.result(&Value::Null);
+            };
+            let sink = ParitySink::new(req)?;
             trace_block_parity(
                 node,
                 req,
+                admission,
+                &snapshot,
                 Arc::new(block),
                 Some(index),
-                ParitySink::new(req)?,
+                sink,
             )
             .await?
             .out
@@ -404,134 +222,116 @@ pub(crate) async fn call<R: ExecutionRules, X: RpcExtensions>(
     }
 }
 
-async fn replay<R: ExecutionRules, X: RpcExtensions>(
+/// Runs `job` on the state before `block`, which is published at `snapshot` and not the genesis block.
+/// It may replay the first `txs` transactions.
+async fn replay<R: ExecutionRules, X: RpcExtensions, T: Send + 'static>(
     node: &Inner<R, X>,
-    block: &BlockRecord,
-) -> RpcResult<Option<SimContext<crate::HistoricalDatabase, R>>> {
-    let Some(parent) = block.number().checked_sub(1) else {
-        return Ok(None);
-    };
-    let state = node.reader.at(parent).await?;
-    let spec = node.rules.spec_at(block.number(), block.header.timestamp)?;
-    Ok(Some(SimContext {
-        state,
-        rules: Arc::clone(&node.rules),
-        spec,
-        env: node.rules.block_env(&block.header),
-        mode: SimMode::Block,
-        cached_block_hash: None,
-    }))
+    req: &Request,
+    admission: Admission,
+    snapshot: &Snapshot,
+    (block, txs): (Arc<BlockRecord>, usize),
+    job: impl FnOnce(&Request, &BlockRecord, Runner<R>) -> RpcResult<T> + Send + 'static,
+) -> RpcResult<T> {
+    let prepare = Box::pin(async {
+        let context = call::replay(snapshot, &node.rules, &block, txs).await?;
+        Ok((context, Arc::clone(&block)))
+    });
+    node.simulate(req, admission, prepare, |req, (context, block), seat| {
+        job(req, &block, Runner::new(context, seat))
+    })
+    .await
 }
 
 async fn trace_block_geth<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     req: &Request,
-    block: Arc<BlockRecord>,
+    snapshot: &Snapshot,
+    load: impl Future<Output = RpcResult<(BlockRecord, Option<usize>)>>,
     options: GethDebugTracingOptions,
-    only: Option<usize>,
 ) -> RpcResult<Payload> {
     let req = with_tracer_timeout(req, options.timeout.as_deref())?;
     let req = &req;
-    tracer(options.clone())?;
-    let Some(context) = replay(node, &block).await? else {
+    tracer::check(&options)?;
+    let admission = node.admit(req).await?;
+    let (block, only) = req.within_deadline(load).await?;
+    if block.number() == 0 {
         return match only {
             Some(_) => Err(RpcError::internal("a transaction in the genesis block")),
             None => req.result::<[TraceResult]>(&[]),
         };
-    };
-    node.simulate(req, context, move |req, mut runner| {
-        runner.system_calls(&block.header)?;
-        let Some(target) = only else {
-            let mut entries = req.elements()?;
-            for index in 0..block.transactions.len() {
-                let mined = decode_at(&block, index)?;
-                let traced = geth_trace(&mut runner, req, &options, &block, index, &mined)?;
-                push_entry(&mut entries, traced, mined.0)?;
+    }
+    let txs = only.map_or(usize::MAX, |target| target.saturating_add(1));
+    replay(
+        node,
+        req,
+        admission,
+        snapshot,
+        (Arc::new(block), txs),
+        move |req, block, mut runner| {
+            let Some(target) = only else {
+                tracer::run_before(&mut runner, block, 0)?;
+                let mut entries = req.elements()?;
+                for index in 0..block.transactions.len() {
+                    let left = req.remaining();
+                    let entry = tracer::trace_mined(&mut runner, &options, left, block, index)?;
+                    push_entry(&mut entries, entry)?;
+                }
+                return entries.finish();
+            };
+            tracer::run_before(&mut runner, block, target)?;
+            let left = req.remaining();
+            match tracer::trace_mined(&mut runner, &options, left, block, target)? {
+                TraceResult::Success { result, .. } => req.result(&result),
+                TraceResult::Error { error, .. } => Err(untraceable(error)),
             }
-            return entries.finish();
-        };
-        if target >= block.transactions.len() {
-            return Err(RpcError::internal("transaction was not traced"));
-        }
-        for index in 0..target {
-            let (_, tx) = decode_at(&block, index)?;
-            runner.apply_verified(&block, index, &tx)?;
-        }
-        let mined = decode_at(&block, target)?;
-        match geth_trace(&mut runner, req, &options, &block, target, &mined)? {
-            Ok(trace) => req.result(&trace),
-            Err(error) => Err(untraceable(error)),
-        }
-    })
+        },
+    )
     .await
 }
 
 async fn trace_block_parity<R: ExecutionRules, X: RpcExtensions>(
     node: &Inner<R, X>,
     req: &Request,
+    admission: Admission,
+    snapshot: &Snapshot,
     block: Arc<BlockRecord>,
     only: Option<usize>,
     mut sink: ParitySink,
 ) -> RpcResult<ParitySink> {
-    let Some(context) = replay(node, &block).await? else {
+    if block.number() == 0 {
         return Ok(sink);
-    };
-    node.simulate(req, context, move |_, mut runner| {
-        runner.system_calls(&block.header)?;
-        let end = only.map_or(block.transactions.len(), |target| {
-            target.saturating_add(1).min(block.transactions.len())
-        });
-        for index in 0..end {
-            if sink.take == 0 {
-                break;
-            }
-            let mined = decode_at(&block, index)?;
-            let (hash, tx) = &mined;
-            if only.is_some_and(|target| target != index) {
-                runner.apply_verified(&block, index, tx)?;
-                continue;
-            }
-            let mut inspector = TracingInspector::new(TracingInspectorConfig::default_parity())
-                .with_limits(limits(sink.out.remaining()));
-            let mark = sink.out.mark();
-            let written = match runner.run(tx, Some(&mut inspector)) {
-                Ok(result) => {
-                    verify_replay_receipt(
-                        &block,
-                        index,
-                        result.result.is_success(),
-                        result.result.tx_gas_used(),
-                    )?;
-                    runner.commit(&result)?;
-                    let traces = inspector
-                        .into_parity_builder()
-                        .with_transaction_gas_used(result.result.tx_gas_used())
-                        .into_localized_transaction_traces(tx_info(&block, index, *hash));
-                    traces
-                        .iter()
-                        .try_for_each(|trace| sink.offer(trace))
-                        .map_err(|err| (overflow_label(&err), err))
+    }
+    let end = only.map_or(block.transactions.len(), |target| {
+        target.saturating_add(1).min(block.transactions.len())
+    });
+    replay(
+        node,
+        req,
+        admission,
+        snapshot,
+        (block, end),
+        move |_, block, mut runner| {
+            let first = only.unwrap_or_default();
+            tracer::run_before(&mut runner, block, first)?;
+            for index in first..end {
+                if sink.take == 0 {
+                    break;
                 }
-                Err(err) => {
-                    if hit_record_limit(&err) {
-                        Err((TOO_LARGE.to_owned(), RpcError::limit(TOO_LARGE)))
+                let traces = tracer::trace_parity(&mut runner, sink.out.remaining(), block, index);
+                let written = traces
+                    .map_err(RpcError::from)
+                    .and_then(|traces| traces.iter().try_for_each(|trace| sink.offer(trace)));
+                if let Err(err) = written {
+                    return Err(if err.message == TOO_LARGE || is_response_overflow(&err) {
+                        RpcError::refused(Limit::ResponseBytes, TOO_LARGE)
                     } else {
-                        let rpc_err = RpcError::from(err);
-                        Err((rpc_err.message.clone(), rpc_err))
-                    }
+                        err
+                    });
                 }
-            };
-            if let Err((error, err)) = written {
-                sink.out.rollback(mark);
-                return Err(if error == TOO_LARGE || is_response_overflow(&err) {
-                    RpcError::limit(TOO_LARGE)
-                } else {
-                    err
-                });
             }
-        }
-        Ok(sink)
-    })
+            Ok(sink)
+        },
+    )
     .await
 }
 
@@ -540,20 +340,20 @@ async fn trace_filter<R: ExecutionRules, X: RpcExtensions>(
     req: &Request,
     filter: &TraceFilter,
 ) -> RpcResult<Payload> {
-    let Some(head) = node.published_head().await? else {
+    let Some(snapshot) = node.snapshot(req).await? else {
         return req.result::<[LocalizedTransactionTrace]>(&[]);
     };
+    let head = snapshot.head().number;
+    let mut named = None;
     let (from, to) = match filter
         .block_option()
         .map_err(|err| RpcError::invalid_params(err.to_string()))?
     {
         TraceFilterBlockOption::AtBlockHash(hash) => {
-            let block = node
-                .reader
-                .block_by_hash(hash)
-                .await?
-                .ok_or_else(|| RpcError::server("unknown block"))?;
-            (block.number(), block.number())
+            let at = snapshot.find_block(hash).await?;
+            let at = at.ok_or_else(|| RpcError::server("unknown block"))?;
+            named = Some(at);
+            (at.number(), at.number())
         }
         TraceFilterBlockOption::Range {
             from_block,
@@ -564,7 +364,7 @@ async fn trace_filter<R: ExecutionRules, X: RpcExtensions>(
             if from > to {
                 return Err(RpcError::invalid_params("invalid block range params"));
             }
-            if from > head {
+            if !snapshot.has(from)? {
                 return req.result::<[LocalizedTransactionTrace]>(&[]);
             }
             (from, to.min(head))
@@ -574,10 +374,13 @@ async fn trace_filter<R: ExecutionRules, X: RpcExtensions>(
         return Err(RpcError::invalid_params("invalid block range params"));
     }
     if to.saturating_sub(from) >= node.config.max_trace_blocks {
-        return Err(RpcError::limit(format!(
-            "trace_filter is limited to {} blocks",
-            node.config.max_trace_blocks
-        )));
+        return Err(RpcError::refused(
+            Limit::TraceBlocks,
+            format!(
+                "trace_filter is limited to {} blocks",
+                node.config.max_trace_blocks
+            ),
+        ));
     }
     let mut sink = ParitySink::new(req)?;
     sink.matcher = Some(filter.matcher());
@@ -589,19 +392,24 @@ async fn trace_filter<R: ExecutionRules, X: RpcExtensions>(
         if sink.take == 0 {
             break;
         }
-        let block = node.reader.block_by_number(number).await?.ok_or_else(|| {
-            RpcError::server(format!(
-                "block {number} is not available; the range cannot be traced"
-            ))
+        let at: BlockRef = named.unwrap_or_else(|| number.into());
+        let admission = node.admit(req).await?;
+        let block = snapshot.block(at).await?.ok_or_else(|| {
+            RpcError::server(if named.is_some() {
+                "unknown block".to_owned()
+            } else {
+                format!("block {number} is not available; the range cannot be traced")
+            })
         })?;
         if block.transactions.is_empty() {
             continue;
         }
-        sink = trace_block_parity(node, req, Arc::new(block), None, sink)
+        sink = trace_block_parity(node, req, admission, &snapshot, Arc::new(block), None, sink)
             .await
             .map_err(|err| {
                 if err.message == TOO_LARGE {
-                    return RpcError::limit(
+                    return RpcError::refused(
+                        Limit::ResponseBytes,
                         "trace_filter result exceeds the response size limit; page with after and count, or narrow the range",
                     );
                 }
@@ -628,23 +436,10 @@ async fn trace_call<R: ExecutionRules, X: RpcExtensions>(
     let tracing = options.tracing_options;
     let req = with_tracer_timeout(req, tracing.timeout.as_deref())?;
     let req = &req;
-    tracer(tracing.clone())?;
+    tracer::check(&tracing)?;
     let run = move |req: &Request, runner: &mut Runner<R>, call: CallTx| {
-        let tx = call.build(call.gas())?;
-        let mut inspector = bounded_tracer(tracing, req.remaining())?;
-        let ran = runner.run(&tx, Some(&mut inspector));
-        let result = ran.map_err(|err| {
-            if hit_record_limit(&err) {
-                RpcError::limit(TOO_LARGE)
-            } else {
-                RpcError::from(err)
-            }
-        })?;
-        let env = runner.env;
-        let trace = inspector
-            .get_result::<R::Types>(None, &tx, &env, &result, runner.db_mut()?)
-            .map_err(|err| untraceable(no_result(&err)))?;
-        req.result(&trace)
+        let traced = tracer::trace_call(runner, &tracing, req.remaining(), &call)?;
+        req.result(&traced.map_err(untraceable)?)
     };
     let (state, overrides) = (
         options.state_overrides,
@@ -660,29 +455,4 @@ async fn trace_call<R: ExecutionRules, X: RpcExtensions>(
         run,
     )
     .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_tracer_timeout_handles_go_duration_formats() {
-        assert_eq!(parse_tracer_timeout("5s").unwrap(), Duration::from_secs(5));
-        assert_eq!(
-            parse_tracer_timeout("250ms").unwrap(),
-            Duration::from_millis(250)
-        );
-        assert_eq!(
-            parse_tracer_timeout("1m30s").unwrap(),
-            Duration::from_secs(90)
-        );
-        assert_eq!(
-            parse_tracer_timeout("500us").unwrap(),
-            Duration::from_micros(500)
-        );
-        assert!(parse_tracer_timeout("").is_err());
-        assert!(parse_tracer_timeout("0s").is_err());
-        assert!(parse_tracer_timeout("5days").is_err());
-    }
 }

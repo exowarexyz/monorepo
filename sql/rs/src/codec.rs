@@ -612,17 +612,17 @@ pub(crate) fn cell_value_from_archived_non_pk(
             CellValue::Decimal256(i256::from_le_bytes(arr))
         }
         (ColumnKind::Utf8, StoredValue::Utf8(v)) => CellValue::Utf8(v.as_str().to_string()),
-        (ColumnKind::Binary, StoredValue::Bytes(v)) => CellValue::Binary(v.as_slice().to_vec()),
+        (ColumnKind::Binary, StoredValue::Bytes(v)) => CellValue::Binary(v.to_vec()),
         (ColumnKind::FixedSizeBinary(expected), StoredValue::Bytes(v)) => {
-            if v.as_slice().len() != expected {
+            if v.len() != expected {
                 return Err(DataFusionError::Execution(format!(
                     "column '{}' expects FixedSizeBinary({expected}) archived payload width {}, got {}",
                     col.name,
                     expected,
-                    v.as_slice().len()
+                    v.len()
                 )));
             }
-            CellValue::FixedSizeBinary(v.as_slice().to_vec())
+            CellValue::FixedSizeBinary(v.to_vec())
         }
         (ColumnKind::List(elem), StoredValue::List(items)) => {
             let mut cells = Vec::with_capacity(items.len());

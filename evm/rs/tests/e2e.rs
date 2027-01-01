@@ -1,9 +1,10 @@
 //! End-to-end integration tests for `exoware-evm` against the in-process Exoware simulator.
 
+mod common;
+
 use alloy_consensus::{
-    transaction::{Recovered, SignerRecoverable as _},
-    Eip658Value, Header, Receipt, ReceiptEnvelope, SignableTransaction as _, TxEip1559,
-    TxEnvelope as SignedEnvelope,
+    constants::EMPTY_WITHDRAWALS, proofs::calculate_withdrawals_root, Eip658Value, Header, Receipt,
+    ReceiptEnvelope, SignableTransaction as _, TxEip1559, TxEnvelope as SignedEnvelope,
 };
 use alloy_eips::eip2718::Encodable2718 as _;
 use alloy_primitives::{
@@ -12,386 +13,41 @@ use alloy_primitives::{
 };
 use alloy_rpc_types_eth::{EIP1186AccountProofResponse, Filter};
 use alloy_serde::JsonStorageKey;
-use alloy_signer::SignerSync as _;
 use alloy_signer_local::PrivateKeySigner;
-use alloy_sol_types::{Revert, SolError as _};
+use common::{
+    add_calldata, counter_runtime_bytecode, execute_block_directly, prepare, rules, sign_tx,
+    CHAIN_ID, CONTRACT_ADDR, EVENT_TOPIC,
+};
 use evm2::{
     bytecode::Bytecode,
     env::BlockEnv,
     ethereum::{default_settle_gas, eip1559, eip2930, eip7702, legacy, TxEnvelope},
     evm::{
         handler::{GasSettlement, TxHandlerHooks},
-        AccountInfo, CacheDB, DynDatabase, InMemoryDB,
+        AccountInfo, DynDatabase, InMemoryDB,
     },
     registry::{handler, HandlerResult, TxRegistry},
     BaseEvmTypes, Evm, EvmFeatures, ExecutionConfig, Precompiles, SpecId, TxResult, Version,
 };
-use evm2_inspectors::tracing::{
-    DebugInspector, TracingInspector, TracingInspectorConfig, TransactionContext,
-};
 use exoware_evm::{
     AccountDiff, BlockRecord, ChainIdentity, CodeDiff, ExecutionError, ExecutionRules, Executor,
-    ExtensionError, ForkSchedule, GenesisAccount, PoolContent, ReadError, Reader, RpcConfig,
-    RpcExtensions, RpcServer, StandardEvmRules, StateDiff, StorageDiff, StoreConfig, Writer,
-    NAMESPACES,
+    ExtensionError, ForkSchedule, GenesisAccount, PoolContent, PreparedBlock, ReadError, Reader,
+    RpcConfig, RpcExtensions, RpcServer, StandardEvmRules, StateDiff, StorageDiff, StoreConfig,
+    WriteError, Writer, NAMESPACES,
 };
-use exoware_sdk::{Key, StoreClient, StoreKeyPrefix, StoreWriteBatch};
+use exoware_sdk::{Key, RetryConfig, StoreClient, StoreKeyPrefix, StoreWriteBatch};
 use futures::{future::BoxFuture, SinkExt as _, StreamExt as _};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::Mutex;
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 
-const CHAIN_ID: u64 = 42_161;
-const CONTRACT_ADDR: Address = address!("0x1000000000000000000000000000000000000001");
-const EVENT_TOPIC: B256 = B256::new([0xee; 32]);
-
-/// Hand-assembled EVM runtime bytecode for deterministic end-to-end execution & tracing tests:
-///
-/// - Calldata byte 0 == 0x01:
-///   Loads 32-byte `delta` from calldata[1..33], adds it to SLOAD(0), stores the new sum in
-///   slot 0, emits `LOG2(topic0 = EVENT_TOPIC, topic1 = caller, data = new_sum)`, and returns
-///   the 32-byte `new_sum`.
-/// - Calldata byte 0 == 0x02:
-///   Returns 32-byte SLOAD(0).
-/// - Calldata byte 0 == 0x03:
-///   Reverts with ABI-encoded `Error("boom")`.
-/// - Otherwise: stops with empty return.
-fn counter_runtime_bytecode() -> Bytes {
-    let revert_data = Revert::from("boom").abi_encode();
-    let mut code = Vec::new();
-    let push_u8 = |buf: &mut Vec<u8>, v: u8| {
-        buf.push(0x60);
-        buf.push(v);
-    };
-    let push_u16 = |buf: &mut Vec<u8>, v: u16| {
-        buf.push(0x61);
-        buf.extend_from_slice(&v.to_be_bytes());
-    };
-
-    // selector = byte(0, calldataload(0))
-    push_u8(&mut code, 0x00); // PUSH1 0
-    code.push(0x35); // CALLDATALOAD
-    push_u8(&mut code, 0x00); // PUSH1 0
-    code.push(0x1a); // BYTE -> selector on stack
-
-    // if selector == 1 -> jump to ADD_LABEL
-    code.push(0x80); // DUP1
-    push_u8(&mut code, 0x01);
-    code.push(0x14); // EQ
-    let add_jump_patch = code.len() + 1;
-    push_u16(&mut code, 0);
-    code.push(0x57); // JUMPI
-
-    // if selector == 2 -> jump to GET_LABEL
-    code.push(0x80); // DUP1
-    push_u8(&mut code, 0x02);
-    code.push(0x14); // EQ
-    let get_jump_patch = code.len() + 1;
-    push_u16(&mut code, 0);
-    code.push(0x57); // JUMPI
-
-    // if selector == 3 -> jump to REVERT_LABEL
-    push_u8(&mut code, 0x03);
-    code.push(0x14); // EQ
-    let rev_jump_patch = code.len() + 1;
-    push_u16(&mut code, 0);
-    code.push(0x57); // JUMPI
-
-    code.push(0x00); // STOP
-
-    // ADD_LABEL:
-    let add_label = u16::try_from(code.len()).unwrap();
-    code.push(0x5b); // JUMPDEST
-    code.push(0x50); // POP selector
-    push_u8(&mut code, 0x01); // PUSH1 1
-    code.push(0x35); // CALLDATALOAD -> delta
-    push_u8(&mut code, 0x00); // PUSH1 0
-    code.push(0x54); // SLOAD(0)
-    code.push(0x01); // ADD -> new_val
-    code.push(0x80); // DUP1
-    push_u8(&mut code, 0x00); // PUSH1 0
-    code.push(0x55); // SSTORE(0, new_val)
-    code.push(0x80); // DUP1
-    push_u8(&mut code, 0x00); // PUSH1 0
-    code.push(0x52); // MSTORE(0, new_val)
-                     // LOG2(offset=0, size=32, topic0=EVENT_TOPIC, topic1=CALLER)
-    code.push(0x33); // CALLER (topic1)
-    code.push(0x7f); // PUSH32 EVENT_TOPIC (topic0)
-    code.extend_from_slice(EVENT_TOPIC.as_slice());
-    push_u8(&mut code, 0x20); // size = 32
-    push_u8(&mut code, 0x00); // offset = 0
-    code.push(0xa2); // LOG2
-    push_u8(&mut code, 0x20); // size = 32
-    push_u8(&mut code, 0x00); // offset = 0
-    code.push(0xf3); // RETURN
-
-    // GET_LABEL:
-    let get_label = u16::try_from(code.len()).unwrap();
-    code.push(0x5b); // JUMPDEST
-    code.push(0x50); // POP selector
-    push_u8(&mut code, 0x00);
-    code.push(0x54); // SLOAD(0)
-    push_u8(&mut code, 0x00);
-    code.push(0x52); // MSTORE(0, val)
-    push_u8(&mut code, 0x20);
-    push_u8(&mut code, 0x00);
-    code.push(0xf3); // RETURN
-
-    // REVERT_LABEL:
-    let rev_label = u16::try_from(code.len()).unwrap();
-    code.push(0x5b); // JUMPDEST
-    for (i, chunk) in revert_data.chunks(32).enumerate() {
-        let mut word = [0u8; 32];
-        word[..chunk.len()].copy_from_slice(chunk);
-        code.push(0x7f); // PUSH32
-        code.extend_from_slice(&word);
-        push_u8(&mut code, u8::try_from(i * 32).unwrap());
-        code.push(0x52); // MSTORE
-    }
-    push_u8(&mut code, u8::try_from(revert_data.len()).unwrap());
-    push_u8(&mut code, 0x00);
-    code.push(0xfd); // REVERT
-
-    code[add_jump_patch..add_jump_patch + 2].copy_from_slice(&add_label.to_be_bytes());
-    code[get_jump_patch..get_jump_patch + 2].copy_from_slice(&get_label.to_be_bytes());
-    code[rev_jump_patch..rev_jump_patch + 2].copy_from_slice(&rev_label.to_be_bytes());
-
-    Bytes::from(code)
-}
-
-fn add_calldata(delta: u64) -> Bytes {
-    let mut data = vec![0x01];
-    data.extend_from_slice(&U256::from(delta).to_be_bytes::<32>());
-    Bytes::from(data)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sign_tx(
-    signer: &PrivateKeySigner,
-    nonce: u64,
-    to: Address,
-    value: U256,
-    input: Bytes,
-    gas_limit: u64,
-    max_fee_per_gas: u128,
-    max_priority_fee_per_gas: u128,
-) -> (Bytes, B256, Recovered<TxEnvelope>) {
-    let tx = TxEip1559 {
-        chain_id: CHAIN_ID,
-        nonce,
-        gas_limit,
-        max_fee_per_gas,
-        max_priority_fee_per_gas,
-        to: TxKind::Call(to),
-        value,
-        input,
-        ..TxEip1559::default()
-    };
-    let sig = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
-    let signed = SignedEnvelope::from(tx.clone().into_signed(sig));
-    let raw = Bytes::from(signed.encoded_2718());
-    let hash = *signed.tx_hash();
-    let sender = signed.recover_signer().unwrap();
-    let recovered = Recovered::new_unchecked(TxEnvelope::Eip1559(tx), sender);
-    (raw, hash, recovered)
-}
-
-/// Executes a list of transactions directly against an in-memory `evm2` database using `rules`,
-/// returning the resulting [`BlockRecord`] and direct Geth + Parity traces for parity checks.
-#[allow(clippy::too_many_arguments)]
-fn execute_block_directly<R: ExecutionRules>(
-    rules: &R,
-    db: &mut InMemoryDB,
-    number: u64,
-    parent_hash: B256,
-    timestamp: u64,
-    beneficiary: Address,
-    base_fee: u64,
-    txs: &[(Bytes, B256, Recovered<TxEnvelope>)],
-) -> (
-    BlockRecord,
-    Vec<alloy_rpc_types_trace::geth::GethTrace>,
-    Vec<alloy_rpc_types_trace::parity::LocalizedTransactionTrace>,
-) {
-    let mut header = Header {
-        number,
-        parent_hash,
-        timestamp,
-        beneficiary,
-        gas_limit: 30_000_000,
-        base_fee_per_gas: Some(base_fee),
-        ..Header::default()
-    };
-    let spec = rules.spec_at(number, timestamp).unwrap();
-    let env = rules.block_env(&header);
-
-    let mut cache = CacheDB::new(db.clone());
-    cache.insert_block_hash(&U256::from(number.saturating_sub(1)), &parent_hash);
-    let mut evm = rules.build_evm(spec, env, cache, false);
-
-    // Apply system calls first, matching replay order.
-    for sys in rules.system_calls(&header, spec) {
-        let res = evm.system_call(sys).unwrap().detach();
-        evm.overlay_db_mut().commit_pending(&res.pending_state);
-    }
-
-    let mut cumulative_gas = 0u64;
-    let mut receipts = Vec::with_capacity(txs.len());
-    let mut block_bloom = Bloom::default();
-    let mut raw_txs = Vec::with_capacity(txs.len());
-    let mut senders = Vec::with_capacity(txs.len());
-    let mut direct_geth_traces = Vec::with_capacity(txs.len());
-    let mut direct_parity_traces = Vec::new();
-
-    for (idx, (raw, tx_hash, recovered)) in txs.iter().enumerate() {
-        let mut geth_insp = DebugInspector::new(
-            alloy_rpc_types_trace::geth::GethDebugTracingOptions::call_tracer(Default::default()),
-        )
-        .unwrap();
-        let mut parity_insp = TracingInspector::new(TracingInspectorConfig::default_parity());
-        let mut combo = (&mut geth_insp, &mut parity_insp);
-        let res = evm
-            .transact_with_inspector(recovered, &mut combo)
-            .unwrap()
-            .detach();
-        let tx_gas = res.result.tx_gas_used();
-        cumulative_gas = cumulative_gas.saturating_add(tx_gas);
-
-        let receipt = Receipt {
-            status: Eip658Value::Eip658(res.result.is_success()),
-            cumulative_gas_used: cumulative_gas,
-            logs: res.result.logs.clone(),
-        }
-        .with_bloom();
-        block_bloom.accrue_bloom(&receipt.logs_bloom);
-        receipts.push(ReceiptEnvelope::Eip1559(receipt));
-        raw_txs.push(raw.clone());
-        senders.push(recovered.signer());
-
-        let geth_trace = geth_insp
-            .get_result::<R::Types>(
-                Some(
-                    TransactionContext::default()
-                        .with_tx_index(idx)
-                        .with_tx_hash(*tx_hash),
-                ),
-                recovered,
-                &env,
-                &res,
-                evm.overlay_db_mut(),
-            )
-            .unwrap();
-        direct_geth_traces.push(geth_trace);
-
-        evm.overlay_db_mut().commit_pending(&res.pending_state);
-        direct_parity_traces.push((idx, *tx_hash, tx_gas, parity_insp));
-    }
-
-    header.gas_used = cumulative_gas;
-    header.logs_bloom = block_bloom;
-    let block_hash = header.hash_slow();
-
-    let mut parity_localized = Vec::new();
-    for (idx, tx_hash, tx_gas, insp) in direct_parity_traces {
-        let info = alloy_rpc_types_eth::TransactionInfo {
-            hash: Some(tx_hash),
-            index: Some(u64::try_from(idx).unwrap()),
-            block_hash: Some(block_hash),
-            block_number: Some(number),
-            base_fee: Some(base_fee),
-            block_timestamp: Some(timestamp),
-        };
-        parity_localized.extend(
-            insp.into_parity_builder()
-                .with_transaction_gas_used(tx_gas)
-                .into_localized_transaction_traces(info),
-        );
-    }
-
-    // Extract StateDiff and apply to caller's InMemoryDB.
-    let overlay = &evm.overlay_db().cache;
-    let mut accounts_diff = Vec::new();
-    let mut storage_diff = Vec::new();
-    let mut code_diff = Vec::new();
-
-    for (&addr, maybe_info) in &overlay.accounts {
-        match maybe_info {
-            Some(info) => {
-                accounts_diff.push(AccountDiff {
-                    address: addr,
-                    exists: true,
-                    balance: info.balance,
-                    nonce: info.nonce,
-                    code_hash: info.code_hash,
-                });
-                if let Some(code) = &info.code {
-                    if !code.is_empty() && !db.cache.contracts.contains_key(&info.code_hash) {
-                        code_diff.push(CodeDiff {
-                            hash: info.code_hash,
-                            code: code.original_bytes(),
-                        });
-                    }
-                }
-            }
-            None => {
-                accounts_diff.push(AccountDiff {
-                    address: addr,
-                    exists: false,
-                    balance: U256::ZERO,
-                    nonce: 0,
-                    code_hash: KECCAK256_EMPTY,
-                });
-            }
-        }
-    }
-    for (&addr, acct_storage) in &overlay.storage {
-        for (&slot, &val) in &acct_storage.slots {
-            storage_diff.push(StorageDiff {
-                address: addr,
-                slot,
-                value: val,
-            });
-        }
-    }
-    for (&hash, bytecode) in &overlay.contracts {
-        if !bytecode.is_empty() && !db.cache.contracts.contains_key(&hash) {
-            code_diff.push(CodeDiff {
-                hash,
-                code: bytecode.original_bytes(),
-            });
-        }
-    }
-    db.cache.merge(overlay.clone());
-
-    let block = BlockRecord {
-        header,
-        hash: block_hash,
-        transactions: raw_txs,
-        senders,
-        receipts,
-        diff: StateDiff {
-            accounts: accounts_diff,
-            storage: storage_diff,
-            code: code_diff,
-            cleared_storage: Vec::new(),
-        },
-        withdrawals: Vec::new(),
-    };
-    (block, direct_geth_traces, parity_localized)
-}
-
-fn synthetic_block(
-    number: u64,
-    parent_hash: B256,
-    logs: Vec<PrimitiveLog>,
-    diff: StateDiff,
-) -> BlockRecord {
+fn synthetic_block(number: u64, parent_hash: B256, logs: Vec<PrimitiveLog>) -> BlockRecord {
     let mut bloom = Bloom::default();
     for log in &logs {
         bloom.accrue_log(log);
@@ -428,7 +84,6 @@ fn synthetic_block(
         vec![raw],
         vec![Address::repeat_byte(0xa1)],
         vec![ReceiptEnvelope::Eip1559(receipt)],
-        diff,
     )
 }
 
@@ -446,9 +101,7 @@ async fn rpc_post(client: &reqwest::Client, url: &str, body: Value) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// 1. Stage EVM blocks alongside custom application rows in the Exoware simulator,
-///    interrupt a split write before publication, verify readers only see the previous complete
-///    block, restart and retry, and verify publication with zero duplicate logs.
+/// A split write publishes the whole block once, even after an interrupted upload and retry.
 #[tokio::test(flavor = "multi_thread")]
 async fn split_write_interruption_restart_retry_and_app_row_composition() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -483,11 +136,13 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     );
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(evm_space.clone(), chain);
+    let mut initial = StoreWriteBatch::new();
+    let writer = Writer::create(evm_space.clone(), chain, &mut initial)
+        .await
+        .unwrap();
     let reader = Reader::connect(
         &StoreConfig {
             url: url.clone(),
-            write_url: None,
             prefix: Some("evm/".into()),
         },
         chain,
@@ -495,40 +150,33 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     .unwrap();
 
     // Commit genesis + block 0 + block 1 alongside an application metadata row in one atomic batch.
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
     let log1 = PrimitiveLog::new_unchecked(emitter, vec![topic0, topic1], bytes!("deadbeef"));
-    let b1 = synthetic_block(
-        1,
-        b0.hash,
-        vec![log1],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: alice,
-                exists: true,
-                balance: U256::from(9_000u64),
-                nonce: 1,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![StorageDiff {
-                address: ephemeral,
-                slot: U256::from(7),
-                value: U256::from(123),
-            }],
-            code: vec![],
-            cleared_storage: vec![],
-        },
-    );
+    let b1_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: alice,
+            exists: true,
+            balance: U256::from(9_000u64),
+            nonce: 1,
+            code_hash: KECCAK256_EMPTY,
+        }],
+        storage: vec![StorageDiff {
+            address: ephemeral,
+            slot: U256::from(7),
+            value: U256::from(123),
+        }],
+        code: vec![],
+        cleared_storage: vec![],
+    };
+    let b1 = synthetic_block(1, b0.hash, vec![log1]);
 
-    let mut initial = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut initial).unwrap();
-    writer.stage_block_atomic(&b0, &mut initial).unwrap();
-    writer.stage_block_atomic(&b1, &mut initial).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut initial)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut initial)
+        .unwrap();
     initial
         .push(
             &app_space,
@@ -566,41 +214,39 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     // Block 2: emits 2 logs, clears slot 7 to zero, deletes `ephemeral`, updates `alice`.
     let log2a = PrimitiveLog::new_unchecked(emitter, vec![topic0, topic1], bytes!("01"));
     let log2b = PrimitiveLog::new_unchecked(emitter, vec![topic0], bytes!("02"));
-    let b2 = synthetic_block(
-        2,
-        b1.hash,
-        vec![log2a, log2b],
-        StateDiff {
-            accounts: vec![
-                AccountDiff {
-                    address: alice,
-                    exists: true,
-                    balance: U256::from(8_000u64),
-                    nonce: 2,
-                    code_hash: KECCAK256_EMPTY,
-                },
-                AccountDiff {
-                    address: ephemeral,
-                    exists: false,
-                    balance: U256::ZERO,
-                    nonce: 0,
-                    code_hash: B256::ZERO,
-                },
-            ],
-            storage: vec![StorageDiff {
+    let b2_diff = StateDiff {
+        accounts: vec![
+            AccountDiff {
+                address: alice,
+                exists: true,
+                balance: U256::from(8_000u64),
+                nonce: 2,
+                code_hash: KECCAK256_EMPTY,
+            },
+            AccountDiff {
                 address: ephemeral,
-                slot: U256::from(7),
-                value: U256::ZERO,
-            }],
-            code: vec![],
-            cleared_storage: vec![],
-        },
-    );
+                exists: false,
+                balance: U256::ZERO,
+                nonce: 0,
+                code_hash: B256::ZERO,
+            },
+        ],
+        storage: vec![StorageDiff {
+            address: ephemeral,
+            slot: U256::from(7),
+            value: U256::ZERO,
+        }],
+        code: vec![],
+        cleared_storage: vec![],
+    };
+    let b2 = synthetic_block(2, b1.hash, vec![log2a, log2b]);
     let tx2_hash = keccak256(&b2.transactions[0]);
 
     // Split write step 1: stage block 2 data + co-staged app row and commit WITHOUT publication.
     let mut data_batch = StoreWriteBatch::new();
-    writer.stage_block(&b2, &mut data_batch).unwrap();
+    writer
+        .stage_block(&prepare(&b2, &b2_diff), &mut data_batch)
+        .unwrap();
     data_batch
         .push(
             &app_space,
@@ -649,7 +295,6 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     let reader = Reader::connect(
         &StoreConfig {
             url: url.clone(),
-            write_url: None,
             prefix: Some("evm/".into()),
         },
         chain,
@@ -659,19 +304,21 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     assert_eq!(reader.cursor().await.unwrap(), Some(1));
     assert_eq!(reader.block_by_number(2).await.unwrap(), None);
 
-    let restarted_writer = Writer::new(evm_space, chain);
+    let restarted_writer = Writer::open(evm_space, chain).await.unwrap();
     let mut retry_data = StoreWriteBatch::new();
-    restarted_writer.stage_block(&b2, &mut retry_data).unwrap();
+    restarted_writer
+        .stage_block(&prepare(&b2, &b2_diff), &mut retry_data)
+        .unwrap();
     let seq = retry_data.commit(&client).await.unwrap();
     reader.advance_min_sequence(seq);
 
-    // Still unpublished until canonical marker lands.
+    // Still unpublished until the head marker lands.
     assert_eq!(reader.cursor().await.unwrap(), Some(1));
 
     // Commit publication marker + app height update together.
     let mut pub_batch = StoreWriteBatch::new();
     restarted_writer
-        .stage_canonical(b2.number(), b2.hash, &mut pub_batch)
+        .stage_head(b2.number(), b2.hash, &mut pub_batch)
         .unwrap();
     pub_batch
         .push(
@@ -748,8 +395,7 @@ async fn split_write_interruption_restart_retry_and_app_row_composition() {
     assert_eq!(app_val.as_ref(), b"app-row-2");
 }
 
-/// 2. Resolving `latest` once keeps every subsequent state read pinned to that block even when
-///    newer blocks are published halfway through the call.
+/// Publishing a block during a call leaves the call pinned to its original head.
 #[tokio::test(flavor = "multi_thread")]
 async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -768,41 +414,37 @@ async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
         },
     );
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
-    let b1 = synthetic_block(
-        1,
-        b0.hash,
-        vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: addr,
-                exists: true,
-                balance: U256::from(111),
-                nonce: 1,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![StorageDiff {
-                address: addr,
-                slot: U256::from(0),
-                value: U256::from(111),
-            }],
-            code: vec![],
-            cleared_storage: vec![],
-        },
-    );
-    let mut batch = StoreWriteBatch::new();
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
+    let b1_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: addr,
+            exists: true,
+            balance: U256::from(111),
+            nonce: 1,
+            code_hash: KECCAK256_EMPTY,
+        }],
+        storage: vec![StorageDiff {
+            address: addr,
+            slot: U256::from(0),
+            value: U256::from(111),
+        }],
+        code: vec![],
+        cleared_storage: vec![],
+    };
+    let b1 = synthetic_block(1, b0.hash, vec![]);
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     // Resolve `latest` ONCE -> pinned at block 1.
@@ -813,30 +455,28 @@ async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
         U256::from(111)
     );
 
-    // Block 2 becomes visible while the call is still running!
-    let b2 = synthetic_block(
-        2,
-        b1.hash,
-        vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: addr,
-                exists: true,
-                balance: U256::from(222),
-                nonce: 2,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![StorageDiff {
-                address: addr,
-                slot: U256::from(0),
-                value: U256::from(222),
-            }],
-            code: vec![],
-            cleared_storage: vec![],
-        },
-    );
+    // Block 2 becomes visible while the call is still running.
+    let b2_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: addr,
+            exists: true,
+            balance: U256::from(222),
+            nonce: 2,
+            code_hash: KECCAK256_EMPTY,
+        }],
+        storage: vec![StorageDiff {
+            address: addr,
+            slot: U256::from(0),
+            value: U256::from(222),
+        }],
+        code: vec![],
+        cleared_storage: vec![],
+    };
+    let b2 = synthetic_block(2, b1.hash, vec![]);
     let mut batch2 = StoreWriteBatch::new();
-    writer.stage_block_atomic(&b2, &mut batch2).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b2, &b2_diff), &mut batch2)
+        .unwrap();
     reader.advance_min_sequence(batch2.commit(&client).await.unwrap());
 
     // The pinned handle STILL sees block 1's state, not block 2's.
@@ -858,10 +498,8 @@ async fn latest_snapshot_stays_consistent_when_next_block_publishes_mid_call() {
     );
 }
 
-/// 3. Full HTTP + WebSocket JSON-RPC + tracing parity test: executes real signed transactions
-///    through `evm2`, indexes them into the Exoware simulator, starts the standalone `RpcServer`,
-///    and compares call results, gas estimates, access lists, Geth tracers, Parity traces, batches,
-///    filters, and WS `newHeads`/`logs` subscriptions against direct `evm2` execution.
+/// Check RPC reads and subscriptions against a counter contract. Compare the Geth and Parity
+/// traces with direct execution of the same signed transactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn full_rpc_server_and_tracing_parity_with_evm2() {
     let (_sim, sim_url) = exoware_simulator::open_temp().await.unwrap();
@@ -896,11 +534,11 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
     let rules = StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka());
-    let writer = Writer::new(space, chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space, chain, &mut batch).await.unwrap();
     let reader = Reader::connect(
         &StoreConfig {
             url: sim_url.clone(),
-            write_url: None,
             prefix: Some("chain/".into()),
         },
         chain,
@@ -943,7 +581,6 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
 
     // Block 1: 3 signed transactions modifying slot 0: +10, +25, +7 => final 42.
@@ -979,7 +616,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
             3_000_000,
         ),
     ];
-    let (b1, direct_geth_b1, direct_parity_b1) = execute_block_directly(
+    let (b1, b1_diff, direct_geth_b1, direct_parity_b1) = execute_block_directly(
         &rules,
         &mut mem_db,
         1,
@@ -990,10 +627,13 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         &txs_b1,
     );
 
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     let config = RpcConfig {
@@ -1056,7 +696,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         format!("{:#x}", B256::from(U256::from(42)))
     );
 
-    // eth_call (GET selector 0x02) at block 0 and block 1.
+    // Read the counter at the latest block.
     let call_b1 = rpc_post(
         &http,
         &http_url,
@@ -1130,7 +770,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         .unwrap()
         .eq_ignore_ascii_case(&format!("{CONTRACT_ADDR:#x}"))));
 
-    // Trace the 3rd transaction (index 2) in block 1 with callTracer & compare against direct evm2 execution!
+    // Compare the last transaction with its trace from direct execution.
     let tx2_hash = txs_b1[2].1;
     let traced_tx2 = rpc_post(
         &http,
@@ -1143,13 +783,14 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         traced_tx2["result"], expected_tx2,
         "replayed callTracer output for tx #2 must exactly match direct evm2 execution"
     );
-    // Output of tx #2 must be 42 (proving tx #0 (+10) and tx #1 (+25) were replayed before tx #2 (+7)).
+
+    // The first two transactions added 10 and 25 before this one added 7.
     assert_eq!(
         traced_tx2["result"]["output"],
         format!("0x{}", hex::encode(U256::from(42).to_be_bytes::<32>()))
     );
 
-    // debug_traceBlockByNumber and debug_traceBlockByHash match all 3 direct traces.
+    // Tracing block 1 by number must reproduce all three traces.
     let traced_block = rpc_post(
         &http,
         &http_url,
@@ -1165,7 +806,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         );
     }
 
-    // Parity trace_block matches direct evm2 parity traces verbatim!
+    // Compare the Parity traces for the same block.
     let parity_block = rpc_post(
         &http,
         &http_url,
@@ -1214,7 +855,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         3
     );
 
-    // Installed block & log filters.
+    // Install a log filter and poll it before publishing the next block.
     let log_filter_id = rpc_post(
         &http,
         &http_url,
@@ -1232,8 +873,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
     .await;
     assert_eq!(initial_changes["result"].as_array().unwrap().len(), 3);
 
-    // WebSocket subscriptions (`newHeads` + `logs`): subscribe, publish block 2 to the Store,
-    // and assert both notifications arrive over the WebSocket!
+    // Subscribe to heads and logs before publishing block 2.
     let (mut ws, _) = connect_async(&ws_url).await.unwrap();
     ws.send(WsMessage::Text(
         json!({"jsonrpc": "2.0", "id": 10, "method": "eth_subscribe", "params": ["newHeads"]})
@@ -1268,7 +908,7 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         2_000_000_000,
         1_000_000,
     )];
-    let (b2, _, _) = execute_block_directly(
+    let (b2, b2_diff, _, _) = execute_block_directly(
         &rules,
         &mut mem_db,
         2,
@@ -1279,7 +919,9 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
         &txs_b2,
     );
     let mut batch2 = StoreWriteBatch::new();
-    writer.stage_block_atomic(&b2, &mut batch2).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b2, &b2_diff), &mut batch2)
+        .unwrap();
     reader.advance_min_sequence(batch2.commit(&client).await.unwrap());
 
     let mut saw_head = false;
@@ -1321,7 +963,6 @@ async fn full_rpc_server_and_tracing_parity_with_evm2() {
     assert_eq!(uninstalled["result"], true);
 }
 
-/// 4. Pluggable extensions: transaction submission, pending nonce, txpool, and `eth_getProof`.
 struct MockExtensions {
     submitted: Arc<Mutex<Vec<Bytes>>>,
 }
@@ -1376,24 +1017,23 @@ impl RpcExtensions for MockExtensions {
     }
 }
 
+/// Extensions supply transaction submission, pending nonces, pool contents and account proofs.
 #[tokio::test(flavor = "multi_thread")]
 async fn pluggable_extensions_route_submit_pending_txpool_and_proof() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let client = StoreClient::new(&url);
     let space = client.prefixed(StoreKeyPrefix::identity());
     let chain = ChainIdentity::new(CHAIN_ID, B256::repeat_byte(1));
-    let writer = Writer::new(space.clone(), chain);
-    let reader = Reader::from_store(space, chain);
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
     let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
+    let reader = Reader::from_store(space, chain);
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
     writer.stage_genesis(&BTreeMap::new(), &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     let submitted = Arc::new(Mutex::new(Vec::new()));
@@ -1468,9 +1108,7 @@ async fn pluggable_extensions_route_submit_pending_txpool_and_proof() {
     assert_eq!(status["result"]["queued"], "0x1");
 }
 
-/// 5. Custom execution rules: redirects base fees to a dedicated fee collector instead of burning,
-///    and verifies `debug_traceTransaction` (`prestateTracer`) reproduces the exact custom fee
-///    settlement during replay!
+/// Receives the base fee under the custom settlement rules.
 const FEE_COLLECTOR: Address = address!("0x000000000000000000000000000000000000f33c");
 
 struct FeeCollectorHooks;
@@ -1604,6 +1242,7 @@ impl ExecutionRules for FeeCollectorRules {
     }
 }
 
+/// Replay credits the base fee to the same collector as the original execution.
 #[tokio::test(flavor = "multi_thread")]
 async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -1629,7 +1268,10 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
     let rules = FeeCollectorRules {
         inner: StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka()),
     };
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
     let mut mem_db = InMemoryDB::default();
@@ -1654,7 +1296,6 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     let tx = sign_tx(
         &signer,
@@ -1667,7 +1308,7 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
         1_000_000,
     );
     let tx_hash = tx.1;
-    let (b1, _, _) = execute_block_directly(
+    let (b1, b1_diff, _, _) = execute_block_directly(
         &rules,
         &mut mem_db,
         1,
@@ -1678,10 +1319,16 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
         &[tx],
     );
 
-    let mut batch = StoreWriteBatch::new();
+    let prepare = |block: &BlockRecord, diff: &StateDiff| {
+        PreparedBlock::ethereum(block, diff, &rules).unwrap()
+    };
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     let cfg = RpcConfig {
@@ -1719,7 +1366,7 @@ async fn custom_execution_rules_reproduce_fee_hooks_during_replay() {
     assert_eq!(collector_entry.1["balance"], expected_balance);
 }
 
-/// 6. Chain identity mismatch and prefix isolation on a shared Store.
+/// Chains sharing a Store need separate prefixes.
 #[tokio::test(flavor = "multi_thread")]
 async fn chain_mismatch_and_prefix_isolation() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -1728,55 +1375,276 @@ async fn chain_mismatch_and_prefix_isolation() {
     let space_b = client.prefixed(StoreKeyPrefix::new(b"chain-b/".to_vec()).unwrap());
 
     let chain_a = ChainIdentity::new(1, B256::repeat_byte(0xaa));
-    let chain_b = ChainIdentity::new(2, B256::repeat_byte(0xbb));
-    let writer_a = Writer::new(space_a.clone(), chain_a);
-    let writer_b = Writer::new(space_b.clone(), chain_b);
-
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
+    let chain_b = ChainIdentity::new(2, chain_a.genesis);
     let mut batch = StoreWriteBatch::new();
+    let writer_a = Writer::create(space_a.clone(), chain_a, &mut batch)
+        .await
+        .unwrap();
+    let writer_b = Writer::create(space_b.clone(), chain_b, &mut batch)
+        .await
+        .unwrap();
+
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
     writer_a
         .stage_genesis(&BTreeMap::new(), &mut batch)
         .unwrap();
-    writer_a.stage_block_atomic(&b0, &mut batch).unwrap();
+    writer_a
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
     writer_b
         .stage_genesis(&BTreeMap::new(), &mut batch)
         .unwrap();
-    writer_b.stage_block_atomic(&b0, &mut batch).unwrap();
+    writer_b
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
     let seq = batch.commit(&client).await.unwrap();
 
     let reader_a = Reader::from_store(space_a.clone(), chain_a);
     let reader_b = Reader::from_store(space_b, chain_b);
-    let wrong_reader = Reader::from_store(space_a, chain_b);
     reader_a.advance_min_sequence(seq);
     reader_b.advance_min_sequence(seq);
-    wrong_reader.advance_min_sequence(seq);
-
     assert_eq!(reader_a.cursor().await.unwrap(), Some(0));
     assert_eq!(reader_b.cursor().await.unwrap(), Some(0));
+
+    // Each field of the identity must match, even when the other one agrees.
+    let mut batch = StoreWriteBatch::new();
+    let other_genesis = ChainIdentity::new(chain_a.chain_id, B256::repeat_byte(0xbb));
+    for other in [chain_b, other_genesis] {
+        let check = |err| {
+            let ReadError::ChainMismatch {
+                chain,
+                genesis,
+                found_chain,
+                found_genesis,
+            } = err
+            else {
+                panic!("expected a chain mismatch, got {err:?}");
+            };
+            assert_eq!(ChainIdentity::new(chain, genesis), other);
+            assert_eq!(ChainIdentity::new(found_chain, found_genesis), chain_a);
+        };
+        let reader = Reader::from_store(space_a.clone(), other);
+        reader.advance_min_sequence(seq);
+        assert_eq!(reader.chain_marker().await.unwrap(), Some(chain_a));
+        check(reader.cursor().await.unwrap_err());
+        for result in [
+            Writer::open(space_a.clone(), other).await,
+            Writer::create(space_a.clone(), other, &mut batch).await,
+        ] {
+            let Err(WriteError::Read(err)) = result else {
+                panic!("expected a chain mismatch, got {result:?}");
+            };
+            check(err);
+        }
+        assert!(batch.is_empty());
+    }
+
+    // Starting a chain that was already started resumes it.
+    assert!(Writer::create(space_a.clone(), chain_a, &mut batch)
+        .await
+        .is_ok());
+    assert!(batch.is_empty());
+    assert!(Writer::open(space_a, chain_a).await.is_ok());
+
+    // Nothing to resume.
+    let empty = client.prefixed(StoreKeyPrefix::new(b"chain-c/".to_vec()).unwrap());
     assert!(matches!(
-        wrong_reader.cursor().await,
-        Err(ReadError::ChainMismatch {
-            chain: 2,
-            found_chain: 1,
-            ..
-        })
+        Writer::open(empty, chain_a).await,
+        Err(WriteError::Uninitialized)
     ));
+
+    // The longest row key does not fit under this prefix, so no writer exists that could stage
+    // part of a block.
+    let long = client.prefixed(StoreKeyPrefix::new(vec![b'x'; 194]).unwrap());
+    assert!(matches!(
+        Writer::create(long, chain_a, &mut batch).await,
+        Err(WriteError::Store(_))
+    ));
+    assert!(batch.is_empty());
+
+    // A marker that cannot be read is a read failure. Nothing listens on the closed port.
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dead = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let dead = StoreClient::with_retry_config(&dead, RetryConfig::disabled())
+        .prefixed(StoreKeyPrefix::identity());
+    for result in [
+        Writer::open(dead.clone(), chain_a).await,
+        Writer::create(dead, chain_a, &mut batch).await,
+    ] {
+        assert!(
+            matches!(result, Err(WriteError::Read(ReadError::Store(_)))),
+            "{result:?}"
+        );
+    }
+    assert!(batch.is_empty());
 }
 
-/// 7. RPC validation, zero blooms, call balance semantics, and replay divergence detection:
-///    - Default `RpcConfig` disables `debug` and `trace` (`-32601`).
-///    - Missing/invalid `"jsonrpc": "2.0"` returns `-32600`.
-///    - Unsupported `eth_getProof` returns `-32601` even with invalid params.
-///    - `eth_call` with `value` > sender balance fails (no `BALANCE_TOP_UP` fabrication).
-///    - Zero blooms do not hide logs on `eth_getLogs {blockHash}`.
-///    - Replay verifies gas and status against stored receipts and fails on divergence.
-///    - Writer rejects mismatched `CodeDiff.hash` and invalid transaction bytes.
+/// A malformed marker cannot be mistaken for a fresh prefix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_chain_marker_is_refused() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let client = StoreClient::new(&url);
+    let space = client.unprefixed();
+    let chain = ChainIdentity::new(1, B256::repeat_byte(0xaa));
+
+    // The marker has a chain ID but no genesis fingerprint.
+    let mut batch = StoreWriteBatch::new();
+    batch
+        .push(
+            &space,
+            &Key::from_static(b"\x00chain"),
+            chain.chain_id.to_be_bytes().as_slice(),
+        )
+        .unwrap();
+    let seq = batch.commit(&client).await.unwrap();
+    let reader = Reader::from_store(space.clone(), chain);
+    reader.advance_min_sequence(seq);
+    assert!(matches!(
+        reader.chain_marker().await,
+        Err(ReadError::Malformed(_))
+    ));
+    assert!(matches!(
+        reader.cursor().await,
+        Err(ReadError::Malformed(_))
+    ));
+
+    // Neither constructor may replace it.
+    let mut batch = StoreWriteBatch::new();
+    for result in [
+        Writer::open(space.clone(), chain).await,
+        Writer::create(space, chain, &mut batch).await,
+    ] {
+        assert!(matches!(
+            result,
+            Err(WriteError::Read(ReadError::Malformed(_)))
+        ));
+    }
+    assert!(batch.is_empty());
+}
+
+/// Slots of an account stay hidden after it is deleted, recreated in a later block, and cleared
+/// and recreated within one block, on both slot read paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn slot_reads_across_deletion_and_recreation() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let client = StoreClient::new(&url);
+    let space = client.prefixed(StoreKeyPrefix::identity());
+    let address = Address::repeat_byte(0x33);
+    let account = |exists| AccountDiff {
+        address,
+        exists,
+        balance: U256::ZERO,
+        nonce: 1,
+        code_hash: B256::ZERO,
+    };
+    let slot = |slot: u64, value: u64| StorageDiff {
+        address,
+        slot: U256::from(slot),
+        value: U256::from(value),
+    };
+
+    let alloc = BTreeMap::from([(
+        address,
+        GenesisAccount {
+            storage: BTreeMap::from([(U256::from(1), U256::from(11))]),
+            ..GenesisAccount::default()
+        },
+    )]);
+    // Each block's changes, and slots 1 to 3 after it.
+    let blocks = [
+        (StateDiff::default(), [11, 0, 0]),
+        // Deleted, without a row for the slot.
+        (
+            StateDiff {
+                accounts: vec![account(false)],
+                ..StateDiff::default()
+            },
+            [0, 0, 0],
+        ),
+        (StateDiff::default(), [0, 0, 0]),
+        // Recreated in a later block.
+        (
+            StateDiff {
+                accounts: vec![account(true)],
+                storage: vec![slot(2, 22)],
+                ..StateDiff::default()
+            },
+            [0, 22, 0],
+        ),
+        // Cleared and recreated in one block.
+        (
+            StateDiff {
+                accounts: vec![account(true)],
+                storage: vec![slot(3, 33)],
+                cleared_storage: vec![address],
+                ..StateDiff::default()
+            },
+            [0, 0, 33],
+        ),
+        // Written without a change to the account itself.
+        (
+            StateDiff {
+                storage: vec![slot(1, 15)],
+                ..StateDiff::default()
+            },
+            [15, 0, 33],
+        ),
+        // Cleared, recreated, written, and deleted again in one block.
+        (
+            StateDiff {
+                accounts: vec![account(false)],
+                storage: vec![slot(2, 99)],
+                cleared_storage: vec![address],
+                ..StateDiff::default()
+            },
+            [0, 0, 0],
+        ),
+    ];
+
+    let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
+    writer.stage_genesis(&alloc, &mut batch).unwrap();
+    let mut parent_hash = B256::ZERO;
+    for (number, (diff, _)) in (0u64..).zip(&blocks) {
+        let header = Header {
+            number,
+            parent_hash,
+            ..Header::default()
+        };
+        let block = BlockRecord::new(header, vec![], vec![], vec![]);
+        parent_hash = block.hash;
+        writer
+            .stage_block_atomic(&prepare(&block, diff), &mut batch)
+            .unwrap();
+    }
+    let reader = Reader::from_store(space, chain);
+    reader.advance_min_sequence(batch.commit(&client).await.unwrap());
+
+    let slots = [1, 2, 3].map(U256::from);
+    for (number, (_, expected)) in (0u64..).zip(blocks) {
+        let state = reader.at(number).await.unwrap();
+        let expected = expected.map(U256::from);
+        assert_eq!(
+            state.storage_many(address, &slots).await.unwrap(),
+            expected,
+            "block {number}"
+        );
+        for (slot, expected) in slots.into_iter().zip(expected) {
+            assert_eq!(
+                state.storage(address, slot).await.unwrap(),
+                expected,
+                "block {number} slot {slot}"
+            );
+        }
+    }
+}
+
+/// Exercise invalid RPC requests, insufficient funds, missing blooms and a receipt that
+/// disagrees with replay.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -1812,10 +1680,20 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
     let rules = StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka());
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
-    // Writer rejects mismatched CodeDiff.hash and unparseable tx bytes.
+    // PreparedBlock rejects mismatched CodeDiff.hash and unparseable tx bytes.
+    let bad_code_block_diff = StateDiff {
+        code: vec![CodeDiff {
+            hash: B256::repeat_byte(0x11),
+            code: Bytes::from_static(&[0x60, 0x00]),
+        }],
+        ..StateDiff::default()
+    };
     let bad_code_block = BlockRecord::new(
         Header {
             number: 1,
@@ -1824,16 +1702,8 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         vec![],
         vec![],
         vec![],
-        StateDiff {
-            code: vec![CodeDiff {
-                hash: B256::repeat_byte(0x11),
-                code: Bytes::from_static(&[0x60, 0x00]),
-            }],
-            ..StateDiff::default()
-        },
     );
-    let mut bad_batch = StoreWriteBatch::new();
-    assert!(writer.stage_block(&bad_code_block, &mut bad_batch).is_err());
+    assert!(PreparedBlock::ethereum(&bad_code_block, &bad_code_block_diff, &rules).is_err());
 
     let bad_tx_block = BlockRecord::new(
         Header {
@@ -1850,12 +1720,8 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
             }
             .with_bloom(),
         )],
-        StateDiff::default(),
     );
-    let mut bad_tx_batch = StoreWriteBatch::new();
-    assert!(writer
-        .stage_block(&bad_tx_block, &mut bad_tx_batch)
-        .is_err());
+    assert!(PreparedBlock::ethereum(&bad_tx_block, &StateDiff::default(), &rules).is_err());
 
     // Build genesis + Block 1 (with zeroed blooms!) + Block 2 (with tampered receipt gas!).
     let mut mem_db = InMemoryDB::default();
@@ -1893,7 +1759,6 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
 
     let tx1 = sign_tx(
@@ -1906,7 +1771,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         2_000_000_000,
         1_000_000,
     );
-    let (mut b1, _, _) = execute_block_directly(
+    let (mut b1, b1_diff, _, _) = execute_block_directly(
         &rules,
         &mut mem_db,
         1,
@@ -1937,7 +1802,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         1_000_000,
     );
     let tx2_hash = tx2.1;
-    let (mut b2, _, _) = execute_block_directly(
+    let (mut b2, b2_diff, _, _) = execute_block_directly(
         &rules,
         &mut mem_db,
         2,
@@ -1951,14 +1816,19 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         inner.receipt.cumulative_gas_used = 999_999;
     }
 
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
-    writer.stage_block_atomic(&b2, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b2, &b2_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
-    // 1) Default RpcConfig disables debug/trace and rejects missing jsonrpc: "2.0".
+    // The default server rejects disabled methods and malformed requests.
     let default_server = RpcServer::new(reader.clone(), rules.clone(), RpcConfig::default());
     let dbg_default: Value = serde_json::from_str(
         &default_server
@@ -2000,7 +1870,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
     .unwrap();
     assert_eq!(bad_proof["error"]["code"], -32601);
 
-    // 2) eth_call sending value > sender's 0 balance must NOT fabricate balance.
+    // A sender with no balance cannot transfer value.
     let over_balance: Value = serde_json::from_str(
         &default_server
             .handle(
@@ -2022,7 +1892,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
         "eth_call with value > balance must fail instead of topping up: {over_balance}"
     );
 
-    // 3) Zeroed blooms must NOT hide logs in eth_getLogs {blockHash}.
+    // A zero bloom cannot rule out a match by block hash.
     let zero_bloom_logs: Value = serde_json::from_str(
         &default_server
             .handle(
@@ -2041,7 +1911,7 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
     .unwrap();
     assert_eq!(zero_bloom_logs["result"].as_array().unwrap().len(), 1);
 
-    // 4) Replay divergence against tampered receipt fails loudly instead of returning silent garbage.
+    // Replay must report the disagreement with the stored receipt.
     let trace_cfg = RpcConfig {
         rate_limit_per_sec: 0,
         namespaces: NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
@@ -2068,41 +1938,39 @@ async fn rpc_validation_zero_blooms_balance_and_replay_divergence() {
     );
 }
 
-/// 8. Multi-part block (> 8 MiB RLP payload) round-trips across Store parts via Writer + Reader.
+/// A receipt larger than a chunk round-trips through the Store.
 #[tokio::test(flavor = "multi_thread")]
-async fn multipart_block_over_8mib_round_trips_through_store() {
+async fn block_with_a_9mib_receipt_round_trips_through_store() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let client = StoreClient::new(&url);
     let space = client.prefixed(StoreKeyPrefix::identity());
     let chain = ChainIdentity::new(CHAIN_ID, B256::repeat_byte(0x42));
-    let writer = Writer::new(space.clone(), chain);
+    let mut genesis_batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut genesis_batch)
+        .await
+        .unwrap();
 
-    // 9 MiB log payload forces the RLP-encoded BlockRecord across 2 BLOCK parts (> 8 MiB each).
     let big_log = PrimitiveLog::new_unchecked(
         Address::repeat_byte(0x55),
         vec![B256::repeat_byte(0xaa)],
         Bytes::from(vec![0xab; 9 * 1024 * 1024]),
     );
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
-    let b1 = synthetic_block(1, b0.hash, vec![big_log], StateDiff::default());
-    assert!(b1.encode_rlp().len() > 8 * 1024 * 1024);
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
+    let b1 = synthetic_block(1, b0.hash, vec![big_log.clone()]);
 
-    let mut genesis_batch = StoreWriteBatch::new();
     writer
         .stage_genesis(&BTreeMap::new(), &mut genesis_batch)
         .unwrap();
-    writer.stage_block_atomic(&b0, &mut genesis_batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut genesis_batch)
+        .unwrap();
     genesis_batch.commit(&client).await.unwrap();
 
-    // Commit b1 in a separate batch (multi-part block).
+    // Commit b1 in a separate batch.
     let mut b1_batch = StoreWriteBatch::new();
-    writer.stage_block_atomic(&b1, &mut b1_batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &StateDiff::default()), &mut b1_batch)
+        .unwrap();
     let seq = b1_batch.commit(&client).await.unwrap();
 
     let reader = Reader::from_store(space, chain);
@@ -2110,9 +1978,23 @@ async fn multipart_block_over_8mib_round_trips_through_store() {
     assert_eq!(reader.cursor().await.unwrap(), Some(1));
     assert_eq!(reader.block_by_number(1).await.unwrap(), Some(b1.clone()));
     assert_eq!(reader.block_by_hash(b1.hash).await.unwrap(), Some(b1));
+
+    // Its log is found by address, by topic, by both, and by block.
+    for filter in [
+        Filter::new().address(big_log.address),
+        Filter::new().event_signature(big_log.topics()[0]),
+        Filter::new()
+            .address(big_log.address)
+            .event_signature(big_log.topics()[0]),
+        Filter::new(),
+    ] {
+        let found = reader.get_logs(&filter, 0, 1).await.unwrap();
+        let found: Vec<_> = found.into_iter().map(|log| log.inner).collect();
+        assert_eq!(found, std::slice::from_ref(&big_log));
+    }
 }
 
-/// 9. Direct Rust `Executor` API covers call, estimate_gas, create_access_list, and Geth/Parity traces.
+/// The Rust executor runs calls, estimates gas, builds access lists and traces transactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn executor_api_covers_call_estimate_access_list_and_traces() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -2147,7 +2029,10 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
     let rules = StandardEvmRules::new(CHAIN_ID, ForkSchedule::osaka());
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
     let mut mem_db = InMemoryDB::default();
@@ -2185,7 +2070,6 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     let tx1 = sign_tx(
         &signer,
@@ -2198,7 +2082,7 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
         1_000_000,
     );
     let tx1_hash = tx1.1;
-    let (b1, direct_geth, direct_parity) = execute_block_directly(
+    let (b1, b1_diff, direct_geth, direct_parity) = execute_block_directly(
         &rules,
         &mut mem_db,
         1,
@@ -2209,10 +2093,13 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
         &[tx1],
     );
 
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     let exec = Executor::new(reader, rules)
@@ -2286,8 +2173,7 @@ async fn executor_api_covers_call_estimate_access_list_and_traces() {
     assert_eq!(block_parity, direct_parity);
 }
 
-/// 10. Log planner (>64 addresses), destroyed account storage without zero diffs,
-///     concurrent filter polling, conflicting fee fields, batch/content-type/health hardening.
+/// Check log queries, account deletion and concurrent filter polls over HTTP.
 #[tokio::test(flavor = "multi_thread")]
 async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -2309,17 +2195,26 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
         },
     );
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
-    let b0 = BlockRecord::new(
-        Header::default(),
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
+    let b0 = BlockRecord::new(Header::default(), vec![], vec![], vec![]);
     // Block 1 deletes `destroyed` WITHOUT emitting a zero StorageDiff row, and emits a log.
+    let b1_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: destroyed,
+            exists: false,
+            balance: U256::ZERO,
+            nonce: 0,
+            code_hash: B256::ZERO,
+        }],
+        storage: vec![],
+        code: vec![],
+        cleared_storage: vec![],
+    };
     let b1 = synthetic_block(
         1,
         b0.hash,
@@ -2328,23 +2223,14 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
             vec![topic0],
             bytes!("cafe"),
         )],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: destroyed,
-                exists: false,
-                balance: U256::ZERO,
-                nonce: 0,
-                code_hash: B256::ZERO,
-            }],
-            storage: vec![],
-            code: vec![],
-            cleared_storage: vec![],
-        },
     );
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     // Destroyed account returns 0 on storage_at & storage_many_at at block 1, but 777 at block 0.
@@ -2370,7 +2256,7 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
         vec![U256::ZERO]
     );
 
-    // Log planner handles >64 addresses (70 addresses) via index and returns exact match.
+    // A query with 70 addresses finds the log of one of them.
     let mut addrs: Vec<Address> = (1u8..70u8).map(Address::repeat_byte).collect();
     addrs.push(target_emitter);
     let filter = Filter::new().address(addrs).event_signature(topic0);
@@ -2482,7 +2368,7 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
     let health_json: Value = serde_json::from_str(&health_resp.text().await.unwrap()).unwrap();
     assert_eq!(health_json["head"], 1);
 
-    // Mounted `server.router()` works directly on a plain `tokio::net::TcpListener` without `Peer`.
+    // An embedded router also serves requests without a client address.
     let plain_listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
         .unwrap();
@@ -2500,11 +2386,14 @@ async fn log_planner_destroyed_storage_filters_and_transport_hardening() {
     assert_eq!(plain_res["result"], format!("{CHAIN_ID:#x}"));
 }
 
-/// 11. Account recreation storage isolation, range publication, atomic staging, blob fees/calls,
-///     pre-London calls, txpool_contentFrom independence, block-filter byte pagination,
-///     WebSocket Origin enforcement, ID-less subscribe notifications, and ordered gap backfill.
+/// Publishing a range preserves the recreated account's new slots and each block's blob fees.
 #[tokio::test(flavor = "multi_thread")]
-async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
+async fn range_publication_preserves_recreated_storage_and_blob_fees() {
+    // A Cancun chain prepares its blocks with Cancun rules.
+    let prepare = |block: &BlockRecord, diff: &StateDiff| {
+        let rules = StandardEvmRules::new(CHAIN_ID, ForkSchedule::cancun());
+        PreparedBlock::ethereum(block, diff, &rules).unwrap()
+    };
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
     let client = StoreClient::new(&url);
     let space = client.prefixed(StoreKeyPrefix::identity());
@@ -2529,13 +2418,16 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         GenesisAccount {
             nonce: 1,
             balance: U256::ZERO,
-            code: blobhash_code.clone(),
+            code: blobhash_code,
             storage: BTreeMap::new(),
         },
     );
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(space.clone(), chain);
-    let reader = Reader::from_store(space.clone(), chain);
+    let mut init_batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut init_batch)
+        .await
+        .unwrap();
+    let reader = Reader::from_store(space, chain);
 
     // Mismatched Reader vs ExecutionRules chain IDs panic fast at construction.
     let wrong_rules = StandardEvmRules::new(CHAIN_ID + 1, ForkSchedule::osaka());
@@ -2553,7 +2445,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
             timestamp: 1_000,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::ZERO),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(0),
             ..Header::default()
@@ -2561,9 +2453,20 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     // Block 1 deletes `account` without per-slot zero diffs.
+    let b1_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: account,
+            exists: false,
+            balance: U256::ZERO,
+            nonce: 0,
+            code_hash: B256::ZERO,
+        }],
+        storage: vec![],
+        code: vec![],
+        cleared_storage: vec![],
+    };
     let b1 = BlockRecord::new(
         Header {
             number: 1,
@@ -2571,7 +2474,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
             timestamp: 1_012,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::ZERO),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(262_144), // 2 blobs
             ..Header::default()
@@ -2579,20 +2482,25 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
         vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: account,
-                exists: false,
-                balance: U256::ZERO,
-                nonce: 0,
-                code_hash: B256::ZERO,
-            }],
-            storage: vec![],
-            code: vec![],
-            cleared_storage: vec![],
-        },
     );
-    // Block 2 recreates `account` and sets only slot 2 = 999 (old slot 1 must stay 0!).
+
+    // Block 2 recreates the account with a new value in slot 2. Slot 1 stays clear.
+    let b2_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: account,
+            exists: true,
+            balance: U256::from(50u64),
+            nonce: 1,
+            code_hash: KECCAK256_EMPTY,
+        }],
+        storage: vec![StorageDiff {
+            address: account,
+            slot: U256::from(2),
+            value: U256::from(999),
+        }],
+        code: vec![],
+        cleared_storage: vec![],
+    };
     let b2 = BlockRecord::new(
         Header {
             number: 2,
@@ -2600,7 +2508,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
             timestamp: 1_024,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::ZERO),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(131_072), // 1 blob
             ..Header::default()
@@ -2608,22 +2516,6 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
         vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: account,
-                exists: true,
-                balance: U256::from(50u64),
-                nonce: 1,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![StorageDiff {
-                address: account,
-                slot: U256::from(2),
-                value: U256::from(999),
-            }],
-            code: vec![],
-            cleared_storage: vec![],
-        },
     );
     // Block 3 for atomic range publication.
     let b3 = BlockRecord::new(
@@ -2633,7 +2525,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
             timestamp: 1_036,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::ZERO),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(0),
             ..Header::default()
@@ -2641,66 +2533,35 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
 
-    // Atomic stage_block: a late code-hash mismatch must leave caller's batch untouched.
-    let mut bad_batch = StoreWriteBatch::new();
-    bad_batch
-        .push(&space, &Key::from_static(b"app/sentinel"), b"ok")
-        .unwrap();
-    let bad_block = BlockRecord::new(
-        Header {
-            number: 1,
-            parent_hash: b0.hash,
-            ..Header::default()
-        },
-        vec![],
-        vec![],
-        vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: account,
-                exists: true,
-                balance: U256::from(1u64),
-                nonce: 1,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![],
-            code: vec![CodeDiff {
-                hash: B256::repeat_byte(0xaa), // does not match keccak256(bytes!("00"))
-                code: bytes!("00"),
-            }],
-            cleared_storage: vec![],
-        },
-    );
-    assert!(writer.stage_block(&bad_block, &mut bad_batch).is_err());
-    assert_eq!(
-        bad_batch.len(),
-        1,
-        "failed stage_block must not mutate caller batch"
-    );
-
-    // Stage genesis + b0 + b1, then stage b2 + b3 data and publish via stage_canonical_range.
-    let mut init_batch = StoreWriteBatch::new();
+    // Stage genesis + b0 + b1, then stage b2 + b3 data and publish via stage_head_range.
     writer.stage_genesis(&alloc, &mut init_batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut init_batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut init_batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut init_batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut init_batch)
+        .unwrap();
     reader.advance_min_sequence(init_batch.commit(&client).await.unwrap());
 
     let mut data_batch = StoreWriteBatch::new();
-    writer.stage_block(&b2, &mut data_batch).unwrap();
-    writer.stage_block(&b3, &mut data_batch).unwrap();
+    writer
+        .stage_block(&prepare(&b2, &b2_diff), &mut data_batch)
+        .unwrap();
+    writer
+        .stage_block(&prepare(&b3, &StateDiff::default()), &mut data_batch)
+        .unwrap();
     data_batch.commit(&client).await.unwrap();
 
     // Non-contiguous range is rejected without mutating batch.
     let mut pub_batch = StoreWriteBatch::new();
     assert!(writer
-        .stage_canonical_range(&[(2, b2.hash), (4, b3.hash)], &mut pub_batch)
+        .stage_head_range(&[(2, b2.hash), (4, b3.hash)], &mut pub_batch)
         .is_err());
     assert!(pub_batch.is_empty());
     writer
-        .stage_canonical_range(&[(2, b2.hash), (3, b3.hash)], &mut pub_batch)
+        .stage_head_range(&[(2, b2.hash), (3, b3.hash)], &mut pub_batch)
         .unwrap();
     reader.advance_min_sequence(pub_batch.commit(&client).await.unwrap());
 
@@ -2750,7 +2611,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         .unwrap();
     assert!(matches!(berlin_out, exoware_evm::Outcome::Success { .. }));
 
-    // Extension that implements ONLY `pool_content_from` (pool_status returns None).
+    // Looking up one sender does not require a pool status hook.
     struct ContentFromOnly;
     impl RpcExtensions for ContentFromOnly {
         fn pool_content_from(&self, _address: Address) -> Option<PoolContent> {
@@ -2759,13 +2620,11 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
     }
 
     let cfg = RpcConfig {
-        cors_origins: vec!["https://allowed.example".to_owned()],
         namespaces: NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
-        head_poll_interval: Duration::from_millis(25),
         ..RpcConfig::default()
     };
     let server = RpcServer::with_extensions(
-        reader.clone(),
+        reader,
         StandardEvmRules::new(CHAIN_ID, ForkSchedule::cancun()),
         ContentFromOnly,
         cfg,
@@ -2790,8 +2649,8 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
     assert_eq!(blob_fees[0], "0x1");
     let blob_ratios = fh["result"]["blobGasUsedRatio"].as_array().unwrap();
     assert!(
-        blob_ratios[1].as_f64().unwrap() > 0.0,
-        "block 1 had 2 blobs"
+        (blob_ratios[1].as_f64().unwrap() - 2.0 / 6.0).abs() < 1e-12,
+        "block 1 had 2 of at most 6 blobs"
     );
 
     // Cancun eth_call with blobVersionedHashes exposes BLOBHASH(0).
@@ -2822,8 +2681,25 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
     .await;
     assert!(cf.get("error").is_none(), "expected success: {cf}");
     assert!(cf["result"]["pending"].is_object());
+}
 
-    // WebSocket upgrade rejects disallowed Origin with 403 Forbidden.
+/// The handshake rejects a disallowed origin. Subscribers see skipped blocks in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_origin_and_ordered_backfill() {
+    let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
+    let client = StoreClient::new(&url);
+    let space = client.unprefixed();
+    let chain = common::Chain::new();
+    let writer = chain.write(&space, 2).await;
+    let config = RpcConfig {
+        cors_origins: vec!["https://allowed.example".to_owned()],
+        ..common::config()
+    };
+    let server = common::builder(space, chain.id, config).build();
+    let (addr, serve) = server.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    tokio::spawn(serve);
+
+    // The handshake checks the origin before opening the socket.
     let mut bad_ws_req =
         tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
             "ws://{addr}/"
@@ -2841,8 +2717,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         other => panic!("expected HTTP 403 error, got {other:?}"),
     }
 
-    // Allowed Origin succeeds; ID-less eth_subscribe notification gets no reply, and normal
-    // subscription receives blocks 4 and 5 in strict order even if notify_block(5) fires first!
+    // Connect from the configured origin.
     let mut ok_ws_req =
         tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
             "ws://{addr}/"
@@ -2854,8 +2729,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
     );
     let (mut ws, _) = connect_async(ok_ws_req).await.unwrap();
 
-    // Send ID-less eth_subscribe notification followed by a normal eth_chainId request;
-    // the very first response must be eth_chainId (id: 99), never an id:null subscription reply!
+    // The subscription without an ID leaves the chain ID as the first reply.
     ws.send(WsMessage::Text(
         r#"{"jsonrpc":"2.0","method":"eth_subscribe","params":["newHeads"]}"#.into(),
     ))
@@ -2870,7 +2744,7 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(first_msg["id"], 99);
 
-    // Subscribe normally to newHeads, then commit blocks 4 and 5 and hint notify_block(5) first.
+    // Wait for the subscription acknowledgement before publishing two blocks.
     ws.send(WsMessage::Text(
         r#"{"jsonrpc":"2.0","id":100,"method":"eth_subscribe","params":["newHeads"]}"#.into(),
     ))
@@ -2880,131 +2754,28 @@ async fn recreation_range_pub_blob_fees_ws_origin_and_ordered_backfill() {
         serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
     assert_eq!(sub_ack["id"], 100);
 
-    let b4 = BlockRecord::new(
-        Header {
-            number: 4,
-            parent_hash: b3.hash,
-            timestamp: 1_048,
-            ..Header::default()
-        },
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
-    let b5 = BlockRecord::new(
-        Header {
-            number: 5,
-            parent_hash: b4.hash,
-            timestamp: 1_060,
-            ..Header::default()
-        },
-        vec![],
-        vec![],
-        vec![],
-        StateDiff::default(),
-    );
-    let mut b45 = StoreWriteBatch::new();
-    writer.stage_block_atomic(&b4, &mut b45).unwrap();
-    writer.stage_block_atomic(&b5, &mut b45).unwrap();
-    reader.advance_min_sequence(b45.commit(&client).await.unwrap());
-    // Out-of-order hint for block 5 must NOT skip block 4!
-    server.notify_block(Arc::new(b5));
+    // Announce only the later block. The server must send both in order.
+    let mut batch = StoreWriteBatch::new();
+    for block in &chain.prepared[2..] {
+        writer.stage_block_atomic(block, &mut batch).unwrap();
+    }
+    let sequence = batch.commit(&client).await.unwrap();
+    server.notify_block(&chain.prepared[3], sequence);
 
-    let n1: Value = tokio::time::timeout(Duration::from_secs(5), ws.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .map(|s| serde_json::from_str(&s).unwrap())
-        .unwrap();
-    let n2: Value = tokio::time::timeout(Duration::from_secs(5), ws.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .map(|s| serde_json::from_str(&s).unwrap())
-        .unwrap();
-    assert_eq!(n1["params"]["result"]["number"], "0x4");
-    assert_eq!(n2["params"]["result"]["number"], "0x5");
-
-    // Small response cap paginates eth_getFilterChanges on a block filter instead of getting stuck.
-    let tiny_cfg = RpcConfig {
-        max_response_bytes: 256,
-        namespaces: NAMESPACES.iter().map(|s| (*s).to_owned()).collect(),
-        ..RpcConfig::default()
-    };
-    let tiny_server = RpcServer::new(
-        reader.clone(),
-        StandardEvmRules::new(CHAIN_ID, ForkSchedule::cancun()),
-        tiny_cfg,
-    );
-    let install: Value = serde_json::from_str(
-        &tiny_server
-            .handle(br#"{"jsonrpc":"2.0","id":1,"method":"eth_newBlockFilter","params":[]}"#)
+    for number in ["0x2", "0x3"] {
+        let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
             .await
-            .unwrap(),
-    )
-    .unwrap();
-    let bfid = install["result"].as_str().unwrap();
-    // Publish 4 more blocks (6..=9) so all 4 hashes (>276 bytes) wouldn't fit in 256 bytes at once.
-    let mut prev = b5_hash_for_chain(&reader).await;
-    let mut more = StoreWriteBatch::new();
-    for num in 6..=9u64 {
-        let blk = BlockRecord::new(
-            Header {
-                number: num,
-                parent_hash: prev,
-                timestamp: 1_000 + num * 12,
-                ..Header::default()
-            },
-            vec![],
-            vec![],
-            vec![],
-            StateDiff::default(),
-        );
-        prev = blk.hash;
-        writer.stage_block_atomic(&blk, &mut more).unwrap();
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let notification: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(notification["params"]["subscription"], sub_ack["result"]);
+        assert_eq!(notification["params"]["result"]["number"], number);
     }
-    reader.advance_min_sequence(more.commit(&client).await.unwrap());
-
-    let mut seen_hashes = Vec::new();
-    for _ in 0..6 {
-        let page: Value = serde_json::from_str(
-            &tiny_server
-                .handle(
-                    format!(
-                        r#"{{"jsonrpc":"2.0","id":2,"method":"eth_getFilterChanges","params":["{bfid}"]}}"#
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(page.get("error").is_none(), "page failed: {page}");
-        let items = page["result"].as_array().unwrap();
-        if items.is_empty() {
-            break;
-        }
-        seen_hashes.extend(items.iter().map(|v| v.as_str().unwrap().to_owned()));
-    }
-    assert_eq!(
-        seen_hashes.len(),
-        4,
-        "must paginate all 4 block hashes under tiny cap"
-    );
 }
 
-async fn b5_hash_for_chain(reader: &Reader) -> B256 {
-    reader.block_hash(5).await.unwrap().unwrap()
-}
-
-/// 12. Post-Shanghai block withdrawals round-trip through RPC and `debug_getRawBlock`,
-///     same-block account clear+recreate preserves new writes while hiding old slots,
-///     and empty live accounts with storage preserve their slots.
+/// Withdrawals survive block encoding. A recreated account and a live account with zero
+/// balance and nonce both keep their new slots.
 #[tokio::test(flavor = "multi_thread")]
 async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
     let (_sim, url) = exoware_simulator::open_temp().await.unwrap();
@@ -3038,20 +2809,22 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
     );
 
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
     let b0 = BlockRecord::new(
         Header {
             number: 0,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::ZERO),
+            withdrawals_root: Some(EMPTY_WITHDRAWALS),
             ..Header::default()
         },
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
     let withdrawal = alloy_eips::eip4895::Withdrawal {
         index: 42,
@@ -3061,33 +2834,33 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
     };
     // Block 1 clears `same_block_acct` storage and recreates it in the SAME block with slot 2 = 888,
     // and carries a post-Shanghai withdrawal.
+    let b1_diff = StateDiff {
+        accounts: vec![AccountDiff {
+            address: same_block_acct,
+            exists: true,
+            balance: U256::from(200u64),
+            nonce: 1,
+            code_hash: KECCAK256_EMPTY,
+        }],
+        storage: vec![StorageDiff {
+            address: same_block_acct,
+            slot: U256::from(2),
+            value: U256::from(888),
+        }],
+        code: vec![],
+        cleared_storage: vec![same_block_acct],
+    };
     let b1 = BlockRecord::new(
         Header {
             number: 1,
             parent_hash: b0.hash,
             base_fee_per_gas: Some(1_000_000_000),
-            withdrawals_root: Some(B256::repeat_byte(0x77)),
+            withdrawals_root: Some(calculate_withdrawals_root(&[withdrawal])),
             ..Header::default()
         },
         vec![],
         vec![],
         vec![],
-        StateDiff {
-            accounts: vec![AccountDiff {
-                address: same_block_acct,
-                exists: true,
-                balance: U256::from(200u64),
-                nonce: 1,
-                code_hash: KECCAK256_EMPTY,
-            }],
-            storage: vec![StorageDiff {
-                address: same_block_acct,
-                slot: U256::from(2),
-                value: U256::from(888),
-            }],
-            code: vec![],
-            cleared_storage: vec![same_block_acct],
-        },
     )
     .with_withdrawals(vec![withdrawal]);
 
@@ -3102,16 +2875,17 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     )
     .with_withdrawals(vec![withdrawal]);
-    let mut bad = StoreWriteBatch::new();
-    assert!(writer.stage_block(&invalid_w, &mut bad).is_err());
+    assert!(PreparedBlock::ethereum(&invalid_w, &StateDiff::default(), &rules()).is_err());
 
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
-    writer.stage_block_atomic(&b0, &mut batch).unwrap();
-    writer.stage_block_atomic(&b1, &mut batch).unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b0, &StateDiff::default()), &mut batch)
+        .unwrap();
+    writer
+        .stage_block_atomic(&prepare(&b1, &b1_diff), &mut batch)
+        .unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
     // Empty live account preserves its storage on both storage_at and storage_many_at.
@@ -3128,6 +2902,16 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
             .await
             .unwrap(),
         vec![U256::from(123)]
+    );
+    // It is an account with nothing in it, not a deleted one.
+    let empty_live = reader
+        .account_at(empty_live_acct, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (empty_live.nonce, empty_live.balance, empty_live.code_hash),
+        (0, U256::ZERO, KECCAK256_EMPTY)
     );
 
     // Same-block clear+recreate hides pre-existing slot 1 (0) while keeping new slot 2 (888).
@@ -3201,9 +2985,7 @@ async fn withdrawals_same_block_recreation_and_empty_live_account_storage() {
     assert_eq!(blk["result"]["size"], format!("{:#x}", raw_bytes.len()));
 }
 
-/// 13. Optional typed JSON-RPC overrides (`.method` / `.wrap`), custom typed & one-liner methods,
-///     `RpcModule` composition, `MethodContext` simulation/state helpers, batch + WS dispatch,
-///     namespace gating, and startup panic guards.
+/// Typed overrides and custom methods share dispatch and namespace checks across transports.
 #[tokio::test(flavor = "multi_thread")]
 async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
     use exoware_evm::{
@@ -3228,7 +3010,10 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
         },
     );
     let chain = ChainIdentity::from_alloc(CHAIN_ID, &alloc);
-    let writer = Writer::new(space.clone(), chain);
+    let mut batch = StoreWriteBatch::new();
+    let writer = Writer::create(space.clone(), chain, &mut batch)
+        .await
+        .unwrap();
     let reader = Reader::from_store(space, chain);
 
     let b0 = BlockRecord::new(
@@ -3241,14 +3026,13 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
         vec![],
         vec![],
         vec![],
-        StateDiff::default(),
     );
-    let mut batch = StoreWriteBatch::new();
     writer.stage_genesis(&alloc, &mut batch).unwrap();
+    let b0 = prepare(&b0, &StateDiff::default());
     writer.stage_block_atomic(&b0, &mut batch).unwrap();
     reader.advance_min_sequence(batch.commit(&client).await.unwrap());
 
-    // 1. Custom typed RpcMethod descriptor with trailing Option<BlockId>.
+    // The block ID can be omitted.
     struct MyGetSlot;
     impl RpcMethod for MyGetSlot {
         const NAME: &'static str = "mychain_getSlot";
@@ -3257,7 +3041,7 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
         type Output = U256;
     }
 
-    // 2. Reusable struct RpcModule.
+    // Provide a fixed tip through an RPC module.
     struct FlatTipModule {
         tip: u64,
     }
@@ -3270,7 +3054,7 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
         }
     }
 
-    // 3. Reusable function RpcModule with conditional `.wrap(methods::EthCall, ...)`.
+    // The wrapper handles some calls and delegates the others.
     fn oracle_wrap<R: ExecutionRules, X: RpcExtensions>(b: RpcBuilder<R, X>) -> RpcBuilder<R, X> {
         let oracle_addr = Address::repeat_byte(0x99);
         let rewrite_trigger = Address::repeat_byte(0x9a);
@@ -3382,7 +3166,7 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
     })
     .build();
 
-    // 1. Overridden eth_gasPrice uses FlatTipModule (empty block 0 decreases base_fee by 12.5% -> 875_000_000 + tip 77).
+    // The empty block reduces the base fee by 12.5% before the module adds its tip.
     let gp: Value = serde_json::from_str(
         &server
             .handle(br#"{"jsonrpc":"2.0","id":1,"method":"eth_gasPrice","params":[]}"#)
@@ -3392,7 +3176,7 @@ async fn typed_method_overrides_wrappers_custom_methods_and_modules() {
     .unwrap();
     assert_eq!(gp["result"], format!("{:#x}", 875_000_000u64 + 77));
 
-    // 2. Wrapped eth_call: Respond, Rewrite, and Continue all work in one batch!
+    // Exercise all three outcomes of the wrapper in a single batch.
     let batch_req = json!([
         {"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to": format!("{oracle:#x}")}]},
         {"jsonrpc":"2.0","id":2,"method":"eth_call","params":[{"to": format!("{:#x}", Address::repeat_byte(0x9a))}]},

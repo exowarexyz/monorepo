@@ -790,6 +790,7 @@ fn read_path_perf(c: &mut Criterion) {
         ("numeric_points_257", format!("SELECT id, amount_cents FROM orders WHERE id IN ({points}) ORDER BY id DESC"), 257),
         ("string_points", "SELECT id FROM text_orders WHERE id IN ('order00000', 'order00100', 'order00500', 'missing') ORDER BY id DESC".to_string(), 3),
         ("covering_selection", "SELECT payload FROM covered_orders WHERE status = 'open' LIMIT 1000".to_string(), 1000),
+        ("lookup_suffix_topk", "SELECT id, payload FROM orders WHERE status = 'open' ORDER BY id DESC LIMIT 10".to_string(), 10),
         ("covering_suffix_topk", "SELECT amount_cents, payload FROM covered_orders WHERE status = 'open' ORDER BY amount_cents DESC LIMIT 10".to_string(), 10),
         ("primary_topk", "SELECT id FROM orders ORDER BY id DESC LIMIT 10".to_string(), 10),
         ("primary_point_limit1", "SELECT payload FROM orders WHERE id = 42 LIMIT 1".to_string(), 1),
@@ -839,6 +840,11 @@ fn read_path_perf(c: &mut Criterion) {
         fixture.traffic.start_profile();
         assert_eq!(fixture.execute(plan.clone()), *expected_rows, "{name}");
         fixture.traffic.profile(name, "execution");
+        if *name == "lookup_suffix_topk" {
+            let traffic = &fixture.traffic;
+            assert_eq!(traffic.range.load(Ordering::Relaxed), 1, "{name}");
+            assert_eq!(traffic.lookup_keys.load(Ordering::Relaxed), 10, "{name}");
+        }
         if name.starts_with("zorder_") {
             let traffic = &fixture.traffic;
             let aggregate = *name == "zorder_range_aggregate";

@@ -3,6 +3,7 @@
 
 use crate::{
     execution::{
+        call,
         sim::{CallTx, Outcome, Runner},
         ExecutionRules,
     },
@@ -12,10 +13,10 @@ use crate::{
         eth,
         methods::{find_builtin_ci, is_reserved_ws, Builtin, RpcMethod},
         params::RpcParams,
-        Inner, Payload, Request, RpcConfig, RpcExtensions, RpcServer,
+        unknown_block, Inner, Payload, Request, RpcConfig, RpcExtensions, RpcServer,
     },
     state::HistoricalDatabase,
-    types::BlockRecord,
+    types::{BlockRecord, HeaderRecord},
 };
 use alloy_eips::BlockId;
 use alloy_rpc_types_eth::{state::StateOverride, BlockOverrides, TransactionRequest};
@@ -37,6 +38,16 @@ pub(crate) struct RegisteredMethod<R: ExecutionRules, X: RpcExtensions> {
 /// Gives handlers access to the server-configured [`Reader`] (including read timeouts and log
 /// limits), concrete chain [`ExecutionRules`], [`RpcExtensions`], consistent block/state
 /// resolution, and the server's shared simulation pool.
+///
+/// A request has one head. The first method here that reads the chain fixes it, and the others
+/// answer at it, as does the built-in method that [`Override::Continue`] or [`Override::Rewrite`]
+/// delegates to. A block published meanwhile is not visible. Only [`Self::reader`] is outside of
+/// this, and `eth_sendRawTransactionSync`, which waits for a later block. Each call of a batch has a
+/// head of its own. A context that is kept after its request keeps that head in memory, and the head
+/// task of the server running.
+///
+/// Every method that takes a block fails with `4444` for one before the first available block, like
+/// the built-in methods.
 pub struct MethodContext<R: ExecutionRules, X: RpcExtensions> {
     inner: Arc<Inner<R, X>>,
     request: Request,
@@ -66,6 +77,10 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
     }
 
     /// Server-configured [`Reader`] (carrying the server's read timeout and log limits).
+    ///
+    /// Each of its calls finds a head of its own, which may be newer than that of the request. To
+    /// read more at the block of the request, use [`Self::state_at`], or pass the reader a number
+    /// from [`Self::head`]. The metrics do not count its Store requests for the request.
     pub fn reader(&self) -> &Reader {
         &self.inner.reader
     }
@@ -90,24 +105,36 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
         self.request.deadline
     }
 
-    /// Latest published block, or `-32000` if no blocks have been published yet.
-    pub async fn head(&self) -> RpcResult<Arc<BlockRecord>> {
-        eth::head_block(&self.inner).await
+    /// Header of the request's head, the latest published block, or `-32000` if no blocks have been
+    /// published yet.
+    pub async fn head(&self) -> RpcResult<HeaderRecord> {
+        let snapshot = self.inner.snapshot(&self.request).await?;
+        let snapshot = snapshot.ok_or_else(eth::no_blocks)?;
+        Ok(snapshot.head_header().await?)
     }
 
     /// Resolves `id` (number, tag, or hash) to its published [`BlockRecord`], if present.
     pub async fn block(&self, id: impl Into<BlockId>) -> RpcResult<Option<Arc<BlockRecord>>> {
-        self.inner.block_by_id(id.into()).await
+        let Some(snapshot) = self.inner.snapshot(&self.request).await? else {
+            return Ok(None);
+        };
+        let Some(at) = self.inner.locate(&snapshot, id.into()).await? else {
+            return Ok(None);
+        };
+        Ok(snapshot.block(at).await?.map(Arc::new))
     }
 
     /// Resolves `id` to `(height, HistoricalDatabase)` using lightweight marker/index lookups
     /// without downloading the full block body.
     pub async fn state_at(&self, id: impl Into<BlockId>) -> RpcResult<(u64, HistoricalDatabase)> {
-        self.inner.state_at(id.into()).await
+        self.inner.state_at(&self.request, id.into()).await
     }
 
     /// Executes a simulated `eth_call` on the server's shared simulation pool, respecting
     /// `max_simulations`, per-client concurrency caps, `gas_cap`, and the request deadline.
+    ///
+    /// Reads the state like `eth_call`: first what it is known to need, and then, in rounds, all that a
+    /// run has missed, each time at once.
     pub async fn call(
         &self,
         request: TransactionRequest,
@@ -115,29 +142,28 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
         state: Option<StateOverride>,
         overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Outcome> {
-        let context = eth::call_context(&self.inner, block.into(), overrides.as_deref()).await?;
-        let gas_cap = self
-            .inner
-            .config
-            .gas_cap
-            .min(self.inner.rules.tx_gas_limit_cap(context.spec));
-        self.inner
-            .simulate(&self.request, context, move |_req, mut runner| {
-                if let Some(state) = &state {
-                    runner.apply_state_overrides(state)?;
-                }
-                if let Some(overrides) = &overrides {
-                    runner.apply_block_overrides(overrides)?;
-                }
-                let call = CallTx::new(request, runner.chain_id(), gas_cap, runner.db_mut()?)?
-                    .with_spec(runner.spec());
-                Ok(runner.call(&call.build(call.gas())?)?)
-            })
-            .await
+        let run = |_: &Request, runner: &mut Runner<R>, call: CallTx| {
+            Ok(runner.call(&call.build(call.gas())?)?)
+        };
+        eth::simulate_call(
+            &self.inner,
+            &self.request,
+            request,
+            block.into(),
+            state,
+            overrides,
+            run,
+        )
+        .await
     }
 
     /// Runs custom simulation logic with a warm [`Runner`] on the server's shared simulation pool,
     /// pinned to `block` (with optional `overrides`).
+    ///
+    /// `f` may do anything, so it runs once, and is never given a placeholder for a value that is not
+    /// in memory. It waits for each such account, slot, and code, which costs one Store request each.
+    /// For a single call, [`Self::call`] is faster. It also sets the base fee to zero for a call without
+    /// a gas price, like `eth_call`. Here, the base fee is always that of `block` or `overrides`.
     pub async fn simulate<T, F>(
         &self,
         block: impl Into<BlockId>,
@@ -148,15 +174,30 @@ impl<R: ExecutionRules, X: RpcExtensions> MethodContext<R, X> {
         F: FnOnce(&mut Runner<R>) -> RpcResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        let context = eth::call_context(&self.inner, block.into(), overrides.as_deref()).await?;
-        self.inner
-            .simulate(&self.request, context, move |_req, mut runner| {
+        let (node, block) = (&self.inner, block.into());
+        let not_found = || unknown_block(block);
+        let snapshot = node.snapshot(&self.request).await?.ok_or_else(not_found)?;
+        let at = node.locate(&snapshot, block).await?.ok_or_else(not_found)?;
+        let pending = block.is_pending();
+        let prepare = Box::pin(async {
+            let context = call::open(&snapshot, at, pending, overrides.as_deref(), &node.rules);
+            let context = context.await?.ok_or_else(not_found)?;
+            Ok((context, overrides))
+        });
+        let admission = node.admit(&self.request).await?;
+        node.simulate(
+            &self.request,
+            admission,
+            prepare,
+            |_, (context, overrides), seat| {
+                let mut runner = Runner::new(context, seat);
                 if let Some(overrides) = &overrides {
                     runner.apply_block_overrides(overrides)?;
                 }
                 f(&mut runner)
-            })
-            .await
+            },
+        )
+        .await
     }
 
     pub(crate) fn result<T: Serialize + ?Sized>(&self, value: &T) -> RpcResult<Payload> {
@@ -284,6 +325,11 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcBuilder<R, X> {
     #[track_caller]
     fn insert(&mut self, name: &'static str, cost: u32, handler: MethodHandler<R, X>) {
         assert!(!name.is_empty(), "JSON-RPC method name must not be empty");
+        // The name is a label of the metrics, whose encoder does not escape it.
+        assert!(
+            !name.contains(|c: char| c == '"' || c == '\\' || c.is_control()),
+            "{name:?}: a JSON-RPC method name must not have quotes, backslashes, or control characters"
+        );
         assert!(
             !is_reserved_ws(name),
             "{name}: eth_subscribe and eth_unsubscribe are reserved WebSocket lifecycle methods"
@@ -309,6 +355,7 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcBuilder<R, X> {
     /// - `spec` is a `&'static str` matching any built-in method name (case-insensitively) — use
     ///   its typed descriptor in [`crate::rpc::methods`] instead
     /// - `spec` targets `eth_subscribe` or `eth_unsubscribe`
+    /// - the name is empty, or has a quote, a backslash, or a control character
     /// - the method is already registered on this builder
     #[must_use]
     #[track_caller]
@@ -409,12 +456,14 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcBuilder<R, X> {
     }
 
     /// Finalizes the builder into an immutable [`RpcServer`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the response limit cannot fit a refusal with a null ID, or either
+    /// `max_simulations` or `max_simulations_per_client` is zero.
     pub fn build(self) -> RpcServer<R, X> {
-        let reader = self
-            .reader
-            .with_log_limits(self.config.max_log_results, self.config.max_response_bytes);
         let inner = Inner::with_methods(
-            reader,
+            self.reader,
             self.rules,
             self.extensions,
             self.config,
@@ -423,5 +472,31 @@ impl<R: ExecutionRules, X: RpcExtensions> RpcBuilder<R, X> {
         RpcServer {
             inner: Arc::new(inner),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{rpc::tests::server, StandardEvmRules};
+
+    /// The names of methods are labels of the metrics.
+    #[tokio::test]
+    async fn names_that_break_a_label_are_refused() {
+        let server = server(RpcConfig::default());
+        let register = |name: &'static str| {
+            let reader = server.reader().clone();
+            let rules = StandardEvmRules::clone(&server.inner.rules);
+            let config = RpcConfig::default();
+            let builder = RpcBuilder::new(reader, rules, crate::ReadOnlyExtensions, config);
+            let register = move || {
+                let _ = builder.method(name, |_, ()| async { Ok(1) });
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(register))
+        };
+        for name in ["", "my_\"quote", "my_\\slash", "my_\nline", "my_\u{7f}"] {
+            assert!(register(name).is_err(), "{name:?}");
+        }
+        assert!(register("my_method.v2").is_ok());
     }
 }

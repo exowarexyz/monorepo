@@ -2,8 +2,11 @@
 //! connection caps, simulation concurrency, and streaming response serialization budgets.
 
 use crate::{
-    logs::{LogReservation, ReserveRejected},
-    rpc::error::{RpcError, RpcResult},
+    execution::simpool::Share,
+    rpc::{
+        error::{RpcError, RpcResult},
+        metrics::Limit,
+    },
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -288,6 +291,10 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    pub(crate) const fn amount(&self) -> usize {
+        self.amount
+    }
+
     pub(crate) fn grow(&mut self, extra: usize) -> Result<(), Exhausted> {
         if extra == 0 {
             return Ok(());
@@ -295,6 +302,13 @@ impl Held {
         self.owner.take(self.client, extra)?;
         self.amount = self.amount.saturating_add(extra);
         Ok(())
+    }
+
+    /// Gives back `less` of what is held, or all of it if that is less.
+    pub(crate) fn shrink(&mut self, less: usize) {
+        let less = less.min(self.amount);
+        self.owner.give_back(self.client, less);
+        self.amount -= less;
     }
 }
 
@@ -304,90 +318,100 @@ impl Drop for Held {
     }
 }
 
+/// Limits on the simulated calls of each client.
+///
+/// One of its calls holds a permit from before it reads state until it has ended and no thread runs
+/// it any more. The client's [`Share`] bounds how many of these are queued, and how many stand in
+/// line for a CPU slot.
 #[derive(Debug)]
-pub(crate) struct ClientSemaphores {
-    permits: usize,
-    clients: Mutex<HashMap<ClientKey, Arc<Semaphore>>>,
+pub(crate) struct ClientCalls {
+    calls: usize,
+    queued: usize,
+    in_line: usize,
+    clients: Mutex<HashMap<ClientKey, Arc<Client>>>,
 }
 
 #[derive(Debug)]
-struct SemaphoreEntryGuard {
-    owner: Arc<ClientSemaphores>,
-    client: ClientKey,
-    active: bool,
+struct Client {
+    calls: Arc<Semaphore>,
+    share: Share,
 }
 
-impl Drop for SemaphoreEntryGuard {
+/// Use of a client's entry, which goes away with its last user.
+#[derive(Debug)]
+struct Entry {
+    owner: Arc<ClientCalls>,
+    key: ClientKey,
+    client: Option<Arc<Client>>,
+}
+
+impl Drop for Entry {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
         let mut clients = self.owner.clients.lock();
-        if clients
-            .get(&self.client)
-            .is_some_and(|semaphore| Arc::strong_count(semaphore) == 1)
-        {
-            clients.remove(&self.client);
+        drop(self.client.take());
+        let unused = |client: &Arc<Client>| Arc::strong_count(client) == 1;
+        if clients.get(&self.key).is_some_and(unused) {
+            clients.remove(&self.key);
         }
     }
 }
 
+/// Permission for one call of a client.
 #[derive(Debug)]
 pub(crate) struct ClientPermit {
-    owner: Arc<ClientSemaphores>,
-    client: ClientKey,
-    permit: Option<OwnedSemaphorePermit>,
+    share: Share,
+    // In this order, so that the entry is not used again before the permit is back.
+    _call: OwnedSemaphorePermit,
+    _entry: Entry,
 }
 
-impl ClientSemaphores {
-    pub(crate) fn new(permits: usize) -> Arc<Self> {
+impl ClientPermit {
+    pub(crate) fn share(&self) -> Share {
+        self.share.clone()
+    }
+}
+
+impl ClientCalls {
+    /// Allows a client `calls` calls, with at most `queued` of them in the queue, and `in_line` in the
+    /// line for a CPU slot. Each limit is at least 1.
+    pub(crate) fn new(calls: usize, queued: usize, in_line: usize) -> Arc<Self> {
+        let limit = |limit: usize| limit.clamp(1, Semaphore::MAX_PERMITS);
         Arc::new(Self {
-            permits: permits.max(1),
+            calls: limit(calls),
+            queued: limit(queued),
+            in_line: limit(in_line),
             clients: Mutex::default(),
         })
     }
 
+    /// Waits until `client` may make another call. `None` for a call without a client, which only
+    /// the limits of the pool bound.
     pub(crate) async fn acquire(
         self: &Arc<Self>,
         client: Option<ClientKey>,
     ) -> RpcResult<Option<ClientPermit>> {
-        let Some(client) = client else {
+        let Some(key) = client else {
             return Ok(None);
         };
-        let mut guard = SemaphoreEntryGuard {
+        let client = Arc::clone(self.clients.lock().entry(key).or_insert_with(|| {
+            Arc::new(Client {
+                calls: Arc::new(Semaphore::new(self.calls)),
+                share: Share::new(self.queued, self.in_line),
+            })
+        }));
+        let (calls, share) = (Arc::clone(&client.calls), client.share.clone());
+        let entry = Entry {
             owner: Arc::clone(self),
-            client,
-            active: true,
+            key,
+            client: Some(client),
         };
-        let semaphore = Arc::clone(
-            self.clients
-                .lock()
-                .entry(client)
-                .or_insert_with(|| Arc::new(Semaphore::new(self.permits))),
-        );
-        let permit = semaphore
-            .acquire_owned()
-            .await
-            .map_err(|_| RpcError::server("server is shutting down"))?;
-        guard.active = false;
+        let call = calls.acquire_owned().await;
+        let call = call.map_err(|_| RpcError::server("server is shutting down"))?;
         Ok(Some(ClientPermit {
-            owner: Arc::clone(self),
-            client,
-            permit: Some(permit),
+            share,
+            _call: call,
+            _entry: entry,
         }))
-    }
-}
-
-impl Drop for ClientPermit {
-    fn drop(&mut self) {
-        let mut clients = self.owner.clients.lock();
-        drop(self.permit.take());
-        if clients
-            .get(&self.client)
-            .is_some_and(|semaphore| Arc::strong_count(semaphore) == 1)
-        {
-            clients.remove(&self.client);
-        }
     }
 }
 
@@ -400,17 +424,20 @@ pub(crate) enum Exhausted {
 
 impl From<Exhausted> for RpcError {
     fn from(cause: Exhausted) -> Self {
-        Self::limit(match cause {
-            Exhausted::Response(max) => {
-                format!("response exceeds {max} bytes; narrow the request")
-            }
-            Exhausted::Client => {
-                "too many large requests and responses in flight for this client; read the responses and retry".into()
-            }
-            Exhausted::Node => {
-                "server busy: too many large requests and responses in flight; retry".into()
-            }
-        })
+        match cause {
+            Exhausted::Response(max) => Self::refused(
+                Limit::ResponseBytes,
+                format!("response exceeds {max} bytes; narrow the request"),
+            ),
+            Exhausted::Client => Self::refused(
+                Limit::InFlightBytes,
+                "too many large requests and responses in flight for this client; read the responses and retry",
+            ),
+            Exhausted::Node => Self::refused(
+                Limit::InFlightBytes,
+                "server busy: too many large requests and responses in flight; retry",
+            ),
+        }
     }
 }
 
@@ -430,10 +457,6 @@ impl Budget {
             node: Arc::clone(node),
             client,
         })
-    }
-
-    pub(crate) const fn max(&self) -> usize {
-        self.max
     }
 
     pub(crate) fn remaining(&self) -> usize {
@@ -473,21 +496,10 @@ impl Budget {
         suffix: &str,
         credit: usize,
     ) -> RpcResult<(String, usize)> {
-        self.encode_with_credit_and_granted(prefix, value, suffix, credit, 0)
-    }
-
-    pub(crate) fn encode_with_credit_and_granted<T: Serialize + ?Sized>(
-        &self,
-        prefix: &str,
-        value: &T,
-        suffix: &str,
-        credit: usize,
-        granted: usize,
-    ) -> RpcResult<(String, usize)> {
         let mut writer = Limited {
             budget: self,
             buffer: Vec::new(),
-            granted: credit.saturating_add(granted),
+            granted: credit,
             failed: None,
         };
         let written = io::Write::write_all(&mut writer, prefix.as_bytes())
@@ -502,10 +514,15 @@ impl Budget {
             failed,
             ..
         } = writer;
-        if let Err(err) = written {
+        let error = match (failed, written) {
+            (Some(cause), _) => Some(RpcError::from(cause)),
+            (None, Err(err)) => Some(RpcError::internal(err)),
+            (None, Ok(())) => None,
+        };
+        if let Some(error) = error {
             let refund = buffer.len().saturating_add(leftover).saturating_sub(credit);
             self.give_back(refund);
-            return Err(failed.map_or_else(|| RpcError::internal(err), RpcError::from));
+            return Err(error);
         }
         let keep = buffer.len().max(credit);
         let excess = buffer.len().saturating_add(leftover).saturating_sub(keep);
@@ -526,116 +543,12 @@ impl Drop for Budget {
     }
 }
 
-/// Shared byte reservation bridged into [`Reader::get_logs_reserved`](crate::Reader::get_logs_reserved)
-/// so parallel log queries in a batch share one response/client/server memory budget.
-#[derive(Debug)]
-pub(crate) struct LogBudget {
-    budget: Arc<Budget>,
-    credit_loan: AtomicUsize,
-    credit_used: AtomicUsize,
-    reserved: AtomicUsize,
-    credit_return: Option<Arc<AtomicUsize>>,
-}
-
-impl LogBudget {
-    pub(crate) fn with_credit_loan(
-        budget: &Arc<Budget>,
-        loan: usize,
-        credit_return: Arc<AtomicUsize>,
-    ) -> Self {
-        Self {
-            budget: Arc::clone(budget),
-            credit_loan: AtomicUsize::new(loan),
-            credit_used: AtomicUsize::new(0),
-            reserved: AtomicUsize::new(0),
-            credit_return: Some(credit_return),
-        }
-    }
-
-    fn credit_remaining(&self) -> usize {
-        self.credit_loan
-            .load(Ordering::Acquire)
-            .saturating_sub(self.credit_used.load(Ordering::Acquire))
-    }
-
-    pub(crate) fn take_reserved(&self, bytes: usize) -> usize {
-        let mut taken = 0usize;
-        let _ = self
-            .reserved
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                let take = current.min(bytes);
-                taken = take;
-                Some(current.saturating_sub(take))
-            });
-        taken
-    }
-
-    pub(crate) fn reclaim_loan(&self) -> usize {
-        self.credit_used.store(0, Ordering::Release);
-        self.credit_loan.swap(0, Ordering::AcqRel)
-    }
-
-    pub(crate) fn release(&self) {
-        let leftover = self.reserved.swap(0, Ordering::AcqRel);
-        if leftover > 0 {
-            self.budget.give_back(leftover);
-        }
-    }
-}
-
-impl LogReservation for LogBudget {
-    fn reserve(&self, bytes: usize) -> Result<(), ReserveRejected> {
-        let loan = self.credit_loan.load(Ordering::Acquire);
-        let mut from_credit = 0usize;
-        let _ = self
-            .credit_used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                let avail = loan.saturating_sub(used);
-                let take = avail.min(bytes);
-                from_credit = take;
-                Some(used.saturating_add(take))
-            });
-        let extra = bytes.saturating_sub(from_credit);
-        if extra > 0 {
-            if let Err(cause) = self.budget.take(extra) {
-                if from_credit > 0 {
-                    self.credit_used.fetch_sub(from_credit, Ordering::AcqRel);
-                }
-                return Err(match cause {
-                    Exhausted::Response(max) => ReserveRejected::ResponseLimit { max },
-                    Exhausted::Client | Exhausted::Node => {
-                        ReserveRejected::InFlight(RpcError::from(cause).message)
-                    }
-                });
-            }
-            self.reserved.fetch_add(extra, Ordering::AcqRel);
-        }
-        Ok(())
-    }
-
-    fn remaining(&self) -> usize {
-        self.budget
-            .remaining()
-            .saturating_add(self.credit_remaining())
-    }
-
-    fn limit(&self) -> usize {
-        self.budget.max()
-    }
-}
-
-impl Drop for LogBudget {
-    fn drop(&mut self) {
-        self.release();
-        let loan = self.reclaim_loan();
-        if loan > 0 {
-            if let Some(target) = &self.credit_return {
-                target.fetch_add(loan, Ordering::AcqRel);
-            }
-        }
-    }
-}
-
+/// Writer of a reply that takes its bytes from `budget`.
+///
+/// A write never fails. Once the budget has no more, `failed` says why, and all that follows is
+/// discarded. Whoever reads `buffer` must check it. The error of a write would not do: the hex
+/// encoder of `Bytes` drops it and goes on, which leaves a gap in the text of a reply that then
+/// passes for complete.
 struct Limited<'a> {
     budget: &'a Budget,
     buffer: Vec<u8>,
@@ -645,6 +558,9 @@ struct Limited<'a> {
 
 impl io::Write for Limited<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.failed.is_some() {
+            return Ok(buf.len());
+        }
         let missing = buf.len().saturating_sub(self.granted);
         if missing > 0 {
             let grant = missing.max(GRANT);
@@ -653,11 +569,13 @@ impl io::Write for Limited<'_> {
                 .take(grant)
                 .map(|()| grant)
                 .or_else(|_| self.budget.take(missing).map(|()| missing));
-            let taken = taken.map_err(|cause| {
-                self.failed = Some(cause);
-                io::Error::other("response budget exhausted")
-            })?;
-            self.granted = self.granted.saturating_add(taken);
+            match taken {
+                Ok(taken) => self.granted = self.granted.saturating_add(taken),
+                Err(cause) => {
+                    self.failed = Some(cause);
+                    return Ok(buf.len());
+                }
+            }
         }
         self.granted = self.granted.saturating_sub(buf.len());
         self.buffer.extend_from_slice(buf);
@@ -672,6 +590,8 @@ impl io::Write for Limited<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::error::LIMIT_EXCEEDED;
+    use alloy_primitives::Bytes;
     use std::net::Ipv4Addr;
 
     #[test]
@@ -681,6 +601,29 @@ mod tests {
         assert!(limiter.charge(client, 7));
         assert!(limiter.charge(client, 3));
         assert!(!limiter.charge(client, 1));
+    }
+
+    /// Hex data does not get a gap where the budget ran out.
+    #[test]
+    fn a_reply_that_does_not_fit_is_an_error() {
+        let node = PerClient::in_flight(1 << 20, 1 << 20);
+        let budget = Budget::new(100_000, &node, None);
+        let fits = Bytes::from(vec![0xab; 40_000]);
+        let reply = format!(r#"{{"result":"0x{}"}}"#, "ab".repeat(40_000));
+        let encoded = budget.encode(r#"{"result":"#, &fits, "}").unwrap();
+        assert_eq!(encoded, reply);
+        budget.give_back(reply.len());
+
+        for size in [50_000, 60_000, 500_000] {
+            let large = Bytes::from(vec![0xab; size]);
+            let values = [&fits, &large];
+            let err = budget.encode("", &large, "").unwrap_err();
+            assert_eq!(err.code, LIMIT_EXCEEDED, "{size}: {err}");
+            let err = budget.encode("", &values, "").unwrap_err();
+            assert_eq!(err.code, LIMIT_EXCEEDED, "{size}: {err}");
+            // Nothing stays reserved.
+            assert_eq!(budget.remaining(), 100_000);
+        }
     }
 
     #[test]
@@ -707,5 +650,26 @@ mod tests {
         let _req_hold = node.hold(client, 2 * max_req).unwrap();
         let budget = Budget::new(max_resp, &node, client);
         assert_eq!(budget.take(max_resp), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_client_is_forgotten_after_its_last_call() {
+        let calls = ClientCalls::new(1, 1, 1);
+        let client = Some(ClientKey::of(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let first = calls.acquire(client).await.unwrap();
+        // Its next call waits, and is given up.
+        let mut second = Box::pin(calls.acquire(client));
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(second);
+        assert_eq!(calls.clients.lock().len(), 1);
+        // Another one gets the permit of the first.
+        let mut third = Box::pin(calls.acquire(client));
+        assert!(futures::poll!(&mut third).is_pending());
+        drop(first);
+        let third = third.await.unwrap();
+        assert_eq!(calls.clients.lock().len(), 1);
+        drop(third);
+        assert!(calls.clients.lock().is_empty());
+        assert!(calls.acquire(None).await.unwrap().is_none());
     }
 }

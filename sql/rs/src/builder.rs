@@ -209,11 +209,11 @@ pub(crate) fn archived_non_pk_value_is_valid(
         (ColumnKind::Date32, StoredValue::Int64(_)) => true,
         (ColumnKind::Date64, StoredValue::Int64(_)) => true,
         (ColumnKind::Timestamp, StoredValue::Int64(_)) => true,
-        (ColumnKind::Decimal128, StoredValue::Bytes(bytes)) => bytes.as_slice().len() == 16,
-        (ColumnKind::Decimal256, StoredValue::Bytes(bytes)) => bytes.as_slice().len() == 32,
+        (ColumnKind::Decimal128, StoredValue::Bytes(bytes)) => bytes.len() == 16,
+        (ColumnKind::Decimal256, StoredValue::Bytes(bytes)) => bytes.len() == 32,
         (ColumnKind::Utf8, StoredValue::Utf8(_)) => true,
         (ColumnKind::FixedSizeBinary(expected), StoredValue::Bytes(bytes)) => {
-            bytes.as_slice().len() == expected
+            bytes.len() == expected
         }
         (ColumnKind::Binary, StoredValue::Bytes(_)) => true,
         (ColumnKind::List(ListElementKind::Int64), StoredValue::List(items)) => items

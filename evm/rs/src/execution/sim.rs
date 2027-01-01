@@ -3,9 +3,11 @@
 
 use crate::{
     execution::{
-        simpool::{Blocking, Cancel},
+        call::CallState,
+        simpool::{Blocking, Cancel, Seat},
         ExecutionError, ExecutionRules,
     },
+    reader::ReadError,
     types::BlockRecord,
 };
 use alloy_consensus::{
@@ -31,10 +33,13 @@ use std::{
     collections::HashMap,
     sync::Arc,
 };
-use tokio::runtime::Handle;
 
 /// Geth's `params.CallStipend`, added to the optimistic first gas-estimate probe.
 const CALL_STIPEND: u64 = 2_300;
+
+/// Most runs to find an access list. What the list of one run costs and saves can change what the next
+/// one reads.
+const ACCESS_LIST_RUNS: usize = 16;
 
 thread_local! {
     /// Per-thread reusable `Evm` cache keyed by `(R, R::Types)`, keeping interpreter pools,
@@ -117,11 +122,6 @@ pub fn apply_state_overrides<D: DynDatabase>(
                 keccak256(code)
             };
             info.code = Some(Bytecode::from_stored(code.clone()));
-        } else if !info.is_empty_code_hash() {
-            let code = db
-                .get_code_by_hash(&info.code_hash)
-                .map_err(|err| ExecutionError::Internal(err.to_string()))?;
-            info.code = Some(code);
         }
         db.insert_account_info(address, info);
         if let Some(state) = &account.state {
@@ -162,6 +162,11 @@ impl CallTx {
         gas_cap: u64,
         db: &mut D,
     ) -> Result<Self, ExecutionError> {
+        if request.chain_id.is_some_and(|id| id != chain_id) {
+            return Err(ExecutionError::InvalidParams(
+                "chainId does not match the node's chain ID".into(),
+            ));
+        }
         if request.gas_price.is_some()
             && (request.max_fee_per_gas.is_some() || request.max_priority_fee_per_gas.is_some())
         {
@@ -169,14 +174,11 @@ impl CallTx {
                 "cannot specify both gasPrice and maxFeePerGas/maxPriorityFeePerGas".into(),
             ));
         }
-        if let (Some(max_fee), Some(max_priority)) =
-            (request.max_fee_per_gas, request.max_priority_fee_per_gas)
-        {
-            if max_priority > max_fee {
-                return Err(ExecutionError::InvalidParams(
-                    "maxPriorityFeePerGas cannot exceed maxFeePerGas".into(),
-                ));
-            }
+        // Without maxFeePerGas, it is zero.
+        if request.max_priority_fee_per_gas > Some(request.max_fee_per_gas.unwrap_or_default()) {
+            return Err(ExecutionError::InvalidParams(
+                "maxPriorityFeePerGas cannot exceed maxFeePerGas".into(),
+            ));
         }
         let nonce = match request.nonce {
             Some(nonce) => nonce,
@@ -212,6 +214,21 @@ impl CallTx {
         self.request
             .gas
             .map_or(self.gas_cap, |gas| gas.min(self.gas_cap))
+    }
+
+    /// Whether the call pays nothing for gas, whatever the base fee is.
+    fn is_free(&self) -> bool {
+        let request = &self.request;
+        let cap = request.gas_price.or(request.max_fee_per_gas);
+        cap.unwrap_or_default() == 0
+    }
+
+    /// Whether the call has blobs and pays nothing for them.
+    fn has_free_blobs(&self) -> bool {
+        let request = &self.request;
+        let blobs = request.blob_versioned_hashes.as_ref();
+        blobs.is_some_and(|blobs| !blobs.is_empty())
+            && request.max_fee_per_blob_gas.unwrap_or_default() == 0
     }
 
     fn transfer_target(&self) -> Option<Address> {
@@ -477,7 +494,13 @@ pub fn halt_reason(stop: InstrStop) -> String {
 
 pub(crate) fn map_handler_error(err: HandlerError) -> ExecutionError {
     match err {
-        HandlerError::Database(detail) => ExecutionError::Internal(detail.to_string()),
+        HandlerError::Database(detail) => match detail.downcast_ref() {
+            // The EVM gives back the error of the read. This one is the fault of the request.
+            Some(&ReadError::BeforeFirst { block, first }) => {
+                ReadError::BeforeFirst { block, first }.into()
+            }
+            _ => ExecutionError::Internal(detail.to_string()),
+        },
         HandlerError::Fatal(detail) => ExecutionError::Internal(detail.to_string()),
         other => ExecutionError::Execution(other.to_string()),
     }
@@ -502,7 +525,7 @@ pub struct SimContext<D, R: ExecutionRules> {
 /// Executes transactions over a leased thread-local `evm2` [`Evm`].
 ///
 /// On drop, swaps the database back to [`EmptyDB`] and returns the warmed `Evm` to the worker
-/// thread's cache.
+/// thread's cache, unless a panic unwinds.
 pub struct Runner<R: ExecutionRules> {
     evm: Option<Evm<'static, R::Types>>,
     rules: Arc<R>,
@@ -511,15 +534,14 @@ pub struct Runner<R: ExecutionRules> {
     pub env: BlockEnv<R::Types>,
     mode: SimMode,
     cancel: Cancel,
+    finished: bool,
+    /// Where to ask whether a value was a placeholder, until a transaction ran without one.
+    guesses: Option<CallState>,
 }
 
 impl<R: ExecutionRules> Runner<R> {
-    /// Initializes a runner over `context`.
-    pub fn new<D: AsyncDatabase + 'static>(
-        context: SimContext<D, R>,
-        handle: Handle,
-        cancel: Cancel,
-    ) -> Self {
+    /// Initializes a runner over `context` for the thread that has `seat`.
+    pub fn new<D: AsyncDatabase + 'static>(context: SimContext<D, R>, seat: Seat) -> Self {
         let SimContext {
             state,
             rules,
@@ -528,7 +550,8 @@ impl<R: ExecutionRules> Runner<R> {
             mode,
             cached_block_hash,
         } = context;
-        let db = Db::new(Blocking::new(state, handle, cancel.clone()));
+        let cancel = seat.cancel().clone();
+        let db = Db::new(Blocking::new(state, seat));
         let call_mode = mode == SimMode::Call;
         let cache_key = (TypeId::of::<R>(), TypeId::of::<R::Types>());
         let cached = SIM_EVMS.with(|map| {
@@ -556,7 +579,26 @@ impl<R: ExecutionRules> Runner<R> {
             env,
             mode,
             cancel,
+            finished: false,
+            guesses: None,
         }
+    }
+
+    /// Tells that `state`, which this runs on, gives placeholders. Then a transaction that got one,
+    /// or that runs after one was given, fails instead of returning a result. After the first
+    /// transaction that got none, `state` gives no more.
+    pub(crate) fn with_guesses(mut self, state: CallState) -> Self {
+        self.guesses = Some(state);
+        self
+    }
+
+    /// Fails if a value was a placeholder.
+    fn check_guesses(&self) -> Result<(), ExecutionError> {
+        if self.guesses.as_ref().is_some_and(CallState::guessed) {
+            let missing = "a value has to be read first".into();
+            return Err(ExecutionError::Internal(missing));
+        }
+        Ok(())
     }
 
     /// EIP-155 chain ID.
@@ -579,6 +621,35 @@ impl<R: ExecutionRules> Runner<R> {
         &self.cancel
     }
 
+    /// Whether a transaction returned or reverted, and none has failed since. One that halted, for
+    /// example without gas, does not count.
+    pub(crate) const fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Runs `execute`, which executes one transaction and tells whether it returned or reverted.
+    fn execute<T>(
+        &mut self,
+        execute: impl FnOnce(&mut Evm<'static, R::Types>) -> Result<(T, bool), HandlerError>,
+    ) -> Result<T, ExecutionError> {
+        if self.cancel.is_cancelled() {
+            self.finished = false;
+            return Err(ExecutionError::TimedOut);
+        }
+        let executed = execute(self.evm_mut()?);
+        self.check_guesses()?;
+        if let Some(state) = self.guesses.take() {
+            state.wait();
+        }
+        self.finished = match &executed {
+            Ok((_, completed)) => self.finished || *completed,
+            Err(_) => false,
+        };
+        executed
+            .map(|(result, _)| result)
+            .map_err(map_handler_error)
+    }
+
     fn evm_mut(&mut self) -> Result<&mut Evm<'static, R::Types>, ExecutionError> {
         self.evm
             .as_mut()
@@ -598,11 +669,30 @@ impl<R: ExecutionRules> Runner<R> {
         overrides: &BlockOverrides,
     ) -> Result<(), ExecutionError> {
         let mut env = self.env;
+        apply_block_overrides::<R::Types, _>(&mut env, self.db_mut()?, overrides);
+        self.set_env(env)
+    }
+
+    /// Sets the base fee to zero if `call` pays nothing for gas, and the one for blobs if it has blobs
+    /// and pays nothing for them, like Geth. So a contract does not see a base fee that nobody pays.
+    ///
+    /// Overrides of the block come first, because this holds for a base fee of theirs too.
+    pub(crate) fn waive_fees(&mut self, call: &CallTx) -> Result<(), ExecutionError> {
+        let mut env = self.env;
+        if call.is_free() {
+            env.basefee = U256::ZERO;
+        }
+        if call.has_free_blobs() {
+            env.blob_basefee = U256::ZERO;
+        }
+        self.set_env(env)
+    }
+
+    fn set_env(&mut self, env: BlockEnv<R::Types>) -> Result<(), ExecutionError> {
         let evm = self
             .evm
             .as_mut()
             .ok_or_else(|| ExecutionError::Internal("simulation EVM already released".into()))?;
-        apply_block_overrides::<R::Types, _>(&mut env, evm.overlay_db_mut(), overrides);
         self.rules
             .configure_evm(evm, self.spec, env, self.mode == SimMode::Call);
         self.env = env;
@@ -619,29 +709,38 @@ impl<R: ExecutionRules> Runner<R> {
 
     /// Executes `tx` (optionally with an inspector) and returns its result + pending state without
     /// committing to the overlay database.
+    ///
+    /// The inspector sees at most one execution of `tx`, and no placeholder. A call may execute `tx`
+    /// without it first, to find out what it has to read.
     pub fn run(
         &mut self,
         tx: &Recovered<TxEnvelope>,
         inspector: Option<&mut dyn Inspector<R::Types>>,
     ) -> Result<TxResultWithState<R::Types>, ExecutionError> {
-        if self.cancel.is_cancelled() {
-            return Err(ExecutionError::TimedOut);
+        if inspector.is_some() && self.guesses.is_some() {
+            // If this got no placeholder, the overlay has all that it read, and the run below gives
+            // its own result or error.
+            let _ = self.call(tx);
+            self.check_guesses()?;
         }
-        let evm = self.evm_mut()?;
-        let executed = match inspector {
-            Some(inspector) => evm.transact_with_inspector(tx, inspector),
-            None => evm.transact(tx),
-        }
-        .map_err(map_handler_error)?;
-        Ok(executed.detach())
+        self.execute(|evm| {
+            let executed = match inspector {
+                Some(inspector) => evm.transact_with_inspector(tx, inspector),
+                None => evm.transact(tx),
+            }?
+            .detach();
+            let completed = completed::<R::Types>(&executed.result);
+            Ok((executed, completed))
+        })
     }
 
     /// Calls `tx` without committing state changes (reads remain cached in the overlay).
     pub fn call(&mut self, tx: &Recovered<TxEnvelope>) -> Result<Outcome, ExecutionError> {
-        if self.cancel.is_cancelled() {
-            return Err(ExecutionError::TimedOut);
-        }
-        let result = self.evm_mut()?.call_tx(tx).map_err(map_handler_error)?;
+        let result = self.execute(|evm| {
+            let result = evm.call_tx(tx)?;
+            let completed = completed::<R::Types>(&result);
+            Ok((result, completed))
+        })?;
         Ok(Outcome::from_result::<R::Types>(&result))
     }
 
@@ -696,8 +795,17 @@ impl<R: ExecutionRules> Runner<R> {
     }
 }
 
+/// Whether a transaction returned or reverted, and did not halt.
+const fn completed<T: evm2::EvmTypesHost>(result: &TxResult<T>) -> bool {
+    result.is_success() || result.is_revert()
+}
+
 impl<R: ExecutionRules> Drop for Runner<R> {
     fn drop(&mut self) {
+        // A panic may have left the EVM within a frame that is gone.
+        if std::thread::panicking() {
+            return;
+        }
         if let Some(mut evm) = self.evm.take() {
             evm.set_database(EmptyDB::default());
             let cache_key = (TypeId::of::<R>(), TypeId::of::<R::Types>());
@@ -766,17 +874,18 @@ pub fn verify_replay_receipt(
 }
 
 /// Geth-compatible `eth_estimateGas` binary search with an exact-usage probe first.
+///
+/// The estimate is at most the gas that the call names, or the gas limit of the block if it names none
+/// or less than any transaction costs. The gas cap bounds both.
 pub fn estimate_gas<R: ExecutionRules>(
     runner: &mut Runner<R>,
     call: &CallTx,
 ) -> Result<u64, ExecutionError> {
     let base_gas = runner.rules().tx_base_stipend(runner.spec());
     let block_limit = u64::try_from(runner.env.gas_limit).unwrap_or(u64::MAX);
-    let mut hi = if block_limit > 0 {
-        call.gas().min(block_limit)
-    } else {
-        call.gas()
-    };
+    let named = call.request.gas.filter(|gas| *gas >= base_gas);
+    let of_block = (block_limit > 0).then_some(block_limit);
+    let mut hi = named.or(of_block).unwrap_or(u64::MAX).min(call.gas_cap);
     if hi >= base_gas {
         if let Some(to) = call.transfer_target() {
             let account = DynDatabase::get_account(runner.db_mut()?, &to)
@@ -843,33 +952,33 @@ pub fn estimate_gas<R: ExecutionRules>(
 }
 
 /// Computes an EIP-2930 access list and its resulting [`Outcome`] via Geth's fixed-point loop.
+///
+/// Fails if the list still changes after 16 runs, because no outcome is then that of a call with its
+/// own list.
 pub fn compute_access_list<R: ExecutionRules>(
     runner: &mut Runner<R>,
     call: &mut CallTx,
 ) -> Result<(AccessList, Outcome), ExecutionError> {
     let chain_id = runner.chain_id();
     let mut previous = None;
-    let mut outcome = None;
-    for _ in 0..16 {
+    for _ in 0..ACCESS_LIST_RUNS {
         let tx = call.build_for_spec(call.gas(), runner.spec())?;
         let mut inspector = AccessListInspector::new(call.access_list())
             .with_excluded_from_tx(tx.inner(), chain_id);
         let result = runner.run(&tx, Some(&mut inspector))?;
         let access_list = inspector.into_access_list();
-        outcome = Some(Outcome::from_result::<R::Types>(&result.result));
-        if access_list.is_empty() && !call.has_access_list() {
-            call.set_access_list(access_list);
-            break;
-        }
-        if previous.as_ref() == Some(&access_list) && call.has_access_list() {
-            break;
-        }
+        let settled = previous.as_ref() == Some(&access_list)
+            || (access_list.is_empty() && !call.has_access_list());
         call.set_access_list(access_list.clone());
+        if settled {
+            let outcome = Outcome::from_result::<R::Types>(&result.result);
+            return Ok((access_list, outcome));
+        }
         previous = Some(access_list);
     }
-    let outcome =
-        outcome.ok_or_else(|| ExecutionError::Internal("no access list iteration ran".into()))?;
-    Ok((call.access_list(), outcome))
+    Err(ExecutionError::Execution(format!(
+        "the access list still changes after {ACCESS_LIST_RUNS} runs"
+    )))
 }
 
 /// Decodes a raw EIP-2718 mined transaction into `evm2`'s [`TxEnvelope`] using its stored
@@ -897,7 +1006,76 @@ pub fn decode_mined_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
+    use crate::execution::{simpool::DbError, ForkSchedule, StandardEvmRules};
+    use alloy_consensus::{Eip658Value, Header, Receipt, ReceiptEnvelope, ReceiptWithBloom};
+    use evm2::interpreter::Word;
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        time::{Duration, Instant},
+    };
+
+    /// Accounts whose code reads slot 0, which cannot be read without a panic.
+    struct Broken;
+
+    impl AsyncDatabase for Broken {
+        type Error = DbError;
+
+        async fn get_account(&mut self, _: Address) -> Result<Option<AccountInfo>, DbError> {
+            let code = Bytes::from_static(&[0x5f, 0x54]);
+            Ok(Some(AccountInfo {
+                code_hash: keccak256(&code),
+                code: Some(Bytecode::from_stored(code)),
+                ..AccountInfo::default()
+            }))
+        }
+
+        async fn get_code_by_hash(&mut self, _: B256) -> Result<Bytecode, DbError> {
+            Ok(Bytecode::default())
+        }
+
+        async fn get_storage(&mut self, _: Address, _: Word) -> Result<Word, DbError> {
+            panic!("this slot cannot be read");
+        }
+
+        async fn get_block_hash(&mut self, _: Word) -> Result<B256, DbError> {
+            Ok(B256::ZERO)
+        }
+    }
+
+    /// A panic inside the EVM leaves it within a frame that is gone. The next runner of the thread
+    /// gets another EVM, which rules can configure as they like.
+    #[test]
+    fn a_panic_does_not_leave_its_evm_behind() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let rules = Arc::new(StandardEvmRules::new(1, ForkSchedule::osaka()));
+        let runner = || {
+            let context = SimContext {
+                state: Broken,
+                rules: Arc::clone(&rules),
+                spec: SpecId::OSAKA,
+                env: rules.block_env(&Header::default()),
+                mode: SimMode::Call,
+                cached_block_hash: None,
+            };
+            let cancel = Cancel::new(Instant::now() + Duration::from_secs(60));
+            Runner::new(context, Seat::new(runtime.handle().clone(), cancel))
+        };
+        let request = TransactionRequest {
+            to: Some(TxKind::Call(Address::repeat_byte(0x11))),
+            ..Default::default()
+        };
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let mut runner = runner();
+            let tx = CallTx::new(request, 1, 100_000, runner.db_mut().unwrap()).unwrap();
+            runner.call(&tx.build(tx.gas()).unwrap())
+        }));
+        let panic = panic.unwrap_err();
+        let message = panic.downcast_ref::<&str>();
+        assert_eq!(message, Some(&"this slot cannot be read"));
+        // Only an EVM that is in no frame allows this.
+        let mut runner = runner();
+        runner.evm_mut().unwrap().set_initial_call_depth(0);
+    }
 
     #[test]
     fn call_tx_chooses_legacy_pre_london_and_eip4844_with_blob_hashes() {
@@ -950,7 +1128,6 @@ mod tests {
             vec![Bytes::new()],
             vec![Address::ZERO],
             vec![receipt],
-            crate::StateDiff::default(),
         );
         // Failed replay (success = false) with matching gas must succeed for pre-EIP-658 receipts.
         verify_replay_receipt(&block, 0, false, 50_000).unwrap();
