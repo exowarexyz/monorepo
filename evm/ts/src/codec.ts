@@ -8,6 +8,7 @@ import {
   keccak256,
   numberToBytes,
   stringToBytes,
+  toFunctionSelector,
   toRlp,
   type AccessList,
   type Address,
@@ -21,10 +22,12 @@ import {
   MAX_AA_SIGNERS,
   MAX_BOOTSTRAP_KEYS,
   TX_AA_NATIVE_TYPE,
-  isPostQuantumKeyType,
+  VALIDATOR_PRECOMPILE_ADDRESS,
+  isAccountAuthMode,
   maxSignatureLengthForKeyType,
   type AaAuthModeValue,
 } from './constants.js';
+import { validatePublicKeyLength } from './crypto.js';
 
 /** One key entry inside a counterfactual `BootstrapSpec`. */
 export interface BootstrapKey {
@@ -69,6 +72,8 @@ type RlpRecursive = Uint8Array | RlpRecursive[];
 
 const DOMAIN_AA_TX_BYTES = stringToBytes(DOMAIN_AA_TX);
 const DOMAIN_PQ_ADDR_BYTES = stringToBytes(DOMAIN_PQ_ADDR);
+const REGISTER_VOTE_KEYS = toFunctionSelector('registerVoteKeys(uint16,bytes,bytes)');
+const SIGNAL_UPGRADE = toFunctionSelector('signalUpgrade(uint16,bytes,uint64,bytes32,bytes)');
 
 /** Encodes a non-negative integer in canonical minimal big-endian RLP form (`0 -> []`). */
 export function rlpUint(value: number | bigint): Uint8Array {
@@ -128,26 +133,32 @@ export function encodeAccessListRlp(accessList: AccessList): Uint8Array {
   return toRlp(items, 'bytes');
 }
 
-/** RLP-encodes a `BootstrapSpec` matching `commonware_evm_rules::BootstrapSpec::to_rlp_bytes()`. */
-export function encodeBootstrapSpec(spec: BootstrapSpec): Hex {
-  if (spec.keys.length === 0 || spec.keys.length > MAX_BOOTSTRAP_KEYS) {
+function validateBootstrapHeader(threshold: number, keyCount: number): void {
+  if (keyCount === 0 || keyCount > MAX_BOOTSTRAP_KEYS) {
     throw new Error('Invalid BootstrapSpec key count');
   }
-  if (spec.threshold < 1 || spec.threshold > 0xffff) {
-    throw new Error(`BootstrapSpec threshold out of range: ${spec.threshold}`);
+  if (!Number.isInteger(threshold) || threshold < 1 || threshold > 0xffff) {
+    throw new Error(`BootstrapSpec threshold out of range: ${threshold}`);
   }
-  if (spec.keys.some((key) => !isPostQuantumKeyType(key.keyType))) {
-    throw new Error('BootstrapPq requires post-quantum keys');
+}
+
+function validateBootstrapKey(keyType: number, weight: number, publicKeyLength: number): void {
+  if (!Number.isInteger(weight) || weight < 1 || weight > 0xffff) {
+    throw new Error(`BootstrapSpec key weight out of range: ${weight}`);
   }
-  for (const key of spec.keys) {
-    if (key.keyType === KeyType.WotsC && hexToBytes(key.pubkey).length !== 32) {
-      throw new Error('Invalid WOTS+C opening length');
-    }
-  }
+  validatePublicKeyLength(keyType, publicKeyLength);
+}
+
+/** RLP-encodes a `BootstrapSpec` matching `commonware_evm_rules::BootstrapSpec::to_rlp_bytes()`. */
+export function encodeBootstrapSpec(spec: BootstrapSpec): Hex {
+  validateBootstrapHeader(spec.threshold, spec.keys.length);
   const rlp: RlpRecursive[] = [
     hash32Bytes(spec.salt),
     rlpUint(spec.threshold),
-    spec.keys.map((k) => [rlpUint(k.keyType), hexToBytes(k.pubkey), rlpUint(k.weight)]),
+    spec.keys.map((k) => {
+      validateBootstrapKey(k.keyType, k.weight, (k.pubkey.length - 2) / 2);
+      return [rlpUint(k.keyType), hexToBytes(k.pubkey), rlpUint(k.weight)];
+    }),
   ];
   return toRlp(rlp, 'hex');
 }
@@ -167,10 +178,8 @@ export function decodeBootstrapSpec(raw: Hex): BootstrapSpec {
   ) {
     throw new Error('Invalid BootstrapSpec RLP field types');
   }
-  if (keysNode.length === 0 || keysNode.length > MAX_BOOTSTRAP_KEYS) {
-    throw new Error('Invalid BootstrapSpec key count');
-  }
   const threshold = Number(rlpBytesToBigInt(thresholdNode, 2));
+  validateBootstrapHeader(threshold, keysNode.length);
   const keys: BootstrapKey[] = keysNode.map((item) => {
     if (!Array.isArray(item) || item.length !== 3) {
       throw new Error('Invalid BootstrapKey RLP');
@@ -179,11 +188,10 @@ export function decodeBootstrapSpec(raw: Hex): BootstrapSpec {
     if (!(kt instanceof Uint8Array) || !(pk instanceof Uint8Array) || !(w instanceof Uint8Array)) {
       throw new Error('Invalid BootstrapKey RLP field types');
     }
-    return {
-      keyType: Number(rlpBytesToBigInt(kt, 1)),
-      pubkey: bytesToHex(pk),
-      weight: Number(rlpBytesToBigInt(w, 2)),
-    };
+    const keyType = Number(rlpBytesToBigInt(kt, 1));
+    const weight = Number(rlpBytesToBigInt(w, 2));
+    validateBootstrapKey(keyType, weight, pk.length);
+    return { keyType, pubkey: bytesToHex(pk), weight };
   });
   return {
     salt: bytesToHex(saltNode),
@@ -203,6 +211,42 @@ export function computePqAddress(spec: BootstrapSpec): Address {
   return getAddress(bytesToHex(hash.subarray(12, 32)));
 }
 
+export function validateKeySlot(slot: number): void {
+  if (!Number.isInteger(slot) || slot < 1 || slot > 0xffff) {
+    throw new Error(`Invalid key slot: ${slot}`);
+  }
+}
+
+function validateSignerCount(authMode: AaAuthModeValue, count: number): void {
+  if (authMode === AaAuthMode.VoteKeys) {
+    if (count !== 0) throw new Error('VoteKeys requires empty account witnesses');
+    return;
+  }
+  if (!isAccountAuthMode(authMode)) {
+    throw new Error(`Unsupported authMode: ${authMode}`);
+  }
+  if (count === 0 || count > MAX_AA_SIGNERS) {
+    throw new Error(`Invalid signer count: ${count}`);
+  }
+}
+
+function validateSignerSlot(slot: number, previous?: number): void {
+  validateKeySlot(slot);
+  if (previous !== undefined && previous >= slot) {
+    throw new Error('Signer slots must be strictly sorted ascending without duplicates');
+  }
+}
+
+function validateSignatureLength(length: number): void {
+  if (
+    !Number.isInteger(length) ||
+    length < 1 ||
+    length > maxSignatureLengthForKeyType(KeyType.SlhDsaShake128s)
+  ) {
+    throw new Error('Invalid signer signature length');
+  }
+}
+
 /**
  * Computes the non-malleable domain-separated signing digest for a `0x7a` transaction.
  *
@@ -217,13 +261,9 @@ export function computeAaSigningDigest(
   },
 ): Hex {
   const slots = tx.signerSlots ? [...tx.signerSlots] : (tx.signers ?? []).map((s) => s.keySlot);
-  if (slots.length === 0 || slots.length > MAX_AA_SIGNERS) {
-    throw new Error(`Invalid signer count: ${slots.length}`);
-  }
-  for (let i = 1; i < slots.length; i++) {
-    if (slots[i - 1]! >= slots[i]!) {
-      throw new Error('Signer slots must be strictly sorted ascending without duplicates');
-    }
+  validateSignerCount(tx.authMode, slots.length);
+  for (let i = 0; i < slots.length; i++) {
+    validateSignerSlot(slots[i]!, slots[i - 1]);
   }
 
   const dataHash = keccak256(hexToBytes(tx.data), 'bytes');
@@ -256,36 +296,35 @@ export function computeAaSigningDigest(
   return keccak256(concatBytes(parts));
 }
 
-/** Check the envelope before signing or forwarding it. The validator authenticates witnesses. */
+/** Checks envelope structure. The validator authenticates account witnesses and voting records. */
 export function validateAaTransactionStateless(tx: TxAaNative): void {
-  if (!Object.values(AaAuthMode).includes(tx.authMode)) {
-    throw new Error(`Unsupported authMode: ${tx.authMode}`);
-  }
+  validateSignerCount(tx.authMode, tx.signers.length);
   if (tx.accessMode !== 0) {
     throw new Error(`Unsupported accessMode: ${tx.accessMode}`);
   }
   if (tx.maxPriorityFeePerGas > tx.maxFeePerGas) {
     throw new Error('maxPriorityFeePerGas cannot exceed maxFeePerGas');
   }
-  if (tx.signers.length === 0 || tx.signers.length > MAX_AA_SIGNERS) {
-    throw new Error(`Invalid signer count: ${tx.signers.length}`);
+  if (tx.authMode === AaAuthMode.VoteKeys) {
+    const selector = tx.data.slice(0, 10).toLowerCase();
+    if (
+      tx.to !== VALIDATOR_PRECOMPILE_ADDRESS ||
+      tx.value !== 0n ||
+      tx.maxFeePerGas !== 0n ||
+      tx.maxPriorityFeePerGas !== 0n ||
+      tx.nonceKey !== 0 ||
+      tx.bootstrapSpec !== '0x' ||
+      (selector !== REGISTER_VOTE_KEYS && selector !== SIGNAL_UPGRADE)
+    ) {
+      throw new Error('Invalid VoteKeys envelope');
+    }
+    return;
   }
+
   for (let i = 0; i < tx.signers.length; i++) {
     const { keySlot, signature } = tx.signers[i]!;
-    const length = (signature.length - 2) / 2;
-    if (
-      !Number.isInteger(keySlot) ||
-      keySlot < 0 ||
-      keySlot > 0xffff ||
-      !Number.isInteger(length) ||
-      length < 1 ||
-      length > maxSignatureLengthForKeyType(KeyType.SlhDsaShake128s)
-    ) {
-      throw new Error('Invalid signer slot or signature length');
-    }
-    if (i > 0 && tx.signers[i - 1]!.keySlot >= keySlot) {
-      throw new Error('signers must be strictly sorted ascending by keySlot');
-    }
+    validateSignerSlot(keySlot, tx.signers[i - 1]?.keySlot);
+    validateSignatureLength((signature.length - 2) / 2);
   }
   if (tx.authMode === AaAuthMode.BootstrapPq) {
     if (tx.nonceKey !== 0 || tx.nonce !== 0n) {
@@ -313,11 +352,6 @@ export function validateAaTransactionStateless(tx: TxAaNative): void {
   } else if (tx.bootstrapSpec !== '0x') {
     throw new Error('bootstrapSpec must be empty unless authMode == BootstrapPq');
   }
-  if (tx.authMode === AaAuthMode.ImplicitSecp256k1) {
-    if (tx.nonceKey !== 0 || tx.signers.length !== 1 || tx.signers[0]!.keySlot !== 0) {
-      throw new Error('ImplicitSecp256k1 requires one signature in slot zero');
-    }
-  }
   if (tx.authMode === AaAuthMode.Registered && tx.nonceKey !== 0) {
     if (tx.signers.length !== 1 || tx.signers[0]!.keySlot !== tx.nonceKey) {
       throw new Error('FunctionCall tx requires single signer matching nonceKey');
@@ -342,10 +376,11 @@ export function validateAaTransactionStateless(tx: TxAaNative): void {
 export function witnessList(
   witnesses: readonly { keySlot: number; signature: Hex | Uint8Array }[],
 ): [Uint8Array, Uint8Array][] {
-  return witnesses.map(({ keySlot, signature }) => [
-    rlpUint(keySlot),
-    typeof signature === 'string' ? hexToBytes(signature) : signature,
-  ]);
+  return witnesses.map(({ keySlot, signature }) => {
+    validateKeySlot(keySlot);
+    const bytes = typeof signature === 'string' ? hexToBytes(signature) : signature;
+    return [rlpUint(keySlot), bytes];
+  });
 }
 
 /** Encodes a `TxAaNative` as an EIP-2718 typed transaction (`0x7a || rlp(fields)`). */
@@ -409,11 +444,7 @@ export function parseAaTransaction(raw: Hex): TxAaNative {
   }
   const sender = getAddress(bytesToHex(senderBytes));
   const authModeNum = Number(rlpBytesToBigInt(expectBytes(2), 1));
-  if (
-    authModeNum !== AaAuthMode.Registered &&
-    authModeNum !== AaAuthMode.ImplicitSecp256k1 &&
-    authModeNum !== AaAuthMode.BootstrapPq
-  ) {
+  if (!isAccountAuthMode(authModeNum) && authModeNum !== AaAuthMode.VoteKeys) {
     throw new Error(`Unsupported authMode: ${authModeNum}`);
   }
   const nonceKey = Number(rlpBytesToBigInt(expectBytes(3), 2));
@@ -501,32 +532,26 @@ export function parseAaTransaction(raw: Hex): TxAaNative {
  * `IAccountManager (0x0201).isValidSignature(account, hash, signature)`.
  *
  * ```text
- * single nonzero slot    slot | signature
- * slot zero or multiple  0x0000 | count | (slot | length | signature) ...
+ * one signer        slot | signature
+ * multiple signers  0x0000 | count | (slot | length | signature) ...
  * ```
  */
 export function encodeEip1271Witnesses(witnesses: readonly AaSignerWitness[]): Hex {
   if (witnesses.length === 0 || witnesses.length > MAX_AA_SIGNERS) {
     throw new Error(`Invalid EIP-1271 witness count: ${witnesses.length}`);
   }
-  if (witnesses.length === 1 && witnesses[0]!.keySlot !== 0) {
+  if (witnesses.length === 1) {
     const w = witnesses[0]!;
-    if (!Number.isInteger(w.keySlot) || w.keySlot < 0 || w.keySlot > 0xffff) {
-      throw new Error(`Invalid EIP-1271 key slot: ${w.keySlot}`);
-    }
-    const sigBytes = hexToBytes(w.signature);
-    return bytesToHex(concatBytes([fixedUintBytes(w.keySlot, 2), sigBytes]));
+    validateKeySlot(w.keySlot);
+    validateSignatureLength((w.signature.length - 2) / 2);
+    return bytesToHex(concatBytes([fixedUintBytes(w.keySlot, 2), hexToBytes(w.signature)]));
   }
   const sorted = [...witnesses].sort((a, b) => a.keySlot - b.keySlot);
   const parts: Uint8Array[] = [new Uint8Array([0x00, 0x00, sorted.length])];
   for (let i = 0; i < sorted.length; i++) {
     const w = sorted[i]!;
-    if (!Number.isInteger(w.keySlot) || w.keySlot < 0 || w.keySlot > 0xffff) {
-      throw new Error(`Invalid EIP-1271 key slot: ${w.keySlot}`);
-    }
-    if (i > 0 && sorted[i - 1]!.keySlot === w.keySlot) {
-      throw new Error(`Duplicate EIP-1271 key slot: ${w.keySlot}`);
-    }
+    validateSignerSlot(w.keySlot, sorted[i - 1]?.keySlot);
+    validateSignatureLength((w.signature.length - 2) / 2);
     const sigBytes = hexToBytes(w.signature);
     parts.push(fixedUintBytes(w.keySlot, 2), fixedUintBytes(sigBytes.length, 2), sigBytes);
   }

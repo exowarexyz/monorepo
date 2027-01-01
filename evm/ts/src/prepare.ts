@@ -16,9 +16,11 @@ import {
   AaAuthMode,
   TxAuthRole,
   accountManagerAbi,
-  type AaAuthModeValue,
+  isAccountAuthMode,
+  isPostQuantumKeyType,
+  type AccountAuthMode,
 } from './constants.js';
-import { slotNonce2d } from './codec.js';
+import { slotNonce2d, validateKeySlot } from './codec.js';
 import { computeAaGasLimit } from './gas.js';
 import type { PqLocalAccount } from './account.js';
 
@@ -49,7 +51,7 @@ export interface PreparedAaTransactionRequest {
   chainId: number;
   nonce: number;
   nonceKey: number;
-  authMode: AaAuthModeValue;
+  authMode: AccountAuthMode;
   bootstrapSpec: Hex;
   gas: bigint;
   maxFeePerGas: bigint;
@@ -115,6 +117,9 @@ export async function readAccountKey(
     functionName: 'getKey',
     data: raw,
   });
+  if (active && !isPostQuantumKeyType(keyType)) {
+    throw new Error(`Unsupported active account key type: ${keyType}`);
+  }
   return { active, role, keyType, weight, keyId, target, allowance };
 }
 
@@ -124,6 +129,7 @@ export async function read2dNonce(
   account: Address,
   nonceKey: number,
 ): Promise<bigint> {
+  validateKeySlot(nonceKey);
   const slot = slotNonce2d(account, nonceKey);
   const raw = (await client.request({
     method: 'eth_getStorageAt',
@@ -307,7 +313,7 @@ async function resolveFees(
 export async function estimateAaTransactionGas(params: {
   client: RpcRequester;
   account: PqLocalAccount;
-  authMode: AaAuthModeValue;
+  authMode: AccountAuthMode;
   sessionNonce?: bigint;
   to: Address | null;
   data: Hex;
@@ -358,7 +364,7 @@ export async function estimateAaTransactionGas(params: {
 export async function resolveAccountAuthMode(
   client: RpcRequester,
   account: PqLocalAccount,
-): Promise<{ authMode: AaAuthModeValue; config: OnChainAccountConfig }> {
+): Promise<{ authMode: AccountAuthMode; config: OnChainAccountConfig }> {
   const config = await readAccountConfig(client, account.address);
   if (config.aaEnabled) {
     return { authMode: AaAuthMode.Registered, config };
@@ -370,7 +376,7 @@ export async function resolveAccountAuthMode(
   }
   if (!account.commonware.bootstrapSpec) {
     throw new Error(
-      `Account ${account.address} has no registered keys. Register the signer or create a new pqAccount().`,
+      `Account ${account.address} has no registered keys or matching opening spec`,
     );
   }
   const txCountHex = (await client.request({
@@ -406,11 +412,8 @@ export async function prepareAaTransactionRequest(params: {
   const { client, account, request, coordinator, reserveNonce = false } = params;
   const req = request as Record<string, unknown>;
 
-  if (
-    req.authMode !== undefined &&
-    !Object.values(AaAuthMode).some((mode) => mode === req.authMode)
-  ) {
-    throw new Error(`Unsupported authMode: ${req.authMode}`);
+  if (req.authMode !== undefined && !isAccountAuthMode(req.authMode)) {
+    throw new Error(`Unsupported account authMode: ${req.authMode}`);
   }
   if (req.blobs !== undefined || req.blobVersionedHashes !== undefined) {
     throw new Error('EIP-4844 blob transactions are not supported on Commonware 0x7a accounts');
@@ -459,9 +462,9 @@ export async function prepareAaTransactionRequest(params: {
     }
   }
 
-  let authMode: AaAuthModeValue;
-  if (typeof req.authMode === 'number') {
-    authMode = req.authMode as AaAuthModeValue;
+  let authMode: AccountAuthMode;
+  if (req.authMode !== undefined) {
+    authMode = req.authMode;
   } else {
     const resolved = await resolveAccountAuthMode(client as RpcRequester, account);
     authMode = resolved.authMode;

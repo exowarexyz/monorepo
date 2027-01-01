@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
-    parse_spec_id, ForkSchedule, Reader, RpcConfig, RpcServer, StandardEvmRules, StoreConfig,
+    parse_spec_id, BlockRecord, ForkSchedule, PreparedBlock, Reader, RpcConfig, RpcServer,
+    StandardEvmRules, StateDiff, StoreConfig,
 };
+use alloy_consensus::Header;
 use axum::{
     body::Bytes as Body,
     response::{IntoResponse as _, Response},
@@ -349,4 +351,111 @@ async fn only_a_matching_hash_acknowledges_a_submission() {
         Err(ExtensionError::Rejected(_))
     ));
     assert!(first.try_recv().is_err());
+}
+
+/// The first two blocks belong to one committee. Block one edits a
+/// relay, and block two installs the next committee.
+#[derive(Default)]
+struct Election {
+    height: u64,
+    view: u8,
+}
+
+impl RelayElection for Election {
+    type Error = ReadError;
+
+    async fn install(
+        &mut self,
+        chain: ChainIdentity,
+        header: HeaderRecord,
+        state: HistoricalDatabase,
+    ) -> Result<(), ReadError> {
+        assert_eq!(chain, CHAIN);
+        assert_eq!(header.number(), state.block());
+        if self.height / 2 != header.number() / 2 {
+            self.view = 0;
+        }
+        self.height = header.number();
+        Ok(())
+    }
+
+    fn advance(&mut self, certificate: &[u8]) -> bool {
+        let [0xc0, epoch, view] = *certificate else {
+            return false;
+        };
+        if u64::from(epoch) != self.height / 2 || view <= self.view {
+            return false;
+        }
+        self.view = view;
+        true
+    }
+
+    fn current(&self) -> (u64, Option<(&str, u16)>) {
+        let relay = match self.view {
+            1 if self.height == 0 => Some(("a.example", 443)),
+            1 => Some(("edited.example", 9443)),
+            2 => Some(("b.example", 443)),
+            3 => Some(("127.0.0.1", 443)),
+            _ => None,
+        };
+        (self.height / 2, relay)
+    }
+}
+
+fn publish(rpc: &RpcServer<StandardEvmRules, Submission>, number: u64) {
+    let header = Header {
+        number,
+        ..Default::default()
+    };
+    let record = BlockRecord::new(header, vec![], vec![], vec![]);
+    let block = PreparedBlock::ethereum(
+        &record,
+        &StateDiff::default(),
+        &StandardEvmRules::new(CHAIN.chain_id, ForkSchedule::osaka()),
+    )
+    .unwrap();
+    rpc.notify_block(&block, number + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn certificates_and_indexed_relay_edits_update_one_in_memory_route() {
+    // Only the held head is available. The Store endpoint has no listener.
+    let (submit, mut routes) = Submission::streamed(CHAIN, Election::default()).unwrap();
+    let rpc = server(submit.clone());
+    rpc.start_head_task();
+    publish(&rpc, 0);
+    assert!(!routes.certificate(&[0xc0, 0, 1]));
+    routes = routes.refresh(rpc.reader()).await.unwrap();
+    assert!(fresh(&submit.target).is_none());
+    assert!(routes.certificate(&[0xc0, 0, 1]));
+    assert_eq!(fresh(&submit.target), relay_url("a.example", 443));
+
+    // An edit at the same view takes effect without refreshing proof age.
+    time::advance(TIMEOUT / 2).await;
+    publish(&rpc, 1);
+    routes = routes.refresh(rpc.reader()).await.unwrap();
+    assert_eq!(fresh(&submit.target), relay_url("edited.example", 9443));
+    assert!(!routes.certificate(&[0xc0, 0, 1]));
+    assert!(!routes.certificate(&[0xff, 0, 90]));
+    time::advance(TIMEOUT / 2).await;
+    assert!(fresh(&submit.target).is_none());
+
+    // A skipped view changes the destination without another block.
+    assert!(routes.certificate(&[0xc0, 0, 2]));
+    assert_eq!(fresh(&submit.target), relay_url("b.example", 443));
+    assert!(routes.certificate(&[0xc0, 0, 3]));
+    assert!(fresh(&submit.target).is_none());
+    assert!(!routes.certificate(&[0xc0, 0, 2]));
+    assert!(routes.certificate(&[0xc0, 0, 4]));
+    assert!(fresh(&submit.target).is_none());
+
+    // A new epoch needs its own certificate. Disconnecting closes the route.
+    publish(&rpc, 2);
+    routes = routes.refresh(rpc.reader()).await.unwrap();
+    assert!(!routes.certificate(&[0xc0, 0, 5]));
+    assert!(fresh(&submit.target).is_none());
+    assert!(routes.certificate(&[0xc0, 1, 1]));
+    assert_eq!(fresh(&submit.target), relay_url("edited.example", 9443));
+    drop(routes);
+    assert!(fresh(&submit.target).is_none());
 }

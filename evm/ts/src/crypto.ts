@@ -1,4 +1,3 @@
-import { ed25519 } from '@noble/curves/ed25519';
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { slh_dsa_shake_128s } from '@noble/post-quantum/slh-dsa.js';
 import {
@@ -17,9 +16,10 @@ import {
   DOMAIN_AA_SIG,
   KEY_BLOB_PREFIX,
   KeyType,
+  TxAuthRole,
   maxSignatureLengthForKeyType,
+  type AccountKeyRole,
   type KeyTypeValue,
-  type TxAuthRoleValue,
 } from './constants.js';
 
 const DOMAIN_AA_POP_BYTES = stringToBytes(DOMAIN_AA_POP);
@@ -34,13 +34,13 @@ export interface PqSigner {
   readonly publicKey: Hex;
   /** Conservative maximum signature length in bytes (used for pre-signing gas estimation). */
   readonly maxSignatureLength: number;
-  /** Signs a 32-byte digest (implementing Commonware namespace framing for PQ/Ed25519 keys). */
+  /** Signs a 32-byte digest using Commonware account namespace framing. */
   sign(digest: Hex): Promise<Hex>;
 }
 
 /** Options for a stateless signer. */
 export interface CreateSignerOptions {
-  /** Use 48 bytes for SLH-DSA or 32 for ML-DSA and Ed25519. Omit for a random key. */
+  /** Use 48 bytes for SLH-DSA or 32 for ML-DSA. Omit for a random key. */
   seed?: Hex | Uint8Array;
   /** Use deterministic signatures for test vectors. Signing is randomized by default. */
   deterministic?: boolean;
@@ -73,20 +73,43 @@ export function unionUnique(namespace: Uint8Array, msg: Uint8Array): Uint8Array 
   return concatBytes([encodeUleb128(namespace.length), namespace, msg]);
 }
 
+function publicKeyLength(keyType: number): number {
+  switch (keyType) {
+    case KeyType.FnDsa512Draft:
+      return 897;
+    case KeyType.FnDsa1024Draft:
+      return 1_793;
+    case KeyType.MlDsa44:
+      return ml_dsa44.lengths.publicKey!;
+    case KeyType.MlDsa65:
+      return ml_dsa65.lengths.publicKey!;
+    case KeyType.MlDsa87:
+      return ml_dsa87.lengths.publicKey!;
+    case KeyType.WotsC:
+      return 32;
+    case KeyType.SlhDsaShake128s:
+      return slh_dsa_shake_128s.lengths.publicKey!;
+    default:
+      throw new Error(`Unsupported key type: ${keyType}`);
+  }
+}
+
+export function validatePublicKeyLength(keyType: number, byteLength: number): void {
+  const expected = publicKeyLength(keyType);
+  if (byteLength !== expected) {
+    throw new Error(`Invalid public key length for key type ${keyType}: expected ${expected} bytes`);
+  }
+}
+
 /** Encodes a content-addressed `CodeQmdb` key blob: `0xefaa01 || keyType (1B) || pubkey`. */
-export function encodeKeyBlob(keyType: KeyTypeValue | number, pubkey: Hex): Hex {
-  if (!Number.isInteger(keyType) || keyType < 0 || keyType > 255) {
-    throw new Error('Expected a single-byte key type');
-  }
+export function encodeKeyBlob(keyType: number, pubkey: Hex): Hex {
+  validatePublicKeyLength(keyType, (pubkey.length - 2) / 2);
   const pkBytes = hexToBytes(pubkey);
-  if (pkBytes.length === 0) {
-    throw new Error('Public key must not be empty');
-  }
   return bytesToHex(concatBytes([KEY_BLOB_PREFIX, new Uint8Array([keyType]), pkBytes]));
 }
 
 /** Computes the canonical `key_id` (`keccak256(0xefaa01 || keyType || pubkey)`). */
-export function computeKeyId(keyType: KeyTypeValue | number, pubkey: Hex): Hex {
+export function computeKeyId(keyType: number, pubkey: Hex): Hex {
   return keccak256(encodeKeyBlob(keyType, pubkey));
 }
 
@@ -98,9 +121,12 @@ export function computePopDigest(params: {
   chainId: number | bigint;
   account: Address;
   keyId: Hex;
-  role: TxAuthRoleValue;
+  role: AccountKeyRole;
   weight: number;
 }): Hex {
+  if (params.role !== TxAuthRole.FullAccess && params.role !== TxAuthRole.FunctionCall) {
+    throw new Error(`Unsupported account key role: ${params.role}`);
+  }
   const chainId = typeof params.chainId === 'bigint' ? params.chainId : BigInt(params.chainId);
   return keccak256(
     concatBytes([
@@ -192,31 +218,7 @@ export function createSlhDsaShake128sSigner(options?: CreateSignerOptions): PqSi
   return createStatelessSigner(slh_dsa_shake_128s, KeyType.SlhDsaShake128s, options);
 }
 
-/** Creates a classical **Ed25519** signer framed under Commonware's `AA_CRYPTO_NAMESPACE`. */
-export function createEd25519Signer(
-  options: Omit<CreateSignerOptions, 'deterministic'> = {},
-): PqSigner {
-  const seed = resolveSeed(options.seed, 32);
-  const publicKey = ed25519.getPublicKey(seed);
-  const pkHex = bytesToHex(publicKey);
-
-  return {
-    keyType: KeyType.Ed25519,
-    publicKey: pkHex,
-    maxSignatureLength: maxSignatureLengthForKeyType(KeyType.Ed25519),
-    async sign(digest: Hex): Promise<Hex> {
-      const digestBytes = hexToBytes(digest);
-      if (digestBytes.length !== 32) {
-        throw new Error(`Expected 32-byte signing digest, got ${digestBytes.length} bytes`);
-      }
-      const msg = unionUnique(AA_CRYPTO_NAMESPACE_BYTES, digestBytes);
-      const sig = ed25519.sign(msg, seed);
-      return bytesToHex(sig);
-    },
-  };
-}
-
-/** Verify a stateless ML-DSA, SLH-DSA or Ed25519 signature under the account namespace. */
+/** Verify a stateless ML-DSA or SLH-DSA signature under the account namespace. */
 export function verifyCommonwareSignature(
   keyType: KeyTypeValue,
   publicKey: Hex,
@@ -250,8 +252,6 @@ export function verifyCommonwareSignature(
         pkBytes.length === slh_dsa_shake_128s.lengths.publicKey &&
         slh_dsa_shake_128s.verify(sigBytes, msg, pkBytes)
       );
-    case KeyType.Ed25519:
-      return pkBytes.length === 32 && ed25519.verify(sigBytes, msg, pkBytes);
     default:
       throw new Error(`Local verification not built-in for keyType 0x${keyType.toString(16)}`);
   }

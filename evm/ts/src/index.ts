@@ -30,6 +30,8 @@ export {
   maxSignatureLengthForKeyType,
   validatorManagerAbi,
   verifyGasForKeyType,
+  type AccountAuthMode,
+  type AccountKeyRole,
   type AaAuthModeValue,
   type KeyTypeValue,
   type TxAuthRoleValue,
@@ -39,7 +41,6 @@ export {
   computeEip1271Digest,
   computeKeyId,
   computePopDigest,
-  createEd25519Signer,
   createMlDsa44Signer,
   createMlDsa65Signer,
   createMlDsa87Signer,
@@ -113,8 +114,6 @@ export {
 
 export {
   createCommonwareClient,
-  encodeAddFullAccessKey,
-  encodeRotateKey,
   type CommonwareAaActions,
   type CommonwareClient,
   type CreateCommonwareClientOptions,

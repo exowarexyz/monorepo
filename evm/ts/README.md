@@ -57,47 +57,21 @@ The default signer uses ML-DSA-65. To select another signer, pass
 | --- | --- |
 | `createMlDsa44Signer`, `createMlDsa65Signer`, `createMlDsa87Signer` | 32 bytes |
 | `createSlhDsaShake128sSigner` | 48 bytes |
-| `createEd25519Signer` for a registered classical key | 32 bytes |
 
 For FN-DSA, supply a `PqSigner` that signs the Commonware account message.
 Use `pqAccount({ signers, threshold })` for a weighted multisig. A registered
 session key can call a specific contract through
 `wallet.session({ signer, slot, target })`.
 
-## Edit an existing Ethereum account
+## Manage account keys
 
-The original Ethereum key is the owner in slot 0. To keep it, pass
-`await encodeAddFullAccessKey({ chainId, account: address, signer })` as calldata
-to `0x0201`. The first added key gets slot 1. An authorized owner can
-later call `client.revokeKey(0)`.
-
-To replace the original key in one transaction, sign the edit with your
-existing Ethereum wallet. This example assumes `wallet` and `reader` use
-the same chain and `signer` is the replacement key.
-
-```ts
-import {
-  ACCOUNT_MANAGER_ADDRESS, createCommonwareClient, encodeRotateKey, pqAccount,
-} from "@exowarexyz/evm";
-
-const address = wallet.account.address;
-const chain = wallet.chain;
-const data = await encodeRotateKey({
-  account: address, chainId: chain.id, slot: 0, newSigner: signer,
-});
-const hash = await wallet.sendTransaction({ to: ACCOUNT_MANAGER_ADDRESS, data });
-const receipt = await reader.waitForTransactionReceipt({ hash });
-if (receipt.status !== "success") throw new Error("Key rotation reverted");
-
-const client = createCommonwareClient({
-  chain,
-  account: pqAccount({ address, chainId: chain.id, signer, slot: 0 }),
-});
-```
-
-A fresh `pqAccount({ signer })` needs no Ethereum key. Its address commits
-to its initial PQ keys and their threshold. Slots start at 1, so the
-account has no slot 0. Owners can edit the signer set after activation.
+A new account address commits to its opening keys and their threshold.
+The opening transaction installs those keys in slots starting at 1.
+When reading a slot, use `active` to check whether the key can be used.
+Algorithm byte 0 identifies FN-DSA-512.
+Once the account is open, its full-access signers can add, rotate, or
+revoke keys and set the threshold. A scoped session key can call its
+assigned contract under a separate nonce.
 
 For a signed `0x7a` envelope, pass `tx.bootstrapSpec` and `tx.signers`
 to `computeWitnessDataGas`. The slot numbers affect the encoded length.
@@ -106,7 +80,7 @@ lists, opening keys and encoded witnesses.
 
 ## Submit a WOTS+C payment
 
-Use the [Rust wallet](https://github.com/commonwarexyz/monorepo/blob/2150c5a4aa315d71cd55491b5ea1e01d3a8c3310/evm/rules/src/aa/wots/wallet.rs)
+Use the [Rust wallet](https://github.com/commonwarexyz/monorepo/blob/main/evm/rules/src/aa/wots/wallet.rs)
 to reserve a one-time key durably and sign a payment. Retry with the exact
 same signed bytes. The first payment opens a native account with
 `BootstrapPq`. Later payments use `Registered`. Full-access keys share
@@ -114,9 +88,9 @@ the account nonce. Each WOTS+C key has its own signing position, so these
 two numbers can differ. The validator checks the witness against the live
 spending key. Register another owner before losing access to this one.
 
-Set `stateGasPerByte` in `defineCommonwareChain` to the price fixed at
-genesis. The default is 1,530 for the Commonware example. Use zero for
-Osaka pricing. Offline `computeAaGasLimit` accepts the same option and
+Set `stateGasPerByte` in `defineCommonwareChain` to the active gas price
+per new state byte. Update it when the chain activates a new price. The
+Commonware example defaults to 1,530. Use zero for Osaka pricing. Offline `computeAaGasLimit` accepts the same option and
 defaults to zero.
 
 ```ts

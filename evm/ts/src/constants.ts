@@ -71,40 +71,44 @@ export const BOOTSTRAP_ACCOUNT_META_GAS = 20_000n;
 
 /** Supported cryptographic key types matching `commonware_evm_rules::KeyType`. */
 export const KeyType = {
-  Secp256k1: 0x01,
-  Ed25519: 0x02,
-  Secp256r1: 0x03,
-  WebAuthnP256: 0x04,
-  FnDsa512Draft: 0x10,
-  FnDsa1024Draft: 0x11,
-  MlDsa44: 0x20,
-  MlDsa65: 0x21,
-  MlDsa87: 0x22,
-  WotsC: 0x30,
-  SlhDsaShake128s: 0x40,
+  FnDsa512Draft: 0,
+  FnDsa1024Draft: 1,
+  MlDsa44: 2,
+  MlDsa65: 3,
+  MlDsa87: 4,
+  WotsC: 5,
+  SlhDsaShake128s: 6,
 } as const;
 
 export type KeyTypeValue = (typeof KeyType)[keyof typeof KeyType];
 
 /** Authorization mode bytes matching `commonware_evm_rules::AaAuthMode`. */
 export const AaAuthMode = {
-  Registered: 0x00,
-  ImplicitSecp256k1: 0x01,
-  BootstrapPq: 0x02,
+  Registered: 0,
+  BootstrapPq: 1,
+  VoteKeys: 2,
 } as const;
 
 export type AaAuthModeValue = (typeof AaAuthMode)[keyof typeof AaAuthMode];
+
+export type AccountAuthMode = typeof AaAuthMode.Registered | typeof AaAuthMode.BootstrapPq;
+
+export function isAccountAuthMode(value: unknown): value is AccountAuthMode {
+  return value === AaAuthMode.Registered || value === AaAuthMode.BootstrapPq;
+}
 
 /** Key permission role matching `commonware_evm_rules::TxAuthRole`. */
 export const TxAuthRole = {
   FullAccess: 0,
   FunctionCall: 1,
+  VoteKeys: 2,
 } as const;
 
 export type TxAuthRoleValue = (typeof TxAuthRole)[keyof typeof TxAuthRole];
+export type AccountKeyRole = typeof TxAuthRole.FullAccess | typeof TxAuthRole.FunctionCall;
 
 /** Returns `true` iff `keyType` is a post-quantum signature algorithm. */
-export function isPostQuantumKeyType(keyType: number): boolean {
+export function isPostQuantumKeyType(keyType: number): keyType is KeyTypeValue {
   return (
     keyType === KeyType.FnDsa512Draft ||
     keyType === KeyType.FnDsa1024Draft ||
@@ -119,14 +123,6 @@ export function isPostQuantumKeyType(keyType: number): boolean {
 /** Deterministic intrinsic verification gas charged per signature of `keyType`. */
 export function verifyGasForKeyType(keyType: number): bigint {
   switch (keyType) {
-    case KeyType.Secp256k1:
-      return 3_000n;
-    case KeyType.Ed25519:
-      return 3_500n;
-    case KeyType.Secp256r1:
-      return 6_900n;
-    case KeyType.WebAuthnP256:
-      return 8_000n;
     case KeyType.FnDsa512Draft:
       return 10_000n;
     case KeyType.FnDsa1024Draft:
@@ -149,13 +145,6 @@ export function verifyGasForKeyType(keyType: number): bigint {
 /** Canonical maximum signature byte length for `keyType`. */
 export function maxSignatureLengthForKeyType(keyType: number): number {
   switch (keyType) {
-    case KeyType.Secp256k1:
-      return 65;
-    case KeyType.Ed25519:
-    case KeyType.Secp256r1:
-      return 64;
-    case KeyType.WebAuthnP256:
-      return 2 + 512 + 2 + 1024 + 64;
     case KeyType.FnDsa512Draft:
       return 666;
     case KeyType.FnDsa1024Draft:

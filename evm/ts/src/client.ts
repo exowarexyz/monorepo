@@ -17,6 +17,7 @@ import {
   type Client,
 } from 'viem';
 import { ACCOUNT_MANAGER_ADDRESS, AaAuthMode, TxAuthRole, accountManagerAbi } from './constants.js';
+import { validateKeySlot } from './codec.js';
 import { computeKeyId, computePopDigest, type PqSigner } from './crypto.js';
 import {
   isPqLocalAccount,
@@ -100,29 +101,6 @@ async function proveKey(
 ): Promise<Hex> {
   const keyId = computeKeyId(signer.keyType, signer.publicKey);
   return signer.sign(computePopDigest({ chainId, account, keyId, role, weight }));
-}
-
-/** Calldata for an existing wallet to add a full-access signer at `0x0201`. */
-export async function encodeAddFullAccessKey(params: KeyOwner & AddOwner): Promise<Hex> {
-  const { signer, weight = 1, validAfter = 0, validUntil = 0 } = params;
-  const proof = await proveKey(params, signer, TxAuthRole.FullAccess, weight);
-  return encodeFunctionData({
-    abi: accountManagerAbi,
-    functionName: 'addFullAccessKey',
-    args: [signer.keyType, signer.publicKey, weight, validAfter, validUntil, proof],
-  });
-}
-
-/** Calldata for rotating a slot. The default role and weight match an untouched EOA. */
-export async function encodeRotateKey(params: KeyOwner & RotateKey): Promise<Hex> {
-  const { slot, newSigner, role = TxAuthRole.FullAccess } = params;
-  const weight = params.weight ?? (role === TxAuthRole.FullAccess ? 1 : 0);
-  const proof = await proveKey(params, newSigner, role, weight);
-  return encodeFunctionData({
-    abi: accountManagerAbi,
-    functionName: 'rotateKey',
-    args: [slot, newSigner.keyType, newSigner.publicKey, proof],
-  });
 }
 
 /** Convenience Native AA management actions attached to every Commonware client. */
@@ -376,7 +354,18 @@ export function createCommonwareClient(
     },
 
     async addFullAccessKey(params: AddOwner) {
-      const data = await encodeAddFullAccessKey({ ...params, chainId: chain.id, account: account.address });
+      const { signer, weight = 1, validAfter = 0, validUntil = 0 } = params;
+      const proof = await proveKey(
+        { chainId: chain.id, account: account.address },
+        signer,
+        TxAuthRole.FullAccess,
+        weight,
+      );
+      const data = encodeFunctionData({
+        abi: accountManagerAbi,
+        functionName: 'addFullAccessKey',
+        args: [signer.keyType, signer.publicKey, weight, validAfter, validUntil, proof],
+      });
       return sendAaTransaction({ to: ACCOUNT_MANAGER_ADDRESS, data, value: 0n });
     },
 
@@ -412,24 +401,30 @@ export function createCommonwareClient(
     },
 
     async rotateKey(params: RotateKey) {
-      const existing = await readAccountKey(
-        client as unknown as RpcRequester,
-        account.address,
-        params.slot,
-      );
+      const { slot, newSigner } = params;
+      validateKeySlot(slot);
+      const existing = await readAccountKey(client as unknown as RpcRequester, account.address, slot);
+      if (!existing.active) {
+        throw new Error(`Cannot rotate inactive key slot ${slot}`);
+      }
       const role = params.role ?? (existing.role as 0 | 1);
-      const weight = params.weight ?? (role === TxAuthRole.FullAccess ? existing.weight || 1 : 0);
-      const data = await encodeRotateKey({
-        ...params,
-        chainId: chain.id,
-        account: account.address,
+      const weight = params.weight ?? existing.weight;
+      const proof = await proveKey(
+        { chainId: chain.id, account: account.address },
+        newSigner,
         role,
         weight,
+      );
+      const data = encodeFunctionData({
+        abi: accountManagerAbi,
+        functionName: 'rotateKey',
+        args: [slot, newSigner.keyType, newSigner.publicKey, proof],
       });
       return sendAaTransaction({ to: ACCOUNT_MANAGER_ADDRESS, data, value: 0n });
     },
 
     async revokeKey(slot: number) {
+      validateKeySlot(slot);
       const data = encodeFunctionData({
         abi: accountManagerAbi,
         functionName: 'revokeKey',
@@ -448,6 +443,7 @@ export function createCommonwareClient(
     },
 
     async topUpAllowance(slot: number, amount: bigint) {
+      validateKeySlot(slot);
       const data = encodeFunctionData({
         abi: accountManagerAbi,
         functionName: 'topUpAllowance',
@@ -457,6 +453,7 @@ export function createCommonwareClient(
     },
 
     async withdrawAllowance(slot: number, amount: bigint) {
+      validateKeySlot(slot);
       const data = encodeFunctionData({
         abi: accountManagerAbi,
         functionName: 'withdrawAllowance',

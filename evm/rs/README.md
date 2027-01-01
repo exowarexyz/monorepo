@@ -429,19 +429,42 @@ implement `RpcExtensions` and pass it to `RpcServer::with_extensions(...)`:
 
 ### Submit through validator relays
 
-Wallets keep calling `eth_sendRawTransaction`. Set `--submission-source`
-or `EVM_RPC_SUBMISSION_SOURCE` to a trusted publisher's full route URL,
-such as `http://127.0.0.1:9080/v1/validators`. Use HTTPS outside loopback.
-Omit the option to keep the replica read-only. An embedded server can pass
-`Submission::new(chain, source)?` or its own `RpcExtensions` to
-`RpcServer::with_extensions`.
+Wallets keep calling `eth_sendRawTransaction`. The RPC server reads the
+current destination from memory. It does no registry lookups or certificate
+verification on the wallet's request.
 
 ```text
-Simplex publisher -- active roster and leader --> RPC
-                                                  |
-wallet ------------ signed transaction ---------->+-- HTTPS --> leader's relay
-       <----------- transaction hash -------------+
+indexed post-state --> ordered validators and relay addresses --+
+                                                               v
+Simplex certificates --> verify --> predict next view --> elected relay
+                                                               |
+wallet -- eth_sendRawTransaction --> RPC --------------------> HTTPS
 ```
+
+An embedded server can use `Submission::streamed(chain, election)?`.
+Pass the submission handle to `RpcServer::with_extensions`. One task owns
+the returned follower and the chain's `RelayElection` implementation.
+
+* At startup, at epoch boundaries and after committing registry changes,
+  call `follower = follower.refresh(rpc.reader()).await?`. The adapter
+  gets the header and storage at the same indexed height. Refresh before
+  processing more proofs. If the index has a gap, withdraw the follower
+  until the index has caught up.
+* Pass each tip certificate to `follower.certificate(&bytes)`. The
+  adapter checks the committee, domain, quorum and signatures, then runs
+  the chain's election. A nullification can advance a term without a new
+  block. An address change can redirect traffic without a new view.
+* Stop the follower when the stream ends. Forwarding requires a fresh
+  certificate from the active epoch. Replays and registry refreshes do
+  not extend the two-second lifetime. A failed refresh closes the route.
+
+#### Trusted publisher option
+
+The standalone server can instead use `--submission-source` or
+`EVM_RPC_SUBMISSION_SOURCE` with a trusted publisher's full route URL,
+such as `http://127.0.0.1:9080/v1/validators`. Use HTTPS outside loopback.
+Omit the option to keep the standalone replica read-only. Embedded
+servers can select this mode with `Submission::new(chain, source)?`.
 
 The publisher returns the active roster in election order. A missing relay
 keeps its slot. The leader index is zero-based. A skipped term can change
@@ -459,9 +482,13 @@ the leader without advancing the height of the last roster update.
 }
 ```
 
-RPC polls every 100 ms. The chain ID and genesis hash must match the
+Only this mode polls every 100 ms. The chain ID and genesis hash must match the
 Store. A failed fetch, a regression or two seconds without a fresh
-observation disables submission until a valid update arrives. Each relay
+observation disables submission until a valid update arrives.
+
+#### Delivery
+
+Each relay
 needs a public IPv4 address, IPv6 address or DNS name and a matching TLS
 certificate. RPC checks DNS answers at connection time and follows no
 redirects.

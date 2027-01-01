@@ -3,15 +3,10 @@ import {
   defineTransaction,
   encodeFunctionData,
   decodeFunctionResult,
-  concatHex,
-  numberToHex,
-  padHex,
-  parseSignature,
-  serializeTransaction,
-  type Address,
   type Chain,
   type Client,
   type Hex,
+  type VerifyHashActionParameters,
 } from 'viem';
 import {
   ACCOUNT_MANAGER_ADDRESS,
@@ -36,20 +31,16 @@ export interface DefineCommonwareChainOptions {
   wsUrl?: string;
   /** Native currency metadata (default: `ETH`, 18 decimals). */
   nativeCurrency?: { name: string; symbol: string; decimals: number };
-  /** Gas per new state byte at genesis. The EVM example uses 1,530. */
+  /** Gas per new state byte in the active revision. The EVM example uses 1,530. */
   stateGasPerByte?: number;
   /** Mark as testnet (default: `true`). */
   testnet?: boolean;
 }
 
-/** Verify against the live signer set, including for ordinary Ethereum messages. */
+/** Verify against the live signer set, using the Commonware account manager. */
 export async function verifyCommonwareHash(
   client: Client,
-  parameters: {
-    address: Address;
-    hash: Hex;
-    signature: Hex | Uint8Array | { r: Hex; s: Hex; yParity?: number; v?: bigint };
-  },
+  parameters: VerifyHashActionParameters,
 ): Promise<boolean> {
   const { address, hash, signature } = parameters;
   if (typeof signature !== 'string') {
@@ -72,19 +63,7 @@ export async function verifyCommonwareHash(
       functionName: 'isValidSignature',
       data: raw,
     });
-    if (magic.toLowerCase() === EIP1271_MAGIC) return true;
-    if (signature.length !== 132) return false;
-
-    // Local recovery alone would keep accepting a removed Ethereum key.
-    // The chain's ECRECOVER also checks its current role, weight and validity.
-    const { r, s, yParity } = parseSignature(signature);
-    if (yParity === undefined) return false;
-    const input = concatHex([hash, numberToHex(27 + yParity, { size: 32 }), r, s]);
-    const recovered = (await (client as unknown as RpcRequester).request({
-      method: 'eth_call',
-      params: [{ to: '0x0000000000000000000000000000000000000001', data: input }, 'latest'],
-    })) as Hex;
-    return recovered.toLowerCase() === padHex(address, { size: 32 }).toLowerCase();
+    return magic.toLowerCase() === EIP1271_MAGIC;
   } catch {
     return false;
   }
@@ -142,7 +121,7 @@ export function defineCommonwareChain(options: DefineCommonwareChainOptions = {}
       { runAt: ['beforeFillParameters'] },
     ],
     serializers: {
-      transaction(transaction, signature) {
+      transaction(transaction) {
         const txAny = transaction as Record<string, unknown>;
         if (
           txAny.type === TX_AA_NATIVE_TYPE_HEX ||
@@ -150,7 +129,7 @@ export function defineCommonwareChain(options: DefineCommonwareChainOptions = {}
         ) {
           return serializeAaTransaction(txAny as unknown as TxAaNative);
         }
-        return serializeTransaction(transaction, signature);
+        throw new Error('Commonware requires a native 0x7a envelope');
       },
     },
     formatters: {

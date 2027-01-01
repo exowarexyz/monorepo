@@ -41,8 +41,8 @@ pub use prepared::{PrepareError, PreparedBlock};
 pub use reader::{ChainMatch, ReadError, Reader, DEFAULT_CODE_CACHE_BYTES};
 pub use rpc::{
     Builtin, ExtensionError, MethodContext, MethodSpec, Override, PoolContent, ReadOnlyExtensions,
-    RpcBuilder, RpcConfig, RpcError, RpcExtensions, RpcMethod, RpcModule, RpcParams, RpcResult,
-    RpcServer, Submission, NAMESPACES, PUBLIC_NAMESPACES,
+    RelayElection, RouteFollower, RpcBuilder, RpcConfig, RpcError, RpcExtensions, RpcMethod,
+    RpcModule, RpcParams, RpcResult, RpcServer, Submission, NAMESPACES, PUBLIC_NAMESPACES,
 };
 pub use schema::Malformed;
 pub use state::HistoricalDatabase;

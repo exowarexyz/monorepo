@@ -2,14 +2,15 @@
 //! A new election affects only subsequent submissions.
 //!
 //! ```text
-//! publisher -- roster, view, leader --> RPC
+//! finalized registry --+                 +-- HTTPS --> leader's relay
+//!                      v                 |
+//! certificates ---> election ---> route -+
 //!                                        |
-//! wallet ---- signed transaction ------->+-- HTTPS --> leader's relay
-//!        <--- matching hash -------------+
+//! wallet ---- signed transaction ------> RPC
 //! ```
 
 use super::{ExtensionError, RpcExtensions};
-use crate::ChainIdentity;
+use crate::{ChainIdentity, HeaderRecord, HistoricalDatabase, ReadError, Reader};
 use alloy_primitives::{keccak256, Bytes, B256};
 use commonware_utils::{Hostname, IpAddrExt};
 use futures::future::BoxFuture;
@@ -18,7 +19,7 @@ use reqwest::{
     Client, Response, StatusCode,
 };
 use serde::Deserialize;
-use std::{io, net::IpAddr, num::NonZeroU64, sync::Arc, time::Duration};
+use std::{future::Future, io, net::IpAddr, num::NonZeroU64, sync::Arc, time::Duration};
 use tokio::{
     net::lookup_host,
     sync::{watch, Semaphore},
@@ -48,6 +49,23 @@ pub struct Submission {
 }
 
 impl Submission {
+    /// Follow certificates with an in-process verifier. Only the returned
+    /// [`RouteFollower`] can publish a relay. Dropping it withdraws the route.
+    pub fn streamed<R: RelayElection>(
+        chain: ChainIdentity,
+        election: R,
+    ) -> io::Result<(Self, RouteFollower<R>)> {
+        let (submit, send) = Self::channel()?;
+        let follower = RouteFollower {
+            chain,
+            election,
+            send,
+            height: None,
+            verified: None,
+        };
+        Ok((submit, follower))
+    }
+
     /// Poll a trusted chain publisher for the live Simplex leader and ordered roster.
     /// The source must use HTTPS or an explicit loopback HTTP address.
     ///
@@ -73,18 +91,117 @@ impl Submission {
 
         // Only the operator's configured publisher may use a private address.
         let publisher = transport().build().map_err(io::Error::other)?;
+        let (submit, send) = Self::channel()?;
+        tokio::spawn(follow(publisher, chain, source, send));
+        Ok(submit)
+    }
+
+    fn channel() -> io::Result<(Self, watch::Sender<Option<Target>>)> {
         let client = transport()
             .https_only(true)
             .dns_resolver(Arc::new(PublicDns))
             .build()
             .map_err(io::Error::other)?;
         let (send, target) = watch::channel(None);
-        tokio::spawn(follow(publisher, chain, source, send));
-        Ok(Self {
+        let submit = Self {
             target,
             client,
             capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
-        })
+        };
+        Ok((submit, send))
+    }
+}
+
+/// The chain owns the registry layout, signature scheme and leader election.
+/// Only finalized state can install a committee or change a relay address.
+pub trait RelayElection: Send {
+    /// A failed read or an invalid committee.
+    type Error: From<ReadError>;
+
+    /// Resolve the committee for the next block from this exact post-state.
+    /// Preserve the highest verified view on a refresh within the same epoch.
+    fn install(
+        &mut self,
+        chain: ChainIdentity,
+        header: HeaderRecord,
+        state: HistoricalDatabase,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Verify the certificate against the installed committee and signing
+    /// domain. Return true only when it advances the predicted proposal view.
+    fn advance(&mut self, certificate: &[u8]) -> bool;
+
+    /// Active epoch and its elected relay, if the elected seat has one.
+    fn current(&self) -> (u64, Option<(&str, u16)>);
+}
+
+/// Feed indexed registry changes and Simplex certificates to a single RPC server.
+/// The wallet request path reads only the resulting HTTPS target.
+pub struct RouteFollower<R> {
+    chain: ChainIdentity,
+    election: R,
+    send: watch::Sender<Option<Target>>,
+    height: Option<u64>,
+    verified: Option<(u64, Instant)>,
+}
+
+impl<R: RelayElection> RouteFollower<R> {
+    /// Call at startup, on epoch changes and after publishing a registry edit.
+    /// Use the server's own [`Reader`]. A failed or cancelled refresh
+    /// consumes the follower and withdraws its last decision.
+    pub async fn refresh(mut self, reader: &Reader) -> Result<Self, R::Error> {
+        self.send.send_replace(None);
+        let found = reader.chain();
+        if found != self.chain {
+            return Err(ReadError::ChainMismatch {
+                chain: self.chain.chain_id,
+                genesis: self.chain.genesis,
+                found_chain: found.chain_id,
+                found_genesis: found.genesis,
+            }
+            .into());
+        }
+
+        // Never combine the header at one height with storage at another.
+        let (header, state) = reader.at_latest().await?.ok_or(ReadError::NotAvailable {
+            block: self.height.unwrap_or_default(),
+            published: None,
+        })?;
+        let height = header.number();
+        if let Some(block) = self.height.filter(|&block| height < block) {
+            return Err(ReadError::NotAvailable {
+                block,
+                published: Some(height),
+            }
+            .into());
+        }
+        self.election.install(self.chain, header, state).await?;
+        self.height = Some(height);
+        self.publish();
+        Ok(self)
+    }
+
+    /// Consume a certificate from the tip stream. Invalid or replayed
+    /// certificates cannot renew the lifetime of a previous decision.
+    pub fn certificate(&mut self, bytes: &[u8]) -> bool {
+        if self.height.is_none() || !self.election.advance(bytes) {
+            return false;
+        }
+        self.verified = Some((self.election.current().0, Instant::now()));
+        self.publish();
+        true
+    }
+
+    fn publish(&self) {
+        let (epoch, relay) = self.election.current();
+        let target = self.verified.and_then(|(verified, observed)| {
+            let (host, port) = relay.filter(|_| epoch == verified)?;
+            Some(Target {
+                observed,
+                url: relay_url(host, port)?,
+            })
+        });
+        self.send.send_replace(target);
     }
 }
 

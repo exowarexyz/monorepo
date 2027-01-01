@@ -8,9 +8,10 @@ import {
   KEY_BLOB_LOAD_GAS,
   KeyType,
   MAX_AA_SIGNERS,
+  isAccountAuthMode,
   maxSignatureLengthForKeyType,
   verifyGasForKeyType,
-  type AaAuthModeValue,
+  type AccountAuthMode,
 } from './constants.js';
 import { encodeAccessListRlp, witnessList, type BootstrapSpec } from './codec.js';
 
@@ -36,14 +37,14 @@ export interface EstimateAaGasParams {
   /** Optional EIP-2930 access list. */
   accessList?: AccessList;
   /** Authorization mode of the signed envelope. */
-  authMode: AaAuthModeValue;
+  authMode: AccountAuthMode;
   /** Signer descriptors that will sign the transaction. */
   signers: readonly GasSignerDescriptor[];
   /** RLP-encoded key specification for account activation. */
   bootstrapSpecRlp?: Hex;
   /** Keys whose storage costs the first payment must cover. */
   bootstrapSpec?: BootstrapSpec;
-  /** Gas per new state byte at genesis. Zero selects Osaka pricing. */
+  /** Gas per new state byte in the active revision. Zero selects Osaka pricing. */
   stateGasPerByte?: number;
   /** The first call from a session allocates its nonce word. */
   firstSessionCall?: boolean;
@@ -128,6 +129,10 @@ export function computeAaGasLimit(params: EstimateAaGasParams): bigint {
     firstSessionCall = false,
     executionSafetyMarginBps = 1_500n,
   } = params;
+
+  if (!isAccountAuthMode(authMode)) {
+    throw new Error(`Unsupported account authMode: ${authMode}`);
+  }
 
   const { intrinsicGas: baseIntrinsic, floorGas: baseFloor } = computeBaseIntrinsicAndFloorGas(
     data,

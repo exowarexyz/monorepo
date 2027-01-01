@@ -12,10 +12,11 @@ import { toAccount } from 'viem/accounts';
 import {
   AaAuthMode,
   DEFAULT_CHAIN_ID,
+  KeyType,
   TxAuthRole,
-  isPostQuantumKeyType,
-  type AaAuthModeValue,
-  type TxAuthRoleValue,
+  isAccountAuthMode,
+  maxSignatureLengthForKeyType,
+  type AccountKeyRole,
 } from './constants.js';
 import {
   computeAaSigningDigest,
@@ -23,6 +24,7 @@ import {
   encodeBootstrapSpec,
   encodeEip1271Witnesses,
   serializeAaTransaction,
+  validateKeySlot,
   type AaSignerWitness,
   type BootstrapKey,
   type BootstrapSpec,
@@ -37,7 +39,7 @@ import {
 
 /** One bound signer + its slot index on `IAccountManager (0x0201)`. */
 export interface BoundPqSigner {
-  /** Registered owner slot. Bootstrap and session slots start at one. */
+  /** Registered, bootstrap and session slots start at one. */
   slot: number;
   /** Signer producing signatures for this slot. */
   signer: PqSigner;
@@ -50,7 +52,7 @@ export interface PqAccountMeta {
   /** Chain ID for transactions, messages and typed data. */
   readonly chainId: number;
   /** Role of this account handle (`FullAccess` or scoped `FunctionCall` session key). */
-  readonly role: TxAuthRoleValue;
+  readonly role: AccountKeyRole;
   /** Use lane zero for full access and the registered slot for a session key. */
   readonly nonceKey: number;
   /** Counterfactual `BootstrapSpec` if this account can self-activate via `BootstrapPq`. */
@@ -102,7 +104,7 @@ export interface PqAccountOptions {
   /** Chain ID for `signMessage`/`signTypedData` domain separation (default: `DEFAULT_CHAIN_ID`). */
   chainId?: number;
   /** Role (`FullAccess` default, or `FunctionCall` for a scoped 2D-nonce session key). */
-  role?: TxAuthRoleValue;
+  role?: AccountKeyRole;
   /** Pinned target contract when `role === FunctionCall`. */
   sessionTarget?: Address;
   /** Pinned 4-byte selectors when `role === FunctionCall`. */
@@ -124,6 +126,9 @@ export function isPqLocalAccount(account: unknown): account is PqLocalAccount {
 /** Create a viem account for a new wallet or an existing address with registered keys. */
 export function pqAccount(options: PqAccountOptions = {}): PqLocalAccount {
   const role = options.role ?? TxAuthRole.FullAccess;
+  if (role !== TxAuthRole.FullAccess && role !== TxAuthRole.FunctionCall) {
+    throw new Error(`Unsupported account key role: ${role}`);
+  }
   const chainId = options.chainId ?? DEFAULT_CHAIN_ID;
 
   let boundSigners: BoundPqSigner[];
@@ -139,12 +144,20 @@ export function pqAccount(options: PqAccountOptions = {}): PqLocalAccount {
     boundSigners = [{ slot: options.slot ?? 1, signer: primarySigner, weight: 1 }];
   }
 
-  const firstSlot = options.address && role === TxAuthRole.FullAccess ? 0 : 1;
   boundSigners.sort((a, b) => a.slot - b.slot);
   for (let i = 0; i < boundSigners.length; i++) {
     const cur = boundSigners[i]!;
-    if (!Number.isInteger(cur.slot) || cur.slot < firstSlot || cur.slot > 0xffff) {
-      throw new Error(`Invalid key slot: ${cur.slot}`);
+    validateKeySlot(cur.slot);
+    if ((cur.signer.keyType as number) === KeyType.WotsC) {
+      throw new Error('WOTS+C requires a wallet that durably reserves one-time keys');
+    }
+    const maxLength = cur.signer.maxSignatureLength;
+    if (
+      !Number.isInteger(maxLength) ||
+      maxLength < 1 ||
+      maxLength > maxSignatureLengthForKeyType(cur.signer.keyType)
+    ) {
+      throw new Error('Invalid maximum signature length');
     }
     if (i > 0 && boundSigners[i - 1]!.slot === cur.slot) {
       throw new Error(`Duplicate key slot: ${cur.slot}`);
@@ -176,11 +189,6 @@ export function pqAccount(options: PqAccountOptions = {}): PqLocalAccount {
         if (b.slot !== i + 1) {
           throw new Error(
             `Counterfactual pqAccount() requires contiguous positional slots 1..=${boundSigners.length} (got slot ${b.slot}); pass an explicit registered address or matching bootstrapSpec`,
-          );
-        }
-        if (!isPostQuantumKeyType(b.signer.keyType)) {
-          throw new Error(
-            'Counterfactual pqAccount() requires post-quantum signers (or pass an explicit registered address)',
           );
         }
       }
@@ -311,9 +319,12 @@ export function pqAccount(options: PqAccountOptions = {}): PqLocalAccount {
         typeof txAny.chainId === 'number' || typeof txAny.chainId === 'bigint'
           ? txAny.chainId
           : chainId;
-      const authMode: AaAuthModeValue =
-        typeof txAny.authMode === 'number'
-          ? (txAny.authMode as AaAuthModeValue)
+      if (txAny.authMode !== undefined && !isAccountAuthMode(txAny.authMode)) {
+        throw new Error(`Unsupported account authMode: ${txAny.authMode}`);
+      }
+      const authMode =
+        txAny.authMode !== undefined
+          ? txAny.authMode
           : bootstrapSpec && (txAny.nonce === 0 || txAny.nonce === 0n) && nonceKey === 0
             ? AaAuthMode.BootstrapPq
             : AaAuthMode.Registered;

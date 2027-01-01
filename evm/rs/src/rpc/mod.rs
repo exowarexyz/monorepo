@@ -66,7 +66,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-pub use submission::Submission;
+pub use submission::{RelayElection, RouteFollower, Submission};
 use tokio::{
     sync::{broadcast, OnceCell},
     task::AbortHandle,

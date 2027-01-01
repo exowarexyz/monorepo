@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   bytesToHex,
+  fromRlp,
   getAddress,
   keccak256,
   size,
   slice,
+  toRlp,
   zeroHash,
   type Address,
   type Hex,
@@ -25,7 +27,6 @@ import {
   computePopDigest,
   computePqAddress,
   computeWitnessDataGas,
-  createEd25519Signer,
   createMlDsa44Signer,
   createMlDsa65Signer,
   createMlDsa87Signer,
@@ -44,18 +45,16 @@ import {
 } from '@exowarexyz/evm';
 
 describe('Rust <-> TypeScript golden vector parity', () => {
-  it('derives identical ML-DSA-44/65/87 and Ed25519 public keys from 32-byte seeds', () => {
+  it('derives identical ML-DSA-44/65/87 public keys from 32-byte seeds', () => {
     const ml44 = createMlDsa44Signer({ seed: golden.seeds.mlDsa1 as Hex, deterministic: true });
     const ml65_1 = createMlDsa65Signer({ seed: golden.seeds.mlDsa1 as Hex, deterministic: true });
     const ml65_2 = createMlDsa65Signer({ seed: golden.seeds.mlDsa2 as Hex, deterministic: true });
     const ml87 = createMlDsa87Signer({ seed: golden.seeds.mlDsa1 as Hex, deterministic: true });
-    const ed = createEd25519Signer({ seed: golden.seeds.ed25519 as Hex });
 
     assert.equal(ml44.publicKey, golden.publicKeys.mlDsa44_1);
     assert.equal(ml65_1.publicKey, golden.publicKeys.mlDsa65_1);
     assert.equal(ml65_2.publicKey, golden.publicKeys.mlDsa65_2);
     assert.equal(ml87.publicKey, golden.publicKeys.mlDsa87_1);
-    assert.equal(ed.publicKey, golden.publicKeys.ed25519_1);
   });
 
   it('matches Rust key blob encoding, key_id, BootstrapSpec RLP, and counterfactual addresses', () => {
@@ -99,9 +98,26 @@ describe('Rust <-> TypeScript golden vector parity', () => {
     );
   });
 
+  it('matches Rust encoding of algorithm zero in a populated key entry', () => {
+    const { keyId, publicKey, salt, singleAddress, singleRlp } = golden.zeroKey;
+    const spec: BootstrapSpec = {
+      salt: salt as Hex,
+      threshold: 1,
+      keys: [{ keyType: KeyType.FnDsa512Draft, pubkey: publicKey as Hex, weight: 1 }],
+    };
+
+    assert.equal(KeyType.FnDsa512Draft, 0);
+    assert.equal(encodeKeyBlob(KeyType.FnDsa512Draft, publicKey as Hex), `0xefaa0100${publicKey.slice(2)}`);
+    assert.equal(computeKeyId(KeyType.FnDsa512Draft, publicKey as Hex), keyId);
+    assert.deepEqual(fromRlp(singleRlp as Hex), [salt, '0x01', [['0x', publicKey, '0x01']]]);
+    assert.deepEqual(decodeBootstrapSpec(singleRlp as Hex), spec);
+    assert.equal(encodeBootstrapSpec(spec), singleRlp);
+    assert.equal(computePqAddress(spec).toLowerCase(), singleAddress.toLowerCase());
+    assert.throws(() => decodeBootstrapSpec(toRlp([salt as Hex, '0x01', []])), /key count/i);
+  });
+
   it('matches Rust PoP digest, EIP-1271 digest, storage slots, and deterministic signatures bit-for-bit', async () => {
     const ml65 = createMlDsa65Signer({ seed: golden.seeds.mlDsa1 as Hex, deterministic: true });
-    const ed = createEd25519Signer({ seed: golden.seeds.ed25519 as Hex });
 
     const popDig = computePopDigest({
       chainId: golden.chainId,
@@ -122,7 +138,6 @@ describe('Rust <-> TypeScript golden vector parity', () => {
     });
     assert.equal(eip1271Dig, golden.eip1271.digest);
     assert.equal(await ml65.sign(eip1271Dig), golden.eip1271.mlDsa65Sig);
-    assert.equal(await ed.sign(eip1271Dig), golden.eip1271.ed25519Sig);
 
     assert.equal(
       slotAccountMeta(golden.bootstrap.singleAddress as Address),
@@ -271,8 +286,7 @@ describe('Rust <-> TypeScript golden vector parity', () => {
     ]);
     assert.equal(multiEnc, '0x00000200010002aabb00020002ccdd');
 
-    // Slot zero must use the counted encoding to disambiguate the zero prefix.
-    assert.equal(encodeEip1271Witnesses([{ keySlot: 0, signature: '0xaabb' }]), '0x00000100000002aabb');
+    assert.throws(() => encodeEip1271Witnesses([{ keySlot: 0, signature: '0xaabb' }]), /slot/i);
 
     // The floor covers zero bytes, the RLP access list and the complete witness list.
     const accessList = [{ address: golden.bootstrap.singleAddress as Address, storageKeys: [zeroHash] }];
@@ -300,7 +314,7 @@ describe('Rust <-> TypeScript golden vector parity', () => {
       data: '0x',
       isCreate: false,
       authMode: AaAuthMode.Registered,
-      signers: [{ slot: 0, keyType: KeyType.MlDsa65 }],
+      signers: [{ slot: 1, keyType: KeyType.MlDsa65 }],
     });
     assert.equal(regGas, 21_000n + 3_319n * 64n);
   });
