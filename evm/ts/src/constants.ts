@@ -296,6 +296,12 @@ export const accountManagerAbi = [
   },
 ] as const;
 
+const peerEndpoint = [
+  { name: 'ingress', type: 'bytes16' },
+  { name: 'port', type: 'uint16' },
+  { name: 'egress', type: 'bytes16' },
+] as const;
+
 /** Typed ABI for the native `IValidatorManager (0x0200)` precompile. */
 export const validatorManagerAbi = [
   {
@@ -330,21 +336,140 @@ export const validatorManagerAbi = [
     type: 'function',
     name: 'isValidator',
     stateMutability: 'view',
-    inputs: [{ name: 'pubkey', type: 'bytes' }],
+    inputs: [{ name: 'name', type: 'bytes' }],
     outputs: [{ name: '', type: 'bool' }],
+  },
+  {
+    type: 'function',
+    name: 'getSecondaries',
+    stateMutability: 'view',
+    inputs: [],
+    outputs: [{ name: '', type: 'bytes[]' }],
+  },
+  {
+    type: 'function',
+    name: 'isSecondary',
+    stateMutability: 'view',
+    inputs: [{ name: 'name', type: 'bytes' }],
+    outputs: [{ name: '', type: 'bool' }],
+  },
+  {
+    type: 'function',
+    name: 'addSecondary',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'name', type: 'bytes' },
+      { name: 'networkKey', type: 'bytes' },
+      { name: 'endpoint', type: 'tuple', components: peerEndpoint },
+    ],
+    outputs: [],
+  },
+  {
+    type: 'function',
+    name: 'removeSecondary',
+    stateMutability: 'nonpayable',
+    inputs: [{ name: 'name', type: 'bytes' }],
+    outputs: [],
+  },
+  {
+    type: 'function',
+    name: 'getPeer',
+    stateMutability: 'view',
+    inputs: [{ name: 'name', type: 'bytes' }],
+    outputs: [
+      { name: 'networkKey', type: 'bytes' },
+      { name: 'endpoint', type: 'tuple', components: peerEndpoint },
+    ],
+  },
+  {
+    type: 'function',
+    name: 'setNetworkKey',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'name', type: 'bytes' },
+      { name: 'networkKey', type: 'bytes' },
+    ],
+    outputs: [],
+  },
+  {
+    type: 'function',
+    name: 'setAddress',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'name', type: 'bytes' },
+      { name: 'endpoint', type: 'tuple', components: peerEndpoint },
+    ],
+    outputs: [],
+  },
+  {
+    type: 'function',
+    name: 'isProposer',
+    stateMutability: 'view',
+    inputs: [{ name: 'name', type: 'bytes' }],
+    outputs: [{ name: '', type: 'bool' }],
+  },
+  {
+    type: 'function',
+    name: 'setProposer',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'name', type: 'bytes' },
+      { name: 'proposer', type: 'bool' },
+    ],
+    outputs: [],
+  },
+  {
+    type: 'function',
+    name: 'getSubmission',
+    stateMutability: 'view',
+    inputs: [{ name: 'name', type: 'bytes' }],
+    outputs: [
+      { name: 'host', type: 'string' },
+      { name: 'port', type: 'uint16' },
+    ],
+  },
+  {
+    type: 'function',
+    name: 'setSubmission',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'name', type: 'bytes' },
+      { name: 'host', type: 'string' },
+      { name: 'port', type: 'uint16' },
+    ],
+    outputs: [],
   },
   {
     type: 'function',
     name: 'addValidator',
     stateMutability: 'nonpayable',
-    inputs: [{ name: 'pubkey', type: 'bytes' }],
+    inputs: [
+      { name: 'name', type: 'bytes' },
+      { name: 'networkKey', type: 'bytes' },
+      { name: 'endpoint', type: 'tuple', components: peerEndpoint },
+      { name: 'proposer', type: 'bool' },
+      { name: 'host', type: 'string' },
+      { name: 'port', type: 'uint16' },
+    ],
+    outputs: [],
+  },
+  {
+    type: 'function',
+    name: 'setValidators',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'names', type: 'bytes' },
+      { name: 'networkKeys', type: 'bytes' },
+      { name: 'endpoints', type: 'tuple[]', components: peerEndpoint },
+      { name: 'proposers', type: 'bool[]' },
+    ],
     outputs: [],
   },
   {
     type: 'function',
     name: 'removeValidator',
     stateMutability: 'nonpayable',
-    inputs: [{ name: 'pubkey', type: 'bytes' }],
+    inputs: [{ name: 'name', type: 'bytes' }],
     outputs: [],
   },
   {
