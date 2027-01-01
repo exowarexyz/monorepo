@@ -354,15 +354,19 @@ fn decode_whole(
 fn decode_block(number: u64, hash: B256, rows: [Rows; 4]) -> Result<BlockRecord, Malformed> {
     let (body, receipts) = decode_whole(number, hash, rows)?;
     let (transactions, senders) = body.txs.into_iter().map(|tx| (tx.raw, tx.sender)).unzip();
+    let mut receipt_envelopes = Vec::with_capacity(receipts.len());
+    let mut receipt_types = Vec::with_capacity(receipts.len());
+    for mined in receipts {
+        receipt_types.push(mined.receipt.tx_type);
+        receipt_envelopes.push(mined.receipt.into_envelope());
+    }
     Ok(BlockRecord {
         header: body.header.header,
         hash,
         transactions,
         senders,
-        receipts: receipts
-            .into_iter()
-            .map(|mined| mined.receipt.into_envelope())
-            .collect(),
+        receipts: receipt_envelopes,
+        receipt_types,
         withdrawals: body.withdrawals,
     })
 }

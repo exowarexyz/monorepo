@@ -453,9 +453,13 @@ pub(crate) struct BlobGas {
 /// ```
 ///
 /// The bloom is not stored. It is computed from the logs, unless bit 2 is set.
+/// A receipt as stored in a `RECEIPTS` row.
+///
+/// Format v0 encodes `tx_type` as a raw `u8` byte on the wire, supporting both standard Ethereum
+/// transaction types (`0x00..=0x04`) and custom EIP-2718 types (such as `0x7a` Native AA / PQ).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Receipt {
-    pub(crate) tx_type: TxType,
+    pub(crate) tx_type: u8,
     /// Status or state root, cumulative gas, and logs.
     pub(crate) inner: alloy_consensus::Receipt,
     /// The receipt has logs, but its bloom is all zero.
@@ -492,7 +496,7 @@ impl Receipt {
             return Err(Malformed("receipt bloom does not match its logs".into()));
         }
         Ok(Self {
-            tx_type,
+            tx_type: tx_type.ty(),
             inner: receipt.clone().into_receipt(),
             zero_bloom,
             tx_hash: *tx.tx_hash(),
@@ -509,15 +513,81 @@ impl Receipt {
         })
     }
 
+    /// Builds the stored form of a receipt for a custom EIP-2718 transaction type (e.g. `0x7a`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_custom(
+        tx_type: u8,
+        status: Eip658Value,
+        cumulative_gas_used: u64,
+        logs: Vec<Log>,
+        logs_bloom_in: Bloom,
+        tx_hash: B256,
+        from: Address,
+        kind: TxKind,
+        nonce: u64,
+        gas_price: u128,
+        blob: Option<BlobGas>,
+    ) -> Result<Self, Malformed> {
+        if tx_type > 0x7f {
+            return Err(Malformed(format!(
+                "invalid EIP-2718 transaction type 0x{tx_type:02x} (must be <= 0x7f)"
+            )));
+        }
+        let exact = logs_bloom(&logs);
+        let zero_bloom = logs_bloom_in != exact;
+        if zero_bloom && !logs_bloom_in.is_zero() {
+            return Err(Malformed("receipt bloom does not match its logs".into()));
+        }
+        Ok(Self {
+            tx_type,
+            inner: alloy_consensus::Receipt {
+                status,
+                cumulative_gas_used,
+                logs,
+            },
+            zero_bloom,
+            tx_hash,
+            from,
+            recipient: match kind {
+                TxKind::Call(to) => Recipient::Called(to),
+                TxKind::Create => Recipient::Created(from.create(nonce)),
+            },
+            gas_price,
+            blob,
+        })
+    }
+
+    /// Canonical EIP-2718 receipt encoding preserving the exact `tx_type` byte (including custom
+    /// EIP-2718 types such as `0x7a`).
+    pub(crate) fn encoded_2718(&self) -> Vec<u8> {
+        let logs_bloom = if self.zero_bloom {
+            Bloom::ZERO
+        } else {
+            logs_bloom(&self.inner.logs)
+        };
+        let with_bloom = alloy_consensus::ReceiptWithBloom::new(self.inner.clone(), logs_bloom);
+        let mut out = Vec::new();
+        if self.tx_type != 0 {
+            out.push(self.tx_type);
+        }
+        alloy_rlp::Encodable::encode(&with_bloom, &mut out);
+        out
+    }
+
     /// The consensus receipt, with its bloom.
+    ///
+    /// Custom EIP-2718 transaction types outside `alloy_consensus::TxType` (`0x00..=0x04`) wrap
+    /// their consensus envelope as EIP-1559 while callers preserve the exact `tx_type: u8` byte
+    /// via [`Self::tx_type`], [`Self::encoded_2718`], or `BlockRecord::receipt_types`.
     pub(crate) fn into_envelope(self) -> ReceiptEnvelope {
         let logs_bloom = if self.zero_bloom {
             Bloom::ZERO
         } else {
             logs_bloom(&self.inner.logs)
         };
+        let typed = TxType::try_from(self.tx_type).unwrap_or(TxType::Eip1559);
         ReceiptEnvelope::from_typed(
-            self.tx_type,
+            typed,
             alloy_consensus::ReceiptWithBloom::new(self.inner, logs_bloom),
         )
     }
@@ -544,7 +614,7 @@ impl Write for Receipt {
         }
 
         flags.write(buf);
-        self.tx_type.ty().write(buf);
+        self.tx_type.write(buf);
         match self.inner.status {
             Eip658Value::Eip658(success) => success.write(buf),
             Eip658Value::PostState(root) => buf.put_slice(root.as_slice()),
@@ -600,7 +670,9 @@ impl Read for Receipt {
             return Err(Error::Invalid("exoware_evm::Receipt", "unknown flags"));
         }
         let tx_type = u8::read(buf)?;
-        let tx_type = TxType::try_from(tx_type).map_err(|_| Error::InvalidEnum(tx_type))?;
+        if tx_type > 0x7f {
+            return Err(Error::InvalidEnum(tx_type));
+        }
         let status = if flags & STATE_ROOT != 0 {
             Eip658Value::PostState(read_b256(buf)?)
         } else {
@@ -918,7 +990,7 @@ mod tests {
 
     fn receipt(tx_type: TxType, status: Eip658Value, logs: Vec<Log>) -> Receipt {
         Receipt {
-            tx_type,
+            tx_type: tx_type.ty(),
             inner: alloy_consensus::Receipt {
                 status,
                 cumulative_gas_used: 300,
@@ -1267,12 +1339,16 @@ mod tests {
     fn malformed_receipts_are_rejected() {
         let valid = receipt(TxType::Legacy, true.into(), vec![log(4)]);
         let value = valid.encode().to_vec();
-        // Unknown flag, unknown type, and a status that is neither 0 nor 1.
-        for (at, byte) in [(0, 16), (1, 5), (2, 2)] {
+        // Unknown flag, invalid EIP-2718 type (>= 0x80), and a status that is neither 0 nor 1.
+        for (at, byte) in [(0, 16), (1, 0x80), (2, 2)] {
             let mut changed = value.clone();
             changed[at] = byte;
             assert!(Receipt::decode(changed).is_err(), "byte {at}");
         }
+        // Custom EIP-2718 transaction types in 0x00..=0x7f (e.g. 0x7a PQ/AA) round-trip cleanly.
+        let mut custom = valid;
+        custom.tx_type = 0x7a;
+        assert_eq!(Receipt::decode(custom.encode()).unwrap(), custom);
         let five = receipt(TxType::Legacy, true.into(), vec![log(5)]);
         assert!(Receipt::decode(five.encode()).is_err());
     }

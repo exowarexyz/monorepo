@@ -275,8 +275,9 @@ pub fn execute_block_directly<R: ExecutionRules>(
         .unwrap();
         let mut parity_insp = TracingInspector::new(TracingInspectorConfig::default_parity());
         let mut combo = (&mut geth_insp, &mut parity_insp);
+        let typed = Recovered::new_unchecked(recovered.inner().clone().into(), recovered.signer());
         let res = evm
-            .transact_with_inspector(recovered, &mut combo)
+            .transact_with_inspector(&typed, &mut combo)
             .unwrap()
             .detach();
         let tx_gas = res.result.tx_gas_used();
@@ -300,7 +301,7 @@ pub fn execute_block_directly<R: ExecutionRules>(
                         .with_tx_index(idx)
                         .with_tx_hash(*tx_hash),
                 ),
-                recovered,
+                &typed,
                 &env,
                 &res,
                 evm.overlay_db_mut(),
@@ -387,12 +388,14 @@ pub fn execute_block_directly<R: ExecutionRules>(
     }
     db.cache.merge(overlay.clone());
 
+    let receipt_types = receipts.iter().map(|r| r.tx_type() as u8).collect();
     let block = BlockRecord {
         header,
         hash: block_hash,
         transactions: raw_txs,
         senders,
         receipts,
+        receipt_types,
         withdrawals: Vec::new(),
     };
     let diff = StateDiff {

@@ -37,7 +37,10 @@ pub use execution::{
     ExecutionError, ExecutionRules, ForkActivation, ForkSchedule, StandardEvmRules,
 };
 pub use logs::{DEFAULT_LOG_MEMORY_BYTES, MAX_LOG_BYTES, MAX_LOG_CANDIDATES, MAX_LOG_RESULTS};
-pub use prepared::{PrepareError, PreparedBlock};
+pub use prepared::{
+    ChainCodec, CustomBlockInput, CustomReceiptInput, DecodedTxMeta, EthereumCodec, PrepareError,
+    PreparedBlock,
+};
 pub use reader::{ChainMatch, ReadError, Reader, DEFAULT_CODE_CACHE_BYTES};
 pub use rpc::{
     Builtin, ExtensionError, MethodContext, MethodSpec, Override, PoolContent, ReadOnlyExtensions,

@@ -95,8 +95,7 @@ use crate::{
     state::{HistoricalDatabase, StateKey, Values},
     types::{BlockRecord, HeaderRecord},
 };
-use alloy_consensus::{Transaction as _, TxEnvelope};
-use alloy_eips::{eip2718::Decodable2718 as _, eip2930::AccessList};
+use alloy_eips::eip2930::AccessList;
 use alloy_primitives::{Address, Bytes, TxKind, B256, U256};
 use alloy_rpc_types_eth::{state::StateOverride, BlockOverrides, TransactionRequest};
 use evm2::{
@@ -1002,15 +1001,12 @@ pub(crate) async fn replay<R: ExecutionRules>(
             break;
         }
         known.contract(*sender);
-        // The replay reports a transaction that cannot be decoded.
-        let Ok(tx) = TxEnvelope::decode_2718(&mut raw.as_ref()) else {
-            continue;
-        };
-        if let Some(to) = tx.to() {
+        let (to, list) = rules.tx_prefetch_hints(raw);
+        if let Some(to) = to {
             known.contract(to);
         }
-        if let Some(list) = tx.access_list() {
-            known.access_list(list, MAX_REPLAY_KEYS);
+        if let Some(list) = list {
+            known.access_list(&list, MAX_REPLAY_KEYS);
         }
     }
     let spec = rules.spec_at(block.number(), block.header.timestamp)?;

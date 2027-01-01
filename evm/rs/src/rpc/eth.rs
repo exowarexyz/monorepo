@@ -33,7 +33,7 @@ use alloy_eips::{eip2718::Encodable2718 as _, BlockId, BlockNumberOrTag};
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256, U64};
 use alloy_rpc_types_eth::{
     state::StateOverride, AccessListResult, BlockOverrides, FeeHistory, Filter, FilterBlockOption,
-    FilterChanges, Index, Log, TransactionReceipt, TransactionRequest,
+    FilterChanges, Index, Log, TransactionRequest,
 };
 use alloy_rpc_types_txpool::{
     TxpoolContent, TxpoolContentFrom, TxpoolInspect, TxpoolInspectSummary, TxpoolStatus,
@@ -369,7 +369,7 @@ async fn transactions<R: ExecutionRules, X: RpcExtensions>(
                 Some(snapshot) => snapshot.receipt(hash).await?,
                 None => None,
             };
-            req.result(&receipt.map(convert::receipt))
+            req.result(&receipt.map(convert::receipt_json))
         }
         _ => blocks(node, req, method, params).await,
     }
@@ -385,7 +385,7 @@ async fn transaction_at<R: ExecutionRules, X: RpcExtensions>(
     let index = u32::try_from(index).unwrap_or(u32::MAX);
     let read = async |snapshot: Snapshot, at| snapshot.transaction_at(at, index).await;
     of_block(node, req, id, read, |(header, tx)| {
-        let tx = tx.map(|tx| convert::transaction(&header, &*node.rules, index, tx));
+        let tx = tx.map(|tx| convert::transaction_json(&header, &*node.rules, index, tx));
         Ok(tx.transpose()?)
     })
     .await
@@ -421,7 +421,7 @@ async fn transaction_by_hash<R: ExecutionRules, X: RpcExtensions>(
     hash: B256,
 ) -> RpcResult<Payload> {
     if let Some((header, index, tx)) = find_transaction(node, req, hash).await? {
-        let tx = convert::transaction(&header, &*node.rules, index, tx);
+        let tx = convert::transaction_json(&header, &*node.rules, index, tx);
         return req.result(&tx.map_err(ReadError::from)?);
     }
     let pending = node.extensions.pending_transaction(hash);
@@ -449,7 +449,7 @@ async fn block<R: ExecutionRules, X: RpcExtensions>(
     if full {
         let read = async |snapshot: Snapshot, at| snapshot.body(at).await;
         return of_block(node, req, id, read, |body| {
-            Ok(convert::full_block(body, &*node.rules)?)
+            Ok(convert::full_block_json(body, &*node.rules)?)
         })
         .await;
     }
@@ -516,7 +516,7 @@ async fn blocks<R: ExecutionRules, X: RpcExtensions>(
             of_block(node, req, one::<BlockId>(params)?, read, |receipts| {
                 Ok(receipts
                     .into_iter()
-                    .map(convert::receipt)
+                    .map(convert::receipt_json)
                     .collect::<Vec<_>>())
             })
             .await
@@ -791,11 +791,11 @@ async fn wait_included<R: ExecutionRules, X: RpcExtensions>(
     req: &Request,
     hash: B256,
     mut blocks: broadcast::Receiver<Arc<Block>>,
-) -> RpcResult<TransactionReceipt> {
+) -> RpcResult<convert::RpcReceipt> {
     let mut found = find_new_receipt(node, req, hash).await?;
     loop {
         if let Some(receipt) = found {
-            return Ok(convert::receipt(receipt));
+            return Ok(convert::receipt_json(receipt));
         }
         found = match blocks.recv().await {
             Ok(block) => block.receipt(hash).map_err(ReadError::from)?,
@@ -829,7 +829,7 @@ async fn send_raw_sync<R: ExecutionRules, X: RpcExtensions>(
         Err(err) => {
             if let Ok(Some(receipt)) = find_new_receipt(node, req, raw_hash).await {
                 return req
-                    .result(&convert::receipt(receipt))
+                    .result(&convert::receipt_json(receipt))
                     .map_err(|err| with_tx_hash_fitting(req, err, raw_hash));
             }
             return Err(err);
