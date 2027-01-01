@@ -52,6 +52,8 @@ jobs:
         run: cd sdk/ts && npm ci
       - name: Test sdk/ts
         run: cd sdk/ts && npm test
+      - name: Test evm/ts
+        run: cd evm/ts && npm ci && npm test
 
   build:
     name: Build

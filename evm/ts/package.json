@@ -1,0 +1,58 @@
+{
+  "name": "@exowarexyz/evm",
+  "version": "2026.11.0",
+  "description": "Use viem and Wagmi with Exoware EVM.",
+  "type": "module",
+  "license": "(MIT OR Apache-2.0)",
+  "homepage": "https://exoware.xyz",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/exowarexyz/monorepo.git",
+    "directory": "evm/ts"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "sideEffects": false,
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wagmi": {
+      "types": "./dist/wagmi.d.ts",
+      "import": "./dist/wagmi.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc",
+    "lint": "tsc --noEmit",
+    "prepublishOnly": "npm run build",
+    "test": "npm run build && tsc -p tests && node --test tests/*.test.ts",
+    "test:rpc": "npm run build && cargo test --locked -p exoware-evm --test viem -- --ignored"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.5.4"
+  },
+  "peerDependencies": {
+    "@wagmi/core": "^2.22.1",
+    "viem": "^2.58.16"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@wagmi/core": "2.22.1",
+    "typescript": "^5.9.3",
+    "viem": "2.58.16"
+  },
+  "peerDependenciesMeta": {
+    "@wagmi/core": {
+      "optional": true
+    }
+  }
+}
