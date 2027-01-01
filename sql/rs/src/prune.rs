@@ -359,7 +359,9 @@ mod tests {
                 let entity_bytes = captures.name("entity").expect("entity").as_bytes();
                 assert_eq!(
                     entity_bytes,
-                    encode_string_variable(entity).expect("encode").as_slice()
+                    encode_string_variable(entity, exoware_sdk::keys::MAX_KEY_LEN)
+                        .expect("encode")
+                        .as_slice()
                 );
                 assert_eq!(decode_variable_text(entity_bytes).as_deref(), Some(entity));
                 assert_eq!(

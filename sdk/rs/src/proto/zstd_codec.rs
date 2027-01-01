@@ -76,10 +76,9 @@ fn lone_frame_size(data: &[u8]) -> Option<usize> {
 /// Decompresses a lone frame into a buffer of exactly the `size` its header records.
 ///
 /// A frame that holds more than it claims fails when the buffer is full, and one that holds less
-/// fails zstd's own check of the claimed size. connectrpc's streaming decoder skips that second
-/// check when the frame ends in an empty block, so it returns such a frame's short content where
-/// this fails it. One-shot decoding writes straight into the output, so unlike the streaming
-/// decoder it needs no window buffer and isn't held to its 128 MiB window limit.
+/// fails zstd's own check of the claimed size. One-shot decoding writes straight into the output,
+/// so unlike the streaming decoder it needs no window buffer and isn't held to its 128 MiB window
+/// limit.
 fn decompress_exact(data: &[u8], size: usize) -> Result<Bytes, ConnectError> {
     let mut output = Vec::new();
     output.try_reserve_exact(size).map_err(|_| {
@@ -257,12 +256,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_some_lies_connectrpc_misses() {
+    fn rejects_inflated_size_after_empty_last_block() {
         use std::io::Write;
 
-        // zstd's streaming encoder ends a flushed frame with an empty block. connectrpc's
-        // streaming decoder doesn't check the claimed size after an empty last block, so it
-        // returns the 100,000 bytes this frame holds instead of the 150,000 it claims.
+        // zstd's streaming encoder ends a flushed frame with an empty block. Both our codec and
+        // connectrpc's streaming decoder reject a claimed size larger than the 100,000 bytes the
+        // frame actually holds.
         let payload = compressible(100_000);
         let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
         encoder
@@ -274,15 +273,7 @@ mod tests {
         let frame = encoder.finish().unwrap();
         assert_eq!(decode_like_connectrpc(&frame, LIMIT).unwrap(), payload);
         let long = with_content_size(&frame, 150_000);
-        assert_eq!(
-            ZstdProvider::default()
-                .decompress_with_limit(&long, LIMIT)
-                .unwrap(),
-            payload
-        );
-        let error = ZstdCodec::default()
-            .decompress_with_limit(&long, LIMIT)
-            .unwrap_err();
+        let error = decode_like_connectrpc(&long, LIMIT).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         assert_eq!(
             error.message.as_deref(),
@@ -320,14 +311,14 @@ mod tests {
         assert!(lone_frame_size(&empty_frame_claiming(possible)).is_some());
         assert!(lone_frame_size(&empty_frame_claiming(possible + 1)).is_none());
 
-        // Without the bound, these would reserve 100 MiB and 200 MiB before failing.
-        // connectrpc returns nothing for the first (its window fits) and refuses the window of
-        // the second.
+        // Without the bound, these would reserve 100 MiB and 200 MiB before failing. connectrpc
+        // rejects the first as corrupt data (its window fits) and refuses the window of the second.
         let limit = 256 * 1024 * 1024;
-        assert!(
-            decode_like_connectrpc(&empty_frame_claiming(100 << 20), limit)
-                .unwrap()
-                .is_empty()
+        let first = decode_like_connectrpc(&empty_frame_claiming(100 << 20), limit).unwrap_err();
+        assert_eq!(first.code, ErrorCode::InvalidArgument);
+        assert_eq!(
+            first.message.as_deref(),
+            Some("zstd decompression failed: Data corruption detected")
         );
         assert_eq!(
             decode_like_connectrpc(&empty_frame_claiming(200 << 20), limit)

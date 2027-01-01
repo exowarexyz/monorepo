@@ -5,18 +5,21 @@ use commonware_consensus::{
         scheme::{
             bls12381_multisig,
             bls12381_threshold::{standard as threshold_standard, vrf as threshold_vrf},
-            ed25519 as simplex_ed25519, secp256r1 as simplex_secp256r1,
+            ed25519 as simplex_ed25519, ml_dsa as simplex_ml_dsa, secp256r1 as simplex_secp256r1,
+            CertificateVerifier,
         },
         types::{Finalization, Notarization},
     },
-    types::coding::Commitment,
+    types::{coding::Commitment, Epoch},
     Viewable,
 };
 use commonware_cryptography::{
     blake3,
     bls12381::primitives::variant::{MinPk, MinSig, Variant},
+    certificate::ScopeCfg,
     ed25519, secp256r1, sha256, transcript, Digest, Digestible, PublicKey,
 };
+use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa44, MlDsa65, MlDsa87};
 use commonware_parallel::Sequential;
 use commonware_utils::{
     ordered::{BiMap, Set},
@@ -91,7 +94,8 @@ fn read_identity<V: Variant>(bytes: &[u8]) -> Result<V::Public, commonware_codec
 
 fn verify_notarized_artifact<S, D>(scheme: S, bytes: &[u8]) -> Result<VerifiedCertificate, String>
 where
-    S: commonware_consensus::simplex::scheme::Scheme<D>,
+    S: CertificateVerifier<D>,
+    S::Certificate: Read<Cfg: ScopeCfg<Epoch>>,
     D: Digest,
 {
     let mut reader = Copying(bytes);
@@ -114,7 +118,8 @@ where
 
 fn verify_finalized_artifact<S, D>(scheme: S, bytes: &[u8]) -> Result<VerifiedCertificate, String>
 where
-    S: commonware_consensus::simplex::scheme::Scheme<D>,
+    S: CertificateVerifier<D>,
+    S::Certificate: Read<Cfg: ScopeCfg<Epoch>>,
     D: Digest,
 {
     let mut reader = Copying(bytes);
@@ -147,13 +152,34 @@ fn verify_artifact<S, D>(
     bytes: &[u8],
 ) -> Result<VerifiedCertificate, String>
 where
-    S: commonware_consensus::simplex::scheme::Scheme<D>,
+    S: CertificateVerifier<D>,
+    S::Certificate: Read<Cfg: ScopeCfg<Epoch>>,
     D: Digest,
 {
     match artifact {
         ArtifactKind::Notarized => verify_notarized_artifact(scheme, bytes),
         ArtifactKind::Finalized => verify_finalized_artifact(scheme, bytes),
     }
+}
+
+fn verify_ml_dsa<P, V, D>(
+    namespace: &[u8],
+    verification_material: &[u8],
+    bytes: &[u8],
+    artifact: ArtifactKind,
+) -> Result<VerifiedCertificate, String>
+where
+    P: PublicKey,
+    V: ml_dsa::Variant,
+    D: Digest,
+{
+    let participants = participant_map::<P, ml_dsa::PublicKey<V>>(verification_material)
+        .map_err(|err| format!("failed to decode ml-dsa participants: {err}"))?;
+    verify_artifact::<_, D>(
+        artifact,
+        simplex_ml_dsa::Scheme::<P, V>::verifier(namespace, participants),
+        bytes,
+    )
 }
 
 fn verify_for_identity<P, D>(
@@ -176,6 +202,15 @@ where
                 simplex_secp256r1::Scheme::<P>::verifier(namespace, participants),
                 bytes,
             )
+        }
+        "ml-dsa-44" => {
+            verify_ml_dsa::<P, MlDsa44, D>(namespace, verification_material, bytes, artifact)
+        }
+        "ml-dsa-65" => {
+            verify_ml_dsa::<P, MlDsa65, D>(namespace, verification_material, bytes, artifact)
+        }
+        "ml-dsa-87" => {
+            verify_ml_dsa::<P, MlDsa87, D>(namespace, verification_material, bytes, artifact)
         }
         "bls12381-multisig-min-pk" => {
             let participants =
@@ -202,7 +237,7 @@ where
                 .map_err(|err| format!("failed to decode threshold identity: {err}"))?;
             verify_artifact::<_, D>(
                 artifact,
-                threshold_standard::Scheme::<P, MinPk>::certificate_verifier(namespace, identity),
+                threshold_standard::CertificateVerifier::<MinPk>::new(namespace, identity),
                 bytes,
             )
         }
@@ -211,7 +246,7 @@ where
                 .map_err(|err| format!("failed to decode threshold identity: {err}"))?;
             verify_artifact::<_, D>(
                 artifact,
-                threshold_standard::Scheme::<P, MinSig>::certificate_verifier(namespace, identity),
+                threshold_standard::CertificateVerifier::<MinSig>::new(namespace, identity),
                 bytes,
             )
         }
@@ -220,7 +255,7 @@ where
                 .map_err(|err| format!("failed to decode threshold VRF identity: {err}"))?;
             verify_artifact::<_, D>(
                 artifact,
-                threshold_vrf::Scheme::<P, MinPk>::certificate_verifier(namespace, identity),
+                threshold_vrf::CertificateVerifier::<MinPk>::new(namespace, identity),
                 bytes,
             )
         }
@@ -229,7 +264,7 @@ where
                 .map_err(|err| format!("failed to decode threshold VRF identity: {err}"))?;
             verify_artifact::<_, D>(
                 artifact,
-                threshold_vrf::Scheme::<P, MinSig>::certificate_verifier(namespace, identity),
+                threshold_vrf::CertificateVerifier::<MinSig>::new(namespace, identity),
                 bytes,
             )
         }
@@ -246,7 +281,7 @@ fn verify_for_scheme<D: Digest>(
     artifact: ArtifactKind,
 ) -> Result<VerifiedCertificate, String> {
     if scheme_name == "ed25519" {
-        // The native Ed25519 Simplex verifier is not parameterized by identity type.
+        // This wire format stores one key per validator for both identity and votes.
         if identity_name != "ed25519" {
             return Err("Simplex ed25519 scheme requires ed25519 identity".to_string());
         }
@@ -254,7 +289,7 @@ fn verify_for_scheme<D: Digest>(
             .map_err(|err| format!("failed to decode ed25519 participants: {err}"))?;
         return verify_artifact::<_, D>(
             artifact,
-            simplex_ed25519::Scheme::verifier(namespace, participants),
+            simplex_ed25519::Scheme::<ed25519::PublicKey>::verifier(namespace, participants.into()),
             bytes,
         );
     }
@@ -268,6 +303,27 @@ fn verify_for_scheme<D: Digest>(
             artifact,
         ),
         "secp256r1" => verify_for_identity::<Secp256r1PublicKey, D>(
+            scheme_name,
+            namespace,
+            verification_material,
+            bytes,
+            artifact,
+        ),
+        "ml-dsa-44" => verify_for_identity::<ml_dsa::PublicKey<MlDsa44>, D>(
+            scheme_name,
+            namespace,
+            verification_material,
+            bytes,
+            artifact,
+        ),
+        "ml-dsa-65" => verify_for_identity::<ml_dsa::PublicKey<MlDsa65>, D>(
+            scheme_name,
+            namespace,
+            verification_material,
+            bytes,
+            artifact,
+        ),
+        "ml-dsa-87" => verify_for_identity::<ml_dsa::PublicKey<MlDsa87>, D>(
             scheme_name,
             namespace,
             verification_material,
@@ -331,12 +387,12 @@ fn verify_for_payload_kind(
 /// and `coding-commitment`.
 ///
 /// `identity` selects the participant identity key type. Supported values are
-/// `ed25519` and `secp256r1`.
+/// `ed25519`, `secp256r1`, `ml-dsa-44`, `ml-dsa-65`, and `ml-dsa-87`.
 ///
 /// `scheme` selects one of the Simplex certificate schemes. The verification
 /// material is an encoded participant set for Ed25519, an encoded
-/// identity-to-signing-key map for Secp256r1 and BLS multisig, and an encoded
-/// threshold identity for threshold schemes.
+/// identity-to-signing-key map for Secp256r1, ML-DSA, and BLS multisig, and an
+/// encoded threshold identity for threshold schemes.
 #[wasm_bindgen]
 pub fn verify_notarized(
     payload_kind: String,
@@ -403,7 +459,7 @@ mod tests {
     const DEMO_NAMESPACE: &[u8] = b"_EXOWARE_SIMPLEX_DEMO";
 
     fn transcript_summary_payload(header: &[u8]) -> transcript::Summary {
-        transcript::Transcript::new(DEMO_NAMESPACE, transcript::Version::V0)
+        transcript::Transcript::<Blake3>::new(DEMO_NAMESPACE, transcript::Version::V0)
             .commit(header)
             .summarize()
     }
@@ -529,14 +585,18 @@ mod tests {
         (private_keys, participants)
     }
 
-    fn ed25519_fixture() -> (Vec<simplex_ed25519::Scheme>, Vec<u8>) {
+    fn ed25519_fixture() -> (Vec<simplex_ed25519::Scheme<ed25519::PublicKey>>, Vec<u8>) {
         let mut rng = TestRng::new(1);
         let (private_keys, participants) = identities(&mut rng);
         let schemes = private_keys
             .into_iter()
             .map(|private_key| {
-                simplex_ed25519::Scheme::signer(DEMO_NAMESPACE, participants.clone(), private_key)
-                    .unwrap()
+                simplex_ed25519::Scheme::signer(
+                    DEMO_NAMESPACE,
+                    participants.clone().into(),
+                    private_key,
+                )
+                .unwrap()
             })
             .collect();
         (schemes, participants.encode().to_vec())
@@ -592,6 +652,74 @@ mod tests {
             .into_iter()
             .map(|private_key| {
                 simplex_secp256r1::Scheme::<Secp256r1PublicKey>::signer(
+                    DEMO_NAMESPACE,
+                    signers.clone(),
+                    private_key,
+                )
+                .unwrap()
+            })
+            .collect();
+        (schemes, signers.encode().to_vec())
+    }
+
+    fn ml_dsa_fixture<V>() -> (Vec<simplex_ml_dsa::Scheme<ed25519::PublicKey, V>>, Vec<u8>)
+    where
+        V: ml_dsa::Variant,
+    {
+        let mut rng = TestRng::new(7);
+        let (_identity_keys, participants) = identities(&mut rng);
+        let ml_dsa_private_keys: Vec<_> = (0..participants.len())
+            .map(|_| ml_dsa::PrivateKey::<V>::random(&mut rng))
+            .collect();
+        let signers: BiMap<_, _> = participants
+            .iter()
+            .cloned()
+            .zip(
+                ml_dsa_private_keys
+                    .iter()
+                    .map(|private_key| private_key.public_key()),
+            )
+            .try_collect()
+            .unwrap();
+        let schemes = ml_dsa_private_keys
+            .into_iter()
+            .map(|private_key| {
+                simplex_ml_dsa::Scheme::<ed25519::PublicKey, V>::signer(
+                    DEMO_NAMESPACE,
+                    signers.clone(),
+                    private_key,
+                )
+                .unwrap()
+            })
+            .collect();
+        (schemes, signers.encode().to_vec())
+    }
+
+    fn ml_dsa_identity_fixture<V>() -> (
+        Vec<simplex_ml_dsa::Scheme<ml_dsa::PublicKey<V>, V>>,
+        Vec<u8>,
+    )
+    where
+        V: ml_dsa::Variant,
+    {
+        let mut rng = TestRng::new(8);
+        let private_keys: Vec<_> = (0..4)
+            .map(|_| ml_dsa::PrivateKey::<V>::random(&mut rng))
+            .collect();
+        let signers: BiMap<_, _> = private_keys
+            .iter()
+            .map(|private_key| private_key.public_key())
+            .zip(
+                private_keys
+                    .iter()
+                    .map(|private_key| private_key.public_key()),
+            )
+            .try_collect()
+            .unwrap();
+        let schemes = private_keys
+            .into_iter()
+            .map(|private_key| {
+                simplex_ml_dsa::Scheme::<ml_dsa::PublicKey<V>, V>::signer(
                     DEMO_NAMESPACE,
                     signers.clone(),
                     private_key,
@@ -711,6 +839,15 @@ mod tests {
         let (schemes, material) = secp256r1_fixture();
         verify_payload_kinds("ed25519", "secp256r1", &schemes, material);
 
+        let (schemes, material) = ml_dsa_fixture::<MlDsa44>();
+        verify_payload_kinds("ed25519", "ml-dsa-44", &schemes, material);
+
+        let (schemes, material) = ml_dsa_fixture::<MlDsa65>();
+        verify_payload_kinds("ed25519", "ml-dsa-65", &schemes, material);
+
+        let (schemes, material) = ml_dsa_fixture::<MlDsa87>();
+        verify_payload_kinds("ed25519", "ml-dsa-87", &schemes, material);
+
         let (schemes, material) = multisig_fixture::<MinPk>();
         verify_payload_kinds("ed25519", "bls12381-multisig-min-pk", &schemes, material);
 
@@ -754,6 +891,50 @@ mod tests {
     fn verifies_secp256r1_identity_keys() {
         let (schemes, material) = secp256r1_identity_fixture();
         verify_payload_kinds("secp256r1", "secp256r1", &schemes, material);
+    }
+
+    #[test]
+    fn verifies_ml_dsa_identity_keys() {
+        let (schemes, material) = ml_dsa_identity_fixture::<MlDsa44>();
+        verify_payload_kinds("ml-dsa-44", "ml-dsa-44", &schemes, material);
+
+        let (schemes, material) = ml_dsa_identity_fixture::<MlDsa65>();
+        verify_payload_kinds("ml-dsa-65", "ml-dsa-65", &schemes, material);
+
+        let (schemes, material) = ml_dsa_identity_fixture::<MlDsa87>();
+        verify_payload_kinds("ml-dsa-87", "ml-dsa-87", &schemes, material);
+    }
+
+    #[test]
+    fn rejects_mismatched_ml_dsa_parameter_set() {
+        let (schemes, material) = ml_dsa_fixture::<MlDsa65>();
+        let header = b"notarized-header";
+        let proposal_value = proposal(Sha256::hash(&[header.as_slice()]));
+        let notarizes: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Notarize::sign(scheme, proposal_value.clone()).expect("notarize"))
+            .collect();
+        let notarization =
+            Notarization::from_notarizes(&schemes[0], non_empty![@&notarizes], &Sequential)
+                .unwrap();
+        let mut artifact = notarization.encode().to_vec();
+        artifact.extend_from_slice(header);
+
+        let err = verify_for_payload_kind(
+            "sha256",
+            "ed25519",
+            "ml-dsa-44",
+            DEMO_NAMESPACE,
+            &material,
+            &artifact,
+            ArtifactKind::Notarized,
+        )
+        .err()
+        .expect("mismatched ml-dsa parameter set must fail");
+        assert!(
+            err.contains("failed to decode ml-dsa participants"),
+            "{err}"
+        );
     }
 
     #[test]

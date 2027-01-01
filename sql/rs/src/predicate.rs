@@ -108,12 +108,13 @@ const fn primary_key_point(value: CellValue, encoded_width: usize) -> PrimaryKey
 pub(crate) fn primary_key_range_constraint(
     kind: ColumnKind,
     constraint: &PredicateConstraint,
+    max_len: usize,
 ) -> PrimaryKeyRangeConstraint {
     match (kind, constraint) {
         (ColumnKind::Utf8, PredicateConstraint::StringEq(value)) => {
-            match encode_string_variable(value) {
-                Ok(encoded) => primary_key_point(CellValue::Utf8(value.clone()), encoded.len()),
-                Err(_) => PrimaryKeyRangeConstraint::Terminal(Vec::new()),
+            match encoded_string_len(value, max_len) {
+                Some(len) => primary_key_point(CellValue::Utf8(value.clone()), len),
+                None => PrimaryKeyRangeConstraint::Terminal(Vec::new()),
             }
         }
         (ColumnKind::Int64, PredicateConstraint::IntRange { min, max }) => {
@@ -122,7 +123,7 @@ pub(crate) fn primary_key_range_constraint(
             if lower > upper {
                 PrimaryKeyRangeConstraint::Terminal(Vec::new())
             } else if min.is_some() && min == max {
-                primary_key_point(CellValue::Int64(lower), kind.key_width())
+                primary_key_point(CellValue::Int64(lower), std::mem::size_of::<i64>())
             } else {
                 PrimaryKeyRangeConstraint::Terminal(vec![PrimaryKeyTerminalRange {
                     lower: CellValue::Int64(lower),
@@ -147,7 +148,7 @@ pub(crate) fn primary_key_range_constraint(
             if lower > upper {
                 PrimaryKeyRangeConstraint::Terminal(Vec::new())
             } else if min.is_some() && min == max {
-                primary_key_point(CellValue::UInt64(lower), kind.key_width())
+                primary_key_point(CellValue::UInt64(lower), std::mem::size_of::<u64>())
             } else {
                 PrimaryKeyRangeConstraint::Terminal(vec![PrimaryKeyTerminalRange {
                     lower: CellValue::UInt64(lower),
@@ -197,20 +198,29 @@ pub(crate) fn primary_key_range_constraint(
     }
 }
 
-fn primary_key_value_encoded_width(value: &CellValue, kind: ColumnKind) -> Option<usize> {
-    encode_cell_into_ordered_key_bytes(value, kind)
-        .ok()
-        .map(|encoded| encoded.len())
-}
-
-fn primary_key_prefix_width_fits(
-    max_payload_len: usize,
-    prefix_encoded_width: usize,
-    value_encoded_width: usize,
-) -> bool {
-    prefix_encoded_width
-        .checked_add(value_encoded_width)
-        .is_some_and(|width| width <= max_payload_len)
+fn primary_key_value_encoded_width(
+    value: &CellValue,
+    kind: ColumnKind,
+    max_len: usize,
+) -> Option<usize> {
+    match (kind, value) {
+        (ColumnKind::Utf8, CellValue::Utf8(v)) => encoded_string_len(v, max_len),
+        (ColumnKind::FixedSizeBinary(n), CellValue::FixedSizeBinary(v)) => {
+            (v.len() == n && n <= max_len).then_some(n)
+        }
+        (ColumnKind::Int64, CellValue::Int64(_))
+        | (ColumnKind::UInt64, CellValue::UInt64(_))
+        | (ColumnKind::Float64, CellValue::Float64(_))
+        | (ColumnKind::Boolean, CellValue::Boolean(_))
+        | (ColumnKind::Date32, CellValue::Date32(_))
+        | (ColumnKind::Date64, CellValue::Date64(_))
+        | (ColumnKind::Timestamp, CellValue::Timestamp(_))
+        | (ColumnKind::Decimal128, CellValue::Decimal128(_))
+        | (ColumnKind::Decimal256, CellValue::Decimal256(_)) => {
+            kind.fixed_key_width().filter(|&width| width <= max_len)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn primary_key_range_constraint_for_prefix(
@@ -219,13 +229,12 @@ pub(crate) fn primary_key_range_constraint_for_prefix(
     kind: ColumnKind,
     constraint: &PredicateConstraint,
 ) -> PrimaryKeyRangeConstraint {
-    match primary_key_range_constraint(kind, constraint) {
+    let Some(remaining) = max_payload_len.checked_sub(prefix_encoded_width) else {
+        return PrimaryKeyRangeConstraint::Terminal(Vec::new());
+    };
+    match primary_key_range_constraint(kind, constraint, remaining) {
         PrimaryKeyRangeConstraint::Point(point) => {
-            if primary_key_prefix_width_fits(
-                max_payload_len,
-                prefix_encoded_width,
-                point.encoded_width,
-            ) {
+            if point.encoded_width <= remaining {
                 PrimaryKeyRangeConstraint::Point(point)
             } else {
                 PrimaryKeyRangeConstraint::Terminal(Vec::new())
@@ -235,23 +244,8 @@ pub(crate) fn primary_key_range_constraint_for_prefix(
             let fitting_spans = spans
                 .into_iter()
                 .filter(|span| {
-                    let Some(lower_width) = primary_key_value_encoded_width(&span.lower, kind)
-                    else {
-                        return false;
-                    };
-                    let Some(upper_width) = primary_key_value_encoded_width(&span.upper, kind)
-                    else {
-                        return false;
-                    };
-                    primary_key_prefix_width_fits(
-                        max_payload_len,
-                        prefix_encoded_width,
-                        lower_width,
-                    ) && primary_key_prefix_width_fits(
-                        max_payload_len,
-                        prefix_encoded_width,
-                        upper_width,
-                    )
+                    primary_key_value_encoded_width(&span.lower, kind, remaining).is_some()
+                        && primary_key_value_encoded_width(&span.upper, kind, remaining).is_some()
                 })
                 .collect();
             PrimaryKeyRangeConstraint::Terminal(fitting_spans)
@@ -848,19 +842,18 @@ impl QueryPredicate {
     /// Chooses the secondary index whose key ranges best narrow the scan, or `None` when no
     /// index has a range to read.
     ///
-    /// `max_logical_key_len` is the longest key the Store namespace holds. A range whose lower
-    /// bound is longer is not read, and no matching row is lost with it. A matching row lies in
-    /// the range of the listed values it holds. A text field of that range's lower bound is the
-    /// row's own value or the empty string, and every other field has one width, so the bound
-    /// is no longer than the row's key, which the namespace holds. A range that is not read can
-    /// still contain keys: those of rows that fail the predicate, and those of matching rows,
-    /// which a range that is read also contains. An index left without ranges is not chosen.
+    /// Ranges whose lower bound exceeds `model.max_logical_key_len()` are skipped without losing
+    /// matching rows. Each matching row lies in the range built from the listed values it holds.
+    /// Every text field in that range's lower bound is the row's own value or empty, and every
+    /// other field is fixed-width, so the lower bound fits whenever the row's key fits.
+    ///
+    /// A skipped range can still overlap keys of non-matching rows, or of matching rows already
+    /// covered by a range that is read. An index left with no ranges is not chosen.
     pub(crate) fn choose_index_plan(
         &self,
         model: &TableModel,
         specs: &[ResolvedIndexSpec],
         access_plan: &ScanAccessPlan,
-        max_logical_key_len: usize,
     ) -> Option<IndexPlan> {
         // Skip index selection when no rows can match or primary-key point reads suffice.
         if self.contradiction || self.has_primary_key_points(model) {
@@ -872,7 +865,7 @@ impl QueryPredicate {
         let mut best: Option<IndexPlan> = None;
         for (spec_idx, spec) in specs.iter().enumerate() {
             let Some((mut ranges, constrained_prefix_len, constrained_column_count)) =
-                self.index_key_ranges(model, spec, max_logical_key_len)
+                self.index_key_ranges(model, spec)
             else {
                 continue;
             };
@@ -919,15 +912,14 @@ impl QueryPredicate {
 
     /// Builds the key ranges this predicate reads from one index, with the constrained prefix
     /// length and the count of constrained columns that rank the index. Returns `None` when the
-    /// predicate constrains no usable column of the index, its bounds cannot be encoded, or
-    /// the lower bound of every range is longer than `max_logical_key_len`.
+    /// predicate constrains no usable column of the index, its bounds cannot be encoded, or every
+    /// range's lower bound exceeds `model.max_logical_key_len()`.
     pub(crate) fn index_key_ranges(
         &self,
         model: &TableModel,
         spec: &ResolvedIndexSpec,
-        max_logical_key_len: usize,
     ) -> Option<(Vec<KeyRange>, usize, usize)> {
-        let (mut ranges, constrained_prefix_len, constrained_column_count) = match spec.layout {
+        let (ranges, constrained_prefix_len, constrained_column_count) = match spec.layout {
             IndexLayout::Lexicographic => {
                 // Lexicographic bounds require constraints on a leading key prefix.
                 let constrained_prefix_len = self.leading_constrained_prefix(model, spec);
@@ -954,7 +946,6 @@ impl QueryPredicate {
                 )
             }
         };
-        ranges.retain(|range| range.start.len() <= max_logical_key_len);
         (!ranges.is_empty()).then_some((ranges, constrained_prefix_len, constrained_column_count))
     }
 
@@ -974,7 +965,7 @@ impl QueryPredicate {
                     .map(|constraint| (col_idx, constraint))
             });
         self.expand_index_range_product(columns, |predicate, prefix_len, upper| {
-            predicate.encode_index_bound_key(model, spec, prefix_len, upper)
+            predicate.encode_index_bound_key_opt(model, spec, prefix_len, upper)
         })
     }
 
@@ -983,7 +974,7 @@ impl QueryPredicate {
     fn expand_index_range_product<'a>(
         &self,
         columns: impl Iterator<Item = (usize, &'a PredicateConstraint)>,
-        encode_bound: impl Fn(&Self, usize, bool) -> Result<Key, String>,
+        encode_bound: impl Fn(&Self, usize, bool) -> Result<Option<Key>, String>,
     ) -> Result<Vec<KeyRange>, String> {
         // Build the cross product one column at a time and stop before it exceeds the range
         // budget. Constraints other than membership lists contribute a single choice.
@@ -1038,8 +1029,12 @@ impl QueryPredicate {
         let mut ranges = Vec::with_capacity(combos.len());
         for combo in combos {
             predicate.constraints.extend(combo);
-            let start = encode_bound(&predicate, column_count, false)?;
-            let end = encode_bound(&predicate, column_count, true)?;
+            let Some(start) = encode_bound(&predicate, column_count, false)? else {
+                continue;
+            };
+            let Some(end) = encode_bound(&predicate, column_count, true)? else {
+                continue;
+            };
             if start <= end {
                 ranges.push(KeyRange { start, end });
             }
@@ -1181,10 +1176,11 @@ impl QueryPredicate {
                 .then_some((col_idx, constraint))
         });
         self.expand_index_range_product(columns, |predicate, _, upper| {
-            predicate.encode_zorder_index_bound_key(model, spec, upper)
+            predicate.encode_zorder_index_bound_key_opt(model, spec, upper)
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn encode_index_bound_key(
         &self,
         model: &TableModel,
@@ -1192,15 +1188,19 @@ impl QueryPredicate {
         constrained_prefix_len: usize,
         upper: bool,
     ) -> Result<Key, String> {
-        let prefix = &spec.prefix;
-        // Bounds are appended field by field, mirroring how
-        // encode_secondary_index_key_with_pk lays rows out; prefix.encode
-        // enforces the only real limit (MAX_KEY_LEN) at the end. Pre-sizing
-        // from schema width estimates breaks on Utf8 fields, whose constraint
-        // encodings are wider or narrower than the estimate: wider overflowed
-        // the slot, and narrower left zero padding that sorted the lower bound
-        // above rows sitting exactly on it.
-        let mut key = Vec::with_capacity(prefix.max_payload_len());
+        self.encode_index_bound_key_opt(model, spec, constrained_prefix_len, upper)?
+            .ok_or_else(|| "index bound key exceeds namespace capacity".to_string())
+    }
+
+    fn encode_index_bound_key_opt(
+        &self,
+        model: &TableModel,
+        spec: &ResolvedIndexSpec,
+        constrained_prefix_len: usize,
+        upper: bool,
+    ) -> Result<Option<Key>, String> {
+        let mut payload =
+            PayloadBuf::with_capacity(model.max_payload_len(), model.max_payload_len());
         let unconstrained = Self::default();
         for (idx, col_idx) in spec.key_columns.iter().copied().enumerate() {
             let predicate = if idx < constrained_prefix_len {
@@ -1208,59 +1208,69 @@ impl QueryPredicate {
             } else {
                 &unconstrained
             };
-            key.extend_from_slice(&predicate.ordered_index_bound_bytes_for_column(
+            let Some(bytes) = predicate.ordered_index_bound_bytes_for_column(
                 col_idx,
                 model.column(col_idx),
                 upper,
-            )?);
+                payload.remaining(),
+            )?
+            else {
+                return Ok(None);
+            };
+            if payload.extend_from_slice(&bytes).is_err() {
+                return Ok(None);
+            }
         }
-        self.finish_index_bound_key(model, prefix, key, upper)
+        self.finish_index_bound_key(model, &spec.prefix, payload, upper)
     }
 
-    pub(crate) fn encode_zorder_index_bound_key(
+    fn encode_zorder_index_bound_key_opt(
         &self,
         model: &TableModel,
         spec: &ResolvedIndexSpec,
         upper: bool,
-    ) -> Result<Key, String> {
-        let prefix = &spec.prefix;
-        // Bounds are appended field by field, mirroring how
-        // encode_secondary_index_key_with_pk lays rows out; prefix.encode
-        // enforces the only real limit (MAX_KEY_LEN) at the end. Pre-sizing
-        // from schema width estimates breaks on Utf8 fields, whose constraint
-        // encodings are wider or narrower than the estimate: wider overflowed
-        // the slot, and narrower left zero padding that sorted the lower bound
-        // above rows sitting exactly on it.
-        let mut key = Vec::with_capacity(prefix.max_payload_len());
+    ) -> Result<Option<Key>, String> {
+        let mut payload =
+            PayloadBuf::with_capacity(model.max_payload_len(), model.max_payload_len());
         let mut encoded_fields = Vec::with_capacity(spec.key_columns.len());
         for &col_idx in &spec.key_columns {
             let col = model.column(col_idx);
-            let bytes = self.ordered_index_bound_bytes_for_column(col_idx, col, upper)?;
+            let Some(bytes) = self.ordered_index_bound_bytes_for_column(
+                col_idx,
+                col,
+                upper,
+                model.max_payload_len(),
+            )?
+            else {
+                return Ok(None);
+            };
             encoded_fields.push(bytes);
         }
         let interleaved = interleave_ordered_key_fields(&encoded_fields);
-        key.extend_from_slice(&interleaved);
-        debug_assert_eq!(key.len(), spec.key_columns_width);
-        self.finish_index_bound_key(model, prefix, key, upper)
+        if payload.extend_from_slice(&interleaved).is_err() {
+            return Ok(None);
+        }
+        debug_assert_eq!(payload.len(), spec.key_columns_width);
+        self.finish_index_bound_key(model, &spec.prefix, payload, upper)
     }
 
     /// Append the primary-key suffix bounds to a partially built index-bound
-    /// payload, pad an upper bound to full capacity with 0xFF, and encode the
-    /// finished key. Shared by the lexicographic and z-order bound encoders so
-    /// the pk-suffix layout cannot drift between them.
+    /// payload, pad an upper bound to namespace capacity with 0xFF, and encode
+    /// the finished key. Returns `Ok(None)` when the bound exceeds the table's
+    /// namespace capacity (so no stored row can match this combination).
     fn finish_index_bound_key(
         &self,
         model: &TableModel,
         prefix: &Prefix,
-        mut key: Vec<u8>,
+        mut payload: PayloadBuf,
         upper: bool,
-    ) -> Result<Key, String> {
+    ) -> Result<Option<Key>, String> {
         for (&pk_idx, &pk_kind) in model
             .primary_key_indices
             .iter()
             .zip(model.primary_key_kinds.iter())
         {
-            match pk_kind {
+            let res = match pk_kind {
                 ColumnKind::Int64 => {
                     let (pk_min, pk_max) = self.int_bounds(pk_idx);
                     let pk_bound = if upper {
@@ -1268,29 +1278,35 @@ impl QueryPredicate {
                     } else {
                         pk_min.unwrap_or(i64::MIN)
                     };
-                    key.extend_from_slice(&encode_i64_ordered(pk_bound));
+                    payload.extend_from_slice(&encode_i64_ordered(pk_bound))
                 }
                 ColumnKind::UInt64 => {
                     let (lower, upper_bound) = self.uint64_bounds(pk_idx);
                     let pk_bound = if upper { upper_bound } else { lower };
-                    key.extend_from_slice(&pk_bound.to_be_bytes());
+                    payload.extend_from_slice(&pk_bound.to_be_bytes())
                 }
                 // A Utf8 primary key is variable width: its floor is a bare
                 // terminator (a zero-filled width-estimate slot would sort
                 // above a row whose key string is empty), and a single 0xFF
                 // byte tops every escaped string encoding.
-                ColumnKind::Utf8 => key.push(if upper { 0xFF } else { STRING_KEY_TERMINATOR }),
+                ColumnKind::Utf8 => payload.push(if upper { 0xFF } else { STRING_KEY_TERMINATOR }),
                 _ => {
-                    let w = pk_kind.key_width();
-                    key.resize(key.len() + w, if upper { 0xFF } else { 0x00 });
+                    let w = pk_kind
+                        .fixed_key_width()
+                        .expect("non-Utf8 primary key kinds must be fixed-width");
+                    payload.push_repeat(if upper { 0xFF } else { 0x00 }, w)
                 }
+            };
+            if res.is_err() {
+                return Ok(None);
             }
         }
-        if upper && key.len() < prefix.max_payload_len() {
-            key.resize(prefix.max_payload_len(), 0xFF);
+        if upper {
+            payload.pad_to_max(0xFF);
         }
-        prefix
-            .encode(&key)
+        payload
+            .encode(prefix)
+            .map(Some)
             .map_err(|e| format!("failed to encode index bound key: {e}"))
     }
 
@@ -1299,15 +1315,19 @@ impl QueryPredicate {
         col_idx: usize,
         col: &ResolvedColumn,
         upper: bool,
-    ) -> Result<Vec<u8>, String> {
+        max_len: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
         let constraint = self.constraints.get(&col_idx);
-        Ok(match col.kind {
+        Ok(Some(match col.kind {
             ColumnKind::Utf8 => {
                 if let Some(constraint) = constraint {
                     let PredicateConstraint::StringEq(v) = constraint else {
                         return Err(format!("missing string constraint for '{}'", col.name));
                     };
-                    encode_string_variable(v)?
+                    let Ok(encoded) = encode_string_variable(v, max_len) else {
+                        return Ok(None);
+                    };
+                    encoded
                 } else if upper {
                     vec![0xFF]
                 } else {
@@ -1434,7 +1454,7 @@ impl QueryPredicate {
             ColumnKind::Binary | ColumnKind::List(_) => {
                 unreachable!("binary and list columns cannot be indexed")
             }
-        })
+        }))
     }
 
     pub(crate) fn int_bounds(&self, col_idx: usize) -> (Option<i64>, Option<i64>) {
@@ -1488,7 +1508,7 @@ impl QueryPredicate {
         if !self.has_primary_key_points(model) {
             return Ok(None);
         }
-        let mut keys = vec![Vec::new()];
+        let mut keys = vec![PayloadBuf::new(model.max_payload_len())];
         for (&column, &kind) in model
             .primary_key_indices
             .iter()
@@ -1508,20 +1528,24 @@ impl QueryPredicate {
                 PredicateConstraint::FixedSizeBinaryIn(v) => {
                     v.iter().cloned().map(CellValue::FixedSizeBinary).collect()
                 }
-                _ => match primary_key_range_constraint(kind, constraint) {
-                    PrimaryKeyRangeConstraint::Point(point) => vec![point.value],
-                    _ => return Ok(None),
-                },
+                _ => {
+                    match primary_key_range_constraint(kind, constraint, model.max_payload_len()) {
+                        PrimaryKeyRangeConstraint::Point(point) => vec![point.value],
+
+                        // An empty terminal constraint means no stored key can match (e.g. an
+                        // equality literal exceeding namespace capacity), so return 0 points.
+                        PrimaryKeyRangeConstraint::Terminal(spans) if spans.is_empty() => {
+                            return Ok(Some(Vec::new()));
+                        }
+                        _ => return Ok(None),
+                    }
+                }
             };
             let mut next = Vec::with_capacity(keys.len() * values.len());
             for prefix in &keys {
                 for value in &values {
-                    let Ok(bytes) = encode_cell_into_ordered_key_bytes(value, kind) else {
-                        continue;
-                    };
-                    if prefix.len() + bytes.len() <= model.primary_key_prefix.max_payload_len() {
-                        let mut key = prefix.clone();
-                        key.extend_from_slice(&bytes);
+                    let mut key = prefix.clone();
+                    if key.push_cell(value, kind).is_ok() {
                         next.push(key);
                     }
                 }
@@ -1531,10 +1555,9 @@ impl QueryPredicate {
         let mut keys = keys
             .into_iter()
             .map(|payload| {
-                model
-                    .primary_key_prefix
-                    .encode(&payload)
-                    .map_err(|e| DataFusionError::Execution(e.to_string()))
+                payload
+                    .encode(&model.primary_key_prefix)
+                    .map_err(DataFusionError::Execution)
             })
             .collect::<DataFusionResult<Vec<_>>>()?;
         keys.sort();
@@ -1542,19 +1565,11 @@ impl QueryPredicate {
         Ok(Some(keys))
     }
 
-    pub(crate) fn primary_key_ranges(
-        &self,
-        model: &TableModel,
-        max_logical_key_len: usize,
-    ) -> DataFusionResult<Vec<KeyRange>> {
+    pub(crate) fn primary_key_ranges(&self, model: &TableModel) -> DataFusionResult<Vec<KeyRange>> {
         if self.contradiction {
             return Ok(Vec::new());
         }
-        let Some(max_payload_len) =
-            max_logical_key_len.checked_sub(model.primary_key_prefix.as_bytes().len())
-        else {
-            return Ok(Vec::new());
-        };
+        let max_payload_len = model.max_payload_len();
 
         let mut prefix_values: Vec<CellValue> = Vec::new();
         let mut prefix_encoded_width = 0usize;
@@ -1611,7 +1626,7 @@ impl QueryPredicate {
         }
 
         if prefix_values.is_empty() {
-            return Ok(vec![primary_key_prefix_range(model.table_prefix)]);
+            return Ok(vec![model.primary_key_range()]);
         }
 
         let refs: Vec<&CellValue> = prefix_values.iter().collect();
@@ -1790,7 +1805,11 @@ pub(crate) fn matches_constraint(value: &CellValue, constraint: &PredicateConstr
             in_bounds(*v, *min, *max)
         }
         (CellValue::Float64(v), PredicateConstraint::FloatRange { .. }) => {
-            match crate::filter::compile_encoded_constraint(ColumnKind::Float64, constraint) {
+            match crate::filter::compile_encoded_constraint(
+                ColumnKind::Float64,
+                constraint,
+                exoware_sdk::keys::MAX_KEY_LEN,
+            ) {
                 crate::filter::EncodedConstraintCompile::Encoded(bound) => {
                     crate::filter::matches_encoded_constraint(&encode_f64_ordered(*v), &bound)
                 }
@@ -2211,7 +2230,7 @@ mod tests {
                 let predicate = QueryPredicate::from_filters(&filters, &model);
                 assert_eq!(predicate.contradiction, value != Some(true));
                 if predicate.contradiction {
-                    assert!(predicate.primary_key_ranges(&model, 64).unwrap().is_empty());
+                    assert!(predicate.primary_key_ranges(&model).unwrap().is_empty());
                 } else {
                     assert!(matches!(
                         predicate.constraints.get(&0),

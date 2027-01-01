@@ -249,7 +249,7 @@ where
     /// Call this before applying `batch`, because a flush after the apply can discard those nodes.
     /// Nodes appended by unapplied ancestors come from `batch`.
     pub fn from_batch<E, C, I, H, S>(
-        batch: &MerkleizedBatch<F, D, U, N, S>,
+        batch: &MerkleizedBatch<F, H, U, N, S>,
         db: &Db<F, E, C, I, H, U, N, S>,
     ) -> Result<Self, QmdbError>
     where

@@ -17,6 +17,7 @@ commonware-codec = { workspace = true }
 commonware-coding = { workspace = true }
 commonware-consensus = { workspace = true }
 commonware-cryptography = { workspace = true }
+commonware-cryptography-ml-dsa = { workspace = true }
 commonware-parallel = { workspace = true }
 commonware-utils = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

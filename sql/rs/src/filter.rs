@@ -209,31 +209,32 @@ impl ScanAccessPlan {
         if spec.layout == IndexLayout::ZOrder {
             return IndexPredicatePlan::Shared(self.compile_shared_index_predicate(model, spec));
         }
-        if spec
-            .key_columns
-            .iter()
-            .any(|col_idx| model.column(*col_idx).kind == ColumnKind::Utf8)
-            || model.primary_key_kinds.contains(&ColumnKind::Utf8)
-        {
-            return IndexPredicatePlan::Encoded(EncodedIndexPredicatePlan {
-                prefix: spec.prefix.clone(),
-                checks: Vec::new(),
-                impossible: false,
-            });
-        }
         let mut index_column_offsets: HashMap<usize, usize> = HashMap::new();
         let mut payload_offset = 0usize;
-        for col_idx in &spec.key_columns {
-            let kind = model.column(*col_idx).kind;
-            index_column_offsets.insert(*col_idx, payload_offset);
-            payload_offset += kind.key_width();
+        for &col_idx in &spec.key_columns {
+            let Some(width) = model.column(col_idx).kind.fixed_key_width() else {
+                return IndexPredicatePlan::Encoded(EncodedIndexPredicatePlan {
+                    prefix: spec.prefix.clone(),
+                    checks: Vec::new(),
+                    impossible: false,
+                });
+            };
+            index_column_offsets.insert(col_idx, payload_offset);
+            payload_offset += width;
         }
 
         let mut pk_offsets = Vec::with_capacity(model.primary_key_kinds.len());
-        let mut pk_payload_offset = spec.key_columns_width;
-        for kind in &model.primary_key_kinds {
+        let mut pk_payload_offset = payload_offset;
+        for &kind in &model.primary_key_kinds {
+            let Some(width) = kind.fixed_key_width() else {
+                return IndexPredicatePlan::Encoded(EncodedIndexPredicatePlan {
+                    prefix: spec.prefix.clone(),
+                    checks: Vec::new(),
+                    impossible: false,
+                });
+            };
             pk_offsets.push(pk_payload_offset);
-            pk_payload_offset += kind.key_width();
+            pk_payload_offset += width;
         }
 
         let mut plan = EncodedIndexPredicatePlan {
@@ -259,11 +260,14 @@ impl ScanAccessPlan {
                     (offset, col.kind, constraint)
                 }
             };
-            match compile_encoded_constraint(kind, constraint) {
+            match compile_encoded_constraint(kind, constraint, model.max_payload_len()) {
                 EncodedConstraintCompile::Encoded(compiled) => {
+                    let Some(width) = kind.fixed_key_width() else {
+                        continue;
+                    };
                     plan.checks.push(EncodedIndexPredicateCheck {
                         payload_offset,
-                        width: kind.key_width(),
+                        width,
                         constraint: compiled,
                     });
                 }
@@ -345,7 +349,7 @@ impl ScanAccessPlan {
             };
 
             match primary_key_range_constraint_for_prefix(
-                model.primary_key_prefix.max_payload_len(),
+                model.max_payload_len(),
                 prefix_encoded_width,
                 kind,
                 constraint,
@@ -354,8 +358,12 @@ impl ScanAccessPlan {
                     enforced[pk_pos] = true;
                     prefix_encoded_width += point.encoded_width;
                 }
-                PrimaryKeyRangeConstraint::Terminal(_) => {
-                    enforced[pk_pos] = true;
+                PrimaryKeyRangeConstraint::Terminal(spans) => {
+                    if spans.is_empty() {
+                        enforced[pk_pos..].fill(true);
+                    } else {
+                        enforced[pk_pos] = true;
+                    }
                     break;
                 }
                 PrimaryKeyRangeConstraint::NotEnforced => break,
@@ -465,7 +473,7 @@ impl ScanAccessPlan {
             enforced[col_idx] = fixed
                 && !strict
                 && matches!(
-                    compile_encoded_constraint(kind, constraint),
+                    compile_encoded_constraint(kind, constraint, model.max_payload_len()),
                     EncodedConstraintCompile::Encoded(_)
                 );
             fixed = enforced[col_idx] && QueryPredicate::constraint_is_point(kind, constraint);
@@ -551,12 +559,13 @@ pub(crate) fn matches_encoded_constraint(
 pub(crate) fn compile_encoded_constraint(
     kind: ColumnKind,
     constraint: &PredicateConstraint,
+    max_payload_len: usize,
 ) -> EncodedConstraintCompile {
     match (kind, constraint) {
         (_, PredicateConstraint::IsNotNull) => EncodedConstraintCompile::Unsupported,
         (_, PredicateConstraint::IsNull) => EncodedConstraintCompile::Impossible,
         (ColumnKind::Utf8, PredicateConstraint::StringEq(value)) => {
-            match encode_string_variable(value) {
+            match encode_string_variable(value, max_payload_len) {
                 Ok(bytes) => EncodedConstraintCompile::Encoded(EncodedIndexConstraint::Eq(bytes)),
                 Err(_) => EncodedConstraintCompile::Impossible,
             }
@@ -564,7 +573,7 @@ pub(crate) fn compile_encoded_constraint(
         (ColumnKind::Utf8, PredicateConstraint::StringIn(values)) => {
             let mut encoded = Vec::with_capacity(values.len());
             for value in values {
-                let Ok(bytes) = encode_string_variable(value) else {
+                let Ok(bytes) = encode_string_variable(value, max_payload_len) else {
                     continue;
                 };
                 encoded.push(bytes);
@@ -722,6 +731,20 @@ mod tests {
         primary_key: &[&str],
         indexes: &[&[&str]],
     ) -> (TableModel, Vec<ResolvedIndexSpec>) {
+        indexed_table_with_max_key_len(
+            columns,
+            primary_key,
+            indexes,
+            exoware_sdk::keys::MAX_KEY_LEN,
+        )
+    }
+
+    fn indexed_table_with_max_key_len(
+        columns: &[(&str, DataType)],
+        primary_key: &[&str],
+        indexes: &[&[&str]],
+        max_logical_key_len: usize,
+    ) -> (TableModel, Vec<ResolvedIndexSpec>) {
         let names = |names: &[&str]| {
             names
                 .iter()
@@ -752,7 +775,7 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        let model = TableModel::from_config(&config).unwrap();
+        let model = TableModel::from_config_with_max_key_len(&config, max_logical_key_len).unwrap();
         let specs = model.resolve_index_specs(&config.index_specs).unwrap();
         (model, specs)
     }
@@ -1101,9 +1124,7 @@ mod tests {
                 let mut predicate = QueryPredicate::default();
                 predicate.constraints.extend(chosen.into_iter().flatten());
                 let access = ScanAccessPlan::new(&model, &None, &predicate);
-                let ranges = predicate
-                    .primary_key_ranges(&model, exoware_sdk::keys::MAX_KEY_LEN)
-                    .unwrap();
+                let ranges = predicate.primary_key_ranges(&model).unwrap();
                 let enforced = access.primary_key_positions_enforced_by_ranges(&model);
                 let enforced_count = enforced.iter().filter(|enforced| **enforced).count();
                 if 0 < enforced_count && enforced_count < predicate.constraints.len() {
@@ -1155,9 +1176,8 @@ mod tests {
         // primary-key suffix, with and without a key column the suffix repeats. The last two add
         // a nullable column beside a z-order index, and a namespace too small for the keys of
         // the long text value.
-        let roomy = exoware_sdk::keys::MAX_KEY_LEN;
         let (mut partly_enforced, mut zorder_plans, mut unstorable) = (0, 0, 0);
-        for ((model, specs), max_logical_key_len) in [
+        for (model, specs) in [
             indexed_table(
                 &[
                     ("a", DataType::Int64),
@@ -1260,7 +1280,7 @@ mod tests {
                 &["id"],
                 &[&["x"], &["z-order", "x", "y"]],
             ),
-            indexed_table(
+            indexed_table_with_max_key_len(
                 &[
                     ("id", DataType::Int64),
                     ("name", DataType::Utf8),
@@ -1268,11 +1288,9 @@ mod tests {
                 ],
                 &["id"],
                 &[&["name"], &["tag", "name"]],
+                21,
             ),
-        ]
-        .into_iter()
-        .zip([roomy, roomy, roomy, roomy, roomy, roomy, roomy, 21])
-        {
+        ] {
             let rows = product(
                 model
                     .columns
@@ -1299,9 +1317,7 @@ mod tests {
                 let access = ScanAccessPlan::new(&model, &None, &predicate);
                 for spec in &specs {
                     // An index without a range to read is never scanned.
-                    let Some((ranges, _, _)) =
-                        predicate.index_key_ranges(&model, spec, max_logical_key_len)
-                    else {
+                    let Some((ranges, _, _)) = predicate.index_key_ranges(&model, spec) else {
                         continue;
                     };
                     let enforced = access.columns_enforced_by_index_ranges(&model, spec);
@@ -1318,15 +1334,13 @@ mod tests {
                         let row = KvRow {
                             values: values.clone(),
                         };
-                        let key =
-                            encode_secondary_index_key(model.table_prefix, spec, &model, &row)
-                                .unwrap();
-
                         // Writers reject an entry whose key the namespace cannot hold.
-                        if key.len() > max_logical_key_len {
+                        let Ok(key) =
+                            encode_secondary_index_key(model.table_prefix, spec, &model, &row)
+                        else {
                             unstorable += 1;
                             continue;
-                        }
+                        };
                         let admitted = ranges
                             .iter()
                             .any(|range| range.start <= key && key <= range.end);

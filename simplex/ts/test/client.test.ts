@@ -770,6 +770,71 @@ test('Simplex WASM verifier adapter passes non-SHA payloads through', async () =
   ]);
 });
 
+test('Simplex WASM verifier adapter forwards ML-DSA scheme and identity', async () => {
+  const calls: string[] = [];
+  const verifier = createWasmSimplexCertificateVerifier(
+    {
+      verify_notarized: (payloadKind, identity, scheme, _namespace, _material, bytes) => {
+        calls.push(`notarized:${payloadKind}:${identity}:${scheme}:${bytesToHex(bytes)}`);
+        return {
+          epoch: 0n,
+          view: 3n,
+          parent: 2n,
+          payload: [0xaa],
+          certificate: [0xbb],
+          header: [0xcc],
+        };
+      },
+      verify_finalized: (payloadKind, identity, scheme, _namespace, _material, bytes) => {
+        calls.push(`finalized:${payloadKind}:${identity}:${scheme}:${bytesToHex(bytes)}`);
+        return {
+          epoch: 0n,
+          view: 4n,
+          parent: 3n,
+          payload: [0xdd],
+          certificate: [0xee],
+          header: [0xff],
+        };
+      },
+    },
+    {
+      scheme: 'ml-dsa-65',
+      payloadKind: 'sha256',
+      identity: 'ml-dsa-65',
+      namespace: '0x01',
+      verificationMaterial: '0x02',
+      verifyHeader: () => true,
+    },
+  );
+
+  const notarized = await verifier.verifyNotarized(new Uint8Array([0xa2]), {
+    kind: 'notarization',
+    source: 'get',
+    key: notarizationByRoundKey(0, 3),
+    raw: new Uint8Array([0xa2]),
+    epoch: 0n,
+    view: 3n,
+  });
+  const finalized = await verifier.verifyFinalized(new Uint8Array([0xb2]), {
+    kind: 'finalization',
+    index: 'round',
+    source: 'get',
+    key: finalizationByRoundKey(0, 4),
+    raw: new Uint8Array([0xb2]),
+    epoch: 0n,
+    view: 4n,
+  });
+
+  assert.ok(notarized);
+  assert.ok(finalized);
+  assert.equal(notarized.scheme, 'ml-dsa-65');
+  assert.equal(finalized.scheme, 'ml-dsa-65');
+  assert.deepEqual(calls, [
+    'notarized:sha256:ml-dsa-65:ml-dsa-65:a2',
+    'finalized:sha256:ml-dsa-65:ml-dsa-65:b2',
+  ]);
+});
+
 test('Simplex WASM verifier adapter rejects failed header verification', async () => {
   const verifier = createWasmSimplexCertificateVerifier(
     {
